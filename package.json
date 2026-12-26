@@ -1,0 +1,13 @@
+{
+  "name": "sfci",
+  "version": "0.1.0",
+  "description": "Stupid fast and simple CI. Test only what changed.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test src/domain/selector.test.ts"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

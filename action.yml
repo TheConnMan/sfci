@@ -1,0 +1,47 @@
+name: "sfci"
+description: "Stupid fast and simple CI. Test only what changed."
+inputs:
+  mode:
+    description: "auto (record on main, select on PR), record, or run"
+    required: false
+    default: "auto"
+  language:
+    description: "ts, python, or auto"
+    required: false
+    default: "auto"
+  scope:
+    description: "Package or directory to test"
+    required: false
+    default: "."
+  cache-key-prefix:
+    description: "Prefix for storing the function-dependency graph"
+    required: false
+    default: "sfci-v1"
+runs:
+  using: "composite"
+  steps:
+    - name: Restore sfci dependency graph
+      uses: actions/cache/restore@v4
+      with:
+        path: .sfci-cache
+        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ github.sha }}
+        restore-keys: |
+          ${{ inputs.cache-key-prefix }}-${{ runner.os }}-
+
+    - name: Select and run impacted tests
+      shell: bash
+      env:
+        SFCI_MODE: ${{ inputs.mode }}
+        SFCI_LANG: ${{ inputs.language }}
+        SFCI_SCOPE: ${{ inputs.scope }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+      run: |
+        echo "[sfci] mode=$SFCI_MODE lang=$SFCI_LANG scope=$SFCI_SCOPE event=$GITHUB_EVENT_NAME"
+        echo "[sfci] Prototype scaffold: wire language adapter CLI here."
+
+    - name: Save sfci dependency graph on main
+      if: github.event_name == 'push'
+      uses: actions/cache/save@v4
+      with:
+        path: .sfci-cache
+        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ github.sha }}

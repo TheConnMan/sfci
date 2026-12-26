@@ -1,0 +1,5 @@
+node_modules/
+.sfci-cache/
+*.db
+*.sqlite
+__pycache__/

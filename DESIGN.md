@@ -6,6 +6,12 @@ Tagline: Stupid fast and simple CI. Test only what changed.
 
 `sfci` delivers fast, high-recall PR test selection paired with a mandatory full run in the merge queue (plus optional 1 to 2% canary audits on skipped tests and automatic logging of any merge-queue failure that PR selection skipped). Instead of promising hand-waved perfection, `sfci` proves its recall publicly on a continuous leaderboard of real historical non-flake PR CI failures mined from large open-source repositories.
 
+Core drop-in constraints:
+
+1. No custom warm containers or special runner infrastructure. `sfci` must work 100% drop-in on stock cold GitHub Actions (`ubuntu-latest`) with standard `actions/cache`.
+2. Keep the UX stupid simple ("Stupid Fast CI. Test only what changed."): a repository drops in one workflow step (`uses: TheConnMan/sfci@v1`) without rewriting its build system, test suite, or CI runners.
+3. Measure all real-world benchmarks (including `pingdotgg/t3code` and OSS targets like `vitest`, `n8n`, `fastapi`, `PostHog`, and `home-assistant`) honestly on cold GitHub Actions runners so the pitch is proven end-to-end with zero asterisks.
+
 ## Council-hardened architecture (v0.2)
 
 1. **Single selection engine (`src/domain/selector.ts`).** One TypeScript CLI owns diffing, global invalidation, new-test reconciliation, and fail-open rules across all languages. Language adapters emit a versioned graph JSON or SQLite schema and never re-implement selection.
@@ -31,4 +37,4 @@ The cross-process extension uses the exact same function-hash engine with distri
 1. Expand `benchmarks/gauntlet/` to 35+ adversarial cases covering every Council counterexample (both Python and TypeScript) with real subset execution and precision bounds.
 2. Build `benchmarks/oss-miner/` to mine historical fail-then-fix PR commit pairs (where commit A failed test X and commit B edited code and turned test X green, filtering out flakes automatically) across `PostHog/posthog`, `fastapi/fastapi`, `n8n-io/n8n`, `vitest-dev/vitest`, `home-assistant/core`, and `pingdotgg/t3code`.
 3. Fan out a DeepSeek evaluation batch across 100+ verified real bugs to measure recall (target 100.0%) and test-time reduction, turning every escape into a permanent gauntlet regression test.
-4. Once recall is proven at 100% on the OSS corpus, run a fresh `pingdotgg/t3code` fork benchmark pairing `sfci` with warm runners and incremental checks to hit sub-30s P95 PR CI.
+4. Once recall is proven at 100% on the OSS corpus, run an honest cold GitHub Actions (`ubuntu-latest` + `actions/cache`) benchmark on a fresh `pingdotgg/t3code` fork with the single drop-in workflow step.

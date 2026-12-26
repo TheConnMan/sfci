@@ -1,0 +1,247 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { describe, it } from "node:test";
+import * as NodeURL from "node:url";
+import { type LintCommandRunner, runSelectiveLint } from "../../src/adapters/lint/lint-runner.ts";
+
+const SFCI_ROOT = NodePath.resolve(
+  NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+  "../..",
+);
+const LINT_ENTRY = NodePath.join(SFCI_ROOT, "src/lint-entry.ts");
+
+function git(cwd: string, args: string[]): void {
+  execFileSync("git", args, { cwd, stdio: "ignore" });
+}
+
+function initRepo(dir: string): void {
+  git(dir, ["init", "-q"]);
+  git(dir, ["config", "user.email", "ci@example.com"]);
+  git(dir, ["config", "user.name", "ci"]);
+}
+
+function commitAll(dir: string, message: string): void {
+  git(dir, ["add", "."]);
+  git(dir, ["commit", "-q", "-m", message]);
+}
+
+function write(dir: string, rel: string, contents: string): void {
+  const full = NodePath.join(dir, rel);
+  NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+  NodeFS.writeFileSync(full, contents);
+}
+
+function runCli(
+  cwd: string,
+  args: string[],
+): { status: number; stdout: string; stderr: string; wallMs: number } {
+  const t0 = performance.now();
+  const proc = spawnSync(process.execPath, [LINT_ENTRY, ...args], {
+    cwd,
+    encoding: "utf-8",
+    env: {
+      ...process.env,
+      PATH: `${NodePath.join(SFCI_ROOT, "node_modules", ".bin")}:${process.env["PATH"] ?? ""}`,
+    },
+  });
+  return {
+    status: proc.status ?? 1,
+    stdout: proc.stdout ?? "",
+    stderr: proc.stderr ?? "",
+    wallMs: performance.now() - t0,
+  };
+}
+
+class RecordingRunner implements LintCommandRunner {
+  readonly calls: { tool: string; files: string[]; runAll: boolean }[] = [];
+  private readonly inner: LintCommandRunner | undefined;
+  constructor(inner?: LintCommandRunner) {
+    this.inner = inner;
+  }
+  run(
+    tool: "biome" | "eslint" | "ruff" | "prettier" | "tsc",
+    files: string[],
+    cwd: string,
+    runAll: boolean,
+  ) {
+    this.calls.push({ tool, files: [...files], runAll });
+    if (this.inner) return this.inner.run(tool, files, cwd, runAll);
+    return { exitCode: 0, stdout: "", stderr: "" };
+  }
+}
+
+describe("lint-runner contract", () => {
+  it("runs Biome on one edited TS file and catches a real lint error", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-biome-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "biome.json",
+        `${JSON.stringify({ linter: { rules: { correctness: { noUnusedVariables: "error" } } } }, null, 2)}\n`,
+      );
+      write(dir, "src/ok.ts", "export const n = 1;\n");
+      write(dir, "src/other.ts", "export const m = 2;\n");
+      commitAll(dir, "init");
+      write(dir, "src/ok.ts", "export const n = 1;\nconst unused = 2;\n");
+
+      const cli = runCli(dir, ["--tool", "biome", "--base", "HEAD"]);
+      assert.notEqual(cli.status, 0, cli.stdout + cli.stderr);
+      assert.match(cli.stdout, /runAll=false/);
+      assert.match(cli.stdout, /src\/ok\.ts/);
+      assert.doesNotMatch(cli.stdout, /src\/other\.ts/);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips Biome cleanly when only a markdown file changed", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-md-"));
+    try {
+      initRepo(dir);
+      write(dir, "biome.json", `${JSON.stringify({ linter: { enabled: true } }, null, 2)}\n`);
+      write(dir, "src/ok.ts", "export const n = 1;\n");
+      write(dir, "README.md", "hello\n");
+      commitAll(dir, "init");
+      write(dir, "README.md", "hello world\n");
+
+      const cli = runCli(dir, ["--tool", "biome", "--base", "HEAD"]);
+      assert.equal(cli.status, 0, cli.stdout + cli.stderr);
+      assert.match(cli.stdout, /sfci lint: 0 files to lint \(skipped 100%\)/);
+      assert.ok(cli.wallMs < 100, `expected skip under 100ms, got ${cli.wallMs.toFixed(1)}ms`);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open to runAll when biome.json changes", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-cfg-"));
+    try {
+      initRepo(dir);
+      write(dir, "biome.json", `${JSON.stringify({ linter: { enabled: true } }, null, 2)}\n`);
+      write(dir, "src/a.ts", "export const a = 1;\n");
+      write(dir, "src/b.ts", "export const b = 2;\n");
+      commitAll(dir, "init");
+      write(
+        dir,
+        "biome.json",
+        `${JSON.stringify({ linter: { enabled: true, rules: { recommended: true } } }, null, 2)}\n`,
+      );
+
+      const result = await runSelectiveLint({ cwd: dir, tool: "biome", base: "HEAD" });
+      assert.equal(result.plan.runAll, true);
+      assert.match(result.plan.runAllReason ?? "", /config changed: biome\.json/);
+      assert.ok(result.plan.files.includes("src/a.ts"));
+      assert.ok(result.plan.files.includes("src/b.ts"));
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not invalidate importers on body-only edits, but does on exported signature edits", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-sig-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "tsconfig.json",
+        `${JSON.stringify(
+          {
+            compilerOptions: {
+              strict: true,
+              noEmit: true,
+              module: "NodeNext",
+              moduleResolution: "NodeNext",
+              target: "ES2023",
+              allowImportingTsExtensions: true,
+            },
+            include: ["src/**/*.ts"],
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      write(dir, "src/a.ts", `export function value(): string {\n  return "ok";\n}\n`);
+      write(
+        dir,
+        "src/b.ts",
+        `import { value } from "./a.ts";\nexport function use(): string {\n  const v: string = value();\n  const broken: string = 1;\n  return v;\n}\n`,
+      );
+      commitAll(dir, "init");
+
+      write(dir, "src/a.ts", `export function value(): string {\n  return "ok2";\n}\n`);
+      const bodyRecorder = new RecordingRunner();
+      const bodyPlan = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: bodyRecorder,
+      });
+      assert.equal(bodyPlan.plan.runAll, false);
+      assert.deepEqual(bodyPlan.plan.files, ["src/a.ts"]);
+      assert.equal(bodyRecorder.calls.length, 1);
+      assert.ok(bodyRecorder.calls[0]?.files.includes("src/a.ts"));
+      assert.equal(bodyRecorder.calls[0]?.files.includes("src/b.ts"), false);
+
+      const bodyCli = runCli(dir, ["--tool", "tsc", "--base", "HEAD"]);
+      assert.equal(bodyCli.status, 0, bodyCli.stdout + bodyCli.stderr);
+      assert.match(bodyCli.stdout, /src\/a\.ts/);
+      assert.doesNotMatch(bodyCli.stdout, /src\/b\.ts/);
+
+      write(dir, "src/a.ts", `export function value(): number {\n  return 1;\n}\n`);
+      const cli = runCli(dir, ["--tool", "tsc", "--base", "HEAD"]);
+      assert.notEqual(cli.status, 0, cli.stdout + cli.stderr);
+      assert.match(cli.stdout, /src\/a\.ts/);
+      assert.match(cli.stdout, /src\/b\.ts/);
+      assert.match(cli.stdout, /TS2322/);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs ruff on only the edited Python file and fails open on pyproject.toml", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-ruff-"));
+    try {
+      initRepo(dir);
+      write(dir, "pyproject.toml", "[tool.ruff]\nline-length = 100\n");
+      write(dir, "pkg/a.py", "def add(a, b):\n    return a + b\n");
+      write(dir, "pkg/b.py", "def mul(a, b):\n    return a * b\n");
+      commitAll(dir, "init");
+      write(dir, "pkg/a.py", "import os\n\ndef add(a, b):\n    return a + b\n");
+
+      const recorder = new RecordingRunner();
+      const selected = await runSelectiveLint({
+        cwd: dir,
+        tool: "ruff",
+        base: "HEAD",
+        runner: recorder,
+      });
+      assert.equal(selected.plan.runAll, false);
+      assert.deepEqual(selected.plan.files, ["pkg/a.py"]);
+      assert.deepEqual(recorder.calls[0]?.files, ["pkg/a.py"]);
+
+      const ruff = spawnSync("ruff", ["--version"], { encoding: "utf-8" });
+      if (ruff.status === 0) {
+        const cli = runCli(dir, ["--tool", "ruff", "--base", "HEAD"]);
+        assert.notEqual(cli.status, 0, cli.stdout + cli.stderr);
+        assert.match(cli.stdout, /pkg\/a\.py/);
+        assert.doesNotMatch(cli.stdout, /pkg\/b\.py/);
+      }
+
+      write(dir, "pyproject.toml", "[tool.ruff]\nline-length = 80\n");
+      const open = await runSelectiveLint({
+        cwd: dir,
+        tool: "ruff",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(open.plan.runAll, true);
+      assert.match(open.plan.runAllReason ?? "", /pyproject\.toml/);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

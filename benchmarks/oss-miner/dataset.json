@@ -1,0 +1,2658 @@
+[
+  {
+    "repo": "fastapi/fastapi",
+    "license": "MIT",
+    "headRepo": "Canality/fastapi",
+    "language": "python",
+    "prNumber": null,
+    "prUrl": "https://github.com/fastapi/fastapi/actions/runs/51748862766",
+    "base_sha": "551b3d4a53c4c55c08171acde9086630ae5310d2",
+    "broken_sha": "a89fac5a15200743dd363dc8d07636ddff78cdac",
+    "fix_sha": "ba0a0babda195b70da38d6fc3f84ee3be8448b55",
+    "flippedChecks": [
+      "Test"
+    ],
+    "fixChangedFiles": [
+      "docs/en/mkdocs.yml",
+      "docs_src/security_bearer_tokens/__init__.py",
+      "docs_src/security_bearer_tokens/test_tutorial002.py",
+      "docs_src/security_bearer_tokens/tutorial001.py",
+      "docs_src/security_bearer_tokens/tutorial002.py",
+      "docs_src/security_bearer_tokens/tutorial003.py",
+      "docs_src/security_bearer_tokens/tutorial004.py",
+      "tests/test_tutorial/test_security_bearer_tokens/__init__.py",
+      "tests/test_tutorial/test_security_bearer_tokens/test_docs_snippet.py",
+      "tests/test_tutorial/test_security_bearer_tokens/test_tutorial001.py",
+      "tests/test_tutorial/test_security_bearer_tokens/test_tutorial002.py",
+      "tests/test_tutorial/test_security_bearer_tokens/test_tutorial003.py",
+      "tests/test_tutorial/test_security_bearer_tokens/test_tutorial004.py"
+    ],
+    "fixProdFiles": [
+      "docs/en/mkdocs.yml",
+      "docs_src/security_bearer_tokens/__init__.py",
+      "docs_src/security_bearer_tokens/tutorial001.py",
+      "docs_src/security_bearer_tokens/tutorial002.py",
+      "docs_src/security_bearer_tokens/tutorial003.py",
+      "docs_src/security_bearer_tokens/tutorial004.py"
+    ],
+    "fixTestFiles": [
+      "docs_src/security_bearer_tokens/test_tutorial002.py",
+      "tests/test_tutorial/test_security_bearer_tokens/__init__.py",
+      "tests/test_tutorial/test_security_bearer_tokens/test_docs_snippet.py",
+      "tests/test_tutorial/test_security_bearer_tokens/test_tutorial001.py",
+      "tests/test_tutorial/test_security_bearer_tokens/test_tutorial002.py",
+      "tests/test_tutorial/test_security_bearer_tokens/test_tutorial003.py",
+      "tests/test_tutorial/test_security_bearer_tokens/test_tutorial004.py"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "fastapi/fastapi",
+    "license": "MIT",
+    "headRepo": "fastapi/fastapi",
+    "language": "python",
+    "prNumber": 17001,
+    "prUrl": "https://github.com/fastapi/fastapi/pull/17001",
+    "base_sha": "5eec46469dff5dbe2645ef5a64a947b8b72f4355",
+    "broken_sha": "0becbdbd6855cff5592b5751ae0aba6ccaa311c3",
+    "fix_sha": "c243f114c9d4096acff4193d9b45cc0f0aab6083",
+    "flippedChecks": [
+      "Test"
+    ],
+    "fixChangedFiles": [
+      "tests/benchmarks/test_routing.py"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "tests/benchmarks/test_routing.py"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "fastapi/fastapi",
+    "license": "MIT",
+    "headRepo": "Adryian4ik/fastapi",
+    "language": "python",
+    "prNumber": null,
+    "prUrl": "https://github.com/fastapi/fastapi/actions/runs/51061103313",
+    "base_sha": "74b873cacbebfc62b6ece0f5e60f66b4d3f97a1b",
+    "broken_sha": "7234b41d3373af53bb332691d219bd84b273282c",
+    "fix_sha": "487e0a030d95095371e41abd096d18449ee616ac",
+    "flippedChecks": [
+      "Test Redistribute"
+    ],
+    "fixChangedFiles": [
+      "fastapi/openapi/utils.py"
+    ],
+    "fixProdFiles": [
+      "fastapi/openapi/utils.py"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "fastapi/fastapi",
+    "license": "MIT",
+    "headRepo": "fastapi/fastapi",
+    "language": "python",
+    "prNumber": 16990,
+    "prUrl": "https://github.com/fastapi/fastapi/pull/16990",
+    "base_sha": "a54b1613cc42a79de761d436d9e38e3c9dbed811",
+    "broken_sha": "119aee99cfb1898b2a6792e36bb2371bd910c6a1",
+    "fix_sha": "10b8e952c8dc691c91f39c488a0be630023326be",
+    "flippedChecks": [
+      "Test Redistribute"
+    ],
+    "fixChangedFiles": [
+      "tests/test_telemetry/_logs.py",
+      "tests/test_telemetry/conftest.py",
+      "tests/test_telemetry/test_data.py",
+      "tests/test_telemetry/test_environment_integrations.py",
+      "tests/test_telemetry/test_exceptions.py",
+      "tests/test_telemetry/test_integrations.py",
+      "tests/test_telemetry/test_native_integrations.py",
+      "tests/test_telemetry/test_runtime.py",
+      "tests/test_telemetry/test_websockets.py"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "tests/test_telemetry/_logs.py",
+      "tests/test_telemetry/conftest.py",
+      "tests/test_telemetry/test_data.py",
+      "tests/test_telemetry/test_environment_integrations.py",
+      "tests/test_telemetry/test_exceptions.py",
+      "tests/test_telemetry/test_integrations.py",
+      "tests/test_telemetry/test_native_integrations.py",
+      "tests/test_telemetry/test_runtime.py",
+      "tests/test_telemetry/test_websockets.py"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "pydantic/pydantic",
+    "license": "MIT",
+    "headRepo": "pydantic/pydantic",
+    "language": "python",
+    "prNumber": 14659,
+    "prUrl": "https://github.com/pydantic/pydantic/pull/14659",
+    "base_sha": "124ee4e8380bf1b683db974541f9ea623ce60013",
+    "broken_sha": "ce040231369c8bccd73882ca688a82254b51241d",
+    "fix_sha": "33fc2f9101ca6e2ff808d607233ff08c3045b5ef",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "tests/test_main.py"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "tests/test_main.py"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "pydantic/pydantic",
+    "license": "MIT",
+    "headRepo": "pydantic/pydantic",
+    "language": "python",
+    "prNumber": 14566,
+    "prUrl": "https://github.com/pydantic/pydantic/pull/14566",
+    "base_sha": "42b926def1c5980216035d0144c5f365fbd8791b",
+    "broken_sha": "3bca27c301d3aab35c9fb2a62d9c76078e346657",
+    "fix_sha": "93f1a1f053f82f0ede2fb7ab8e322f0c9bb1ae88",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "pydantic-core/tests/test_json.py"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "pydantic-core/tests/test_json.py"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "pydantic/pydantic",
+    "license": "MIT",
+    "headRepo": "pydantic/pydantic",
+    "language": "python",
+    "prNumber": 14537,
+    "prUrl": "https://github.com/pydantic/pydantic/pull/14537",
+    "base_sha": "0f47778f551dcd2a104ceecdf407a0f625b9eb8d",
+    "broken_sha": "6059497c76b4235be15d850de0bf3d00b666213e",
+    "fix_sha": "8b23242f43ed1dfa8e84c556e94e2acd7cbd01b9",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "pydantic/_internal/_fields.py"
+    ],
+    "fixProdFiles": [
+      "pydantic/_internal/_fields.py"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "pydantic/pydantic",
+    "license": "MIT",
+    "headRepo": "ynaamane/pydantic",
+    "language": "python",
+    "prNumber": 14521,
+    "prUrl": "https://github.com/pydantic/pydantic/pull/14521",
+    "base_sha": "84e14d21349f98ac68a3de7d0df7d8904f591b5f",
+    "broken_sha": "18456a93af8cd5dfc41c7841c5a9050b654902bc",
+    "fix_sha": "71166892d8b98d557961cf6c7f7e92490fd54649",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "pydantic/config.py"
+    ],
+    "fixProdFiles": [
+      "pydantic/config.py"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "pytest-dev/pytest",
+    "license": "MIT",
+    "headRepo": "Shivang5S/pytest",
+    "language": "python",
+    "prNumber": null,
+    "prUrl": "https://github.com/pytest-dev/pytest/actions/runs/51923649432",
+    "base_sha": "8072dca4745ac46a9a49148dca3b9cc2cc5ed110",
+    "broken_sha": "8199c3c784d394d066f64cd2694cd77c51c9857e",
+    "fix_sha": "ee0c2894f6d5fa1674832bb77c4a364a49ab3107",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "src/_pytest/pathlib.py",
+      "testing/python/collect.py"
+    ],
+    "fixProdFiles": [
+      "src/_pytest/pathlib.py",
+      "testing/python/collect.py"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "pytest-dev/pytest",
+    "license": "MIT",
+    "headRepo": "euno102/pytest",
+    "language": "python",
+    "prNumber": null,
+    "prUrl": "https://github.com/pytest-dev/pytest/actions/runs/51677915743",
+    "base_sha": "b7900654721b99e81a89b043266fddcaf314bebd",
+    "broken_sha": "365caa26e7aebbe7e6cea31fde4639cb74b3198c",
+    "fix_sha": "8034a87ac49f6ea246cbd6502d67f8679f41cf70",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "src/_pytest/subtests.py"
+    ],
+    "fixProdFiles": [
+      "src/_pytest/subtests.py"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "pytest-dev/pytest",
+    "license": "MIT",
+    "headRepo": "harithnabilf/pytest",
+    "language": "python",
+    "prNumber": 15699,
+    "prUrl": "https://github.com/pytest-dev/pytest/pull/15699",
+    "base_sha": "b02ee6934d801a0a4f24fea45971c8b80875832f",
+    "broken_sha": "518d630c0acaa711093e32063f370e406dd225d2",
+    "fix_sha": "e66c9f485a6bba7e622417db44927285ff9b40d8",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "src/_pytest/pathlib.py",
+      "src/_pytest/tmpdir.py",
+      "testing/test_tmpdir.py"
+    ],
+    "fixProdFiles": [
+      "src/_pytest/pathlib.py",
+      "src/_pytest/tmpdir.py"
+    ],
+    "fixTestFiles": [
+      "testing/test_tmpdir.py"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "pytest-dev/pytest",
+    "license": "MIT",
+    "headRepo": "vidigoat/pytest",
+    "language": "python",
+    "prNumber": 14717,
+    "prUrl": "https://github.com/pytest-dev/pytest/pull/14717",
+    "base_sha": "10089ddf7e3740427806acb64074af96203d463c",
+    "broken_sha": "6ddd76b7710ba9c970284d3a8169603a6edab391",
+    "fix_sha": "6a20fc88042e1a1a54936475c00ea2ff44651ec3",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "src/_pytest/_code/source.py",
+      "testing/code/test_excinfo.py",
+      "testing/code/test_source.py",
+      "testing/test_debugging.py"
+    ],
+    "fixProdFiles": [
+      "src/_pytest/_code/source.py"
+    ],
+    "fixTestFiles": [
+      "testing/code/test_excinfo.py",
+      "testing/code/test_source.py",
+      "testing/test_debugging.py"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "pytest-dev/pytest",
+    "license": "MIT",
+    "headRepo": "kccrcodes/pytest",
+    "language": "python",
+    "prNumber": null,
+    "prUrl": "https://github.com/pytest-dev/pytest/actions/runs/49617409150",
+    "base_sha": "1dccfb6f19172ba4a0b4e13f9fbf9444c62bda75",
+    "broken_sha": "91c0ee7100ca7494f70a4a94684ce0501693a8a1",
+    "fix_sha": "35a9612ed2435108c44ee0c457f4b98787966b2a",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "src/_pytest/approx.py",
+      "testing/python/approx.py"
+    ],
+    "fixProdFiles": [
+      "src/_pytest/approx.py",
+      "testing/python/approx.py"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "pytest-dev/pytest",
+    "license": "MIT",
+    "headRepo": "harmin-parra/pytest",
+    "language": "python",
+    "prNumber": 15585,
+    "prUrl": "https://github.com/pytest-dev/pytest/pull/15585",
+    "base_sha": "c426ed02ce1860197428a8d794dd4e1ddff2e033",
+    "broken_sha": "fbda0493d59dea13f95a3bc658db127e38a03336",
+    "fix_sha": "e70b94ea63a0270012535ba67108437a83d24831",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "testing/test_runner.py"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "testing/test_runner.py"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "pytest-dev/pytest",
+    "license": "MIT",
+    "headRepo": "waz0n15/pytest",
+    "language": "python",
+    "prNumber": null,
+    "prUrl": "https://github.com/pytest-dev/pytest/actions/runs/47759889465",
+    "base_sha": "f8c069da247f54b76255f4a22094c9d262b50505",
+    "broken_sha": "37a0da397641f027ff6464c7cdf2273c837fb7f1",
+    "fix_sha": "20f1755a90c03c0344ed5e6c5e7e6e30c579eb0c",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "testing/test_pytester.py"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "testing/test_pytester.py"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "pytest-dev/pytest",
+    "license": "MIT",
+    "headRepo": "jeethgame/pytest",
+    "language": "python",
+    "prNumber": null,
+    "prUrl": "https://github.com/pytest-dev/pytest/actions/runs/47672175779",
+    "base_sha": "26a3e489cd504a7302540d0fd929fa91c54b0b20",
+    "broken_sha": "312c9149c8ca8e413d26887e01af9a8a1c5ab57f",
+    "fix_sha": "fcfdfe00dc43403b95bcdfb044c5e5ee033e8e8c",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "testing/test_collection.py"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "testing/test_collection.py"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "vitest-dev/vitest",
+    "license": "MIT",
+    "headRepo": "magurotuna/vitest",
+    "language": "ts",
+    "prNumber": null,
+    "prUrl": "https://github.com/vitest-dev/vitest/actions/runs/51895832374",
+    "base_sha": "6dcac14e55bd7143081a03f0d3fedf1c67d515e3",
+    "broken_sha": "53e23882c6312759696c4b1e06c342c39bbf82ad",
+    "fix_sha": "783db85ee9f4d2cae39da9a75f90e60d33639488",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "packages/vitest/src/node/pool.ts",
+      "packages/vitest/src/node/pools/pool.ts",
+      "packages/vitest/src/runtime/workers/init-forks.ts",
+      "packages/vitest/src/runtime/workers/init.ts",
+      "test/e2e/test/compile-cache.test.ts",
+      "test/e2e/test/pool.test.ts"
+    ],
+    "fixProdFiles": [
+      "packages/vitest/src/node/pool.ts",
+      "packages/vitest/src/node/pools/pool.ts",
+      "packages/vitest/src/runtime/workers/init-forks.ts",
+      "packages/vitest/src/runtime/workers/init.ts"
+    ],
+    "fixTestFiles": [
+      "test/e2e/test/compile-cache.test.ts",
+      "test/e2e/test/pool.test.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitest-dev/vitest",
+    "license": "MIT",
+    "headRepo": "vitest-dev/vitest",
+    "language": "ts",
+    "prNumber": 12403,
+    "prUrl": "https://github.com/vitest-dev/vitest/pull/12403",
+    "base_sha": "d7c25c7ef97462b5ee083bd542b56a3f0673d30d",
+    "broken_sha": "cfdc2bb07d0f6c1375798b514e41547cfef97df2",
+    "fix_sha": "b7f26e6edf6103f853b907404f789a80a5473ed6",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      ".github/workflows/semgrep.yml",
+      "docs/.vitepress/config.ts",
+      "docs/.vitepress/scripts/new-badge.ts",
+      "docs/.vitepress/scripts/pwa.ts",
+      "docs/.vitepress/scripts/transformHead.ts",
+      "docs/package.json",
+      "docs/tsconfig.json",
+      "examples/fastify/package.json",
+      "examples/lit/package.json",
+      "examples/projects/package.json",
+      "examples/typecheck/package.json",
+      "package.json",
+      "packages/browser-preview/package.json",
+      "packages/browser/package.json",
+      "packages/coverage-v8/package.json",
+      "packages/mocker/package.json",
+      "packages/spy/src/index.ts",
+      "packages/ui/client/composables/trace-playback.ts",
+      "packages/ui/package.json",
+      "packages/utils/src/random-source.ts",
+      "packages/utils/src/trace.ts",
+      "packages/vitest/package.json",
+      "packages/vitest/src/runtime/moduleRunner/errorCatcher.ts",
+      "packages/vitest/src/runtime/runBaseTests.ts",
+      "packages/vitest/src/runtime/runVmTests.ts",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml",
+      "test/browser/package.json",
+      "test/coverage-test/package.json",
+      "test/e2e/fixtures/no-module-runner/package.json",
+      "test/e2e/test/mocking.test.ts",
+      "test/ui/fixtures/trace/nested.test.ts",
+      "test/ui/test/trace-node.spec.ts",
+      "test/ui/test/trace.spec.ts",
+      "test/unit/test/mocking/vi-spyOn.test.ts",
+      "test/unit/test/random-source.test.ts",
+      "test/unit/test/shrink.test.ts"
+    ],
+    "fixProdFiles": [
+      ".github/workflows/semgrep.yml",
+      "docs/.vitepress/config.ts",
+      "docs/.vitepress/scripts/new-badge.ts",
+      "docs/.vitepress/scripts/pwa.ts",
+      "docs/.vitepress/scripts/transformHead.ts",
+      "docs/package.json",
+      "docs/tsconfig.json",
+      "examples/fastify/package.json",
+      "examples/lit/package.json",
+      "examples/projects/package.json",
+      "examples/typecheck/package.json",
+      "package.json",
+      "packages/browser-preview/package.json",
+      "packages/browser/package.json",
+      "packages/coverage-v8/package.json",
+      "packages/mocker/package.json",
+      "packages/spy/src/index.ts",
+      "packages/ui/client/composables/trace-playback.ts",
+      "packages/ui/package.json",
+      "packages/utils/src/random-source.ts",
+      "packages/utils/src/trace.ts",
+      "packages/vitest/package.json",
+      "packages/vitest/src/runtime/moduleRunner/errorCatcher.ts",
+      "packages/vitest/src/runtime/runBaseTests.ts",
+      "packages/vitest/src/runtime/runVmTests.ts",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml"
+    ],
+    "fixTestFiles": [
+      "test/browser/package.json",
+      "test/coverage-test/package.json",
+      "test/e2e/fixtures/no-module-runner/package.json",
+      "test/e2e/test/mocking.test.ts",
+      "test/ui/fixtures/trace/nested.test.ts",
+      "test/ui/test/trace-node.spec.ts",
+      "test/ui/test/trace.spec.ts",
+      "test/unit/test/mocking/vi-spyOn.test.ts",
+      "test/unit/test/random-source.test.ts",
+      "test/unit/test/shrink.test.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitest-dev/vitest",
+    "license": "MIT",
+    "headRepo": "vitest-dev/vitest",
+    "language": "ts",
+    "prNumber": 12377,
+    "prUrl": "https://github.com/vitest-dev/vitest/pull/12377",
+    "base_sha": "ef1e9ec40414abb5c962c29ad4c806108d95498a",
+    "broken_sha": "c83c0c988d582a09b903cfc621e7a5b603923f2e",
+    "fix_sha": "dec9aac35f01d42316bed264d130528aee94e192",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "packages/vitest/src/api/setup.ts",
+      "packages/vitest/src/node/core.ts",
+      "test/e2e/test/module-diagnostic.test.ts"
+    ],
+    "fixProdFiles": [
+      "packages/vitest/src/api/setup.ts",
+      "packages/vitest/src/node/core.ts"
+    ],
+    "fixTestFiles": [
+      "test/e2e/test/module-diagnostic.test.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitest-dev/vitest",
+    "license": "MIT",
+    "headRepo": "vitest-dev/vitest",
+    "language": "ts",
+    "prNumber": 11740,
+    "prUrl": "https://github.com/vitest-dev/vitest/pull/11740",
+    "base_sha": "e2b08501e12f47b2b5a934f13784a2f101ecbce8",
+    "broken_sha": "b6e912326c85009261786825e4cad7e03cc429f9",
+    "fix_sha": "f857ffc1cd9bd8a253ab6aa0e3fac1baed347f98",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "docs/.vitepress/config.ts",
+      "docs/.vitepress/scripts/new-badge.ts",
+      "docs/.vitepress/scripts/pwa.ts",
+      "docs/.vitepress/scripts/transformHead.ts",
+      "docs/package.json",
+      "docs/tsconfig.json",
+      "packages/vitest/src/node/plugins/bundledEnvironment.ts",
+      "packages/vitest/src/runtime/moduleRunner/cachedResolver.ts",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml",
+      "test/e2e/test/full-bundle.test.ts",
+      "test/unit/test/cached-resolver.test.ts"
+    ],
+    "fixProdFiles": [
+      "docs/.vitepress/config.ts",
+      "docs/.vitepress/scripts/new-badge.ts",
+      "docs/.vitepress/scripts/pwa.ts",
+      "docs/.vitepress/scripts/transformHead.ts",
+      "docs/package.json",
+      "docs/tsconfig.json",
+      "packages/vitest/src/node/plugins/bundledEnvironment.ts",
+      "packages/vitest/src/runtime/moduleRunner/cachedResolver.ts",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml"
+    ],
+    "fixTestFiles": [
+      "test/e2e/test/full-bundle.test.ts",
+      "test/unit/test/cached-resolver.test.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitest-dev/vitest",
+    "license": "MIT",
+    "headRepo": "vitest-dev/vitest",
+    "language": "ts",
+    "prNumber": 12224,
+    "prUrl": "https://github.com/vitest-dev/vitest/pull/12224",
+    "base_sha": "a734064676c81b27ca8e61f955ef6358b6fad701",
+    "broken_sha": "a2518d86d6009bdfd1b0ce15ff690b389a22d46f",
+    "fix_sha": "a96f04f5628aa21bc08d9a5280906ca8f642bf47",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "docs/.vitepress/config.ts",
+      "docs/.vitepress/scripts/new-badge.ts",
+      "docs/.vitepress/scripts/pwa.ts",
+      "docs/.vitepress/scripts/transformHead.ts",
+      "docs/package.json",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml"
+    ],
+    "fixProdFiles": [
+      "docs/.vitepress/config.ts",
+      "docs/.vitepress/scripts/new-badge.ts",
+      "docs/.vitepress/scripts/pwa.ts",
+      "docs/.vitepress/scripts/transformHead.ts",
+      "docs/package.json",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitest-dev/vitest",
+    "license": "MIT",
+    "headRepo": "vitest-dev/vitest",
+    "language": "ts",
+    "prNumber": 12224,
+    "prUrl": "https://github.com/vitest-dev/vitest/pull/12224",
+    "base_sha": "a734064676c81b27ca8e61f955ef6358b6fad701",
+    "broken_sha": "7961fc11e11951715b9afea0524315046b03e19d",
+    "fix_sha": "135ac041e097a5b88c904838e359e90923d0e55d",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "docs/package.json",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml"
+    ],
+    "fixProdFiles": [
+      "docs/package.json",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitest-dev/vitest",
+    "license": "MIT",
+    "headRepo": "VanshSaraf/vitest",
+    "language": "ts",
+    "prNumber": null,
+    "prUrl": "https://github.com/vitest-dev/vitest/actions/runs/50824564162",
+    "base_sha": "eb03e649296d7eb08716bb824542d7056e13d74d",
+    "broken_sha": "57262fee2c6d5cca6e61b35904b77e191e63d1a8",
+    "fix_sha": "20157d78d506a19c6e5e835f68e3ae3d769e7d12",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "test/browser/test/another.test.ts",
+      "test/browser/test/basic.test.ts"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "test/browser/test/another.test.ts",
+      "test/browser/test/basic.test.ts"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": null,
+    "prUrl": "https://github.com/colinhacks/zod/actions/runs/49023511372",
+    "base_sha": "a17d6403eff8d4ed455db63636842ef9e541f4e7",
+    "broken_sha": "d728e34d2b9b08225a08409c88a384f076a02757",
+    "fix_sha": "3c03f47e92b05029810f206ca2dc89193e90346d",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/resolution/src/index.cts",
+      "packages/resolution/src/index.mts",
+      "packages/resolution/src/index.ts"
+    ],
+    "fixProdFiles": [
+      "packages/resolution/src/index.cts",
+      "packages/resolution/src/index.mts",
+      "packages/resolution/src/index.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "james-pre/zod",
+    "language": "ts",
+    "prNumber": null,
+    "prUrl": "https://github.com/colinhacks/zod/actions/runs/35146748979",
+    "base_sha": "582262ac9d34fc30ab3771c1b625354d29af74cc",
+    "broken_sha": "08ae0d9fc89045a2366cf6bab738d5280d8a6b80",
+    "fix_sha": "b1824bea5988b203511bf4a6b7104d7d71dbe211",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      ".configs/tsconfig.base.json",
+      "packages/mini/tsconfig.build.json",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/temporal.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/tsconfig.build.json"
+    ],
+    "fixProdFiles": [
+      ".configs/tsconfig.base.json",
+      "packages/mini/tsconfig.build.json",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/tsconfig.build.json"
+    ],
+    "fixTestFiles": [
+      "packages/zod/src/v4/classic/tests/temporal.test.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": null,
+    "prUrl": "https://github.com/colinhacks/zod/actions/runs/34775114342",
+    "base_sha": "05ab1376bcb2e7acc4d5b4427b6907dfae81cf76",
+    "broken_sha": "dd86cb223d79dc800980ee5202048271458aa37d",
+    "fix_sha": "9d55eedc42bd311d46e80e8abf9dc5b0a5d951e4",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/treeshake/bundle-size.test.ts"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "packages/treeshake/bundle-size.test.ts"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6588,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6588",
+    "base_sha": "413cce9a8c893bab2dccbe4200c84a7635bbe22f",
+    "broken_sha": "8929ca4d362fecd998e04565794149fb648a8aae",
+    "fix_sha": "25126990142d61f6e0e0e12035f168c800391626",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/zod/src/v4/core/tests/compile.test.ts"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "packages/zod/src/v4/core/tests/compile.test.ts"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6546,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6546",
+    "base_sha": "eb1c1089f7f9469078839f6e443830f7e3fdc06b",
+    "broken_sha": "68c44471f18438217841a6b54a312bcdd7f8b46b",
+    "fix_sha": "e0a2a04d995296789a77b9a99c31675bb2479ee5",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/bench/validate-vs-safeparse.ts"
+    ],
+    "fixProdFiles": [
+      "packages/bench/validate-vs-safeparse.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": null,
+    "prUrl": "https://github.com/colinhacks/zod/actions/runs/33882274597",
+    "base_sha": "3e2a9ea6d910e766a861da3ea73227703f74a50d",
+    "broken_sha": "b8892be81f266e7ddf60449db7c51e796691df7a",
+    "fix_sha": "170009dedfa8295bf75578eec8efd2408fe6b7d0",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/bench/failure-result-shape.ts",
+      "packages/bench/memory/compiled-footprint.ts"
+    ],
+    "fixProdFiles": [
+      "packages/bench/failure-result-shape.ts",
+      "packages/bench/memory/compiled-footprint.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6530,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6530",
+    "base_sha": "eca96871536603076bdd00b8779b947144133aa4",
+    "broken_sha": "71bd448591879c01245ad77ff3bef33f0a69b426",
+    "fix_sha": "b49a22178c3e0b956241f4596eee3ccde9817313",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/checks.ts",
+      "packages/zod/src/v4/classic/from-json-schema.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/assignability.test.ts",
+      "packages/zod/src/v4/classic/tests/continuability.test.ts",
+      "packages/zod/src/v4/classic/tests/cyclic-data.test.ts",
+      "packages/zod/src/v4/classic/tests/error.test.ts",
+      "packages/zod/src/v4/classic/tests/firstparty.test.ts",
+      "packages/zod/src/v4/classic/tests/from-json-schema.test.ts",
+      "packages/zod/src/v4/classic/tests/instanceof.test.ts",
+      "packages/zod/src/v4/classic/tests/issue-schema.test.ts",
+      "packages/zod/src/v4/classic/tests/properties.test.ts",
+      "packages/zod/src/v4/classic/tests/standard-schema.test.ts",
+      "packages/zod/src/v4/classic/tests/string.test.ts",
+      "packages/zod/src/v4/classic/tests/to-json-schema.test.ts",
+      "packages/zod/src/v4/classic/tests/validate.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/compile.ts",
+      "packages/zod/src/v4/core/json-schema-processors.ts",
+      "packages/zod/src/v4/core/memoizer.ts",
+      "packages/zod/src/v4/core/parse.ts",
+      "packages/zod/src/v4/core/regexes.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/tests/cached.test.ts",
+      "packages/zod/src/v4/core/tests/compile.test.ts",
+      "packages/zod/src/v4/core/to-json-schema.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/core/visit.ts",
+      "packages/zod/src/v4/mini/checks.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/checks.test.ts"
+    ],
+    "fixProdFiles": [
+      "packages/zod/src/v4/classic/checks.ts",
+      "packages/zod/src/v4/classic/from-json-schema.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/compile.ts",
+      "packages/zod/src/v4/core/json-schema-processors.ts",
+      "packages/zod/src/v4/core/memoizer.ts",
+      "packages/zod/src/v4/core/parse.ts",
+      "packages/zod/src/v4/core/regexes.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/to-json-schema.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/core/visit.ts",
+      "packages/zod/src/v4/mini/checks.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ],
+    "fixTestFiles": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/tests/assignability.test.ts",
+      "packages/zod/src/v4/classic/tests/continuability.test.ts",
+      "packages/zod/src/v4/classic/tests/cyclic-data.test.ts",
+      "packages/zod/src/v4/classic/tests/error.test.ts",
+      "packages/zod/src/v4/classic/tests/firstparty.test.ts",
+      "packages/zod/src/v4/classic/tests/from-json-schema.test.ts",
+      "packages/zod/src/v4/classic/tests/instanceof.test.ts",
+      "packages/zod/src/v4/classic/tests/issue-schema.test.ts",
+      "packages/zod/src/v4/classic/tests/properties.test.ts",
+      "packages/zod/src/v4/classic/tests/standard-schema.test.ts",
+      "packages/zod/src/v4/classic/tests/string.test.ts",
+      "packages/zod/src/v4/classic/tests/to-json-schema.test.ts",
+      "packages/zod/src/v4/classic/tests/validate.test.ts",
+      "packages/zod/src/v4/core/tests/cached.test.ts",
+      "packages/zod/src/v4/core/tests/compile.test.ts",
+      "packages/zod/src/v4/mini/tests/checks.test.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6519,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6519",
+    "base_sha": "f83ab51129038a2f868ee11dda906ed78ae2e478",
+    "broken_sha": "442ff01ab038ee83b8d891f11c21c8a88653da17",
+    "fix_sha": "227d55570d0b368bda3d282137e4c817dfc4267f",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/zod/src/v4/classic/tests/issue-schema.test.ts"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "packages/zod/src/v4/classic/tests/issue-schema.test.ts"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6509,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6509",
+    "base_sha": "43b9bfc5a59167b42c897eb9c74129fc8b4c31e4",
+    "broken_sha": "92bb1d7bc57d82ef87349ac605d70a5c37ff529b",
+    "fix_sha": "887102ef8a4c27dfae30932f45cf55233c5b29d1",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      ".frizz/fail-path-bench.ts",
+      ".frizz/standard-memory.ts"
+    ],
+    "fixProdFiles": [
+      ".frizz/fail-path-bench.ts",
+      ".frizz/standard-memory.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": null,
+    "prUrl": "https://github.com/colinhacks/zod/actions/runs/33219292258",
+    "base_sha": "6635d9dd367a664109de83c021995821f48efa29",
+    "broken_sha": "2d2069e21d2187b68d3d770c5aeb3ff42b22c38b",
+    "fix_sha": "19d8c497bbad01f78262a61c5efe6c8e0e2d40a7",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/tests/detached-methods.test.ts",
+      "packages/zod/src/v4/core/core.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "scripts/pin-member-layout.ts",
+      "vitest.compile.config.ts",
+      "vitest.config.ts"
+    ],
+    "fixProdFiles": [
+      "packages/zod/src/v4/core/core.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "scripts/pin-member-layout.ts",
+      "vitest.compile.config.ts",
+      "vitest.config.ts"
+    ],
+    "fixTestFiles": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/tests/detached-methods.test.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6481,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6481",
+    "base_sha": "9782f87c69be3ceb0bbdae94fcc1c337bfc8618d",
+    "broken_sha": "a1d4bc9854c5301c7b9e3bf900220b16c3d72268",
+    "fix_sha": "762ac303b36c3ec2dd7213a179c001ced23d7953",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/bench/failing-safeparse.ts"
+    ],
+    "fixProdFiles": [
+      "packages/bench/failing-safeparse.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6481,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6481",
+    "base_sha": "9782f87c69be3ceb0bbdae94fcc1c337bfc8618d",
+    "broken_sha": "c17388c9469ee1cb2d540769f52c71f676900458",
+    "fix_sha": "ae69153419168fff8c6f90988b6e16fdadaf60f8",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/bench/failing-safeparse.ts"
+    ],
+    "fixProdFiles": [
+      "packages/bench/failing-safeparse.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6481,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6481",
+    "base_sha": "9782f87c69be3ceb0bbdae94fcc1c337bfc8618d",
+    "broken_sha": "8ec23f31f04a7f76682a431db2f4ff8634a0bd2d",
+    "fix_sha": "b104fcf9c3fdf879f25fb768afee93f7e274a6dd",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/bench/compile-scaling.ts"
+    ],
+    "fixProdFiles": [
+      "packages/bench/compile-scaling.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6482,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6482",
+    "base_sha": "773a48676ede1a2144d4f2e60892e6c0cd6625a7",
+    "broken_sha": "d5b8d7b9365e6301e4fda1e98ea83cd0b970c827",
+    "fix_sha": "e7f44e8b2ea565bf3ce80dcbeb0ba517a1e450ea",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/treeshake/bundle-size.test.ts"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "packages/treeshake/bundle-size.test.ts"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6478,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6478",
+    "base_sha": "37b015017b17420e81e76555066bdfa39c24cdc5",
+    "broken_sha": "282f584ee67bc7fc5b261e9f5ff73aac3fa63802",
+    "fix_sha": "66318ad36ec5fd785849ba6c2ae2efeca84f1e3e",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "play.ts"
+    ],
+    "fixProdFiles": [
+      "play.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "colinhacks/zod",
+    "license": "MIT",
+    "headRepo": "colinhacks/zod",
+    "language": "ts",
+    "prNumber": 6478,
+    "prUrl": "https://github.com/colinhacks/zod/pull/6478",
+    "base_sha": "37b015017b17420e81e76555066bdfa39c24cdc5",
+    "broken_sha": "eb85a062659a3005336761b834a5d67431999022",
+    "fix_sha": "267f0b2764b788ca7524f74ff744de1fcd960bca",
+    "flippedChecks": [
+      "test"
+    ],
+    "fixChangedFiles": [
+      "packages/zod/src/v4/core/util.ts"
+    ],
+    "fixProdFiles": [
+      "packages/zod/src/v4/core/util.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "honojs/hono",
+    "license": "MIT",
+    "headRepo": "honojs/hono",
+    "language": "ts",
+    "prNumber": 5824,
+    "prUrl": "https://github.com/honojs/hono/pull/5824",
+    "base_sha": "d245cab6a95da3d858bd10189889552fe7ed15c6",
+    "broken_sha": "694e043545d61eb235e5a62718fcecd9ec9690c9",
+    "fix_sha": "c0fb13fec6926661eb0400ca140bd930985bc5a1",
+    "flippedChecks": [
+      "autofix.ci"
+    ],
+    "fixChangedFiles": [
+      "package.json",
+      "pnpm-lock.yaml"
+    ],
+    "fixProdFiles": [
+      "package.json",
+      "pnpm-lock.yaml"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "honojs/hono",
+    "license": "MIT",
+    "headRepo": "honojs/hono",
+    "language": "ts",
+    "prNumber": 5734,
+    "prUrl": "https://github.com/honojs/hono/pull/5734",
+    "base_sha": "79bd2775db214be949e258783caed80ac1e11d06",
+    "broken_sha": "1652903cc43cc0c019cc161a4c9ed856ff684111",
+    "fix_sha": "e8c4dc204d2c7c5828a1844100f1b6e78f987680",
+    "flippedChecks": [
+      "ci"
+    ],
+    "fixChangedFiles": [
+      "build/dts-plugins.ts",
+      "src/middleware/jwt/index.ts",
+      "src/middleware/language/index.ts",
+      "src/middleware/request-id/index.ts",
+      "src/middleware/secure-headers/index.ts",
+      "src/middleware/timing/index.ts",
+      "vite.config.ts"
+    ],
+    "fixProdFiles": [
+      "build/dts-plugins.ts",
+      "src/middleware/jwt/index.ts",
+      "src/middleware/language/index.ts",
+      "src/middleware/request-id/index.ts",
+      "src/middleware/secure-headers/index.ts",
+      "src/middleware/timing/index.ts",
+      "vite.config.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "honojs/hono",
+    "license": "MIT",
+    "headRepo": "honojs/hono",
+    "language": "ts",
+    "prNumber": 5703,
+    "prUrl": "https://github.com/honojs/hono/pull/5703",
+    "base_sha": "dfcb727ab4a212a1a712e53dc50fb75cef18d4de",
+    "broken_sha": "1f36d1f48cc19364ccd152ac145cd4f5aed3b126",
+    "fix_sha": "53c17cd385099332eaed3f409a96c0ff9e2896a5",
+    "flippedChecks": [
+      "ci"
+    ],
+    "fixChangedFiles": [
+      "runtime-tests/bun/index.test.tsx",
+      "src/jsx/base.ts",
+      "src/jsx/signal/index.test.tsx",
+      "src/jsx/signal/index.ts"
+    ],
+    "fixProdFiles": [
+      "src/jsx/base.ts",
+      "src/jsx/signal/index.ts"
+    ],
+    "fixTestFiles": [
+      "runtime-tests/bun/index.test.tsx",
+      "src/jsx/signal/index.test.tsx"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "honojs/hono",
+    "license": "MIT",
+    "headRepo": "honojs/hono",
+    "language": "ts",
+    "prNumber": 5693,
+    "prUrl": "https://github.com/honojs/hono/pull/5693",
+    "base_sha": "9283c1559bad01fb71e68516029b264e0bcc6c8b",
+    "broken_sha": "1be9714c9927880cae89b2ff678f860158cf1d53",
+    "fix_sha": "1dadcf9647a1e59f6967fcadb74c345080030714",
+    "flippedChecks": [
+      "ci"
+    ],
+    "fixChangedFiles": [
+      "src/helper/factory/index.ts",
+      "src/helper/handler/compose-handlers.test.ts",
+      "src/helper/handler/compose-handlers.ts",
+      "src/helper/handler/define-handler.test.ts",
+      "src/helper/handler/define-handler.ts",
+      "src/helper/handler/define-middleware.ts",
+      "src/helper/handler/index.ts"
+    ],
+    "fixProdFiles": [
+      "src/helper/factory/index.ts",
+      "src/helper/handler/compose-handlers.ts",
+      "src/helper/handler/define-handler.ts",
+      "src/helper/handler/define-middleware.ts",
+      "src/helper/handler/index.ts"
+    ],
+    "fixTestFiles": [
+      "src/helper/handler/compose-handlers.test.ts",
+      "src/helper/handler/define-handler.test.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "pingdotgg/t3code",
+    "license": "MIT",
+    "headRepo": "extoci/t3code",
+    "language": "ts",
+    "prNumber": null,
+    "prUrl": "https://github.com/pingdotgg/t3code/actions/runs/52001702046",
+    "base_sha": "9d472bc8c7b29ad97e394e8d179d03239a069ed0",
+    "broken_sha": "cfb543d128c581b5e266e132543f238a5bcca5c3",
+    "fix_sha": "6e7a1951a9923d996b67530ab780767c018ef923",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "apps/web/src/editorLabels.ts",
+      "apps/web/src/fileContextMenu.ts",
+      "packages/contracts/src/editor.ts"
+    ],
+    "fixProdFiles": [
+      "apps/web/src/editorLabels.ts",
+      "apps/web/src/fileContextMenu.ts",
+      "packages/contracts/src/editor.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitejs/vite",
+    "license": "MIT",
+    "headRepo": "vjymisal0/vite",
+    "language": "ts",
+    "prNumber": null,
+    "prUrl": "https://github.com/vitejs/vite/actions/runs/51508613293",
+    "base_sha": "4bc8d3b895681be17dfe216f3e03160cccaafbba",
+    "broken_sha": "554e2f7e0a58ee076d936a3858fc246e79cb378a",
+    "fix_sha": "c16b5d1d47add1ef6104c8cf6723b9a375c1fdf6",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "package.json",
+      "packages/create-vite/package.json",
+      "packages/plugin-legacy/package.json",
+      "packages/vite/package.json",
+      "packages/vite/src/node/__tests__/config.spec.ts",
+      "packages/vite/src/node/__tests__/plugins/oxc.spec.ts",
+      "packages/vite/src/node/plugins/oxc.ts",
+      "packages/vite/src/node/utils.ts",
+      "playground/css/__tests__/tests.ts",
+      "playground/dynamic-import/__tests__/dynamic-import.spec.ts",
+      "playground/hmr/__tests__/hmr.spec.ts",
+      "playground/js-sourcemap/__tests__/js-sourcemap.spec.ts",
+      "playground/package.json",
+      "playground/worker/__tests__/es/worker-es.spec.ts",
+      "playground/worker/__tests__/iife/worker-iife.spec.ts",
+      "pnpm-lock.yaml"
+    ],
+    "fixProdFiles": [
+      "package.json",
+      "packages/create-vite/package.json",
+      "packages/plugin-legacy/package.json",
+      "packages/vite/package.json",
+      "packages/vite/src/node/plugins/oxc.ts",
+      "packages/vite/src/node/utils.ts",
+      "playground/package.json",
+      "pnpm-lock.yaml"
+    ],
+    "fixTestFiles": [
+      "packages/vite/src/node/__tests__/config.spec.ts",
+      "packages/vite/src/node/__tests__/plugins/oxc.spec.ts",
+      "playground/css/__tests__/tests.ts",
+      "playground/dynamic-import/__tests__/dynamic-import.spec.ts",
+      "playground/hmr/__tests__/hmr.spec.ts",
+      "playground/js-sourcemap/__tests__/js-sourcemap.spec.ts",
+      "playground/worker/__tests__/es/worker-es.spec.ts",
+      "playground/worker/__tests__/iife/worker-iife.spec.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitejs/vite",
+    "license": "MIT",
+    "headRepo": "RajX-dev/vite-feature",
+    "language": "ts",
+    "prNumber": 22981,
+    "prUrl": "https://github.com/vitejs/vite/pull/22981",
+    "base_sha": "690cb74d7eb0e8fef467e9064998681091e39a45",
+    "broken_sha": "e64ef3baf918f1b82e4f767fba378dd27ab95050",
+    "fix_sha": "81f6f103aaa71fa79fe8cfd433c9649bbcf05fb2",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "packages/vite/src/client/overlay.ts",
+      "playground/html/__tests__/html.spec.ts"
+    ],
+    "fixProdFiles": [
+      "packages/vite/src/client/overlay.ts"
+    ],
+    "fixTestFiles": [
+      "playground/html/__tests__/html.spec.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitejs/vite",
+    "license": "MIT",
+    "headRepo": "vitejs/vite",
+    "language": "ts",
+    "prNumber": 24591,
+    "prUrl": "https://github.com/vitejs/vite/pull/24591",
+    "base_sha": "b96439aacc84011b01de174a98930dd298886f89",
+    "broken_sha": "68a30cba8ddb4cd63eed76932d38e0fb4bca44c4",
+    "fix_sha": "df77fbe1f1c9c505ea7f29c43b8495b2eb753d89",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "packages/vite/package.json",
+      "packages/vite/src/node/__tests__/plugins/css.spec.ts",
+      "packages/vite/src/node/config.ts",
+      "packages/vite/src/node/plugins/importAnalysis.ts",
+      "playground/import-defer/__tests__/import-defer.spec.ts",
+      "playground/import-defer/dependency.js",
+      "playground/import-defer/evaluation-order.js",
+      "playground/import-defer/main.js",
+      "playground/import-defer/package.json",
+      "pnpm-lock.yaml"
+    ],
+    "fixProdFiles": [
+      "packages/vite/package.json",
+      "packages/vite/src/node/config.ts",
+      "packages/vite/src/node/plugins/importAnalysis.ts",
+      "playground/import-defer/dependency.js",
+      "playground/import-defer/evaluation-order.js",
+      "playground/import-defer/main.js",
+      "playground/import-defer/package.json",
+      "pnpm-lock.yaml"
+    ],
+    "fixTestFiles": [
+      "packages/vite/src/node/__tests__/plugins/css.spec.ts",
+      "playground/import-defer/__tests__/import-defer.spec.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitejs/vite",
+    "license": "MIT",
+    "headRepo": "vitejs/vite",
+    "language": "ts",
+    "prNumber": 24471,
+    "prUrl": "https://github.com/vitejs/vite/pull/24471",
+    "base_sha": "b4a7a9570b3a9c3b21768a7675c5af262c6bfd20",
+    "broken_sha": "50f99f2bcfc8ed7cabf0beaa7f1edfb2b6268f41",
+    "fix_sha": "f1f2c8b89d553b5c23a64a3f5c2bad9116cf56dd",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "packages/vite/src/node/__tests__/plugins/import.spec.ts",
+      "packages/vite/src/node/plugins/importAnalysis.ts",
+      "packages/vite/src/node/plugins/importAttributes.ts",
+      "playground/import-attribute/__tests__/import-attribute.spec.ts",
+      "playground/import-attribute/dynamic-import-attributes.js"
+    ],
+    "fixProdFiles": [
+      "packages/vite/src/node/plugins/importAnalysis.ts",
+      "packages/vite/src/node/plugins/importAttributes.ts",
+      "playground/import-attribute/dynamic-import-attributes.js"
+    ],
+    "fixTestFiles": [
+      "packages/vite/src/node/__tests__/plugins/import.spec.ts",
+      "playground/import-attribute/__tests__/import-attribute.spec.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "vitejs/vite",
+    "license": "MIT",
+    "headRepo": "vitejs/vite",
+    "language": "ts",
+    "prNumber": 24590,
+    "prUrl": "https://github.com/vitejs/vite/pull/24590",
+    "base_sha": "4ad9d1814565a4238e6d4096c097e224074b86a1",
+    "broken_sha": "48b8a4f5ed4533d9a76b56b1273b3e0d2bc5f6dc",
+    "fix_sha": "2c9d0b3fb817cdfa723ad0bfe3575b56a47f7a5e",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "playground/dynamic-import/__tests__/dynamic-import.spec.ts",
+      "playground/js-sourcemap/__tests__/js-sourcemap.spec.ts",
+      "playground/worker/__tests__/iife/worker-iife.spec.ts"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "playground/dynamic-import/__tests__/dynamic-import.spec.ts",
+      "playground/js-sourcemap/__tests__/js-sourcemap.spec.ts",
+      "playground/worker/__tests__/iife/worker-iife.spec.ts"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "trpc/trpc",
+    "license": "MIT",
+    "headRepo": "lagom777/trpc",
+    "language": "ts",
+    "prNumber": null,
+    "prUrl": "https://github.com/trpc/trpc/actions/runs/51913509615",
+    "base_sha": "1ac5e2ef2f6eea0733a097cba12043efdf0e15f8",
+    "broken_sha": "c38f1b756da9f4c110190d13f8c79ba225278e54",
+    "fix_sha": "40ad442ae14004d7f2fa9ab275ae881fa11130a7",
+    "flippedChecks": [
+      "autofix.ci"
+    ],
+    "fixChangedFiles": [
+      "packages/openapi/src/schemaExtraction.ts"
+    ],
+    "fixProdFiles": [
+      "packages/openapi/src/schemaExtraction.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "reduxjs/redux-toolkit",
+    "license": "MIT",
+    "headRepo": "reduxjs/redux-toolkit",
+    "language": "ts",
+    "prNumber": 5742,
+    "prUrl": "https://github.com/reduxjs/redux-toolkit/pull/5742",
+    "base_sha": "e688790c508d40c8c4699787034440dec5b9a149",
+    "broken_sha": "61ce8ad8acc40397accf29589712efb83d004fdb",
+    "fix_sha": "6102b07735035bec7cb14f3104051aa6398f5938",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "packages/rtk-query-codegen-openapi/test/cli.test.ts",
+      "packages/rtk-query-codegen-openapi/test/generateEndpoints.test.ts",
+      "packages/toolkit/vitest.mutant.config.mts",
+      "packages/toolkit/vitest.stryker.config.mts"
+    ],
+    "fixProdFiles": [
+      "packages/toolkit/vitest.mutant.config.mts",
+      "packages/toolkit/vitest.stryker.config.mts"
+    ],
+    "fixTestFiles": [
+      "packages/rtk-query-codegen-openapi/test/cli.test.ts",
+      "packages/rtk-query-codegen-openapi/test/generateEndpoints.test.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "reduxjs/redux-toolkit",
+    "license": "MIT",
+    "headRepo": "reduxjs/redux-toolkit",
+    "language": "ts",
+    "prNumber": 5703,
+    "prUrl": "https://github.com/reduxjs/redux-toolkit/pull/5703",
+    "base_sha": "e37a039dae4130ae2e8825ab660eb647d995fc0e",
+    "broken_sha": "c8c68d995e2fd6a753766b912565d4c8930f8942",
+    "fix_sha": "eb4731fe6c5f9c50fb75cd2bdd478a7b1e62e20b",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "packages/toolkit/src/query/tests/queryRefsUse.test.tsx"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "packages/toolkit/src/query/tests/queryRefsUse.test.tsx"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "reduxjs/redux-toolkit",
+    "license": "MIT",
+    "headRepo": "reduxjs/redux-toolkit",
+    "language": "ts",
+    "prNumber": 5703,
+    "prUrl": "https://github.com/reduxjs/redux-toolkit/pull/5703",
+    "base_sha": "e37a039dae4130ae2e8825ab660eb647d995fc0e",
+    "broken_sha": "bef6464992f4ba61d128fe0328f55735edb8fae9",
+    "fix_sha": "df7aa073f14982db004be80d5c7db4cc9587ed51",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "packages/toolkit/src/query/tests/namedHooks.test-d.ts"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "packages/toolkit/src/query/tests/namedHooks.test-d.ts"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "reduxjs/redux-toolkit",
+    "license": "MIT",
+    "headRepo": "imssurya/redux-toolkit",
+    "language": "ts",
+    "prNumber": 5675,
+    "prUrl": "https://github.com/reduxjs/redux-toolkit/pull/5675",
+    "base_sha": "78e9a12f1176e2eace65731f76f9ef7168e881cb",
+    "broken_sha": "185f6acbcde2797c2e409896f055a702d3023181",
+    "fix_sha": "44b2258e463484719f189164451c3274b7f99d62",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "packages/toolkit/src/query/fetchBaseQuery.ts"
+    ],
+    "fixProdFiles": [
+      "packages/toolkit/src/query/fetchBaseQuery.ts"
+    ],
+    "fixTestFiles": [],
+    "hasProdFix": true
+  },
+  {
+    "repo": "reduxjs/redux-toolkit",
+    "license": "MIT",
+    "headRepo": "reduxjs/redux-toolkit",
+    "language": "ts",
+    "prNumber": 5723,
+    "prUrl": "https://github.com/reduxjs/redux-toolkit/pull/5723",
+    "base_sha": "26a755977d57294af3345ea48d00800e6126e67b",
+    "broken_sha": "c4482271183f7d0b08a3fd8a26241fc868556cf9",
+    "fix_sha": "b46ddf7e1bad3a98fb3b7754905b395ab43bdc55",
+    "flippedChecks": [
+      "CI"
+    ],
+    "fixChangedFiles": [
+      "packages/toolkit/src/query/tests/buildHooks.test.tsx",
+      "packages/toolkit/src/query/tests/cacheCollection.test.ts",
+      "packages/toolkit/src/query/tests/copyWithStructuralSharing.test.ts",
+      "packages/toolkit/src/query/tests/devWarnings.test.tsx",
+      "packages/toolkit/src/query/tests/infiniteQueries.test.ts",
+      "packages/toolkit/src/query/tests/invalidation.test.tsx",
+      "packages/toolkit/src/query/tests/peerLibraryBugs.test.tsx",
+      "packages/toolkit/src/query/tests/queryFn.test.tsx",
+      "packages/toolkit/src/query/tests/refetchingBehaviors.test.tsx",
+      "packages/toolkit/src/query/tests/retry.test.ts"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "packages/toolkit/src/query/tests/buildHooks.test.tsx",
+      "packages/toolkit/src/query/tests/cacheCollection.test.ts",
+      "packages/toolkit/src/query/tests/copyWithStructuralSharing.test.ts",
+      "packages/toolkit/src/query/tests/devWarnings.test.tsx",
+      "packages/toolkit/src/query/tests/infiniteQueries.test.ts",
+      "packages/toolkit/src/query/tests/invalidation.test.tsx",
+      "packages/toolkit/src/query/tests/peerLibraryBugs.test.tsx",
+      "packages/toolkit/src/query/tests/queryFn.test.tsx",
+      "packages/toolkit/src/query/tests/refetchingBehaviors.test.tsx",
+      "packages/toolkit/src/query/tests/retry.test.ts"
+    ],
+    "hasProdFix": false
+  },
+  {
+    "repo": "TanStack/query",
+    "license": "MIT",
+    "headRepo": "greglum/query",
+    "language": "ts",
+    "prNumber": 12833,
+    "prUrl": "https://github.com/TanStack/query/pull/12833",
+    "base_sha": "591530f5225c75c7a2383fcab4a7fed61736a0cf",
+    "broken_sha": "deb781717ac65d6d1b71367d266ad2c70ebf3061",
+    "fix_sha": "62153e5c4a0b978d9e44759536ae4a6c5bc8dbdd",
+    "flippedChecks": [
+      "autofix.ci"
+    ],
+    "fixChangedFiles": [
+      ".github/renovate.json",
+      "docs/config.json",
+      "examples/angular/auto-refetching/package.json",
+      "examples/angular/basic-angular-router/package.json",
+      "examples/angular/basic-persister/package.json",
+      "examples/angular/basic/package.json",
+      "examples/angular/devtools-panel-angular-router/package.json",
+      "examples/angular/dynamic-devtools/package.json",
+      "examples/angular/dynamic-queries/package.json",
+      "examples/angular/infinite-query-with-max-pages/package.json",
+      "examples/angular/optimistic-updates/package.json",
+      "examples/angular/pagination/package.json",
+      "examples/angular/query-options-from-a-service-angular-router/package.json",
+      "examples/angular/rxjs/package.json",
+      "examples/angular/simple/package.json",
+      "examples/angular/ssr-persist/package.json",
+      "examples/angular/ssr/package.json",
+      "examples/angular/to-resource-signal-forms/package.json",
+      "examples/lit/algolia/package.json",
+      "examples/lit/auto-refetching/package.json",
+      "examples/lit/basic-graphql-request/package.json",
+      "examples/lit/basic/package.json",
+      "examples/lit/batching/package.json",
+      "examples/lit/chat/package.json",
+      "examples/lit/default-query-function/package.json",
+      "examples/lit/infinite-query-with-max-pages/package.json",
+      "examples/lit/load-more-infinite-scroll-lit-labs-router/package.json",
+      "examples/lit/offline-lit-labs-router/package.json",
+      "examples/lit/optimistic-updates/package.json",
+      "examples/lit/pagination/package.json",
+      "examples/lit/playground/package.json",
+      "examples/lit/prefetching-lit-labs-router/package.json",
+      "examples/lit/rick-morty-lit-labs-router/package.json",
+      "examples/lit/simple/package.json",
+      "examples/lit/ssr/package.json",
+      "examples/lit/star-wars-lit-labs-router/package.json",
+      "examples/preact/algolia/package.json",
+      "examples/preact/auto-refetching/package.json",
+      "examples/preact/basic-graphql-request/package.json",
+      "examples/preact/basic/package.json",
+      "examples/preact/batching/package.json",
+      "examples/preact/chat/package.json",
+      "examples/preact/default-query-function/package.json",
+      "examples/preact/devtools-panel/package.json",
+      "examples/preact/infinite-query-with-max-pages/package.json",
+      "examples/preact/load-more-infinite-scroll-preact-iso/package.json",
+      "examples/preact/offline-preact-iso/package.json",
+      "examples/preact/optimistic-updates/package.json",
+      "examples/preact/pagination/package.json",
+      "examples/preact/playground/package.json",
+      "examples/preact/prefetching-preact-iso/package.json",
+      "examples/preact/rick-morty-preact-iso/package.json",
+      "examples/preact/shadow-dom/package.json",
+      "examples/preact/simple/package.json",
+      "examples/preact/ssr-streaming/package.json",
+      "examples/preact/ssr/package.json",
+      "examples/preact/star-wars-preact-iso/package.json",
+      "examples/preact/suspense/package.json",
+      "examples/react/algolia/package.json",
+      "examples/react/auto-refetching-nextjs-pages-router/package.json",
+      "examples/react/basic-graphql-request/package.json",
+      "examples/react/basic/package.json",
+      "examples/react/batching/package.json",
+      "examples/react/chat/package.json",
+      "examples/react/contacts-react-router/package.json",
+      "examples/react/contacts-tanstack-router/package.json",
+      "examples/react/default-query-function/package.json",
+      "examples/react/devtools-panel/package.json",
+      "examples/react/eslint-legacy/package.json",
+      "examples/react/eslint-plugin-demo/package.json",
+      "examples/react/hydration-nextjs-pages-router/package.json",
+      "examples/react/infinite-query-with-max-pages-nextjs-pages-router/package.json",
+      "examples/react/load-more-infinite-scroll-nextjs-pages-router/package.json",
+      "examples/react/offline-react-router/package.json",
+      "examples/react/offline-tanstack-router/package.json",
+      "examples/react/optimistic-updates-nextjs-app-router/package.json",
+      "examples/react/pagination-nextjs-pages-router/package.json",
+      "examples/react/playground/package.json",
+      "examples/react/prefetching-nextjs-app-router/package.json",
+      "examples/react/prefetching-nextjs-pages-router/package.json",
+      "examples/react/react-native/package.json",
+      "examples/react/rick-morty-react-router/package.json",
+      "examples/react/shadow-dom/package.json",
+      "examples/react/simple/package.json",
+      "examples/react/star-wars-react-router/package.json",
+      "examples/react/suspense-streaming-nextjs-app-router/package.json",
+      "examples/react/suspense/package.json",
+      "examples/solid/algolia/package.json",
+      "examples/solid/auto-refetching-solid-start2/package.json",
+      "examples/solid/basic-graphql-request/package.json",
+      "examples/solid/basic/package.json",
+      "examples/solid/batching/package.json",
+      "examples/solid/chat/package.json",
+      "examples/solid/contacts-solid-router/package.json",
+      "examples/solid/contacts-tanstack-router/package.json",
+      "examples/solid/default-query-function/package.json",
+      "examples/solid/devtools-panel/package.json",
+      "examples/solid/offline-solid-router/package.json",
+      "examples/solid/offline-tanstack-router/package.json",
+      "examples/solid/optimistic-updates-solid-start2/package.json",
+      "examples/solid/pagination-solid-start2/package.json",
+      "examples/solid/playground/package.json",
+      "examples/solid/prefetching-solid-start2/package.json",
+      "examples/solid/rick-morty-solid-router/package.json",
+      "examples/solid/shadow-dom/package.json",
+      "examples/solid/simple/package.json",
+      "examples/solid/ssr-astro/package.json",
+      "examples/solid/star-wars-solid-router/package.json",
+      "examples/solid/streaming-solid-start2/package.json",
+      "examples/solid/suspense/package.json",
+      "examples/svelte/algolia/eslint.config.js",
+      "examples/svelte/algolia/package.json",
+      "examples/svelte/auto-refetching-sveltekit/eslint.config.js",
+      "examples/svelte/auto-refetching-sveltekit/package.json",
+      "examples/svelte/basic-graphql-request/eslint.config.js",
+      "examples/svelte/basic-graphql-request/package.json",
+      "examples/svelte/basic-sveltekit/eslint.config.js",
+      "examples/svelte/basic-sveltekit/package.json",
+      "examples/svelte/batching/eslint.config.js",
+      "examples/svelte/batching/package.json",
+      "examples/svelte/chat/eslint.config.js",
+      "examples/svelte/chat/package.json",
+      "examples/svelte/contacts-sveltekit/eslint.config.js",
+      "examples/svelte/contacts-sveltekit/package.json",
+      "examples/svelte/default-query-function/eslint.config.js",
+      "examples/svelte/default-query-function/package.json",
+      "examples/svelte/infinite-query-with-max-pages-sveltekit/eslint.config.js",
+      "examples/svelte/infinite-query-with-max-pages-sveltekit/package.json",
+      "examples/svelte/load-more-infinite-scroll-sveltekit/eslint.config.js",
+      "examples/svelte/load-more-infinite-scroll-sveltekit/package.json",
+      "examples/svelte/offline-sveltekit/eslint.config.js",
+      "examples/svelte/offline-sveltekit/package.json",
+      "examples/svelte/optimistic-updates-sveltekit/eslint.config.js",
+      "examples/svelte/optimistic-updates-sveltekit/package.json",
+      "examples/svelte/pagination-sveltekit/eslint.config.js",
+      "examples/svelte/pagination-sveltekit/package.json",
+      "examples/svelte/playground-sveltekit/eslint.config.js",
+      "examples/svelte/playground-sveltekit/package.json",
+      "examples/svelte/prefetching-sveltekit/eslint.config.js",
+      "examples/svelte/prefetching-sveltekit/package.json",
+      "examples/svelte/rick-morty-sveltekit/eslint.config.js",
+      "examples/svelte/rick-morty-sveltekit/package.json",
+      "examples/svelte/shadow-dom/eslint.config.js",
+      "examples/svelte/shadow-dom/package.json",
+      "examples/svelte/simple/eslint.config.js",
+      "examples/svelte/simple/package.json",
+      "examples/svelte/ssr-sveltekit/eslint.config.js",
+      "examples/svelte/ssr-sveltekit/package.json",
+      "examples/svelte/star-wars-sveltekit/eslint.config.js",
+      "examples/svelte/star-wars-sveltekit/package.json",
+      "examples/vue/algolia/package.json",
+      "examples/vue/auto-refetching-nuxt4/package.json",
+      "examples/vue/basic-graphql-request/package.json",
+      "examples/vue/basic/package.json",
+      "examples/vue/batching/package.json",
+      "examples/vue/chat/package.json",
+      "examples/vue/contacts-tanstack-router/package.json",
+      "examples/vue/contacts-vue-router/package.json",
+      "examples/vue/default-query-function/package.json",
+      "examples/vue/dependent-queries/package.json",
+      "examples/vue/devtools-panel/package.json",
+      "examples/vue/infinite-query-with-max-pages-nuxt4/package.json",
+      "examples/vue/load-more-infinite-scroll-nuxt4/package.json",
+      "examples/vue/offline-tanstack-router/package.json",
+      "examples/vue/offline-vue-router/package.json",
+      "examples/vue/optimistic-updates-nuxt4/package.json",
+      "examples/vue/pagination-nuxt4/package.json",
+      "examples/vue/persister/package.json",
+      "examples/vue/playground/package.json",
+      "examples/vue/prefetching-nuxt4/package.json",
+      "examples/vue/rick-morty-vue-router/package.json",
+      "examples/vue/shadow-dom/package.json",
+      "examples/vue/simple-nuxt3/package.json",
+      "examples/vue/simple-nuxt4/package.json",
+      "examples/vue/simple/package.json",
+      "examples/vue/star-wars-vue-router/package.json",
+      "examples/vue/suspense/package.json",
+      "integrations/react/next-15/package.json",
+      "integrations/react/next-16/package.json",
+      "integrations/solid/astro-7/package.json",
+      "integrations/solid/solid-start-2/package.json",
+      "integrations/solid/vite/package.json",
+      "oxlint.config.ts",
+      "package.json",
+      "packages/angular-query-devtools/package.json",
+      "packages/angular-query-devtools/src/__tests__/inject-devtools-panel.test.ts",
+      "packages/angular-query-devtools/src/__tests__/with-devtools.test.ts",
+      "packages/angular-query-persist-client/package.json",
+      "packages/angular-query/package.json",
+      "packages/eslint-plugin-query/package.json",
+      "packages/lit-query/package.json",
+      "packages/lit-query/src/__tests__/createInfiniteQueryController.test.ts",
+      "packages/lit-query/src/__tests__/createMutationController.test.ts",
+      "packages/lit-query/src/__tests__/createQueryController.test.ts",
+      "packages/lit-query/src/__tests__/mutationOptions.test-d.ts",
+      "packages/lit-query/src/__tests__/render.test.ts",
+      "packages/lit-query/src/createInfiniteQueryController.ts",
+      "packages/lit-query/src/createMutationController.ts",
+      "packages/lit-query/src/createQueryController.ts",
+      "packages/lit-query/src/index.ts",
+      "packages/lit-query/src/mutationOptions.ts",
+      "packages/lit-query/src/render.ts",
+      "packages/preact-query-devtools/package.json",
+      "packages/preact-query-persist-client/package.json",
+      "packages/preact-query/package.json",
+      "packages/preact-query/src/__tests__/infiniteQueryOptions.test-d.tsx",
+      "packages/preact-query/src/__tests__/useInfiniteQuery.test-d.tsx",
+      "packages/preact-query/src/__tests__/useQueries.test.tsx",
+      "packages/preact-query/src/__tests__/useSuspenseInfiniteQuery.test-d.tsx",
+      "packages/preact-query/src/infiniteQueryOptions.ts",
+      "packages/preact-query/src/useInfiniteQuery.ts",
+      "packages/preact-query/src/useSuspenseInfiniteQuery.ts",
+      "packages/query-async-storage-persister/package.json",
+      "packages/query-broadcast-client-experimental/package.json",
+      "packages/query-core/package.json"
+    ],
+    "fixProdFiles": [
+      ".github/renovate.json",
+      "docs/config.json",
+      "examples/angular/auto-refetching/package.json",
+      "examples/angular/basic-angular-router/package.json",
+      "examples/angular/basic-persister/package.json",
+      "examples/angular/basic/package.json",
+      "examples/angular/devtools-panel-angular-router/package.json",
+      "examples/angular/dynamic-devtools/package.json",
+      "examples/angular/dynamic-queries/package.json",
+      "examples/angular/infinite-query-with-max-pages/package.json",
+      "examples/angular/optimistic-updates/package.json",
+      "examples/angular/pagination/package.json",
+      "examples/angular/query-options-from-a-service-angular-router/package.json",
+      "examples/angular/rxjs/package.json",
+      "examples/angular/simple/package.json",
+      "examples/angular/ssr-persist/package.json",
+      "examples/angular/ssr/package.json",
+      "examples/angular/to-resource-signal-forms/package.json",
+      "examples/lit/algolia/package.json",
+      "examples/lit/auto-refetching/package.json",
+      "examples/lit/basic-graphql-request/package.json",
+      "examples/lit/basic/package.json",
+      "examples/lit/batching/package.json",
+      "examples/lit/chat/package.json",
+      "examples/lit/default-query-function/package.json",
+      "examples/lit/infinite-query-with-max-pages/package.json",
+      "examples/lit/load-more-infinite-scroll-lit-labs-router/package.json",
+      "examples/lit/offline-lit-labs-router/package.json",
+      "examples/lit/optimistic-updates/package.json",
+      "examples/lit/pagination/package.json",
+      "examples/lit/playground/package.json",
+      "examples/lit/prefetching-lit-labs-router/package.json",
+      "examples/lit/rick-morty-lit-labs-router/package.json",
+      "examples/lit/simple/package.json",
+      "examples/lit/ssr/package.json",
+      "examples/lit/star-wars-lit-labs-router/package.json",
+      "examples/preact/algolia/package.json",
+      "examples/preact/auto-refetching/package.json",
+      "examples/preact/basic-graphql-request/package.json",
+      "examples/preact/basic/package.json",
+      "examples/preact/batching/package.json",
+      "examples/preact/chat/package.json",
+      "examples/preact/default-query-function/package.json",
+      "examples/preact/devtools-panel/package.json",
+      "examples/preact/infinite-query-with-max-pages/package.json",
+      "examples/preact/load-more-infinite-scroll-preact-iso/package.json",
+      "examples/preact/offline-preact-iso/package.json",
+      "examples/preact/optimistic-updates/package.json",
+      "examples/preact/pagination/package.json",
+      "examples/preact/playground/package.json",
+      "examples/preact/prefetching-preact-iso/package.json",
+      "examples/preact/rick-morty-preact-iso/package.json",
+      "examples/preact/shadow-dom/package.json",
+      "examples/preact/simple/package.json",
+      "examples/preact/ssr-streaming/package.json",
+      "examples/preact/ssr/package.json",
+      "examples/preact/star-wars-preact-iso/package.json",
+      "examples/preact/suspense/package.json",
+      "examples/react/algolia/package.json",
+      "examples/react/auto-refetching-nextjs-pages-router/package.json",
+      "examples/react/basic-graphql-request/package.json",
+      "examples/react/basic/package.json",
+      "examples/react/batching/package.json",
+      "examples/react/chat/package.json",
+      "examples/react/contacts-react-router/package.json",
+      "examples/react/contacts-tanstack-router/package.json",
+      "examples/react/default-query-function/package.json",
+      "examples/react/devtools-panel/package.json",
+      "examples/react/eslint-legacy/package.json",
+      "examples/react/eslint-plugin-demo/package.json",
+      "examples/react/hydration-nextjs-pages-router/package.json",
+      "examples/react/infinite-query-with-max-pages-nextjs-pages-router/package.json",
+      "examples/react/load-more-infinite-scroll-nextjs-pages-router/package.json",
+      "examples/react/offline-react-router/package.json",
+      "examples/react/offline-tanstack-router/package.json",
+      "examples/react/optimistic-updates-nextjs-app-router/package.json",
+      "examples/react/pagination-nextjs-pages-router/package.json",
+      "examples/react/playground/package.json",
+      "examples/react/prefetching-nextjs-app-router/package.json",
+      "examples/react/prefetching-nextjs-pages-router/package.json",
+      "examples/react/react-native/package.json",
+      "examples/react/rick-morty-react-router/package.json",
+      "examples/react/shadow-dom/package.json",
+      "examples/react/simple/package.json",
+      "examples/react/star-wars-react-router/package.json",
+      "examples/react/suspense-streaming-nextjs-app-router/package.json",
+      "examples/react/suspense/package.json",
+      "examples/solid/algolia/package.json",
+      "examples/solid/auto-refetching-solid-start2/package.json",
+      "examples/solid/basic-graphql-request/package.json",
+      "examples/solid/basic/package.json",
+      "examples/solid/batching/package.json",
+      "examples/solid/chat/package.json",
+      "examples/solid/contacts-solid-router/package.json",
+      "examples/solid/contacts-tanstack-router/package.json",
+      "examples/solid/default-query-function/package.json",
+      "examples/solid/devtools-panel/package.json",
+      "examples/solid/offline-solid-router/package.json",
+      "examples/solid/offline-tanstack-router/package.json",
+      "examples/solid/optimistic-updates-solid-start2/package.json",
+      "examples/solid/pagination-solid-start2/package.json",
+      "examples/solid/playground/package.json",
+      "examples/solid/prefetching-solid-start2/package.json",
+      "examples/solid/rick-morty-solid-router/package.json",
+      "examples/solid/shadow-dom/package.json",
+      "examples/solid/simple/package.json",
+      "examples/solid/ssr-astro/package.json",
+      "examples/solid/star-wars-solid-router/package.json",
+      "examples/solid/streaming-solid-start2/package.json",
+      "examples/solid/suspense/package.json",
+      "examples/svelte/algolia/eslint.config.js",
+      "examples/svelte/algolia/package.json",
+      "examples/svelte/auto-refetching-sveltekit/eslint.config.js",
+      "examples/svelte/auto-refetching-sveltekit/package.json",
+      "examples/svelte/basic-graphql-request/eslint.config.js",
+      "examples/svelte/basic-graphql-request/package.json",
+      "examples/svelte/basic-sveltekit/eslint.config.js",
+      "examples/svelte/basic-sveltekit/package.json",
+      "examples/svelte/batching/eslint.config.js",
+      "examples/svelte/batching/package.json",
+      "examples/svelte/chat/eslint.config.js",
+      "examples/svelte/chat/package.json",
+      "examples/svelte/contacts-sveltekit/eslint.config.js",
+      "examples/svelte/contacts-sveltekit/package.json",
+      "examples/svelte/default-query-function/eslint.config.js",
+      "examples/svelte/default-query-function/package.json",
+      "examples/svelte/infinite-query-with-max-pages-sveltekit/eslint.config.js",
+      "examples/svelte/infinite-query-with-max-pages-sveltekit/package.json",
+      "examples/svelte/load-more-infinite-scroll-sveltekit/eslint.config.js",
+      "examples/svelte/load-more-infinite-scroll-sveltekit/package.json",
+      "examples/svelte/offline-sveltekit/eslint.config.js",
+      "examples/svelte/offline-sveltekit/package.json",
+      "examples/svelte/optimistic-updates-sveltekit/eslint.config.js",
+      "examples/svelte/optimistic-updates-sveltekit/package.json",
+      "examples/svelte/pagination-sveltekit/eslint.config.js",
+      "examples/svelte/pagination-sveltekit/package.json",
+      "examples/svelte/playground-sveltekit/eslint.config.js",
+      "examples/svelte/playground-sveltekit/package.json",
+      "examples/svelte/prefetching-sveltekit/eslint.config.js",
+      "examples/svelte/prefetching-sveltekit/package.json",
+      "examples/svelte/rick-morty-sveltekit/eslint.config.js",
+      "examples/svelte/rick-morty-sveltekit/package.json",
+      "examples/svelte/shadow-dom/eslint.config.js",
+      "examples/svelte/shadow-dom/package.json",
+      "examples/svelte/simple/eslint.config.js",
+      "examples/svelte/simple/package.json",
+      "examples/svelte/ssr-sveltekit/eslint.config.js",
+      "examples/svelte/ssr-sveltekit/package.json",
+      "examples/svelte/star-wars-sveltekit/eslint.config.js",
+      "examples/svelte/star-wars-sveltekit/package.json",
+      "examples/vue/algolia/package.json",
+      "examples/vue/auto-refetching-nuxt4/package.json",
+      "examples/vue/basic-graphql-request/package.json",
+      "examples/vue/basic/package.json",
+      "examples/vue/batching/package.json",
+      "examples/vue/chat/package.json",
+      "examples/vue/contacts-tanstack-router/package.json",
+      "examples/vue/contacts-vue-router/package.json",
+      "examples/vue/default-query-function/package.json",
+      "examples/vue/dependent-queries/package.json",
+      "examples/vue/devtools-panel/package.json",
+      "examples/vue/infinite-query-with-max-pages-nuxt4/package.json",
+      "examples/vue/load-more-infinite-scroll-nuxt4/package.json",
+      "examples/vue/offline-tanstack-router/package.json",
+      "examples/vue/offline-vue-router/package.json",
+      "examples/vue/optimistic-updates-nuxt4/package.json",
+      "examples/vue/pagination-nuxt4/package.json",
+      "examples/vue/persister/package.json",
+      "examples/vue/playground/package.json",
+      "examples/vue/prefetching-nuxt4/package.json",
+      "examples/vue/rick-morty-vue-router/package.json",
+      "examples/vue/shadow-dom/package.json",
+      "examples/vue/simple-nuxt3/package.json",
+      "examples/vue/simple-nuxt4/package.json",
+      "examples/vue/simple/package.json",
+      "examples/vue/star-wars-vue-router/package.json",
+      "examples/vue/suspense/package.json",
+      "integrations/react/next-15/package.json",
+      "integrations/react/next-16/package.json",
+      "integrations/solid/astro-7/package.json",
+      "integrations/solid/solid-start-2/package.json",
+      "integrations/solid/vite/package.json",
+      "oxlint.config.ts",
+      "package.json",
+      "packages/angular-query-devtools/package.json",
+      "packages/angular-query-persist-client/package.json",
+      "packages/angular-query/package.json",
+      "packages/eslint-plugin-query/package.json",
+      "packages/lit-query/package.json",
+      "packages/lit-query/src/createInfiniteQueryController.ts",
+      "packages/lit-query/src/createMutationController.ts",
+      "packages/lit-query/src/createQueryController.ts",
+      "packages/lit-query/src/index.ts",
+      "packages/lit-query/src/mutationOptions.ts",
+      "packages/lit-query/src/render.ts",
+      "packages/preact-query-devtools/package.json",
+      "packages/preact-query-persist-client/package.json",
+      "packages/preact-query/package.json",
+      "packages/preact-query/src/infiniteQueryOptions.ts",
+      "packages/preact-query/src/useInfiniteQuery.ts",
+      "packages/preact-query/src/useSuspenseInfiniteQuery.ts",
+      "packages/query-async-storage-persister/package.json",
+      "packages/query-broadcast-client-experimental/package.json",
+      "packages/query-core/package.json"
+    ],
+    "fixTestFiles": [
+      "packages/angular-query-devtools/src/__tests__/inject-devtools-panel.test.ts",
+      "packages/angular-query-devtools/src/__tests__/with-devtools.test.ts",
+      "packages/lit-query/src/__tests__/createInfiniteQueryController.test.ts",
+      "packages/lit-query/src/__tests__/createMutationController.test.ts",
+      "packages/lit-query/src/__tests__/createQueryController.test.ts",
+      "packages/lit-query/src/__tests__/mutationOptions.test-d.ts",
+      "packages/lit-query/src/__tests__/render.test.ts",
+      "packages/preact-query/src/__tests__/infiniteQueryOptions.test-d.tsx",
+      "packages/preact-query/src/__tests__/useInfiniteQuery.test-d.tsx",
+      "packages/preact-query/src/__tests__/useQueries.test.tsx",
+      "packages/preact-query/src/__tests__/useSuspenseInfiniteQuery.test-d.tsx"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "TanStack/query",
+    "license": "MIT",
+    "headRepo": "nawazish2/query",
+    "language": "ts",
+    "prNumber": 12881,
+    "prUrl": "https://github.com/TanStack/query/pull/12881",
+    "base_sha": "58d85a6e8581d232c4e66013a043a95d9deddb46",
+    "broken_sha": "aa6d7bcd2dcf79aef6ae615dd797256cfadcbb57",
+    "fix_sha": "660735861f3095a5610f2941b04b216eb4b697c5",
+    "flippedChecks": [
+      "autofix.ci"
+    ],
+    "fixChangedFiles": [
+      ".github/renovate.json",
+      "examples/angular/auto-refetching/package.json",
+      "examples/angular/basic-angular-router/package.json",
+      "examples/angular/basic-persister/package.json",
+      "examples/angular/basic/package.json",
+      "examples/angular/devtools-panel-angular-router/package.json",
+      "examples/angular/dynamic-devtools/package.json",
+      "examples/angular/dynamic-queries/package.json",
+      "examples/angular/infinite-query-with-max-pages/package.json",
+      "examples/angular/optimistic-updates/package.json",
+      "examples/angular/pagination/package.json",
+      "examples/angular/query-options-from-a-service-angular-router/package.json",
+      "examples/angular/rxjs/package.json",
+      "examples/angular/simple/package.json",
+      "examples/angular/ssr-persist/package.json",
+      "examples/angular/ssr/package.json",
+      "examples/angular/to-resource-signal-forms/package.json",
+      "examples/lit/algolia/package.json",
+      "examples/lit/auto-refetching/package.json",
+      "examples/lit/basic-graphql-request/package.json",
+      "examples/lit/basic/package.json",
+      "examples/lit/batching/package.json",
+      "examples/lit/chat/package.json",
+      "examples/lit/default-query-function/package.json",
+      "examples/lit/infinite-query-with-max-pages/package.json",
+      "examples/lit/load-more-infinite-scroll-lit-labs-router/package.json",
+      "examples/lit/offline-lit-labs-router/package.json",
+      "examples/lit/optimistic-updates/package.json",
+      "examples/lit/pagination/package.json",
+      "examples/lit/playground/package.json",
+      "examples/lit/prefetching-lit-labs-router/package.json",
+      "examples/lit/rick-morty-lit-labs-router/package.json",
+      "examples/lit/simple/package.json",
+      "examples/lit/ssr/package.json",
+      "examples/lit/star-wars-lit-labs-router/package.json",
+      "examples/preact/algolia/package.json",
+      "examples/preact/auto-refetching/package.json",
+      "examples/preact/basic-graphql-request/package.json",
+      "examples/preact/basic/package.json",
+      "examples/preact/batching/package.json",
+      "examples/preact/chat/package.json",
+      "examples/preact/default-query-function/package.json",
+      "examples/preact/devtools-panel/package.json",
+      "examples/preact/infinite-query-with-max-pages/package.json",
+      "examples/preact/load-more-infinite-scroll-preact-iso/package.json",
+      "examples/preact/offline-preact-iso/package.json",
+      "examples/preact/optimistic-updates/package.json",
+      "examples/preact/pagination/package.json",
+      "examples/preact/playground/package.json",
+      "examples/preact/prefetching-preact-iso/package.json",
+      "examples/preact/rick-morty-preact-iso/package.json",
+      "examples/preact/shadow-dom/package.json",
+      "examples/preact/simple/package.json",
+      "examples/preact/ssr-streaming/package.json",
+      "examples/preact/ssr/package.json",
+      "examples/preact/star-wars-preact-iso/package.json",
+      "examples/preact/suspense/package.json",
+      "examples/react/algolia/package.json",
+      "examples/react/auto-refetching-nextjs-pages-router/package.json",
+      "examples/react/basic-graphql-request/package.json",
+      "examples/react/basic/package.json",
+      "examples/react/batching/package.json",
+      "examples/react/chat/package.json",
+      "examples/react/contacts-react-router/package.json",
+      "examples/react/contacts-tanstack-router/package.json",
+      "examples/react/default-query-function/package.json",
+      "examples/react/devtools-panel/package.json",
+      "examples/react/eslint-legacy/package.json",
+      "examples/react/eslint-plugin-demo/package.json",
+      "examples/react/hydration-nextjs-pages-router/package.json",
+      "examples/react/infinite-query-with-max-pages-nextjs-pages-router/package.json",
+      "examples/react/load-more-infinite-scroll-nextjs-pages-router/package.json",
+      "examples/react/offline-react-router/package.json",
+      "examples/react/offline-tanstack-router/package.json",
+      "examples/react/optimistic-updates-nextjs-app-router/package.json",
+      "examples/react/pagination-nextjs-pages-router/package.json",
+      "examples/react/playground/package.json",
+      "examples/react/prefetching-nextjs-app-router/package.json",
+      "examples/react/prefetching-nextjs-pages-router/package.json",
+      "examples/react/react-native/package.json",
+      "examples/react/rick-morty-react-router/package.json",
+      "examples/react/shadow-dom/package.json",
+      "examples/react/simple/package.json",
+      "examples/react/star-wars-react-router/package.json",
+      "examples/react/suspense-streaming-nextjs-app-router/package.json",
+      "examples/react/suspense/package.json",
+      "examples/solid/algolia/package.json",
+      "examples/solid/auto-refetching-solid-start2/package.json",
+      "examples/solid/basic-graphql-request/package.json",
+      "examples/solid/basic/package.json",
+      "examples/solid/batching/package.json",
+      "examples/solid/chat/package.json",
+      "examples/solid/contacts-solid-router/package.json",
+      "examples/solid/contacts-tanstack-router/package.json",
+      "examples/solid/default-query-function/package.json",
+      "examples/solid/devtools-panel/package.json",
+      "examples/solid/offline-solid-router/package.json",
+      "examples/solid/offline-tanstack-router/package.json",
+      "examples/solid/optimistic-updates-solid-start2/package.json",
+      "examples/solid/pagination-solid-start2/package.json",
+      "examples/solid/playground/package.json",
+      "examples/solid/prefetching-solid-start2/package.json",
+      "examples/solid/rick-morty-solid-router/package.json",
+      "examples/solid/shadow-dom/package.json",
+      "examples/solid/simple/package.json",
+      "examples/solid/ssr-astro/package.json",
+      "examples/solid/star-wars-solid-router/package.json",
+      "examples/solid/streaming-solid-start2/package.json",
+      "examples/solid/suspense/package.json",
+      "examples/svelte/algolia/eslint.config.js",
+      "examples/svelte/algolia/package.json",
+      "examples/svelte/auto-refetching-sveltekit/eslint.config.js",
+      "examples/svelte/auto-refetching-sveltekit/package.json",
+      "examples/svelte/basic-graphql-request/eslint.config.js",
+      "examples/svelte/basic-graphql-request/package.json",
+      "examples/svelte/basic-sveltekit/eslint.config.js",
+      "examples/svelte/basic-sveltekit/package.json",
+      "examples/svelte/batching/eslint.config.js",
+      "examples/svelte/batching/package.json",
+      "examples/svelte/chat/eslint.config.js",
+      "examples/svelte/chat/package.json",
+      "examples/svelte/contacts-sveltekit/eslint.config.js",
+      "examples/svelte/contacts-sveltekit/package.json",
+      "examples/svelte/default-query-function/eslint.config.js",
+      "examples/svelte/default-query-function/package.json",
+      "examples/svelte/infinite-query-with-max-pages-sveltekit/eslint.config.js",
+      "examples/svelte/infinite-query-with-max-pages-sveltekit/package.json",
+      "examples/svelte/load-more-infinite-scroll-sveltekit/eslint.config.js",
+      "examples/svelte/load-more-infinite-scroll-sveltekit/package.json",
+      "examples/svelte/offline-sveltekit/eslint.config.js",
+      "examples/svelte/offline-sveltekit/package.json",
+      "examples/svelte/optimistic-updates-sveltekit/eslint.config.js",
+      "examples/svelte/optimistic-updates-sveltekit/package.json",
+      "examples/svelte/pagination-sveltekit/eslint.config.js",
+      "examples/svelte/pagination-sveltekit/package.json",
+      "examples/svelte/playground-sveltekit/eslint.config.js",
+      "examples/svelte/playground-sveltekit/package.json",
+      "examples/svelte/prefetching-sveltekit/eslint.config.js",
+      "examples/svelte/prefetching-sveltekit/package.json",
+      "examples/svelte/rick-morty-sveltekit/eslint.config.js",
+      "examples/svelte/rick-morty-sveltekit/package.json",
+      "examples/svelte/shadow-dom/eslint.config.js",
+      "examples/svelte/shadow-dom/package.json",
+      "examples/svelte/simple/eslint.config.js",
+      "examples/svelte/simple/package.json",
+      "examples/svelte/ssr-sveltekit/eslint.config.js",
+      "examples/svelte/ssr-sveltekit/package.json",
+      "examples/svelte/star-wars-sveltekit/eslint.config.js",
+      "examples/svelte/star-wars-sveltekit/package.json",
+      "examples/vue/algolia/package.json",
+      "examples/vue/auto-refetching-nuxt4/package.json",
+      "examples/vue/basic-graphql-request/package.json",
+      "examples/vue/basic/package.json",
+      "examples/vue/batching/package.json",
+      "examples/vue/chat/package.json",
+      "examples/vue/contacts-tanstack-router/package.json",
+      "examples/vue/contacts-vue-router/package.json",
+      "examples/vue/default-query-function/package.json",
+      "examples/vue/dependent-queries/package.json",
+      "examples/vue/devtools-panel/package.json",
+      "examples/vue/infinite-query-with-max-pages-nuxt4/package.json",
+      "examples/vue/load-more-infinite-scroll-nuxt4/package.json",
+      "examples/vue/offline-tanstack-router/package.json",
+      "examples/vue/offline-vue-router/package.json",
+      "examples/vue/optimistic-updates-nuxt4/package.json",
+      "examples/vue/pagination-nuxt4/package.json",
+      "examples/vue/persister/package.json",
+      "examples/vue/playground/package.json",
+      "examples/vue/prefetching-nuxt4/package.json",
+      "examples/vue/rick-morty-vue-router/package.json",
+      "examples/vue/shadow-dom/package.json",
+      "examples/vue/simple-nuxt3/package.json",
+      "examples/vue/simple-nuxt4/package.json",
+      "examples/vue/simple/package.json",
+      "examples/vue/star-wars-vue-router/package.json",
+      "examples/vue/suspense/package.json",
+      "integrations/react/next-15/package.json",
+      "integrations/react/next-16/package.json",
+      "integrations/solid/astro-7/package.json",
+      "integrations/solid/solid-start-2/package.json",
+      "integrations/solid/vite/package.json",
+      "packages/angular-query-devtools/package.json",
+      "packages/angular-query-persist-client/package.json",
+      "packages/angular-query/package.json",
+      "packages/eslint-plugin-query/package.json",
+      "packages/lit-query/package.json",
+      "packages/preact-query-devtools/package.json",
+      "packages/preact-query-persist-client/package.json",
+      "packages/preact-query/package.json",
+      "packages/preact-query/src/__tests__/useQueries.test.tsx",
+      "packages/query-async-storage-persister/package.json",
+      "packages/query-broadcast-client-experimental/package.json",
+      "packages/query-core/package.json",
+      "packages/query-core/src/__tests__/queriesObserver.test.tsx",
+      "packages/query-core/src/__tests__/queryClient.test.tsx",
+      "packages/query-core/src/queriesObserver.ts",
+      "packages/query-core/src/query.ts",
+      "packages/query-devtools/package.json",
+      "packages/query-persist-client-core/package.json",
+      "packages/query-sync-storage-persister/package.json",
+      "packages/react-query-devtools/package.json",
+      "packages/react-query-next-experimental/package.json",
+      "packages/react-query-persist-client/package.json",
+      "packages/react-query/package.json",
+      "packages/react-query/src/__tests__/useQueries.test.tsx",
+      "packages/solid-query-devtools/package.json",
+      "packages/solid-query-persist-client/package.json",
+      "packages/solid-query/package.json",
+      "packages/svelte-query-devtools/eslint.config.js",
+      "packages/svelte-query-devtools/package.json",
+      "packages/svelte-query-persist-client/eslint.config.js",
+      "packages/svelte-query-persist-client/package.json",
+      "packages/svelte-query/eslint.config.js",
+      "packages/svelte-query/package.json",
+      "packages/vue-query-devtools/package.json",
+      "packages/vue-query/package.json",
+      "packages/vue-query/src/__tests__/useQueries.test.ts",
+      "packages/vue-query/src/useQueries.ts",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml"
+    ],
+    "fixProdFiles": [
+      ".github/renovate.json",
+      "examples/angular/auto-refetching/package.json",
+      "examples/angular/basic-angular-router/package.json",
+      "examples/angular/basic-persister/package.json",
+      "examples/angular/basic/package.json",
+      "examples/angular/devtools-panel-angular-router/package.json",
+      "examples/angular/dynamic-devtools/package.json",
+      "examples/angular/dynamic-queries/package.json",
+      "examples/angular/infinite-query-with-max-pages/package.json",
+      "examples/angular/optimistic-updates/package.json",
+      "examples/angular/pagination/package.json",
+      "examples/angular/query-options-from-a-service-angular-router/package.json",
+      "examples/angular/rxjs/package.json",
+      "examples/angular/simple/package.json",
+      "examples/angular/ssr-persist/package.json",
+      "examples/angular/ssr/package.json",
+      "examples/angular/to-resource-signal-forms/package.json",
+      "examples/lit/algolia/package.json",
+      "examples/lit/auto-refetching/package.json",
+      "examples/lit/basic-graphql-request/package.json",
+      "examples/lit/basic/package.json",
+      "examples/lit/batching/package.json",
+      "examples/lit/chat/package.json",
+      "examples/lit/default-query-function/package.json",
+      "examples/lit/infinite-query-with-max-pages/package.json",
+      "examples/lit/load-more-infinite-scroll-lit-labs-router/package.json",
+      "examples/lit/offline-lit-labs-router/package.json",
+      "examples/lit/optimistic-updates/package.json",
+      "examples/lit/pagination/package.json",
+      "examples/lit/playground/package.json",
+      "examples/lit/prefetching-lit-labs-router/package.json",
+      "examples/lit/rick-morty-lit-labs-router/package.json",
+      "examples/lit/simple/package.json",
+      "examples/lit/ssr/package.json",
+      "examples/lit/star-wars-lit-labs-router/package.json",
+      "examples/preact/algolia/package.json",
+      "examples/preact/auto-refetching/package.json",
+      "examples/preact/basic-graphql-request/package.json",
+      "examples/preact/basic/package.json",
+      "examples/preact/batching/package.json",
+      "examples/preact/chat/package.json",
+      "examples/preact/default-query-function/package.json",
+      "examples/preact/devtools-panel/package.json",
+      "examples/preact/infinite-query-with-max-pages/package.json",
+      "examples/preact/load-more-infinite-scroll-preact-iso/package.json",
+      "examples/preact/offline-preact-iso/package.json",
+      "examples/preact/optimistic-updates/package.json",
+      "examples/preact/pagination/package.json",
+      "examples/preact/playground/package.json",
+      "examples/preact/prefetching-preact-iso/package.json",
+      "examples/preact/rick-morty-preact-iso/package.json",
+      "examples/preact/shadow-dom/package.json",
+      "examples/preact/simple/package.json",
+      "examples/preact/ssr-streaming/package.json",
+      "examples/preact/ssr/package.json",
+      "examples/preact/star-wars-preact-iso/package.json",
+      "examples/preact/suspense/package.json",
+      "examples/react/algolia/package.json",
+      "examples/react/auto-refetching-nextjs-pages-router/package.json",
+      "examples/react/basic-graphql-request/package.json",
+      "examples/react/basic/package.json",
+      "examples/react/batching/package.json",
+      "examples/react/chat/package.json",
+      "examples/react/contacts-react-router/package.json",
+      "examples/react/contacts-tanstack-router/package.json",
+      "examples/react/default-query-function/package.json",
+      "examples/react/devtools-panel/package.json",
+      "examples/react/eslint-legacy/package.json",
+      "examples/react/eslint-plugin-demo/package.json",
+      "examples/react/hydration-nextjs-pages-router/package.json",
+      "examples/react/infinite-query-with-max-pages-nextjs-pages-router/package.json",
+      "examples/react/load-more-infinite-scroll-nextjs-pages-router/package.json",
+      "examples/react/offline-react-router/package.json",
+      "examples/react/offline-tanstack-router/package.json",
+      "examples/react/optimistic-updates-nextjs-app-router/package.json",
+      "examples/react/pagination-nextjs-pages-router/package.json",
+      "examples/react/playground/package.json",
+      "examples/react/prefetching-nextjs-app-router/package.json",
+      "examples/react/prefetching-nextjs-pages-router/package.json",
+      "examples/react/react-native/package.json",
+      "examples/react/rick-morty-react-router/package.json",
+      "examples/react/shadow-dom/package.json",
+      "examples/react/simple/package.json",
+      "examples/react/star-wars-react-router/package.json",
+      "examples/react/suspense-streaming-nextjs-app-router/package.json",
+      "examples/react/suspense/package.json",
+      "examples/solid/algolia/package.json",
+      "examples/solid/auto-refetching-solid-start2/package.json",
+      "examples/solid/basic-graphql-request/package.json",
+      "examples/solid/basic/package.json",
+      "examples/solid/batching/package.json",
+      "examples/solid/chat/package.json",
+      "examples/solid/contacts-solid-router/package.json",
+      "examples/solid/contacts-tanstack-router/package.json",
+      "examples/solid/default-query-function/package.json",
+      "examples/solid/devtools-panel/package.json",
+      "examples/solid/offline-solid-router/package.json",
+      "examples/solid/offline-tanstack-router/package.json",
+      "examples/solid/optimistic-updates-solid-start2/package.json",
+      "examples/solid/pagination-solid-start2/package.json",
+      "examples/solid/playground/package.json",
+      "examples/solid/prefetching-solid-start2/package.json",
+      "examples/solid/rick-morty-solid-router/package.json",
+      "examples/solid/shadow-dom/package.json",
+      "examples/solid/simple/package.json",
+      "examples/solid/ssr-astro/package.json",
+      "examples/solid/star-wars-solid-router/package.json",
+      "examples/solid/streaming-solid-start2/package.json",
+      "examples/solid/suspense/package.json",
+      "examples/svelte/algolia/eslint.config.js",
+      "examples/svelte/algolia/package.json",
+      "examples/svelte/auto-refetching-sveltekit/eslint.config.js",
+      "examples/svelte/auto-refetching-sveltekit/package.json",
+      "examples/svelte/basic-graphql-request/eslint.config.js",
+      "examples/svelte/basic-graphql-request/package.json",
+      "examples/svelte/basic-sveltekit/eslint.config.js",
+      "examples/svelte/basic-sveltekit/package.json",
+      "examples/svelte/batching/eslint.config.js",
+      "examples/svelte/batching/package.json",
+      "examples/svelte/chat/eslint.config.js",
+      "examples/svelte/chat/package.json",
+      "examples/svelte/contacts-sveltekit/eslint.config.js",
+      "examples/svelte/contacts-sveltekit/package.json",
+      "examples/svelte/default-query-function/eslint.config.js",
+      "examples/svelte/default-query-function/package.json",
+      "examples/svelte/infinite-query-with-max-pages-sveltekit/eslint.config.js",
+      "examples/svelte/infinite-query-with-max-pages-sveltekit/package.json",
+      "examples/svelte/load-more-infinite-scroll-sveltekit/eslint.config.js",
+      "examples/svelte/load-more-infinite-scroll-sveltekit/package.json",
+      "examples/svelte/offline-sveltekit/eslint.config.js",
+      "examples/svelte/offline-sveltekit/package.json",
+      "examples/svelte/optimistic-updates-sveltekit/eslint.config.js",
+      "examples/svelte/optimistic-updates-sveltekit/package.json",
+      "examples/svelte/pagination-sveltekit/eslint.config.js",
+      "examples/svelte/pagination-sveltekit/package.json",
+      "examples/svelte/playground-sveltekit/eslint.config.js",
+      "examples/svelte/playground-sveltekit/package.json",
+      "examples/svelte/prefetching-sveltekit/eslint.config.js",
+      "examples/svelte/prefetching-sveltekit/package.json",
+      "examples/svelte/rick-morty-sveltekit/eslint.config.js",
+      "examples/svelte/rick-morty-sveltekit/package.json",
+      "examples/svelte/shadow-dom/eslint.config.js",
+      "examples/svelte/shadow-dom/package.json",
+      "examples/svelte/simple/eslint.config.js",
+      "examples/svelte/simple/package.json",
+      "examples/svelte/ssr-sveltekit/eslint.config.js",
+      "examples/svelte/ssr-sveltekit/package.json",
+      "examples/svelte/star-wars-sveltekit/eslint.config.js",
+      "examples/svelte/star-wars-sveltekit/package.json",
+      "examples/vue/algolia/package.json",
+      "examples/vue/auto-refetching-nuxt4/package.json",
+      "examples/vue/basic-graphql-request/package.json",
+      "examples/vue/basic/package.json",
+      "examples/vue/batching/package.json",
+      "examples/vue/chat/package.json",
+      "examples/vue/contacts-tanstack-router/package.json",
+      "examples/vue/contacts-vue-router/package.json",
+      "examples/vue/default-query-function/package.json",
+      "examples/vue/dependent-queries/package.json",
+      "examples/vue/devtools-panel/package.json",
+      "examples/vue/infinite-query-with-max-pages-nuxt4/package.json",
+      "examples/vue/load-more-infinite-scroll-nuxt4/package.json",
+      "examples/vue/offline-tanstack-router/package.json",
+      "examples/vue/offline-vue-router/package.json",
+      "examples/vue/optimistic-updates-nuxt4/package.json",
+      "examples/vue/pagination-nuxt4/package.json",
+      "examples/vue/persister/package.json",
+      "examples/vue/playground/package.json",
+      "examples/vue/prefetching-nuxt4/package.json",
+      "examples/vue/rick-morty-vue-router/package.json",
+      "examples/vue/shadow-dom/package.json",
+      "examples/vue/simple-nuxt3/package.json",
+      "examples/vue/simple-nuxt4/package.json",
+      "examples/vue/simple/package.json",
+      "examples/vue/star-wars-vue-router/package.json",
+      "examples/vue/suspense/package.json",
+      "integrations/react/next-15/package.json",
+      "integrations/react/next-16/package.json",
+      "integrations/solid/astro-7/package.json",
+      "integrations/solid/solid-start-2/package.json",
+      "integrations/solid/vite/package.json",
+      "packages/angular-query-devtools/package.json",
+      "packages/angular-query-persist-client/package.json",
+      "packages/angular-query/package.json",
+      "packages/eslint-plugin-query/package.json",
+      "packages/lit-query/package.json",
+      "packages/preact-query-devtools/package.json",
+      "packages/preact-query-persist-client/package.json",
+      "packages/preact-query/package.json",
+      "packages/query-async-storage-persister/package.json",
+      "packages/query-broadcast-client-experimental/package.json",
+      "packages/query-core/package.json",
+      "packages/query-core/src/queriesObserver.ts",
+      "packages/query-core/src/query.ts",
+      "packages/query-devtools/package.json",
+      "packages/query-persist-client-core/package.json",
+      "packages/query-sync-storage-persister/package.json",
+      "packages/react-query-devtools/package.json",
+      "packages/react-query-next-experimental/package.json",
+      "packages/react-query-persist-client/package.json",
+      "packages/react-query/package.json",
+      "packages/solid-query-devtools/package.json",
+      "packages/solid-query-persist-client/package.json",
+      "packages/solid-query/package.json",
+      "packages/svelte-query-devtools/eslint.config.js",
+      "packages/svelte-query-devtools/package.json",
+      "packages/svelte-query-persist-client/eslint.config.js",
+      "packages/svelte-query-persist-client/package.json",
+      "packages/svelte-query/eslint.config.js",
+      "packages/svelte-query/package.json",
+      "packages/vue-query-devtools/package.json",
+      "packages/vue-query/package.json",
+      "packages/vue-query/src/useQueries.ts",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml"
+    ],
+    "fixTestFiles": [
+      "packages/preact-query/src/__tests__/useQueries.test.tsx",
+      "packages/query-core/src/__tests__/queriesObserver.test.tsx",
+      "packages/query-core/src/__tests__/queryClient.test.tsx",
+      "packages/react-query/src/__tests__/useQueries.test.tsx",
+      "packages/vue-query/src/__tests__/useQueries.test.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "TanStack/query",
+    "license": "MIT",
+    "headRepo": "TanStack/query",
+    "language": "ts",
+    "prNumber": 12766,
+    "prUrl": "https://github.com/TanStack/query/pull/12766",
+    "base_sha": "c14ccc74b283ff9956f0fe3a9a7fdc88f48c83af",
+    "broken_sha": "ce38757cd1586a8fb516d317c76dc893480ee98a",
+    "fix_sha": "66e7851a4f60472b96da3d57ae228f747935605c",
+    "flippedChecks": [
+      "autofix.ci"
+    ],
+    "fixChangedFiles": [
+      "knip.config.ts",
+      "nx.json",
+      "package.json",
+      "packages/react-query/package.json",
+      "packages/react-query/src/__tests__/HydrationBoundary.test.tsx",
+      "packages/react-query/src/__tests__/hydration.oracle.test.tsx",
+      "packages/react-query/src/dehydratedSnapshot.ts",
+      "packages/react-query/vite.config.ts",
+      "packages/react-query/vitest.oracle.config.ts",
+      "pnpm-lock.yaml"
+    ],
+    "fixProdFiles": [
+      "knip.config.ts",
+      "nx.json",
+      "package.json",
+      "packages/react-query/package.json",
+      "packages/react-query/src/dehydratedSnapshot.ts",
+      "packages/react-query/vite.config.ts",
+      "packages/react-query/vitest.oracle.config.ts",
+      "pnpm-lock.yaml"
+    ],
+    "fixTestFiles": [
+      "packages/react-query/src/__tests__/HydrationBoundary.test.tsx",
+      "packages/react-query/src/__tests__/hydration.oracle.test.tsx"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "TanStack/query",
+    "license": "MIT",
+    "headRepo": "fredericbahr/query",
+    "language": "ts",
+    "prNumber": 12861,
+    "prUrl": "https://github.com/TanStack/query/pull/12861",
+    "base_sha": "ce4c02aea6e643c4202bc04dcf93f8e8cb615262",
+    "broken_sha": "4c1b9d9f6d2844b092f7c97902f96d317d168549",
+    "fix_sha": "6362be84cc6f69f6bcae5d85188a9523d257532f",
+    "flippedChecks": [
+      "autofix.ci"
+    ],
+    "fixChangedFiles": [
+      "packages/lit-query/src/__tests__/mutationOptions.test-d.ts",
+      "packages/lit-query/src/mutationOptions.ts"
+    ],
+    "fixProdFiles": [
+      "packages/lit-query/src/mutationOptions.ts"
+    ],
+    "fixTestFiles": [
+      "packages/lit-query/src/__tests__/mutationOptions.test-d.ts"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "TanStack/query",
+    "license": "MIT",
+    "headRepo": "solssak/query",
+    "language": "ts",
+    "prNumber": 12843,
+    "prUrl": "https://github.com/TanStack/query/pull/12843",
+    "base_sha": "6a85e7fcc91f1502a9180b47033bab60c2cc4559",
+    "broken_sha": "8edae48f860521375294f6ec6edf429ffade9d99",
+    "fix_sha": "07d2d7ed8f1b656172fd3f732ea09984e8d3133b",
+    "flippedChecks": [
+      "autofix.ci"
+    ],
+    "fixChangedFiles": [
+      "packages/preact-query/src/__tests__/infiniteQueryOptions.test-d.tsx",
+      "packages/preact-query/src/infiniteQueryOptions.ts",
+      "packages/react-query/src/__tests__/infiniteQueryOptions.test-d.tsx",
+      "packages/react-query/src/infiniteQueryOptions.ts"
+    ],
+    "fixProdFiles": [
+      "packages/preact-query/src/infiniteQueryOptions.ts",
+      "packages/react-query/src/infiniteQueryOptions.ts"
+    ],
+    "fixTestFiles": [
+      "packages/preact-query/src/__tests__/infiniteQueryOptions.test-d.tsx",
+      "packages/react-query/src/__tests__/infiniteQueryOptions.test-d.tsx"
+    ],
+    "hasProdFix": true
+  },
+  {
+    "repo": "TanStack/query",
+    "license": "MIT",
+    "headRepo": "TanStack/query",
+    "language": "ts",
+    "prNumber": 12836,
+    "prUrl": "https://github.com/TanStack/query/pull/12836",
+    "base_sha": "d6d7b71140662bfc6e9f5c7ea75028a6e55f4f92",
+    "broken_sha": "7d4d5cb2b5302c62e446884a3406abe8dfd5d2e4",
+    "fix_sha": "fc09c3398a2aadca3950cdec49e186048d5b87fc",
+    "flippedChecks": [
+      "autofix.ci"
+    ],
+    "fixChangedFiles": [
+      "packages/vue-query-devtools/src/__tests__/devtoolsPanel.test.ts"
+    ],
+    "fixProdFiles": [],
+    "fixTestFiles": [
+      "packages/vue-query-devtools/src/__tests__/devtoolsPanel.test.ts"
+    ],
+    "hasProdFix": false
+  }
+]

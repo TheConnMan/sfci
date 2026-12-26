@@ -10,35 +10,16 @@ import type {
 } from "./types.ts";
 
 export interface SelectionPolicy {
-  /** Glob prefixes (simple prefix match) whose modification forces a full test run. */
   alwaysRunPrefixes?: string[];
 }
 
 const SECRET_ENV_PATTERNS = [
-  /secret/i,
-  /token/i,
-  /password/i,
-  /passwd/i,
-  /api[_-]?key/i,
-  /private[_-]?key/i,
-  /access[_-]?key/i,
-  /auth/i,
-  /credential/i,
-  /cookie/i,
-  /session/i,
-  /^aws_/i,
-  /^gcp_/i,
-  /^azure_/i,
-  /^github_/i,
-  /^stripe_/i,
-  /^openai_/i,
-  /^anthropic_/i,
-  /^database_url$/i,
-  /^redis_url$/i,
-  /^pgpassword$/i,
+  /secret/i, /token/i, /password/i, /passwd/i, /api[_-]?key/i, /private[_-]?key/i,
+  /access[_-]?key/i, /auth/i, /credential/i, /cookie/i, /session/i, /^aws_/i,
+  /^gcp_/i, /^azure_/i, /^github_/i, /^stripe_/i, /^openai_/i, /^anthropic_/i,
+  /^database_url$/i, /^redis_url$/i, /^pgpassword$/i,
 ];
 
-/** Returns true if an environment variable name looks like it may carry a secret or credential. */
 export function isSecretEnvKey(name: string): boolean {
   return SECRET_ENV_PATTERNS.some((re) => re.test(name));
 }
@@ -47,22 +28,10 @@ const CONFIG_OR_SOURCE_EXT_RE =
   /\.(?:py|pyi|ts|tsx|mts|cts|js|jsx|mjs|cjs|json|jsonc|yaml|yml|toml|ini|cfg|conf|sql|env|sh|bash|zsh|xml|graphql|gql|proto)$/i;
 
 const CONFIG_BASENAMES = new Set([
-  "conftest.py",
-  "pyproject.toml",
-  "setup.py",
-  "setup.cfg",
-  "pytest.ini",
-  "tox.ini",
-  "package.json",
-  "tsconfig.json",
-  "vitest.config.ts",
-  "vitest.config.js",
-  "vitest.config.mts",
-  "vite.config.ts",
-  "vite.config.js",
-  "vite.config.mts",
-  "dockerfile",
-  "makefile",
+  "conftest.py", "pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini",
+  "package.json", "tsconfig.json", "vitest.config.ts", "vitest.config.js",
+  "vitest.config.mts", "vite.config.ts", "vite.config.js", "vite.config.mts",
+  "dockerfile", "makefile",
 ]);
 
 function isInsideTrackedDir(relPath: string, dirHashes: Record<string, string>): boolean {
@@ -81,19 +50,14 @@ function isRiskyUnrecognizedFile(
 ): boolean {
   if (hasher.canHash(relPath)) return true;
   const base = relPath.split("/").pop()?.toLowerCase() ?? "";
-  if (CONFIG_BASENAMES.has(base)) return true;
-  if (base.startsWith(".env")) return true;
+  if (CONFIG_BASENAMES.has(base) || base.startsWith(".env")) return true;
   if (isInsideTrackedDir(relPath, dirHashes)) return false;
   return CONFIG_OR_SOURCE_EXT_RE.test(base);
 }
 
 /**
  * Pure, fail-open regression test selector.
- *
- * Guarantee: whenever an input cannot be proven unchanged (stale baseCommit, lockfile bump,
- * unrecognized added source/config file, parse error, unknown/unmapped runtime symbol,
- * directory listing change, env var change, external-IO test), the selector fails open
- * and schedules the affected tests (or all tests when global).
+ * Whenever an input cannot be proven unchanged, schedules affected tests (or all tests when global).
  */
 export async function selectAffectedTests(
   graph: DependencyGraph,
@@ -103,7 +67,6 @@ export async function selectAffectedTests(
 ): Promise<SelectionPlan> {
   const liveTests = snapshot.discoveredTests;
 
-  // 0. Base commit provenance check
   if (!snapshot.baseCommitValid) {
     return runAllPlan(
       graph,
@@ -112,12 +75,7 @@ export async function selectAffectedTests(
     );
   }
 
-  // 1. Global invalidation: lockfiles, runtime versions, CI definitions
-  const allGlobalKeys = new Set([
-    ...Object.keys(graph.globalHashes),
-    ...Object.keys(snapshot.globalHashes),
-  ]);
-  for (const key of allGlobalKeys) {
+  for (const key of new Set([...Object.keys(graph.globalHashes), ...Object.keys(snapshot.globalHashes)])) {
     if (graph.globalHashes[key] !== snapshot.globalHashes[key]) {
       return runAllPlan(graph, `global input changed: ${key}`, liveTests);
     }
@@ -136,24 +94,17 @@ export async function selectAffectedTests(
   const changedTestFiles = new Set<string>();
   const fullAstChangedFiles = new Set<string>();
 
-  // 2. Hash only the changed files present in the recorded graph; fail open on unrecognized source/config files
   for (const rel of changedFilesSet) {
     const isKnownTestFile = Object.hasOwn(graph.testFileHashes, rel) || discoveredFiles.has(rel);
     const isKnownAsset = Object.hasOwn(graph.assetHashes, rel);
     const isKnownSource = Object.hasOwn(graph.fileHashes, rel);
 
-    if (isKnownTestFile) {
-      if (!Object.hasOwn(graph.testFileHashes, rel) || snapshot.hashRawFile(rel) !== graph.testFileHashes[rel]) {
-        changedTestFiles.add(rel);
-      }
+    if (isKnownTestFile && (!Object.hasOwn(graph.testFileHashes, rel) || snapshot.hashRawFile(rel) !== graph.testFileHashes[rel])) {
+      changedTestFiles.add(rel);
     }
-
-    if (isKnownAsset) {
-      if (snapshot.hashRawFile(rel) !== graph.assetHashes[rel]) {
-        changedAssets.add(rel);
-      }
+    if (isKnownAsset && snapshot.hashRawFile(rel) !== graph.assetHashes[rel]) {
+      changedAssets.add(rel);
     }
-
     if (!isKnownSource) {
       if (!isKnownTestFile && !isKnownAsset && isRiskyUnrecognizedFile(rel, hasher, graph.dirHashes)) {
         return runAllPlan(graph, `unrecognized source or config file changed: ${rel}`, liveTests);
@@ -164,7 +115,6 @@ export async function selectAffectedTests(
     const oldHashes = graph.fileHashes[rel]!;
     const newCode = snapshot.readText(rel);
     if (newCode === undefined || !hasher.canHash(rel)) {
-      // Deleted or unhashable source file: fail open on every test touching this module
       markFileFailOpen(rel, oldHashes, changedSymbols, fullAstChangedFiles);
       continue;
     }
@@ -173,126 +123,78 @@ export async function selectAffectedTests(
     try {
       newHashes = await hasher.hashSource(rel, newCode);
     } catch {
-      // Parse error: fail open on every test touching this file
       markFileFailOpen(rel, oldHashes, changedSymbols, fullAstChangedFiles);
       continue;
     }
 
-    if (newHashes.full !== oldHashes.full) {
-      fullAstChangedFiles.add(rel);
-    }
-    if (newHashes.module !== oldHashes.module) {
-      changedSymbols.add(`${rel}::<module>`);
-    }
-    const allFnNames = new Set([
-      ...Object.keys(oldHashes.functions),
-      ...Object.keys(newHashes.functions),
-    ]);
-    for (const fn of allFnNames) {
+    if (newHashes.full !== oldHashes.full) fullAstChangedFiles.add(rel);
+    if (newHashes.module !== oldHashes.module) changedSymbols.add(`${rel}::<module>`);
+    for (const fn of new Set([...Object.keys(oldHashes.functions), ...Object.keys(newHashes.functions)])) {
       const oldFn = Object.hasOwn(oldHashes.functions, fn) ? oldHashes.functions[fn] : undefined;
       const newFn = Object.hasOwn(newHashes.functions, fn) ? newHashes.functions[fn] : undefined;
-      if (oldFn !== newFn) {
-        changedSymbols.add(`${rel}::${fn}`);
-      }
+      if (oldFn !== newFn) changedSymbols.add(`${rel}::${fn}`);
     }
   }
 
-  // 3. Detect changed environment variables (keyed HMAC digests + explicit null sentinel) and directory listings
-  const changedEnvKeys = new Set<string>();
-  for (const [k, oldDigest] of Object.entries(graph.envSnapshot)) {
-    const curDigest = Object.hasOwn(snapshot.currentEnv, k) ? snapshot.currentEnv[k] : null;
-    if (curDigest !== oldDigest) {
-      changedEnvKeys.add(k);
-    }
-  }
+  const changedEnvKeys = new Set(
+    Object.entries(graph.envSnapshot)
+      .filter(([k, oldDigest]) => (Object.hasOwn(snapshot.currentEnv, k) ? snapshot.currentEnv[k] : null) !== oldDigest)
+      .map(([k]) => k),
+  );
+  const changedDirs = new Set(
+    Object.entries(graph.dirHashes)
+      .filter(([d, oldHash]) => (Object.hasOwn(snapshot.currentDirHashes, d) ? snapshot.currentDirHashes[d] : undefined) !== oldHash)
+      .map(([d]) => d),
+  );
 
-  const changedDirs = new Set<string>();
-  for (const [dir, oldHash] of Object.entries(graph.dirHashes)) {
-    const curHash = Object.hasOwn(snapshot.currentDirHashes, dir) ? snapshot.currentDirHashes[dir] : undefined;
-    if (curHash !== oldHash) {
-      changedDirs.add(dir);
-    }
-  }
-
-  // 4. Reconcile recorded tests with live framework test discovery
-  const graphById = new Map<string, TestRecord>();
-  for (const t of graph.tests) {
-    graphById.set(t.id, t);
-  }
+  const graphById = new Map<string, TestRecord>(graph.tests.map((t) => [t.id, t]));
+  const targets: DiscoveredTest[] = liveTests ?? graph.tests.map((t) => ({ id: t.id, file: t.file, name: t.name }));
 
   const selected: SelectionReason[] = [];
   let fileLevelWouldRunCount = 0;
-  let totalCount = 0;
 
-  if (liveTests) {
-    totalCount = liveTests.length;
-    for (const dt of liveTests) {
-      const recorded = graphById.get(dt.id);
-      if (!recorded) {
-        fileLevelWouldRunCount++;
-        const isNewFile = !Object.hasOwn(graph.testFileHashes, dt.file);
-        selected.push({
-          testId: dt.id,
-          file: dt.file,
-          name: dt.name,
-          why: isNewFile ? `new test file: ${dt.file}` : `new test in existing file: ${dt.id}`,
-        });
-        continue;
-      }
-
-      const fileHit =
-        recorded.unskippable ||
-        changedFilesSet.has(recorded.file) ||
-        recorded.modules.some((m) => changedFilesSet.has(m)) ||
-        recorded.assets.some((a) => changedFilesSet.has(a));
-      if (fileHit) fileLevelWouldRunCount++;
-
-      const why = findTriggerReason(
-        recorded,
-        graph,
-        changedTestFiles,
-        changedAssets,
-        changedEnvKeys,
-        changedDirs,
-        changedSymbols,
-        fullAstChangedFiles,
-      );
-      if (why) {
-        selected.push({ testId: recorded.id, file: recorded.file, name: recorded.name, why });
-      }
+  for (const dt of targets) {
+    const recorded = graphById.get(dt.id);
+    if (!recorded) {
+      fileLevelWouldRunCount++;
+      const isNewFile = !Object.hasOwn(graph.testFileHashes, dt.file);
+      selected.push({
+        testId: dt.id,
+        file: dt.file,
+        name: dt.name,
+        why: isNewFile ? `new test file: ${dt.file}` : `new test in existing file: ${dt.id}`,
+      });
+      continue;
     }
-  } else {
-    totalCount = graph.tests.length;
-    for (const t of graph.tests) {
-      const fileHit =
-        t.unskippable ||
-        changedFilesSet.has(t.file) ||
-        t.modules.some((m) => changedFilesSet.has(m)) ||
-        t.assets.some((a) => changedFilesSet.has(a));
-      if (fileHit) fileLevelWouldRunCount++;
 
-      const why = findTriggerReason(
-        t,
-        graph,
-        changedTestFiles,
-        changedAssets,
-        changedEnvKeys,
-        changedDirs,
-        changedSymbols,
-        fullAstChangedFiles,
-      );
-      if (why) {
-        selected.push({ testId: t.id, file: t.file, name: t.name, why });
-      }
+    if (
+      recorded.unskippable ||
+      changedFilesSet.has(recorded.file) ||
+      recorded.modules.some((m) => changedFilesSet.has(m)) ||
+      recorded.assets.some((a) => changedFilesSet.has(a))
+    ) {
+      fileLevelWouldRunCount++;
     }
+
+    const why = findTriggerReason(
+      recorded,
+      graph,
+      changedTestFiles,
+      changedAssets,
+      changedEnvKeys,
+      changedDirs,
+      changedSymbols,
+      fullAstChangedFiles,
+    );
+    if (why) selected.push({ testId: recorded.id, file: recorded.file, name: recorded.name, why });
   }
 
   return {
     runAll: false,
     changedSymbols: [...changedSymbols].sort(),
     selected,
-    skippedCount: totalCount - selected.length,
-    totalCount,
+    skippedCount: targets.length - selected.length,
+    totalCount: targets.length,
     fileLevelWouldRunCount,
   };
 }
@@ -322,23 +224,12 @@ function findTriggerReason(
 ): string | undefined {
   if (t.unskippable) return "unskippable (external IO, secret/full env, or pinned)";
   if (changedTestFiles.has(t.file)) return `test file changed: ${t.file}`;
-
-  for (const asset of t.assets) {
-    if (changedAssets.has(asset)) return `asset changed: ${asset}`;
-  }
-  for (const key of t.envKeys) {
-    if (changedEnvKeys.has(key)) return `env changed: ${key}`;
-  }
-  for (const dir of t.dirReads) {
-    if (changedDirs.has(dir)) return `directory listing changed: ${dir}`;
-  }
-  for (const mod of t.modules) {
-    if (changedSymbols.has(`${mod}::<module>`)) return `module skeleton changed: ${mod}`;
-  }
+  for (const asset of t.assets) if (changedAssets.has(asset)) return `asset changed: ${asset}`;
+  for (const key of t.envKeys) if (changedEnvKeys.has(key)) return `env changed: ${key}`;
+  for (const dir of t.dirReads) if (changedDirs.has(dir)) return `directory listing changed: ${dir}`;
+  for (const mod of t.modules) if (changedSymbols.has(`${mod}::<module>`)) return `module skeleton changed: ${mod}`;
   for (const edge of t.functions) {
     if (changedSymbols.has(edge)) return `function changed: ${edge}`;
-    // Fail open: if runtime captured a symbol absent from static AST map and the file AST changed.
-    // Use Object.hasOwn so Object.prototype keys like "toString" or "constructor" never mask unmapped symbols.
     const sep = edge.lastIndexOf("::");
     const modRel = edge.slice(0, sep);
     const fnName = edge.slice(sep + 2);
@@ -354,14 +245,13 @@ function findTriggerReason(
   return undefined;
 }
 
-function runAllPlan(
-  graph: DependencyGraph,
-  reason: string,
-  liveTests?: DiscoveredTest[],
-): SelectionPlan {
-  const targets = liveTests
-    ? liveTests.map((t) => ({ testId: t.id, file: t.file, name: t.name, why: reason }))
-    : graph.tests.map((t) => ({ testId: t.id, file: t.file, name: t.name, why: reason }));
+function runAllPlan(graph: DependencyGraph, reason: string, liveTests?: DiscoveredTest[]): SelectionPlan {
+  const targets = (liveTests ?? graph.tests).map((t) => ({
+    testId: t.id,
+    file: t.file,
+    name: t.name,
+    why: reason,
+  }));
   return {
     runAll: true,
     runAllReason: reason,

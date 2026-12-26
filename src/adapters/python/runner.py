@@ -326,7 +326,11 @@ class PythonTracer:
         if self._active:
             rel = self._rel_code_filename(code.co_filename)
             if rel is not None:
-                self._current_funcs.add((rel, code.co_qualname))
+                if rel.endswith(".py"):
+                    self._current_funcs.add((rel, code.co_qualname))
+                elif rel != ".":
+                    # Compiled non-Python templates (e.g. Jinja2 .html/.j2) have non-.py co_filename
+                    self._current_assets.add(rel)
         return sys.monitoring.DISABLE
 
     def install(self) -> None:
@@ -457,7 +461,7 @@ class PythonTracer:
         def hooked_lru_cache(maxsize=128, typed=False):
             if callable(maxsize) and isinstance(typed, bool):
                 user_fn = maxsize
-                return _wrap_cached_fn(user_fn, orig_lru_cache(maxsize=128, typed=typed))
+                return _wrap_cached_fn(user_fn, orig_lru_cache(maxsize=128, typed=typed)(user_fn))
 
             def decorator(user_fn):
                 return _wrap_cached_fn(user_fn, orig_lru_cache(maxsize=maxsize, typed=typed)(user_fn))
@@ -599,9 +603,14 @@ class PythonTracer:
     ) -> dict:
         file_hashes = {}
         for rel in sorted(referenced_sources):
+            if not rel.endswith(".py"):
+                continue
             p = self.repo_root / rel
             if p.exists() and p.is_file():
-                file_hashes[rel] = hash_python_source(p.read_text(encoding="utf-8"), rel)
+                try:
+                    file_hashes[rel] = hash_python_source(p.read_text(encoding="utf-8"), rel)
+                except SyntaxError:
+                    pass
 
         asset_hashes = {rel: hash_raw_file(self.repo_root / rel) for rel in sorted(referenced_assets)}
         dir_hashes = {rel: hash_dir_listing(self.repo_root / rel) for rel in sorted(referenced_dirs)}

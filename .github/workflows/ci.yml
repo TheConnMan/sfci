@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  dogfood:
+    name: Dogfood sfci on itself
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Run sfci on sfci unit tests
+        uses: ./
+        with:
+          language: node-test
+          scope: .
+          cache-key-prefix: sfci-dogfood-v2
+
+  verify:
+    name: Unit tests and 45-case adversarial gauntlet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm ci
+      - run: npm test
+      - run: python3 src/adapters/python/hasher.py --self-test
+      - run: python3 benchmarks/oss-miner/mine.py --self-test
+      - run: python3 benchmarks/gauntlet/run-gauntlet.py
+
+  action-e2e:
+    name: Cold-runner action.yml end-to-end verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm ci
+      - run: pip install pytest
+
+      - name: Scaffold sample Python and TypeScript repos
+        shell: bash
+        run: |
+          mkdir -p /tmp/sfci-ci-py /tmp/sfci-ci-ts/src
+
+          cat <<'EOF' > /tmp/sfci-ci-py/calc.py
+          import os
+          def add(a, b): return a + b
+          def mul(a, b): return a * b
+          def read_secret(): return os.environ.get("API_SECRET_TOKEN", "")
+          EOF
+          cat <<'EOF' > /tmp/sfci-ci-py/test_calc.py
+          import calc
+          def test_add(): assert calc.add(2, 3) == 5
+          def test_mul(): assert calc.mul(2, 3) == 6
+          def test_secret(): assert len(calc.read_secret()) >= 0
+          EOF
+          (cd /tmp/sfci-ci-py && git init -q && git config user.email ci@example.com && git config user.name ci && git add . && git commit -q -m init)
+
+          cat <<'EOF' > /tmp/sfci-ci-ts/package.json
+          {"name":"sample-ts","type":"module"}
+          EOF
+          cat <<'EOF' > /tmp/sfci-ci-ts/src/math.ts
+          export function add(a: number, b: number) { return a + b; }
+          export function mul(a: number, b: number) { return a * b; }
+          EOF
+          cat <<'EOF' > /tmp/sfci-ci-ts/src/math.test.ts
+          import { expect, test } from "vitest";
+          import { add, mul } from "./math.ts";
+          test("adds", () => { expect(add(2, 3)).toBe(5); });
+          test("muls", () => { expect(mul(2, 3)).toBe(6); });
+          EOF
+          (cd /tmp/sfci-ci-ts && git init -q && git config user.email ci@example.com && git config user.name ci && git add . && git commit -q -m init)
+
+      - name: Python record run + secret non-leak check
+        uses: ./
+        env:
+          API_SECRET_TOKEN: "top-secret-ci-value-never-cache"
+        with:
+          mode: record
+          language: python
+          scope: /tmp/sfci-ci-py
+
+      - name: Assert Python secret never leaked into graph and test is unskippable
+        shell: bash
+        run: |
+          if grep -q "top-secret-ci-value-never-cache" /tmp/sfci-ci-py/.sfci/graph.json; then
+            echo "::error::Plaintext secret leaked into sfci graph!"
+            exit 1
+          fi
+          python3 -c '
+          import json
+          g = json.load(open("/tmp/sfci-ci-py/.sfci/graph.json"))
+          assert "API_SECRET_TOKEN" not in g["envSnapshot"]
+          t = [x for x in g["tests"] if x["name"] == "test_secret"][0]
+          assert t["unskippable"] is True
+          print("Secret non-leak invariant verified!")
+          '
+
+      - name: TypeScript Vitest record run
+        uses: ./
+        with:
+          mode: record
+          language: vitest
+          scope: /tmp/sfci-ci-ts
+
+      - name: TypeScript targeted select run (comment edit skips 100%)
+        id: ts-comment
+        shell: bash
+        run: |
+          echo "// comment only" >> /tmp/sfci-ci-ts/src/math.ts
+      - name: Run sfci select on TS comment edit
+        id: ts-select-comment
+        uses: ./
+        with:
+          mode: select
+          language: vitest
+          scope: /tmp/sfci-ci-ts
+      - name: Assert TS comment edit skipped all tests
+        shell: bash
+        run: |
+          echo "Skipped: ${{ steps.ts-select-comment.outputs.skipped-tests }} / ${{ steps.ts-select-comment.outputs.total-tests }}"
+          test "${{ steps.ts-select-comment.outputs.selected-tests }}" = "0"
+
+      - name: TypeScript bug-catching fail run + corrupt-cache fail-open check
+        shell: bash
+        run: |
+          sed -i 's/a + b/a + b + 999/' /tmp/sfci-ci-ts/src/math.ts
+          set +e
+          SFCI_INPUT_MODE=select SFCI_INPUT_LANGUAGE=vitest SFCI_INPUT_SCOPE=/tmp/sfci-ci-ts node src/action-entry.ts
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "::error::sfci failed to catch TS bug!"
+            exit 1
+          fi
+          echo "Caught TS bug cleanly (exit $RC)."
+
+          # Corrupt cache -> must fail open (runAll) and STILL catch the bug
+          echo "{not valid json" > /tmp/sfci-ci-ts/.sfci/graph.json
+          set +e
+          SFCI_INPUT_MODE=select SFCI_INPUT_LANGUAGE=vitest SFCI_INPUT_SCOPE=/tmp/sfci-ci-ts node src/action-entry.ts
+          RC2=$?
+          set -e
+          if [ "$RC2" -eq 0 ]; then
+            echo "::error::Corrupt cache did not fail open!"
+            exit 1
+          fi
+          echo "Corrupt cache fail-open verified (exit $RC2)."

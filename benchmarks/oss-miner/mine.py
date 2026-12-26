@@ -24,12 +24,19 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_REPOS: list[tuple[str, str]] = [
-    ("PostHog/posthog", "python"),
     ("fastapi/fastapi", "python"),
-    ("n8n-io/n8n", "ts"),
+    ("pydantic/pydantic", "python"),
+    ("pytest-dev/pytest", "python"),
+    ("psf/black", "python"),
+    ("tiangolo/sqlmodel", "python"),
     ("vitest-dev/vitest", "ts"),
-    ("home-assistant/core", "python"),
+    ("colinhacks/zod", "ts"),
+    ("honojs/hono", "ts"),
     ("pingdotgg/t3code", "ts"),
+    ("vitejs/vite", "ts"),
+    ("trpc/trpc", "ts"),
+    ("reduxjs/redux-toolkit", "ts"),
+    ("TanStack/query", "ts"),
 ]
 
 TEST_CHECK_RE = re.compile(
@@ -136,6 +143,16 @@ def gh_api_json(endpoint: str) -> Any:
     return json.loads(out)
 
 
+def verify_mit_license(repo: str) -> tuple[bool, str]:
+    """Verify via GitHub API that the repository is strictly MIT-licensed (spdx_id == 'MIT')."""
+    try:
+        meta = gh_api_json(f"repos/{repo}")
+        spdx = ((meta.get("license") or {}).get("spdx_id")) or "NONE"
+        return (spdx == "MIT"), spdx
+    except subprocess.CalledProcessError:
+        return False, "ERROR"
+
+
 def mine_repo(
     repo: str,
     language: str,
@@ -143,10 +160,14 @@ def mine_repo(
     max_pairs: int = 10,
 ) -> list[dict[str, Any]]:
     """
-    Fetch recent pull_request workflow runs (including fork PRs where pull_requests[] is empty),
+    Verify MIT license first, then fetch recent pull_request workflow runs (including fork PRs),
     group chronologically by (head_repo, head_branch, workflow_name), and detect (sha_a -> sha_b)
     transitions where a test workflow flipped from failure to success with real code changes.
     """
+    is_mit, spdx = verify_mit_license(repo)
+    if not is_mit:
+        print(f"REJECTED (non-MIT license={spdx}): {repo}", file=sys.stderr)
+        return []
     pages = max(1, min(5, (prs_limit + 29) // 30))
     runs: list[dict[str, Any]] = []
     for page in range(1, pages + 1):
@@ -216,18 +237,35 @@ def mine_repo(
             pr_refs = r_b.get("pull_requests") or r_a.get("pull_requests") or []
             pr_num = pr_refs[0].get("number") if pr_refs else None
             base_sha = (pr_refs[0].get("base") or {}).get("sha", "") if pr_refs else ""
+            if not base_sha:
+                try:
+                    pulls_for_sha = gh_api_json(f"repos/{repo}/commits/{sha_b}/pulls")
+                    if isinstance(pulls_for_sha, list) and pulls_for_sha:
+                        pr_num = pr_num or pulls_for_sha[0].get("number")
+                        base_sha = (pulls_for_sha[0].get("base") or {}).get("sha", "")
+                except subprocess.CalledProcessError:
+                    pass
+            if not base_sha:
+                try:
+                    c_info = gh_api_json(f"repos/{head_repo}/commits/{sha_a}")
+                    parents = c_info.get("parents") or []
+                    if parents:
+                        base_sha = parents[0].get("sha", "")
+                except subprocess.CalledProcessError:
+                    pass
             pr_url = f"https://github.com/{repo}/pull/{pr_num}" if pr_num else r_b.get("html_url", "")
 
             found.append(
                 {
                     "repo": repo,
+                    "license": "MIT",
                     "headRepo": head_repo,
                     "language": language,
                     "prNumber": pr_num,
                     "prUrl": pr_url,
-                    "baseSha": base_sha,
-                    "failingSha": sha_a,
-                    "fixedSha": sha_b,
+                    "base_sha": base_sha,
+                    "broken_sha": sha_a,
+                    "fix_sha": sha_b,
                     "flippedChecks": [wname],
                     "fixChangedFiles": code_files,
                     "fixProdFiles": prod_files,
@@ -299,9 +337,12 @@ def main() -> int:
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        with out_path.open("w", encoding="utf-8") as fh:
-            for p in all_pairs:
-                fh.write(json.dumps(p) + "\n")
+        if out_path.suffix == ".json":
+            out_path.write_text(json.dumps(all_pairs, indent=2) + "\n", encoding="utf-8")
+        else:
+            with out_path.open("w", encoding="utf-8") as fh:
+                for p in all_pairs:
+                    fh.write(json.dumps(p) + "\n")
         print(f"Wrote {len(all_pairs)} pairs to {out_path}")
     else:
         print(f"Total mined pairs: {len(all_pairs)}")

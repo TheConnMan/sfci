@@ -377,6 +377,7 @@ describe("selectAffectedTests soundness invariants", () => {
   it("flags expanded secret-like env variable names", () => {
     for (const key of [
       "GITHUB_TOKEN",
+      "GITHUB_PAT",
       "STRIPE_SECRET_KEY",
       "DATABASE_URL",
       "SENTRY_DSN",
@@ -391,5 +392,8 @@ describe("selectAffectedTests soundness invariants", () => {
     }
     assert.equal(isSecretEnvKey("TAX_MODE"), false);
     assert.equal(isSecretEnvKey("BYPASS_CACHE"), false);
+    assert.equal(isSecretEnvKey("GITHUB_SHA"), false);
+    assert.equal(isSecretEnvKey("GITHUB_ACTIONS"), false);
+    assert.equal(isSecretEnvKey("GITHUB_REPOSITORY"), false);
   });
 });

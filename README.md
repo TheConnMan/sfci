@@ -1,6 +1,8 @@
-# sfci
+<img src="sfci.svg" width="520" alt="sfci · Stupid Fast CI">
 
 Stupid fast and simple CI. Test only what changed.
+
+[Save the logo](sfci.svg?raw=true) and open it locally in a browser to roll the drum one click at a time.
 
 Status: Active prototype under heavy adversarial battle-testing. Do not adopt `action.yml` in production CI yet (the action intentionally exits 1 until the full CLI, OS-level IO tracer, and OSS recall benchmark are wired).
 

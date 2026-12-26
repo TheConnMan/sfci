@@ -20,28 +20,8 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Restore sfci dependency graph
-      uses: actions/cache/restore@v4
-      with:
-        path: .sfci-cache
-        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ github.sha }}
-        restore-keys: |
-          ${{ inputs.cache-key-prefix }}-${{ runner.os }}-
-
-    - name: Select and run impacted tests
+    - name: Fail explicitly while prototype CLI is under construction
       shell: bash
-      env:
-        SFCI_MODE: ${{ inputs.mode }}
-        SFCI_LANG: ${{ inputs.language }}
-        SFCI_SCOPE: ${{ inputs.scope }}
-        GITHUB_EVENT_NAME: ${{ github.event_name }}
       run: |
-        echo "[sfci] mode=$SFCI_MODE lang=$SFCI_LANG scope=$SFCI_SCOPE event=$GITHUB_EVENT_NAME"
-        echo "[sfci] Prototype scaffold: wire language adapter CLI here."
-
-    - name: Save sfci dependency graph on main
-      if: github.event_name == 'push'
-      uses: actions/cache/save@v4
-      with:
-        path: .sfci-cache
-        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ github.sha }}
+        echo "::error::sfci GitHub Action is under active construction and not yet wired to execute tests. Do not adopt @v1 yet."
+        exit 1

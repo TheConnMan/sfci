@@ -18,15 +18,32 @@ const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const VITEST_SETUP = NodePath.join(THIS_DIR, "vitest-setup.ts");
 const SFCI_ROOT = NodePath.resolve(THIS_DIR, "../../..");
 
-function resolveVitestBin(repoRoot: string): string {
-  const localBin = NodePath.join(repoRoot, "node_modules/.bin/vitest");
-  if (NodeFS.existsSync(localBin)) return localBin;
-  const sfciBin = NodePath.join(SFCI_ROOT, "node_modules/.bin/vitest");
-  if (NodeFS.existsSync(sfciBin)) return sfciBin;
-  return "vitest";
+export interface VitestCommand {
+  bin: string;
+  prefix: string[];
 }
 
-function writeWrapperConfig(shardDir: string, absRoot: string): string {
+export function resolveVitestCommand(repoRoot: string): VitestCommand {
+  let cur = NodePath.resolve(repoRoot);
+  while (true) {
+    const vitestBin = NodePath.join(cur, "node_modules/.bin/vitest");
+    if (NodeFS.existsSync(vitestBin)) return { bin: vitestBin, prefix: [] };
+    const vpBin = NodePath.join(cur, "node_modules/.bin/vp");
+    if (NodeFS.existsSync(vpBin)) return { bin: vpBin, prefix: ["test"] };
+    const parent = NodePath.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  const sfciBin = NodePath.join(SFCI_ROOT, "node_modules/.bin/vitest");
+  if (NodeFS.existsSync(sfciBin)) return { bin: sfciBin, prefix: [] };
+  return { bin: "vitest", prefix: [] };
+}
+
+function writeWrapperConfig(
+  shardDir: string,
+  absRoot: string,
+  explicitConfig?: string,
+): string {
   const existingCandidates = [
     "vitest.config.ts",
     "vitest.config.mts",
@@ -37,21 +54,28 @@ function writeWrapperConfig(shardDir: string, absRoot: string): string {
     "vite.config.js",
     "vite.config.mjs",
   ];
-  const existing = existingCandidates
-    .map((f) => NodePath.join(absRoot, f))
-    .find((p) => NodeFS.existsSync(p));
+  const existing = explicitConfig
+    ? NodePath.resolve(absRoot, explicitConfig)
+    : existingCandidates
+        .map((f) => NodePath.join(absRoot, f))
+        .find((p) => NodeFS.existsSync(p));
+  const configDir = existing ? NodePath.dirname(existing) : absRoot;
 
   const wrapperPath = NodePath.join(shardDir, "sfci.vitest.config.mjs");
   const lines = [
+    `import NodePath from "node:path";`,
     existing
       ? `import userCfgMod from ${JSON.stringify(NodeURL.pathToFileURL(existing).href)};`
       : `const userCfgMod = {};`,
+    `const configDir = ${JSON.stringify(configDir)};`,
+    `const absRoot = ${JSON.stringify(absRoot)};`,
     `const base = typeof userCfgMod === "function" ? await userCfgMod({ mode: "test", command: "serve" }) : (userCfgMod.default ?? userCfgMod ?? {});`,
     `const resolved = typeof base === "function" ? await base({ mode: "test", command: "serve" }) : base;`,
     `const prevSetup = resolved?.test?.setupFiles;`,
-    `const setupList = Array.isArray(prevSetup) ? [...prevSetup] : prevSetup ? [prevSetup] : [];`,
+    `const rawList = Array.isArray(prevSetup) ? [...prevSetup] : prevSetup ? [prevSetup] : [];`,
+    `const setupList = rawList.map((f) => (typeof f === "string" && !NodePath.isAbsolute(f) ? NodePath.resolve(configDir, f) : f));`,
     `setupList.push(${JSON.stringify(VITEST_SETUP)});`,
-    `export default { ...resolved, test: { ...(resolved?.test ?? {}), setupFiles: setupList } };`,
+    `export default { ...resolved, root: resolved?.root ?? absRoot, test: { ...(resolved?.test ?? {}), dir: absRoot, setupFiles: setupList } };`,
   ];
   NodeFS.writeFileSync(wrapperPath, `${lines.join("\n")}\n`, "utf-8");
   return wrapperPath;
@@ -60,16 +84,17 @@ function writeWrapperConfig(shardDir: string, absRoot: string): string {
 export async function recordVitestGraph(
   repoRoot: string,
   graphPath: string,
+  explicitConfig?: string,
 ): Promise<DependencyGraph> {
   const absRoot = NodePath.resolve(repoRoot);
   const shardDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-vitest-shards-"));
-  const vitestBin = resolveVitestBin(absRoot);
-  const wrapperConfig = writeWrapperConfig(shardDir, absRoot);
+  const vitestCmd = resolveVitestCommand(absRoot);
+  const wrapperConfig = writeWrapperConfig(shardDir, absRoot, explicitConfig);
 
   try {
     execFileSync(
-      vitestBin,
-      ["run", "--config", wrapperConfig],
+      vitestCmd.bin,
+      [...vitestCmd.prefix, "run", "--config", wrapperConfig],
       {
         cwd: absRoot,
         stdio: "pipe",
@@ -180,8 +205,8 @@ export async function recordVitestGraph(
 
 export function discoverVitestTests(repoRoot: string): DiscoveredTest[] {
   const absRoot = NodePath.resolve(repoRoot);
-  const vitestBin = resolveVitestBin(absRoot);
-  const out = execFileSync(vitestBin, ["list", "--json"], {
+  const vitestCmd = resolveVitestCommand(absRoot);
+  const out = execFileSync(vitestCmd.bin, [...vitestCmd.prefix, "list", "--json"], {
     cwd: absRoot,
     encoding: "utf-8",
     stdio: ["ignore", "pipe", "pipe"],

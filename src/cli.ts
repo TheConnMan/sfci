@@ -65,7 +65,8 @@ async function cmdRecordVitest(args: string[]): Promise<number> {
   const graphPath = NodePath.resolve(
     parseFlag(args, "--graph") ?? NodePath.join(repoRoot, ".sfci/graph.json"),
   );
-  const graph = await recordVitestGraph(repoRoot, graphPath);
+  const configPath = parseFlag(args, "--config");
+  const graph = await recordVitestGraph(repoRoot, graphPath, configPath);
   process.stdout.write(
     `${JSON.stringify({ recorded: graph.tests.length, graphPath, baseCommit: graph.baseCommit }, null, 2)}\n`,
   );

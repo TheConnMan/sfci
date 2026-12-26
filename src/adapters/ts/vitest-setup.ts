@@ -134,7 +134,8 @@ if (shardDir) {
     return (origNetConnect as (...a: unknown[]) => unknown).apply(this, args);
   };
 
-  // Track process.env reads via a Proxy on process.env
+  // Track process.env reads via a Proxy installed as a writable data descriptor
+  // (Node rejects getter descriptors when tests mutate process.env or call vi.stubEnv)
   const rawEnv = process.env;
   const envProxy = new Proxy(rawEnv, {
     get(target, prop, receiver) {
@@ -147,6 +148,19 @@ if (shardDir) {
       }
       return Reflect.get(target, prop, receiver);
     },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value);
+    },
+    deleteProperty(target, prop) {
+      return Reflect.deleteProperty(target, prop);
+    },
+    has(target, prop) {
+      if (active && typeof prop === "string" && !prop.startsWith("SFCI_")) {
+        if (isSecretEnvKey(prop)) currentUnskippable = true;
+        else currentEnv.add(prop);
+      }
+      return Reflect.has(target, prop);
+    },
     ownKeys(target) {
       if (active) currentUnskippable = true;
       return Reflect.ownKeys(target);
@@ -155,7 +169,8 @@ if (shardDir) {
   Object.defineProperty(process, "env", {
     configurable: true,
     enumerable: true,
-    get: () => envProxy,
+    writable: true,
+    value: envProxy,
   });
 
   const extractCoverage = async (

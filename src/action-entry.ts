@@ -20,7 +20,7 @@ import {
   recordNodeTestGraph,
   runSelectedNodeTests,
 } from "./adapters/ts/node-test-runner.ts";
-import { discoverVitestTests, recordVitestGraph } from "./adapters/ts/vitest-runner.ts";
+import { discoverVitestTests, recordVitestGraph, resolveVitestCommand } from "./adapters/ts/vitest-runner.ts";
 
 const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const SFCI_ROOT = NodePath.resolve(THIS_DIR, "..");
@@ -114,14 +114,6 @@ function applyCanaryAudit(
     selected: nextSelected,
     skippedCount: Math.max(0, plan.totalCount - nextSelected.length),
   };
-}
-
-function resolveVitestBin(repoRoot: string): string {
-  const local = NodePath.join(repoRoot, "node_modules/.bin/vitest");
-  if (NodeFS.existsSync(local)) return local;
-  const bundled = NodePath.join(SFCI_ROOT, "node_modules/.bin/vitest");
-  if (NodeFS.existsSync(bundled)) return bundled;
-  return "vitest";
 }
 
 function runPythonRecord(repoRoot: string, graphPath: string): number {
@@ -266,8 +258,8 @@ async function main(): Promise<void> {
   let rc = 0;
   if (plan.selected.length > 0) {
     if (lang === "vitest") {
-      const vitestBin = resolveVitestBin(repoRoot);
-      const args = ["run"];
+      const vitestCmd = resolveVitestCommand(repoRoot);
+      const args = [...vitestCmd.prefix, "run"];
       if (!plan.runAll) {
         const files = [...new Set(plan.selected.map((s) => s.file))];
         const pattern = plan.selected
@@ -275,7 +267,7 @@ async function main(): Promise<void> {
           .join("|");
         args.push(...files, "-t", pattern);
       }
-      const proc = spawnSync(vitestBin, args, { cwd: repoRoot, stdio: "inherit" });
+      const proc = spawnSync(vitestCmd.bin, args, { cwd: repoRoot, stdio: "inherit" });
       rc = proc.status ?? 1;
     } else {
       const files = [...new Set(plan.selected.map((s) => s.file))];

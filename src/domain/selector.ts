@@ -55,15 +55,18 @@ function immediateParentDir(relPath: string): string {
 }
 
 /**
- * Exempts an unrecognized file ONLY when it is an added/deleted entry directly inside
+ * Exempts an unrecognized file ONLY when it is a proven addition or deletion directly inside
  * a tracked non-root directory whose listing hash actually changed (so dirReads catches it).
- * Never lets dirHashes["."] disable fail-open across the repository.
+ * Never lets dirHashes["."] disable fail-open across the repository, and never exempts
+ * modifications to existing unknown files alongside a sibling addition.
  */
 function isCoveredByTrackedParentDir(
   relPath: string,
   graphDirHashes: Record<string, string>,
   currentDirHashes: Record<string, string>,
+  addedOrDeletedSet: Set<string>,
 ): boolean {
+  if (!addedOrDeletedSet.has(relPath)) return false;
   const parent = immediateParentDir(relPath);
   if (parent === "." || parent === "") return false;
   if (!Object.hasOwn(graphDirHashes, parent)) return false;
@@ -75,20 +78,23 @@ function isCoveredByTrackedParentDir(
 /**
  * Inverted unknown-file rule: ANY unrecognized changed file fails open (runAll),
  * with ONLY a tiny explicit safe-ignore allowlist (*.md, LICENSE, .gitignore, .editorconfig)
- * that no test was seen reading, or an entry directly inside a tracked non-root directory
- * whose listing hash changed.
+ * that no test was seen reading, or a proven addition/deletion directly inside a tracked
+ * non-root directory whose listing hash changed.
  */
 function isRiskyUnrecognizedFile(
   relPath: string,
   hasher: AstHasherPort,
   graphDirHashes: Record<string, string>,
   currentDirHashes: Record<string, string>,
+  addedOrDeletedSet: Set<string>,
 ): boolean {
   if (hasher.canHash(relPath)) return true;
   const base = relPath.split("/").pop()?.toLowerCase() ?? "";
   if (CONFIG_BASENAMES.has(base) || base.startsWith(".env")) return true;
   if (base.endsWith(".md") || SAFE_IGNORE_BASENAMES.has(base)) return false;
-  if (isCoveredByTrackedParentDir(relPath, graphDirHashes, currentDirHashes)) return false;
+  if (isCoveredByTrackedParentDir(relPath, graphDirHashes, currentDirHashes, addedOrDeletedSet)) {
+    return false;
+  }
   return true;
 }
 
@@ -153,12 +159,32 @@ export async function selectAffectedTests(
 
   const discoveredFiles = new Set((liveTests ?? []).map((t) => t.file));
   const changedFilesSet = new Set(snapshot.changedFiles);
+  const addedOrDeletedSet = new Set(snapshot.addedOrDeletedFiles ?? []);
   const changedSymbols = new Set<string>();
   const changedAssets = new Set<string>();
   const changedTestFiles = new Set<string>();
   const fullAstChangedFiles = new Set<string>();
 
+  // Unconditionally re-hash every recorded asset and test file against disk so gitignored
+  // or untracked generated fixtures/assets are never missed even if git diff omits them.
+  for (const [rel, oldHash] of Object.entries(graph.assetHashes)) {
+    if (snapshot.hashRawFile(rel) !== oldHash) {
+      changedAssets.add(rel);
+      changedFilesSet.add(rel);
+    }
+  }
+  for (const [rel, oldHash] of Object.entries(graph.testFileHashes)) {
+    if (snapshot.hashRawFile(rel) !== oldHash) {
+      changedTestFiles.add(rel);
+      changedFilesSet.add(rel);
+    }
+  }
+
   for (const rel of changedFilesSet) {
+    const baseName = rel.split("/").pop()?.toLowerCase() ?? "";
+    if (baseName === "conftest.py") {
+      return runAllPlan(graph, `pytest conftest changed: ${rel}`, liveTests);
+    }
     const isKnownTestFile = Object.hasOwn(graph.testFileHashes, rel) || discoveredFiles.has(rel);
     const isKnownAsset = Object.hasOwn(graph.assetHashes, rel);
     const isKnownSource = Object.hasOwn(graph.fileHashes, rel);
@@ -177,7 +203,13 @@ export async function selectAffectedTests(
       if (
         !isKnownTestFile &&
         !isKnownAsset &&
-        isRiskyUnrecognizedFile(rel, hasher, graph.dirHashes, snapshot.currentDirHashes)
+        isRiskyUnrecognizedFile(
+          rel,
+          hasher,
+          graph.dirHashes,
+          snapshot.currentDirHashes,
+          addedOrDeletedSet,
+        )
       ) {
         return runAllPlan(graph, `unrecognized file changed: ${rel}`, liveTests);
       }

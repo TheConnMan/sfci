@@ -186,21 +186,41 @@ if (shardDir) {
   const recorded: RecordedShardTest[] = [];
   const transitiveCache = new Map<string, { modules: Set<string>; assets: Set<string> }>();
 
-  // Active immediately at setup load so test module top-level IO/env/imports are captured
-  let active = true;
+  // Track file-lifecycle (import-time, user setupFiles, beforeAll, afterAll) vs active test
+  let inTest = false;
   let currentAssets = new Set<string>();
   let currentDirs = new Set<string>();
   let currentEnv = new Set<string>();
   let currentUnskippable = false;
 
-  const sharedModules = new Set<string>();
-  const sharedFuncs = new Set<string>();
-  const sharedAssets = new Set<string>();
-  const sharedDirs = new Set<string>();
-  const sharedEnv = new Set<string>();
-  let sharedUnskippable = false;
-  let capturedImportBaseline = false;
+  const fileLifecycleModules = new Set<string>();
+  const fileLifecycleFuncs = new Set<string>();
+  const fileLifecycleAssets = new Set<string>();
+  const fileLifecycleDirs = new Set<string>();
+  const fileLifecycleEnv = new Set<string>();
+  let fileLifecycleUnskippable = false;
+  let lastTestFileRel = "";
   let testStartMs = 0;
+
+  const markUnskippable = (): void => {
+    if (inTest) currentUnskippable = true;
+    else fileLifecycleUnskippable = true;
+  };
+
+  const addAsset = (rel: string): void => {
+    if (inTest) currentAssets.add(rel);
+    else fileLifecycleAssets.add(rel);
+  };
+
+  const addDir = (rel: string): void => {
+    if (inTest) currentDirs.add(rel);
+    else fileLifecycleDirs.add(rel);
+  };
+
+  const addEnv = (key: string): void => {
+    if (inTest) currentEnv.add(key);
+    else fileLifecycleEnv.add(key);
+  };
 
   const toRepoRel = (rawPath: string): string | undefined => {
     let p = rawPath;
@@ -234,22 +254,20 @@ if (shardDir) {
   };
 
   const recordAsset = (p: unknown): void => {
-    if (!active) return;
     const s = pathToString(p);
     if (!s) return;
     const rel = toRepoRel(s);
     if (rel && rel !== "." && !/\.[cm]?[jt]sx?$/i.test(rel)) {
-      currentAssets.add(rel);
+      addAsset(rel);
     }
   };
 
   const recordDirRecursive = (p: unknown, opts: unknown): void => {
-    if (!active) return;
     const s = pathToString(p);
     if (!s) return;
     const rel = toRepoRel(s);
     if (!rel) return;
-    currentDirs.add(rel);
+    addDir(rel);
     const recursive = isRecord(opts) && opts["recursive"] === true;
     if (recursive) {
       try {
@@ -263,7 +281,7 @@ if (shardDir) {
               const sub = NodePath.join(d, ent.name);
               const subRel = toRepoRel(sub);
               if (subRel) {
-                currentDirs.add(subRel);
+                addDir(subRel);
                 stack.push(sub);
               }
             }
@@ -275,34 +293,60 @@ if (shardDir) {
     }
   };
 
+  const recordGlob = (pattern: unknown, opts: unknown): void => {
+    const baseCwd =
+      isRecord(opts) && opts["cwd"] !== undefined
+        ? (pathToString(opts["cwd"]) ?? process.cwd())
+        : process.cwd();
+    const patterns = Array.isArray(pattern) ? pattern : [pattern];
+    for (const pat of patterns) {
+      const s = pathToString(pat);
+      if (!s) continue;
+      const wildcardIdx = s.search(/[*?[\]{}]/);
+      const prefix = wildcardIdx === -1 ? s : s.slice(0, wildcardIdx);
+      const dirCandidate = prefix ? NodePath.resolve(baseCwd, prefix) : NodePath.resolve(baseCwd);
+      const targetDir =
+        NodeFS.existsSync(dirCandidate) && NodeFS.statSync(dirCandidate).isDirectory()
+          ? dirCandidate
+          : NodePath.dirname(dirCandidate);
+      recordDirRecursive(targetDir, { recursive: true });
+    }
+  };
+
   const recordStatOrExists = (p: unknown): void => {
-    if (!active) return;
     const s = pathToString(p);
     if (!s) return;
     const rel = toRepoRel(s);
     if (rel && rel !== "." && !/\.[cm]?[jt]sx?$/i.test(rel)) {
-      currentAssets.add(rel);
+      addAsset(rel);
       const parent = NodePath.dirname(rel).replaceAll("\\", "/");
-      if (parent !== ".") currentDirs.add(parent);
+      if (parent !== ".") addDir(parent);
     }
   };
 
   const mutableFS: unknown = cjsRequire("node:fs");
   const mutableFSPromises: unknown = cjsRequire("node:fs/promises");
   const mutableChildProcess: unknown = cjsRequire("node:child_process");
+  const mutableWorkerThreads: unknown = cjsRequire("node:worker_threads");
   const origReaddirSync = NodeFS.readdirSync;
 
   if (isRecord(mutableFS)) {
-    for (const fnName of ["readFileSync", "readFile", "createReadStream"]) {
+    for (const fnName of ["readFileSync", "readFile", "createReadStream", "openSync", "open"]) {
       patchMethod(mutableFS, fnName, (orig) => (p, ...rest) => {
         recordAsset(p);
         return orig(p, ...rest);
       });
     }
-    for (const fnName of ["readdirSync", "readdir"]) {
+    for (const fnName of ["readdirSync", "readdir", "opendirSync", "opendir"]) {
       patchMethod(mutableFS, fnName, (orig) => (p, opts, ...rest) => {
         recordDirRecursive(p, opts);
         return orig(p, opts, ...rest);
+      });
+    }
+    for (const fnName of ["globSync", "glob"]) {
+      patchMethod(mutableFS, fnName, (orig) => (pat, opts, ...rest) => {
+        recordGlob(pat, opts);
+        return orig(pat, opts, ...rest);
       });
     }
     for (const fnName of [
@@ -310,9 +354,13 @@ if (shardDir) {
       "statSync",
       "lstatSync",
       "readlinkSync",
+      "accessSync",
+      "realpathSync",
       "stat",
       "lstat",
       "readlink",
+      "access",
+      "realpath",
     ]) {
       patchMethod(mutableFS, fnName, (orig) => (p, ...rest) => {
         recordStatOrExists(p);
@@ -322,15 +370,23 @@ if (shardDir) {
   }
 
   if (isRecord(mutableFSPromises)) {
-    patchMethod(mutableFSPromises, "readFile", (orig) => (p, ...rest) => {
-      recordAsset(p);
-      return orig(p, ...rest);
+    for (const fnName of ["readFile", "open"]) {
+      patchMethod(mutableFSPromises, fnName, (orig) => (p, ...rest) => {
+        recordAsset(p);
+        return orig(p, ...rest);
+      });
+    }
+    for (const fnName of ["readdir", "opendir"]) {
+      patchMethod(mutableFSPromises, fnName, (orig) => (p, opts, ...rest) => {
+        recordDirRecursive(p, opts);
+        return orig(p, opts, ...rest);
+      });
+    }
+    patchMethod(mutableFSPromises, "glob", (orig) => (pat, opts, ...rest) => {
+      recordGlob(pat, opts);
+      return orig(pat, opts, ...rest);
     });
-    patchMethod(mutableFSPromises, "readdir", (orig) => (p, opts, ...rest) => {
-      recordDirRecursive(p, opts);
-      return orig(p, opts, ...rest);
-    });
-    for (const fnName of ["stat", "lstat", "readlink"]) {
+    for (const fnName of ["stat", "lstat", "readlink", "access", "realpath"]) {
       patchMethod(mutableFSPromises, fnName, (orig) => (p, ...rest) => {
         recordStatOrExists(p);
         return orig(p, ...rest);
@@ -349,9 +405,22 @@ if (shardDir) {
       "fork",
     ]) {
       patchMethod(mutableChildProcess, fnName, (orig) => (...args) => {
-        if (active) currentUnskippable = true;
+        markUnskippable();
         return orig(...args);
       });
+    }
+  }
+
+  if (isRecord(mutableWorkerThreads)) {
+    const origWorker = Reflect.get(mutableWorkerThreads, "Worker");
+    if (typeof origWorker === "function") {
+      const wrappedWorker = new Proxy(origWorker, {
+        construct(target, args, newTarget) {
+          markUnskippable();
+          return Reflect.construct(target, args, newTarget);
+        },
+      });
+      Reflect.set(mutableWorkerThreads, "Worker", wrappedWorker);
     }
   }
 
@@ -360,7 +429,7 @@ if (shardDir) {
     "connect",
     (orig) =>
       function patchedConnect(this: unknown, ...args: unknown[]) {
-        if (active) currentUnskippable = true;
+        markUnskippable();
         return orig.apply(this, args);
       },
   );
@@ -371,11 +440,11 @@ if (shardDir) {
   const rawEnv = process.env;
   const envProxy = new Proxy(rawEnv, {
     get(target, prop, receiver) {
-      if (active && typeof prop === "string" && !isIgnoredEnvProp(prop)) {
+      if (typeof prop === "string" && !isIgnoredEnvProp(prop)) {
         if (isSecretEnvKey(prop)) {
-          currentUnskippable = true;
+          markUnskippable();
         } else {
-          currentEnv.add(prop);
+          addEnv(prop);
         }
       }
       return Reflect.get(target, prop, receiver);
@@ -387,14 +456,14 @@ if (shardDir) {
       return Reflect.deleteProperty(target, prop);
     },
     has(target, prop) {
-      if (active && typeof prop === "string" && !isIgnoredEnvProp(prop)) {
-        if (isSecretEnvKey(prop)) currentUnskippable = true;
-        else currentEnv.add(prop);
+      if (typeof prop === "string" && !isIgnoredEnvProp(prop)) {
+        if (isSecretEnvKey(prop)) markUnskippable();
+        else addEnv(prop);
       }
       return Reflect.has(target, prop);
     },
     ownKeys(target) {
-      if (active) currentUnskippable = true;
+      if (inTest) currentUnskippable = true;
       return Reflect.ownKeys(target);
     },
   });
@@ -427,16 +496,39 @@ if (shardDir) {
       const rel = toRepoRel(cleanUrl);
       if (!rel || rel === testFileRel || !/\.[cm]?[jt]sx?$/i.test(rel)) continue;
       const fns = Array.isArray(script["functions"]) ? script["functions"] : [];
+      let scriptEnd = 0;
+      const firstFn = fns[0];
+      if (isRecord(firstFn) && Array.isArray(firstFn["ranges"])) {
+        for (const r of firstFn["ranges"]) {
+          if (isRecord(r) && typeof r["endOffset"] === "number" && r["endOffset"] > scriptEnd) {
+            scriptEnd = r["endOffset"];
+          }
+        }
+      }
       let touched = false;
-      for (const fn of fns) {
+      for (let idx = 0; idx < fns.length; idx++) {
+        const fn = fns[idx];
         if (!isRecord(fn) || !Array.isArray(fn["ranges"])) continue;
         const executed = fn["ranges"].some(
           (r) => isRecord(r) && typeof r["count"] === "number" && r["count"] > 0,
         );
         if (!executed) continue;
         touched = true;
-        if (typeof fn["functionName"] === "string" && fn["functionName"]) {
-          funcs.add(`${rel}::${fn["functionName"]}`);
+        const fnName = typeof fn["functionName"] === "string" ? fn["functionName"] : "";
+        if (fnName) {
+          funcs.add(`${rel}::${fnName}`);
+        } else if (idx > 0) {
+          // Skip Vite SSR's outer module factory wrapper (covers nearly the entire script)
+          const r0 = fn["ranges"][0];
+          const start =
+            isRecord(r0) && typeof r0["startOffset"] === "number" ? r0["startOffset"] : 0;
+          const end = isRecord(r0) && typeof r0["endOffset"] === "number" ? r0["endOffset"] : 0;
+          const isModuleWrapper =
+            idx === 1 && scriptEnd > 0 && start < 200 && end >= scriptEnd - 200;
+          if (!isModuleWrapper) {
+            // Non-top-level anonymous function (e.g. [Symbol()]() class method) -> unmapped sentinel
+            funcs.add(`${rel}::<anonymous>`);
+          }
         }
       }
       if (touched) modules.add(rel);
@@ -448,36 +540,32 @@ if (shardDir) {
     const testFileRel = ctx.task.file?.filepath
       ? (toRepoRel(ctx.task.file.filepath) ?? ctx.task.file.name)
       : "";
+    if (testFileRel) lastTestFileRel = testFileRel;
     // Capture import-time OR between-test (e.g. nested describe beforeAll) coverage and MERGE it
     const between = await extractCoverage(testFileRel);
-    for (const m of between.modules) sharedModules.add(m);
-    for (const f of between.funcs) sharedFuncs.add(f);
-    if (!capturedImportBaseline) {
-      for (const a of currentAssets) sharedAssets.add(a);
-      for (const d of currentDirs) sharedDirs.add(d);
-      for (const e of currentEnv) sharedEnv.add(e);
-      if (currentUnskippable) sharedUnskippable = true;
-      capturedImportBaseline = true;
-    }
+    for (const m of between.modules) fileLifecycleModules.add(m);
+    for (const f of between.funcs) fileLifecycleFuncs.add(f);
 
-    currentAssets = new Set(sharedAssets);
-    currentDirs = new Set(sharedDirs);
-    currentEnv = new Set(sharedEnv);
-    currentUnskippable = sharedUnskippable;
+    currentAssets = new Set();
+    currentDirs = new Set();
+    currentEnv = new Set();
+    currentUnskippable = false;
     testStartMs = performance.now();
-    active = true;
+    inTest = true;
   });
 
   afterEach(async (ctx) => {
-    active = false;
+    inTest = false;
     const durationMs = Math.round((performance.now() - testStartMs) * 100) / 100;
     const testFileRel = ctx.task.file?.filepath
       ? (toRepoRel(ctx.task.file.filepath) ?? ctx.task.file.name)
       : "";
+    if (testFileRel) lastTestFileRel = testFileRel;
     const cov = await extractCoverage(testFileRel);
 
-    // Never record failed or skipped tests
-    if (ctx.task.result?.state !== "pass") return;
+    // Record passed and explicitly skipped tests; never record failed tests
+    const state = ctx.task.result?.state;
+    if (state !== "pass" && state !== "skip") return;
 
     const fullName = buildFullTestName(ctx.task);
     const id = `${testFileRel}::${fullName}`;
@@ -488,9 +576,9 @@ if (shardDir) {
       transitiveCache.set(testFileRel, staticDeps);
     }
 
-    const modules = new Set([...staticDeps.modules, ...sharedModules, ...cov.modules]);
+    const modules = new Set([...staticDeps.modules, ...cov.modules]);
     modules.delete(testFileRel);
-    const funcs = new Set([...sharedFuncs, ...cov.funcs]);
+    const funcs = new Set([...cov.funcs]);
     const assets = new Set([...staticDeps.assets, ...currentAssets]);
 
     recorded.push({
@@ -508,8 +596,11 @@ if (shardDir) {
   });
 
   afterAll(async () => {
-    active = false;
+    inTest = false;
     try {
+      const tailCov = await extractCoverage(lastTestFileRel);
+      for (const m of tailCov.modules) fileLifecycleModules.add(m);
+      for (const f of tailCov.funcs) fileLifecycleFuncs.add(f);
       await session.post("Profiler.stopPreciseCoverage");
       await session.post("Profiler.disable");
       session.disconnect();
@@ -517,6 +608,17 @@ if (shardDir) {
       // ignore disconnect errors
     }
     if (recorded.length > 0) {
+      // Merge file-level lifecycle edges (import, user setupFiles, beforeAll, afterAll) into every test
+      for (const rec of recorded) {
+        const modSet = new Set([...rec.modules, ...fileLifecycleModules]);
+        modSet.delete(rec.file);
+        rec.modules = [...modSet].sort();
+        rec.functions = [...new Set([...rec.functions, ...fileLifecycleFuncs])].sort();
+        rec.assets = [...new Set([...rec.assets, ...fileLifecycleAssets])].sort();
+        rec.envKeys = [...new Set([...rec.envKeys, ...fileLifecycleEnv])].sort();
+        rec.dirReads = [...new Set([...rec.dirReads, ...fileLifecycleDirs])].sort();
+        rec.unskippable = rec.unskippable || fileLifecycleUnskippable;
+      }
       NodeFS.mkdirSync(shardDir, { recursive: true });
       const shardFile = NodePath.join(
         shardDir,

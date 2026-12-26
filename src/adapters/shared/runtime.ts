@@ -9,6 +9,7 @@ import type {
 } from "../../domain/types.ts";
 import { PythonAstHasher } from "../python/py-hasher-port.ts";
 import { OxcAstHasher } from "../ts/oxc-hasher.ts";
+import { computeVitestConfigFingerprint } from "../ts/vitest-runner.ts";
 import { GitVcsAdapter } from "../vcs/git-vcs.ts";
 import {
   hashDirListing,
@@ -42,6 +43,7 @@ export function buildWorkspaceSnapshot(
   graph: DependencyGraph,
   scopeRoot: string,
   discoveredTests?: DiscoveredTest[],
+  vitestConfig?: string,
 ): WorkspaceSnapshot {
   const vcs = new GitVcsAdapter();
   const absScope = NodePath.resolve(scopeRoot);
@@ -52,22 +54,45 @@ export function buildWorkspaceSnapshot(
     ? undefined
     : `baseCommit ${graph.baseCommit} is stale, unreachable, or not an ancestor of HEAD`;
   let changedFiles: string[] = [];
+  let addedOrDeletedFiles: string[] = [];
 
   if (baseCommitValid) {
     try {
       changedFiles = vcs.getChangedFilesSince(gitRoot, graph.baseCommit);
+      addedOrDeletedFiles = vcs.getAddedOrDeletedFilesSince(gitRoot, graph.baseCommit);
+
+      // Unconditionally include any recorded fileHashes/testFileHashes that are gitignored
+      // or untracked by git (e.g. monorepo core/dist/i.js or generated fixtures) so they are
+      // always re-hashed against disk even when git diff omits them.
+      const tracked = vcs.getTrackedFiles(gitRoot);
+      const changedSet = new Set(changedFiles);
+      for (const rel of Object.keys(graph.fileHashes)) {
+        if (!tracked.has(rel)) changedSet.add(rel);
+      }
+      for (const rel of Object.keys(graph.testFileHashes)) {
+        if (!tracked.has(rel)) changedSet.add(rel);
+      }
+      changedFiles = [...changedSet].sort();
     } catch (err) {
       baseCommitValid = false;
       baseCommitError = err instanceof Error ? err.message : String(err);
       changedFiles = [];
+      addedOrDeletedFiles = [];
     }
   }
 
   const globalHashes: Record<string, string> = {};
   for (const key of Object.keys(graph.globalHashes)) {
-    globalHashes[key] = key.startsWith("runtime:")
-      ? resolveCurrentRuntimeValue(key)
-      : hashRawFile(NodePath.join(gitRoot, key));
+    if (key === "config:vitest") {
+      globalHashes[key] = computeVitestConfigFingerprint(
+        absScope,
+        vitestConfig ?? (process.env["SFCI_INPUT_VITEST_CONFIG"] || undefined),
+      );
+    } else if (key.startsWith("runtime:") || key.startsWith("config:")) {
+      globalHashes[key] = resolveCurrentRuntimeValue(key);
+    } else {
+      globalHashes[key] = hashRawFile(NodePath.join(gitRoot, key));
+    }
   }
 
   const envKeys = Object.keys(graph.envSnapshot);
@@ -95,6 +120,7 @@ export function buildWorkspaceSnapshot(
     baseCommitValid,
     baseCommitError,
     changedFiles,
+    addedOrDeletedFiles,
     globalHashes,
     envHmacValid,
     currentEnv,

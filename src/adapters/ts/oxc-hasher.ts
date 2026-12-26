@@ -281,8 +281,9 @@ export class OxcAstHasher implements AstHasherPort {
       typescript: {
         allowNamespaces: true,
         allowDeclareFields: opts.useDefineForClassFields !== false,
-        onlyRemoveTypeImports:
-          opts.verbatimModuleSyntax === true || opts.importsNotUsedAsValues === "preserve",
+        // Always preserve non-type value imports so removing unused side-effect imports
+        // (executed by Node strip-types and verbatimModuleSyntax) invalidates <module>.
+        onlyRemoveTypeImports: true,
       },
       decorator: {
         legacy: opts.experimentalDecorators === true,
@@ -341,9 +342,16 @@ export class OxcAstHasher implements AstHasherPort {
       if (node["type"] === "FunctionDeclaration") {
         const name = getIdentifierName(node["id"]);
         if (name) addFn(name, node);
+      } else if (node["type"] === "FunctionExpression") {
+        const innerName = getIdentifierName(node["id"]);
+        if (innerName) addFn(innerName, node);
       } else if (node["type"] === "VariableDeclarator" && isFunctionLike(node["init"])) {
         const name = getIdentifierName(node["id"]);
         if (name) addFn(name, node["init"]);
+        if (isRecord(node["init"]) && node["init"]["type"] === "FunctionExpression") {
+          const innerName = getIdentifierName(node["init"]["id"]);
+          if (innerName && innerName !== name) addFn(innerName, node["init"]);
+        }
       } else if (node["type"] === "MethodDefinition") {
         const mname = getPropertyKeyName(node["key"]);
         if (mname && node["value"]) addFn(mname, node);
@@ -396,6 +404,10 @@ export class OxcAstHasher implements AstHasherPort {
           const init = d["init"];
           if (idName && isRecord(init) && isFunctionLike(init)) {
             addFn(idName, init);
+            if (init["type"] === "FunctionExpression") {
+              const innerName = getIdentifierName(init["id"]);
+              if (innerName && innerName !== idName) addFn(innerName, init);
+            }
             collectNested(init);
             declSkeletons.push({
               kind: "fn-var",

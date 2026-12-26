@@ -101,20 +101,27 @@ class SfciPytestPlugin:
             PythonTracer(self.scope_root, git_root=self.git_root) if self.record_path else None
         )
 
-        self._import_funcs: set[tuple[str, str]] = set()
-        self._import_assets: set[str] = set()
-        self._import_dirs: set[str] = set()
-        self._import_env: set[str] = set()
-        self._import_unskippable = False
+        self._conftest_frame: dict[str, Any] = {
+            "funcs": set(),
+            "assets": set(),
+            "dirs": set(),
+            "env": set(),
+            "unskippable": False,
+        }
+        self._file_import_deps: dict[str, dict[str, Any]] = {}
+        self._active_collect_frames: dict[str, tuple[str, dict[str, Any]]] = {}
 
         # Fixture dependency cache: keyed by (id(fixturedef), param_repr)
         self._fixture_deps: dict[tuple[int, str], dict[str, Any]] = {}
         self._fixture_name_to_latest_key: dict[str, tuple[int, str]] = {}
+        self._orig_getfixturevalue: Any = None
 
         self._transitive_cache: dict[str, set[str]] = {}
         self._item_start: dict[str, float] = {}
         self._item_phases: dict[str, dict[str, str]] = {}
         self._item_edges: dict[str, dict[str, Any]] = {}
+        self._item_own_frames: dict[str, dict[str, Any]] = {}
+        self._item_fixture_names: dict[str, tuple[str, ...]] = {}
         self._test_marker_idx = 0
         self._marker_to_nid: dict[str, str] = {}
 
@@ -130,15 +137,50 @@ class SfciPytestPlugin:
             "selectedTests": 0,
             "skippedTests": 0,
             "executedCount": 0,
+            "skippedRuntimeCount": 0,
             "runAll": False,
             "runAllReason": None,
         }
 
         if self.tracer is not None:
             self.tracer.install()
+            self._install_getfixturevalue_hook()
             self.tracer._in_collection = True
             self.tracer.reset_current()
             self.tracer.start_capture()
+
+    def _install_getfixturevalue_hook(self) -> None:
+        plugin = self
+        orig = pytest.FixtureRequest.getfixturevalue
+        self._orig_getfixturevalue = orig
+
+        def wrapped_getfixturevalue(req_self: Any, argname: str) -> Any:
+            val = orig(req_self, argname)
+            if plugin.tracer is not None and plugin.tracer._active:
+                fkey = plugin._fixture_name_to_latest_key.get(argname)
+                if fkey is not None:
+                    cached = plugin._fixture_deps.get(fkey)
+                    if cached is not None:
+                        plugin.tracer.merge_dep_frame(cached)
+            return val
+
+        pytest.FixtureRequest.getfixturevalue = wrapped_getfixturevalue  # type: ignore[method-assign]
+
+    def _uninstall_getfixturevalue_hook(self) -> None:
+        if self._orig_getfixturevalue is not None:
+            pytest.FixtureRequest.getfixturevalue = self._orig_getfixturevalue  # type: ignore[method-assign]
+            self._orig_getfixturevalue = None
+
+    def _flush_current_to_conftest(self) -> None:
+        if self.tracer is None:
+            return
+        self._conftest_frame["funcs"].update(self.tracer._current_funcs)
+        self._conftest_frame["assets"].update(self.tracer._current_assets)
+        self._conftest_frame["dirs"].update(self.tracer._current_dirs)
+        self._conftest_frame["env"].update(self.tracer._current_env)
+        if self.tracer._current_unskippable:
+            self._conftest_frame["unskippable"] = True
+        self.tracer.reset_current()
 
     def _rel_item_file(self, item: Any) -> str:
         p = Path(str(item.path)).resolve()
@@ -155,16 +197,42 @@ class SfciPytestPlugin:
             return f"{rel_file}::{suffix}"
         return rel_file
 
+    def pytest_collectstart(self, collector: Any) -> None:
+        if self.tracer is None:
+            return
+        if isinstance(collector, pytest.Module):
+            self._flush_current_to_conftest()
+            rel_file = self._rel_item_file(collector)
+            frame = self.tracer.push_dep_frame()
+            self._active_collect_frames[str(collector.nodeid)] = (rel_file, frame)
+            self.tracer.start_capture()
+
+    def pytest_collectreport(self, report: Any) -> None:
+        if self.tracer is None:
+            return
+        entry = self._active_collect_frames.pop(str(report.nodeid), None)
+        if entry is not None:
+            rel_file, _ = entry
+            frame = self.tracer.pop_dep_frame()
+            existing = self._file_import_deps.get(rel_file)
+            if existing is None:
+                self._file_import_deps[rel_file] = frame
+            else:
+                existing["funcs"].update(frame["funcs"])
+                existing["assets"].update(frame["assets"])
+                existing["dirs"].update(frame["dirs"])
+                existing["env"].update(frame["env"])
+                if frame["unskippable"]:
+                    existing["unskippable"] = True
+            self.tracer.reset_current()
+
     def pytest_collection_finish(self, session: Any) -> None:
         if self.tracer is not None:
             self.tracer.stop_capture()
+            self._flush_current_to_conftest()
             self.tracer._in_collection = False
-            self._import_funcs = set(self.tracer._current_funcs)
-            self._import_assets = set(self.tracer._current_assets)
-            self._import_dirs = set(self.tracer._current_dirs)
-            self._import_env = set(self.tracer._current_env)
-            self._import_unskippable = self.tracer._current_unskippable
 
+    @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, session: Any, config: Any, items: list[Any]) -> None:
         self._stats["totalTests"] = len(items)
         self._stats["selectedTests"] = len(items)
@@ -224,6 +292,12 @@ class SfciPytestPlugin:
         self._stats["runAll"] = False
 
         if deselected:
+            # On partial selection runs, disable pytest-cov fail-under so healthy repos
+            # with --cov-fail-under in addopts do not falsely fail zero-impact PRs.
+            if hasattr(config.option, "cov_fail_under"):
+                config.option.cov_fail_under = None
+            if hasattr(config.option, "no_cov"):
+                config.option.no_cov = True
             config.hook.pytest_deselected(items=deselected)
             items[:] = kept
 
@@ -243,26 +317,16 @@ class SfciPytestPlugin:
             self._fixture_deps[fkey] = frame
             self._fixture_name_to_latest_key[fixturedef.argname] = fkey
 
+    @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item: Any) -> None:
         if self.tracer is None:
             return
         nid = self._canonical_id(item)
         self._item_start[nid] = time.perf_counter()
         self._item_phases[nid] = {}
+        self._item_fixture_names[nid] = tuple(getattr(item, "fixturenames", ()))
         self.tracer.reset_current()
-        self.tracer._current_funcs.update(self._import_funcs)
-        self.tracer._current_assets.update(self._import_assets)
-        self.tracer._current_dirs.update(self._import_dirs)
-        self.tracer._current_env.update(self._import_env)
-        self.tracer._current_unskippable = self._import_unskippable
-
-        # Propagate cached dependencies from already-initialized session/module/class fixtures
-        for fname in getattr(item, "fixturenames", ()):
-            fkey = self._fixture_name_to_latest_key.get(fname)
-            if fkey is not None:
-                cached = self._fixture_deps.get(fkey)
-                if cached is not None:
-                    self.tracer.merge_dep_frame(cached)
+        self._item_own_frames[nid] = self.tracer.push_dep_frame()
 
         marker = str(self._test_marker_idx)
         self._test_marker_idx += 1
@@ -289,15 +353,42 @@ class SfciPytestPlugin:
         if call.when == "teardown":
             self.tracer.stop_capture()
             _emit_strace_marker("end", nid)
-            self._item_edges[nid] = {
+            own_frame = self._item_own_frames.pop(nid, None)
+            if own_frame is not None:
+                self.tracer.pop_dep_frame()
+            tfile = self._rel_item_file(item)
+            merged = {
                 "funcs": set(self.tracer._current_funcs),
                 "assets": set(self.tracer._current_assets),
                 "dirs": set(self.tracer._current_dirs),
                 "env": set(self.tracer._current_env),
                 "unskippable": self.tracer._current_unskippable,
             }
+            for src_frame in (self._conftest_frame, self._file_import_deps.get(tfile)):
+                if src_frame is not None:
+                    merged["funcs"].update(src_frame["funcs"])
+                    merged["assets"].update(src_frame["assets"])
+                    merged["dirs"].update(src_frame["dirs"])
+                    merged["env"].update(src_frame["env"])
+                    if src_frame["unskippable"]:
+                        merged["unskippable"] = True
+            for fname in self._item_fixture_names.pop(nid, ()):
+                fkey = self._fixture_name_to_latest_key.get(fname)
+                if fkey is not None:
+                    cached = self._fixture_deps.get(fkey)
+                    if cached is not None:
+                        merged["funcs"].update(cached["funcs"])
+                        merged["assets"].update(cached["assets"])
+                        merged["dirs"].update(cached["dirs"])
+                        merged["env"].update(cached["env"])
+                        if cached["unskippable"]:
+                            merged["unskippable"] = True
+            merged["own"] = own_frame or merged
+            self._item_edges[nid] = merged
 
     def pytest_runtest_logreport(self, report: Any) -> None:
+        if report.when == "setup" and report.skipped:
+            self._stats["skippedRuntimeCount"] += 1
         if self.tracer is None:
             return
         # Match canonical id by resolving relative to git_root if needed
@@ -314,11 +405,19 @@ class SfciPytestPlugin:
         phases = self._item_phases.setdefault(nid, {})
         phases[report.when] = report.outcome
         if report.when == "teardown":
-            if (
+            passed_full = (
                 phases.get("setup") == "passed"
                 and phases.get("call") == "passed"
                 and phases.get("teardown") == "passed"
-            ):
+            )
+            skipped_clean = (
+                phases.get("setup") == "skipped" and phases.get("teardown") == "passed"
+            ) or (
+                phases.get("setup") == "passed"
+                and phases.get("call") == "skipped"
+                and phases.get("teardown") == "passed"
+            )
+            if passed_full or skipped_clean:
                 edges = self._item_edges.pop(nid, None)
                 if edges is None:
                     return
@@ -327,6 +426,13 @@ class SfciPytestPlugin:
                 if tfile not in self._transitive_cache:
                     self._transitive_cache[tfile] = compute_transitive_imports(self.git_root, tfile)
                 dur_ms = round((time.perf_counter() - self._item_start.pop(nid, time.perf_counter())) * 1000, 2)
+                touched_mods = set(self._transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
+                touched_mods.discard(tfile)
+                if passed_full:
+                    own = edges.pop("own", edges)
+                    self.tracer.apply_prior_mutator_state(touched_mods, edges)
+                    self.tracer.record_test_mutator_state(own)
+
                 test_mods = set(self._transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
                 test_mods.discard(tfile)
                 prod_funcs = sorted(f"{f}::{q}" for f, q in edges["funcs"] if f != tfile)
@@ -380,6 +486,7 @@ class SfciPytestPlugin:
                 self.record_path.parent.mkdir(parents=True, exist_ok=True)
                 self.record_path.write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
         finally:
+            self._uninstall_getfixturevalue_hook()
             self.tracer.uninstall()
 
 

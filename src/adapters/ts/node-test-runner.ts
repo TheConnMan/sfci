@@ -27,16 +27,7 @@ const NODE_GLOBAL_FILES = [
   "tsconfig.json",
 ];
 
-const SKIP_DIRS = new Set([
-  "node_modules",
-  ".git",
-  ".sfci",
-  "dist",
-  "build",
-  "coverage",
-  ".venv",
-  "venv",
-]);
+const SKIP_DIRS = new Set(["node_modules", ".git", ".sfci", ".venv", "venv"]);
 
 const NATIVE_TEST_FILENAME_RE = /(?:\.(?:test|spec)|[-_]test|^test[-_].*|^test)\.[cm]?[jt]s$/i;
 const TEST_DIR_FILE_RE = /\.[cm]?[jt]s$/i;
@@ -162,15 +153,19 @@ export async function recordNodeTestGraph(
           }
           const fns = Array.isArray(script["functions"]) ? script["functions"] : [];
           let touched = false;
-          for (const fn of fns) {
+          for (let idx = 0; idx < fns.length; idx++) {
+            const fn = fns[idx];
             if (!isRecord(fn) || !Array.isArray(fn["ranges"])) continue;
             const executed = fn["ranges"].some(
               (r) => isRecord(r) && typeof r["count"] === "number" && r["count"] > 0,
             );
             if (!executed) continue;
             touched = true;
-            if (typeof fn["functionName"] === "string" && fn["functionName"]) {
-              funcs.add(`${rel}::${fn["functionName"]}`);
+            const fnName = typeof fn["functionName"] === "string" ? fn["functionName"] : "";
+            if (fnName) {
+              funcs.add(`${rel}::${fnName}`);
+            } else if (idx > 0) {
+              funcs.add(`${rel}::<anonymous>`);
             }
           }
           if (touched) modules.add(rel);
@@ -263,7 +258,7 @@ export async function recordNodeTestGraph(
         os: process.platform,
         arch: process.arch,
         runtimeVersion: `node-${process.version}`,
-        adapterVersion: "0.3.0",
+        adapterVersion: "0.4.0",
       },
       globalHashes,
       envSnapshot,
@@ -284,6 +279,7 @@ export async function recordNodeTestGraph(
 export interface NodeTestRunResult {
   exitCode: number;
   executedCount: number;
+  skippedCount: number;
 }
 
 export function runSelectedNodeTests(
@@ -309,8 +305,10 @@ export function runSelectedNodeTests(
   const combined = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
   const mPass = combined.match(/pass\s+(\d+)/i);
   const mFail = combined.match(/fail\s+(\d+)/i);
+  const mSkip = combined.match(/skipped\s+(\d+)/i);
   const mTests = combined.match(/tests\s+(\d+)/i);
+  const skippedCount = Number(mSkip?.[1] ?? 0);
   const executedCount =
     mPass || mFail ? Number(mPass?.[1] ?? 0) + Number(mFail?.[1] ?? 0) : Number(mTests?.[1] ?? 0);
-  return { exitCode: proc.status ?? 1, executedCount };
+  return { exitCode: proc.status ?? 1, executedCount, skippedCount };
 }

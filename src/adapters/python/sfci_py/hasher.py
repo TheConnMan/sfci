@@ -29,13 +29,20 @@ def _dump(node: ast.AST | None) -> str:
 def _fn_header(stmt: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     kind = "async_def" if isinstance(stmt, ast.AsyncFunctionDef) else "def"
     decs = [_dump(d) for d in stmt.decorator_list]
-    return f"{kind}:{stmt.name}:args={_dump(stmt.args)}:ret={_dump(stmt.returns)}:decs={decs}"
+    tparams = [_dump(tp) for tp in getattr(stmt, "type_params", ())]
+    doc = ast.get_docstring(stmt, clean=False)
+    return (
+        f"{kind}:{stmt.name}:tparams={tparams}:args={_dump(stmt.args)}"
+        f":ret={_dump(stmt.returns)}:decs={decs}:doc={doc!r}"
+    )
 
 
 def _class_skeleton(stmt: ast.ClassDef) -> str:
     bases = [_dump(b) for b in stmt.bases]
     keywords = [_dump(kw) for kw in stmt.keywords]
     decs = [_dump(d) for d in stmt.decorator_list]
+    tparams = [_dump(tp) for tp in getattr(stmt, "type_params", ())]
+    doc = ast.get_docstring(stmt, clean=False)
     body_parts: list[str] = []
     for member in stmt.body:
         if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -44,7 +51,10 @@ def _class_skeleton(stmt: ast.ClassDef) -> str:
             body_parts.append(_class_skeleton(member))
         else:
             body_parts.append(_dump(member))
-    return f"class:{stmt.name}:decs={decs}:bases={bases}:kw={keywords}:body={body_parts}"
+    return (
+        f"class:{stmt.name}:tparams={tparams}:decs={decs}"
+        f":bases={bases}:kw={keywords}:doc={doc!r}:body={body_parts}"
+    )
 
 
 def hash_python_source(source: str, filename: str = "<string>") -> dict:
@@ -162,7 +172,15 @@ def self_test() -> None:
         != h_cond["functions"]["guarded"]
     )
 
-    print("sfci python hasher self-test passed (10/10 invariants).")
+    doc_a = 'def endpoint():\n    """v1 docs"""\n    return 1\n'
+    doc_b = 'def endpoint():\n    """v2 docs"""\n    return 1\n'
+    assert hash_python_source(doc_a)["module"] != hash_python_source(doc_b)["module"]
+
+    tp_a = "def ident[T: int](x: T) -> T:\n    return x\n"
+    tp_b = "def ident[T: str](x: T) -> T:\n    return x\n"
+    assert hash_python_source(tp_a)["module"] != hash_python_source(tp_b)["module"]
+
+    print("sfci python hasher self-test passed (12/12 invariants).")
 
 
 if __name__ == "__main__":

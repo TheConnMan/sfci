@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -41,14 +41,12 @@ const SKIP_WALK_DIRS = new Set([
   "node_modules",
   ".git",
   ".sfci",
-  "dist",
-  "build",
-  "coverage",
   ".next",
   ".turbo",
   ".venv",
   "venv",
 ]);
+const ROOT_ONLY_SKIP_DIRS = new Set(["dist", "build", "coverage"]);
 
 export interface VitestCommand {
   bin: string;
@@ -58,6 +56,7 @@ export interface VitestCommand {
 export interface VitestRunResult {
   exitCode: number;
   executedCount: number;
+  skippedCount: number;
   totalCount: number;
   failedCount: number;
 }
@@ -153,6 +152,14 @@ function findVitestConfig(absScope: string, explicitConfig?: string): string | u
   return undefined;
 }
 
+export function computeVitestConfigFingerprint(scopeRoot: string, explicitConfig?: string): string {
+  const absScope = NodePath.resolve(scopeRoot);
+  const resolved = findVitestConfig(absScope, explicitConfig);
+  if (!resolved) return explicitConfig ? `missing:${explicitConfig}` : "default";
+  const rel = NodePath.relative(absScope, resolved).replaceAll("\\", "/");
+  return `${rel}:${hashRawFile(resolved)}`;
+}
+
 function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?: string): string {
   const existing = findVitestConfig(absScope, explicitConfig);
   const configDir = existing ? NodePath.dirname(existing) : absScope;
@@ -160,59 +167,130 @@ function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?:
   const wrapperPath = NodePath.join(shardDir, "sfci.vitest.config.mjs");
   const lines = [
     `import NodePath from "node:path";`,
-    existing
-      ? `import userCfgMod from ${JSON.stringify(NodeURL.pathToFileURL(existing).href)};`
-      : `const userCfgMod = {};`,
+    `import NodeURL from "node:url";`,
+    `import { createRequire } from "node:module";`,
     `const configDir = ${JSON.stringify(configDir)};`,
     `const absScope = ${JSON.stringify(absScope)};`,
+    `const existingConfig = ${JSON.stringify(existing ?? null)};`,
+    `const sfciRoot = ${JSON.stringify(SFCI_ROOT)};`,
+    `async function loadUserConfig(env) {`,
+    `  if (!existingConfig) return {};`,
+    `  for (const base of [configDir, absScope, sfciRoot]) {`,
+    `    try {`,
+    `      const req = createRequire(NodePath.join(base, "package.json"));`,
+    `      const vitePath = req.resolve("vite");`,
+    `      const viteMod = await import(NodeURL.pathToFileURL(vitePath).href);`,
+    `      if (typeof viteMod.loadConfigFromFile === "function") {`,
+    `        const loaded = await viteMod.loadConfigFromFile(env ?? { command: "serve", mode: "test" }, existingConfig, configDir);`,
+    `        if (loaded && loaded.config) return loaded.config;`,
+    `      }`,
+    `      break;`,
+    `    } catch {}`,
+    `  }`,
+    `  const mod = await import(NodeURL.pathToFileURL(existingConfig).href);`,
+    `  const base = typeof mod === "function" ? await mod(env) : (mod?.default ?? mod ?? {});`,
+    `  return typeof base === "function" ? await base(env) : (base ?? {});`,
+    `}`,
     `export default async function sfciVitestConfig(env) {`,
-    `  const base = typeof userCfgMod === "function" ? await userCfgMod(env) : (userCfgMod?.default ?? userCfgMod ?? {});`,
-    `  const resolved = typeof base === "function" ? await base(env) : base;`,
+    `  const resolved = await loadUserConfig(env);`,
     `  const testObj = resolved?.test ?? {};`,
     `  const prevSetup = testObj.setupFiles;`,
     `  const rawList = Array.isArray(prevSetup) ? [...prevSetup] : prevSetup ? [prevSetup] : [];`,
     `  const setupList = rawList.map((f) => (typeof f === "string" && !NodePath.isAbsolute(f) ? NodePath.resolve(configDir, f) : f));`,
-    `  setupList.push(${JSON.stringify(VITEST_SETUP)});`,
-    `  return { ...resolved, root: resolved?.root ?? absScope, test: { ...testObj, dir: absScope, setupFiles: setupList } };`,
+    `  setupList.unshift(${JSON.stringify(VITEST_SETUP)});`,
+    `  const resolvedTestDir = typeof testObj.dir === "string" ? NodePath.resolve(configDir, testObj.dir) : absScope;`,
+    `  return { ...resolved, root: resolved?.root ?? absScope, test: { ...testObj, isolate: true, dir: resolvedTestDir, setupFiles: setupList } };`,
     `}`,
   ];
   NodeFS.writeFileSync(wrapperPath, `${lines.join("\n")}\n`, "utf-8");
   return wrapperPath;
 }
 
-export function discoverVitestTestFiles(scopeRoot: string, gitRoot: string): string[] {
+function listVitestFilesViaCli(
+  absScope: string,
+  absGit: string,
+  explicitConfig?: string,
+): string[] | undefined {
+  const vitestCmd = resolveVitestCommand(absScope);
+  const args = [...vitestCmd.prefix, "list", "--filesOnly", "--json"];
+  if (explicitConfig) {
+    args.push("--config", NodePath.resolve(absScope, explicitConfig));
+  }
+  const proc = spawnSync(vitestCmd.bin, args, {
+    cwd: absScope,
+    encoding: "utf-8",
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: 20_000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (proc.status !== 0 || !proc.stdout) return undefined;
+  const text = proc.stdout.trim();
+  const jsonStart = text.indexOf("[");
+  const jsonEnd = text.lastIndexOf("]");
+  if (jsonStart === -1 || jsonEnd === -1 || jsonEnd < jsonStart) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text.slice(jsonStart, jsonEnd + 1));
+    if (!Array.isArray(parsed)) return undefined;
+    const out: string[] = [];
+    for (const item of parsed) {
+      const rawFile =
+        typeof item === "string"
+          ? item
+          : isRecord(item) && typeof item["file"] === "string"
+            ? item["file"]
+            : undefined;
+      if (!rawFile) continue;
+      const absFile = NodePath.isAbsolute(rawFile) ? rawFile : NodePath.resolve(absScope, rawFile);
+      const rel = NodePath.relative(absGit, absFile).replaceAll("\\", "/");
+      if (!rel.startsWith("..")) out.push(rel);
+    }
+    return [...new Set(out)].sort();
+  } catch {
+    return undefined;
+  }
+}
+
+export function discoverVitestTestFiles(
+  scopeRoot: string,
+  gitRoot: string,
+  explicitConfig?: string,
+): string[] {
   const absScope = NodePath.resolve(scopeRoot);
   const absGit = NodePath.resolve(gitRoot);
+  const fromCli = listVitestFilesViaCli(absScope, absGit, explicitConfig);
+  if (fromCli !== undefined) return fromCli;
+
   const out: string[] = [];
-  const walk = (dir: string) => {
+  const walk = (dir: string, isRoot: boolean) => {
     if (!NodeFS.existsSync(dir)) return;
     for (const ent of NodeFS.readdirSync(dir, { withFileTypes: true })) {
       if (SKIP_WALK_DIRS.has(ent.name)) continue;
+      if (isRoot && ROOT_ONLY_SKIP_DIRS.has(ent.name)) continue;
       const full = NodePath.join(dir, ent.name);
       if (ent.isDirectory()) {
-        walk(full);
+        walk(full, false);
       } else if (VITEST_TEST_FILE_RE.test(ent.name)) {
         const rel = NodePath.relative(absGit, full).replaceAll("\\", "/");
         if (!rel.startsWith("..")) out.push(rel);
       }
     }
   };
-  walk(absScope);
+  walk(absScope, true);
   return out.sort();
 }
 
 /**
- * Fast git+filesystem reconciliation for Vitest selection (zero `vitest list --json` overhead).
- * Keeps recorded tests for still-existing files, drops deleted files, and adds synthetic
- * entries for brand-new test files so they always run.
+ * Reconcile Vitest tests using Vitest's own resolved config (`vitest list --filesOnly --json`)
+ * while never dropping a recorded test file that still exists on disk.
  */
 export function reconcileVitestTests(
   scopeRoot: string,
   gitRoot: string,
   graph: DependencyGraph | undefined,
+  explicitConfig?: string,
 ): DiscoveredTest[] {
-  const diskFiles = discoverVitestTestFiles(scopeRoot, gitRoot);
-  const diskSet = new Set(diskFiles);
+  const absGit = NodePath.resolve(gitRoot);
+  const diskFiles = discoverVitestTestFiles(scopeRoot, gitRoot, explicitConfig);
   if (!graph) {
     return diskFiles.map((f) => ({ id: `${f}::<file>`, file: f, name: f }));
   }
@@ -222,7 +300,7 @@ export function reconcileVitestTests(
   const seenIds = new Set<string>();
 
   for (const t of graph.tests) {
-    if (!diskSet.has(t.file)) continue;
+    if (!NodeFS.existsSync(NodePath.join(absGit, t.file))) continue;
     seenFiles.add(t.file);
     if (!seenIds.has(t.id)) {
       seenIds.add(t.id);
@@ -254,9 +332,9 @@ export async function recordVitestGraph(
   const wrapperConfig = writeWrapperConfig(shardDir, absScope, explicitConfig);
 
   try {
-    execFileSync(vitestCmd.bin, [...vitestCmd.prefix, "run", "--config", wrapperConfig], {
+    const proc = spawnSync(vitestCmd.bin, [...vitestCmd.prefix, "run", "--config", wrapperConfig], {
       cwd: absScope,
-      stdio: "pipe",
+      stdio: "inherit",
       env: {
         ...process.env,
         SFCI_VITEST_SHARD_DIR: shardDir,
@@ -264,6 +342,9 @@ export async function recordVitestGraph(
         SFCI_GIT_ROOT: gitRoot,
       },
     });
+    if (proc.status !== 0) {
+      throw new Error(`Vitest recording run exited with code ${proc.status ?? 1}`);
+    }
 
     const tests: TestRecord[] = [];
     for (const entry of NodeFS.readdirSync(shardDir)) {
@@ -326,6 +407,7 @@ export async function recordVitestGraph(
 
     const globalHashes: Record<string, string> = {
       ...collectGlobalFileHashes(gitRoot, absScope, JS_GLOBAL_FILES),
+      "config:vitest": computeVitestConfigFingerprint(absScope, explicitConfig),
       "runtime:node": process.version,
       "runtime:os": process.platform,
       "runtime:arch": process.arch,
@@ -341,7 +423,7 @@ export async function recordVitestGraph(
         os: process.platform,
         arch: process.arch,
         runtimeVersion: `node-${process.version}`,
-        adapterVersion: "0.3.0",
+        adapterVersion: "0.4.0",
       },
       globalHashes,
       envSnapshot,
@@ -403,13 +485,23 @@ export function runVitestFiles(
     let totalCount = 0;
     let passedCount = 0;
     let failedCount = 0;
+    let skippedCount = 0;
     if (NodeFS.existsSync(jsonOut)) {
+      const exportPath = process.env["SFCI_VITEST_JSON_OUT"];
+      if (exportPath) {
+        NodeFS.mkdirSync(NodePath.dirname(exportPath), { recursive: true });
+        NodeFS.copyFileSync(jsonOut, exportPath);
+      }
       try {
         const report: unknown = JSON.parse(NodeFS.readFileSync(jsonOut, "utf-8"));
         if (isRecord(report)) {
           totalCount = typeof report["numTotalTests"] === "number" ? report["numTotalTests"] : 0;
           passedCount = typeof report["numPassedTests"] === "number" ? report["numPassedTests"] : 0;
           failedCount = typeof report["numFailedTests"] === "number" ? report["numFailedTests"] : 0;
+          const pending =
+            typeof report["numPendingTests"] === "number" ? report["numPendingTests"] : 0;
+          const todo = typeof report["numTodoTests"] === "number" ? report["numTodoTests"] : 0;
+          skippedCount = pending + todo;
         }
       } catch {
         // ignore JSON parse failure; exitCode governs
@@ -419,6 +511,7 @@ export function runVitestFiles(
     return {
       exitCode: proc.status ?? 1,
       executedCount: passedCount + failedCount,
+      skippedCount,
       totalCount,
       failedCount,
     };

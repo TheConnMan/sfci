@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import builtins
 import functools
 import hashlib
 import hmac
@@ -27,6 +28,7 @@ import importlib
 import inspect
 import json
 import os
+import platform
 import re
 import secrets
 import socket
@@ -157,6 +159,135 @@ def hash_raw_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
+def _is_excluded_rel(rel: str) -> bool:
+    wrapped = f"/{rel}/"
+    return (
+        "/__pycache__/" in wrapped
+        or "/.git/" in wrapped
+        or "/.sfci/" in wrapped
+        or "/.pytest_cache/" in wrapped
+        or "/.venv/" in wrapped
+        or "/venv/" in wrapped
+        or "/site-packages/" in wrapped
+        or "/node_modules/" in wrapped
+    )
+
+
+def _normalized_arch() -> str:
+    m = platform.machine().lower()
+    if m in ("x86_64", "amd64"):
+        return "x64"
+    if m in ("aarch64", "arm64"):
+        return "arm64"
+    if m in ("i386", "i686", "x86"):
+        return "ia32"
+    return m or "unknown"
+
+
+def scrub_secret_values_in_graph(graph: dict) -> dict:
+    """Redact any non-trivial secret-matching env var values from persisted graph metadata/test IDs."""
+    secret_vals: list[str] = []
+    for k, v in os.environ.items():
+        if not v or len(v) < 6:
+            continue
+        if k == "SFCI_HMAC_KEY" or is_secret_env_key(k):
+            secret_vals.append(v)
+    if not secret_vals:
+        return graph
+    # Sort longest-first to avoid partial substring replacement issues
+    secret_vals = sorted(set(secret_vals), key=len, reverse=True)
+
+    def redact_str(text: str) -> tuple[str, bool]:
+        changed = False
+        out = text
+        for sv in secret_vals:
+            if sv in out:
+                out = out.replace(sv, f"<redacted:{sha16(sv)[:8]}>")
+                changed = True
+        return out, changed
+
+    for t in graph.get("tests", []):
+        new_id, c1 = redact_str(t.get("id", ""))
+        new_name, c2 = redact_str(t.get("name", ""))
+        if c1 or c2:
+            t["id"] = new_id
+            t["name"] = new_name
+            t["unskippable"] = True
+    return graph
+
+
+def _find_state_mutator_qualnames(path: Path) -> set[str]:
+    """Identify functions in a Python file that mutate module-level/shared state or return closures."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return set()
+
+    module_globals: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    module_globals.add(target.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            module_globals.add(stmt.target.id)
+
+    mutator_methods = {
+        "append",
+        "extend",
+        "update",
+        "setdefault",
+        "pop",
+        "popitem",
+        "clear",
+        "add",
+        "remove",
+        "discard",
+        "insert",
+    }
+    mutators: set[str] = set()
+
+    def fn_mutates_state(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        for node in ast.walk(fn_node):
+            if node is fn_node:
+                continue
+            if isinstance(node, ast.Global):
+                return True
+            if isinstance(node, (ast.Assign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for t in targets:
+                    if isinstance(t, (ast.Subscript, ast.Attribute)) and isinstance(t.value, ast.Name):
+                        if t.value.id in module_globals:
+                            return True
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "setattr":
+                    return True
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in mutator_methods
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in module_globals
+                ):
+                    return True
+        return False
+
+    def walk_defs(node: ast.AST, prefix: str = "") -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{prefix}.{child.name}" if prefix else child.name
+                if fn_mutates_state(child):
+                    mutators.add(qual)
+                walk_defs(child, f"{qual}.<locals>")
+            elif isinstance(child, ast.ClassDef):
+                qual = f"{prefix}.{child.name}" if prefix else child.name
+                walk_defs(child, qual)
+            else:
+                walk_defs(child, prefix)
+
+    walk_defs(tree)
+    return mutators
+
+
 def _sys_path_roots_in_repo(git_root: Path) -> list[Path]:
     """Return all sys.path directories (plus git_root and git_root/src) inside git_root."""
     roots: list[Path] = [git_root]
@@ -171,6 +302,9 @@ def _sys_path_roots_in_repo(git_root: Path) -> list[Path]:
             p = Path(raw).resolve()
             p_str = str(p)
             if (p_str == root_str or p_str.startswith(root_str + os.sep)) and p.is_dir():
+                rel = p_str[len(root_str) + 1 :].replace("\\", "/") if p_str != root_str else ""
+                if rel and _is_excluded_rel(rel):
+                    continue
                 if p not in roots:
                     roots.append(p)
         except OSError:
@@ -210,7 +344,7 @@ def compute_transitive_imports(git_root: Path, start_rel: str) -> set[str]:
                 if c.is_file():
                     try:
                         rel_found = str(c.resolve().relative_to(git_root)).replace("\\", "/")
-                        if rel_found not in found:
+                        if not _is_excluded_rel(rel_found) and rel_found not in found:
                             found.append(rel_found)
                     except ValueError:
                         pass
@@ -295,8 +429,11 @@ class PythonTracer:
         self.root_str = str(self.repo_root)
         self._active = False
         self._in_collection = False
+        self._in_hook = False
         self._tool_id: int | None = None
         self._filename_cache: dict[str, str | None] = {}
+        self._mutator_cache: dict[str, set[str]] = {}
+        self._module_mutator_edges: dict[str, dict[str, Any]] = {}
         self._lru_dep_cache: dict[tuple[int, Any], dict[str, Any]] = {}
         self._dep_frame_stack: list[dict[str, Any]] = []
 
@@ -371,15 +508,7 @@ class PythonTracer:
                 return "."
             if t_str.startswith(self.root_str + os.sep):
                 rel = t_str[len(self.root_str) + 1 :].replace("\\", "/")
-                if (
-                    "/__pycache__/" in f"/{rel}/"
-                    or rel.startswith("__pycache__/")
-                    or rel == "__pycache__"
-                    or rel.startswith(".git/")
-                    or rel == ".git"
-                    or rel.startswith(".sfci/")
-                    or rel.startswith(".pytest_cache/")
-                ):
+                if _is_excluded_rel(rel):
                     return None
                 return rel
         except OSError:
@@ -392,7 +521,16 @@ class PythonTracer:
             return cached
         rel: str | None = None
         if co_filename and not co_filename.startswith("<"):
-            rel = self._rel(Path(co_filename), resolve_symlinks=True)
+            try:
+                t_str = os.path.realpath(co_filename)
+                if t_str == self.root_str:
+                    rel = "."
+                elif t_str.startswith(self.root_str + os.sep):
+                    cand = t_str[len(self.root_str) + 1 :].replace("\\", "/")
+                    if not _is_excluded_rel(cand):
+                        rel = cand
+            except OSError:
+                rel = None
         self._filename_cache[co_filename] = rel
         return rel
 
@@ -460,6 +598,51 @@ class PythonTracer:
                     self._add_asset(rel)
         return sys.monitoring.DISABLE
 
+    def _get_mutator_qualnames(self, rel: str) -> set[str]:
+        cached = self._mutator_cache.get(rel)
+        if cached is not None:
+            return cached
+        found = _find_state_mutator_qualnames(self.repo_root / rel)
+        self._mutator_cache[rel] = found
+        return found
+
+    def apply_prior_mutator_state(self, touched_mods: set[str], edges: dict[str, Any]) -> None:
+        """Attribute previously executed module state-mutator edges to later tests touching those modules."""
+        for mod in list(touched_mods):
+            prior = self._module_mutator_edges.get(mod)
+            if prior is None:
+                continue
+            edges["funcs"].update(prior["funcs"])
+            edges["assets"].update(prior["assets"])
+            edges["dirs"].update(prior["dirs"])
+            edges["env"].update(prior["env"])
+            if prior["unskippable"]:
+                edges["unskippable"] = True
+
+    def record_test_mutator_state(self, edges: dict[str, Any]) -> None:
+        """Record module-level state mutators executed during a test for downstream tests."""
+        mutated_mods: set[str] = set()
+        for rel, qual in edges["funcs"]:
+            if rel.endswith(".py") and qual in self._get_mutator_qualnames(rel):
+                mutated_mods.add(rel)
+        for mod in mutated_mods:
+            bucket = self._module_mutator_edges.setdefault(mod, _new_dep_frame())
+            bucket["funcs"].update(edges["funcs"])
+            bucket["assets"].update(edges["assets"])
+            bucket["dirs"].update(edges["dirs"])
+            bucket["env"].update(edges["env"])
+            if edges["unskippable"]:
+                bucket["unskippable"] = True
+
+    def _record_imported_module(self, mod: Any) -> None:
+        if not self._active or mod is None:
+            return
+        mod_file = getattr(mod, "__file__", None)
+        if isinstance(mod_file, str):
+            rel = self._rel_code_filename(mod_file)
+            if rel is not None and rel.endswith(".py"):
+                self._add_func((rel, "<module>"))
+
     def install(self) -> None:
         global _ACTIVE_TRACER
         if self._hooks_installed:
@@ -468,6 +651,8 @@ class PythonTracer:
         _ACTIVE_TRACER = self
 
         tracer = self
+        orig_import = builtins.__import__
+        orig_import_module = importlib.import_module
         orig_getenv = os.getenv
         orig_getenvb = getattr(os, "getenvb", None)
         orig_env_getitem = os.environ.__class__.__getitem__
@@ -486,6 +671,8 @@ class PythonTracer:
         orig_cache = getattr(functools, "cache", None)
 
         self._orig_hooks = {
+            "import": orig_import,
+            "import_module": orig_import_module,
             "getenv": orig_getenv,
             "getenvb": orig_getenvb,
             "env_getitem": orig_env_getitem,
@@ -503,6 +690,35 @@ class PythonTracer:
             "lru_cache": orig_lru_cache,
             "cache": orig_cache,
         }
+
+        def hooked_import(name, globals=None, locals=None, fromlist=(), level=0):
+            __tracebackhide__ = True
+            mod = orig_import(name, globals, locals, fromlist, level)
+            if tracer._active and not tracer._in_hook:
+                tracer._in_hook = True
+                try:
+                    tracer._record_imported_module(mod)
+                    if fromlist and hasattr(mod, "__name__"):
+                        base_name = mod.__name__
+                        for item in fromlist:
+                            if isinstance(item, str) and item != "*":
+                                sub = sys.modules.get(f"{base_name}.{item}")
+                                if sub is not None:
+                                    tracer._record_imported_module(sub)
+                finally:
+                    tracer._in_hook = False
+            return mod
+
+        def hooked_import_module(name, package=None):
+            __tracebackhide__ = True
+            mod = orig_import_module(name, package)
+            if tracer._active and not tracer._in_hook:
+                tracer._in_hook = True
+                try:
+                    tracer._record_imported_module(mod)
+                finally:
+                    tracer._in_hook = False
+            return mod
 
         def hooked_getenv(key, default=None):
             tracer._record_env_key(key)
@@ -645,6 +861,8 @@ class PythonTracer:
             tracked.__wrapped__ = user_fn
             return tracked
 
+        builtins.__import__ = hooked_import
+        importlib.import_module = hooked_import_module
         os.getenv = hooked_getenv
         if orig_getenvb is not None:
             os.getenvb = hooked_getenvb
@@ -687,6 +905,8 @@ class PythonTracer:
             self._tool_id = None
 
         h = self._orig_hooks
+        builtins.__import__ = h["import"]
+        importlib.import_module = h["import_module"]
         os.getenv = h["getenv"]
         if h["getenvb"] is not None:
             os.getenvb = h["getenvb"]
@@ -749,9 +969,13 @@ class PythonTracer:
         key_fp = hmac_key_fingerprint(env_hmac_key) if safe_env_keys else ""
         test_file_hashes = {rel: hash_raw_file(self.repo_root / rel) for rel in sorted(referenced_test_files)}
 
+        arch = _normalized_arch()
+        pytest_args_norm = os.environ.get("SFCI_INPUT_PYTEST_ARGS", "").strip()
         global_hashes: dict[str, str] = {
             "runtime:python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
             "runtime:os": sys.platform,
+            "runtime:arch": arch,
+            "config:pytest": pytest_args_norm,
         }
         search_dirs = [self.repo_root] if self.repo_root == self.scope_root else [self.repo_root, self.scope_root]
         for base_dir in search_dirs:
@@ -771,7 +995,7 @@ class PythonTracer:
         except ValueError:
             pass
 
-        return {
+        graph = {
             "version": 2,
             "language": "python",
             "baseCommit": get_git_head(self.repo_root),
@@ -779,8 +1003,9 @@ class PythonTracer:
             "meta": {
                 "scope": scope_rel,
                 "os": sys.platform,
+                "arch": arch,
                 "runtimeVersion": f"python-{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-                "adapterVersion": "0.3.0",
+                "adapterVersion": "0.4.0",
             },
             "globalHashes": global_hashes,
             "envSnapshot": env_snapshot,
@@ -790,6 +1015,7 @@ class PythonTracer:
             "testFileHashes": test_file_hashes,
             "tests": recorded_tests,
         }
+        return scrub_secret_values_in_graph(graph)
 
     def record_module(self, module_name: str, test_file: str) -> dict:
         return self._record_impl(module_name=module_name, test_file=test_file, tests=None)
@@ -861,15 +1087,27 @@ class PythonTracer:
                     self.stop_capture()
                 dur_ms = round((time.perf_counter() - t0) * 1000, 2)
 
-                test_mods = set(transitive_cache[tfile]) | {f for f, _ in self._current_funcs}
+                edges = {
+                    "funcs": set(self._current_funcs),
+                    "assets": set(self._current_assets),
+                    "dirs": set(self._current_dirs),
+                    "env": set(self._current_env),
+                    "unskippable": self._current_unskippable,
+                }
+                touched_mods = set(transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
+                touched_mods.discard(tfile)
+                self.apply_prior_mutator_state(touched_mods, edges)
+                self.record_test_mutator_state(edges)
+
+                test_mods = set(transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
                 test_mods.discard(tfile)
-                prod_funcs = sorted(f"{f}::{q}" for f, q in self._current_funcs if f != tfile)
+                prod_funcs = sorted(f"{f}::{q}" for f, q in edges["funcs"] if f != tfile)
 
                 referenced_test_files.add(tfile)
                 referenced_sources.update(test_mods)
-                referenced_assets.update(self._current_assets)
-                referenced_dirs.update(self._current_dirs)
-                referenced_env.update(self._current_env)
+                referenced_assets.update(edges["assets"])
+                referenced_dirs.update(edges["dirs"])
+                referenced_env.update(edges["env"])
 
                 recorded_tests.append(
                     {
@@ -879,10 +1117,10 @@ class PythonTracer:
                         "durationMs": dur_ms,
                         "modules": sorted(test_mods),
                         "functions": prod_funcs,
-                        "assets": sorted(self._current_assets),
-                        "envKeys": sorted(self._current_env),
-                        "dirReads": sorted(self._current_dirs),
-                        "unskippable": self._current_unskippable,
+                        "assets": sorted(edges["assets"]),
+                        "envKeys": sorted(edges["env"]),
+                        "dirReads": sorted(edges["dirs"]),
+                        "unskippable": edges["unskippable"],
                     }
                 )
         finally:

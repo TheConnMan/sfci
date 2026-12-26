@@ -38,6 +38,33 @@ def run_cmd(
     return proc.returncode, proc.stdout, proc.stderr, round(time.perf_counter() - t0, 3)
 
 
+def parse_vitest_json_failed(json_path: Path, cwd: Path) -> list[str]:
+    if not json_path.exists():
+        return []
+    raw_json = json_path.read_text(encoding="utf-8")
+    idx = raw_json.find("{")
+    if idx == -1:
+        return []
+    try:
+        report = json.loads(raw_json[idx:])
+    except json.JSONDecodeError:
+        return ["<parse-error>"]
+    failed: list[str] = []
+    for fr in report.get("testResults", []):
+        raw = fr.get("name", "")
+        try:
+            rel = str(Path(raw).resolve().relative_to(cwd.resolve())).replace("\\", "/")
+        except ValueError:
+            rel = raw
+        for ar in fr.get("assertionResults", []):
+            if ar.get("status") == "failed":
+                anc = ar.get("ancestorTitles") or []
+                title = ar.get("title", "")
+                full = " > ".join([*anc, title]) if anc else title
+                failed.append(f"{rel}::{full}")
+    return sorted(set(failed))
+
+
 def run_action_entry(
     *,
     mode: str,
@@ -47,18 +74,21 @@ def run_action_entry(
     vitest_config: str = "",
     python_bin: str = "",
     pytest_args: str = "",
-) -> tuple[int, dict[str, str], str, float]:
+) -> tuple[int, dict[str, str], str, float, list[str]]:
     with tempfile.NamedTemporaryFile(prefix="sfci-bench-out-", suffix=".txt", delete=False) as tf:
         gh_out = Path(tf.name)
+    with tempfile.NamedTemporaryFile(prefix="sfci-bench-vjson-", suffix=".json", delete=False) as jf:
+        vjson_out = Path(jf.name)
+    vjson_out.unlink(missing_ok=True)
     try:
         env = dict(os.environ)
         env["SFCI_INPUT_MODE"] = mode
         env["SFCI_INPUT_LANGUAGE"] = language
         env["SFCI_INPUT_SCOPE"] = str(scope)
         env["SFCI_INPUT_GRAPH_PATH"] = graph_path
-        env["SFCI_DISABLE_STRACE"] = "1"
         env["SFCI_HMAC_KEY"] = "sfci-benchmark-hmac-key"
         env["GITHUB_OUTPUT"] = str(gh_out)
+        env["SFCI_VITEST_JSON_OUT"] = str(vjson_out)
         if vitest_config:
             env["SFCI_INPUT_VITEST_CONFIG"] = vitest_config
         if python_bin:
@@ -72,9 +102,11 @@ def run_action_entry(
                 if "=" in line:
                     k, v = line.split("=", 1)
                     outputs[k.strip()] = v.strip()
-        return rc, outputs, out + "\n" + err, dur
+        vitest_failed = parse_vitest_json_failed(vjson_out, scope)
+        return rc, outputs, out + "\n" + err, dur, vitest_failed
     finally:
         gh_out.unlink(missing_ok=True)
+        vjson_out.unlink(missing_ok=True)
 
 
 def run_vitest_gt(cmd: list[str], cwd: Path) -> tuple[bool, int, list[str], float]:
@@ -120,10 +152,10 @@ def benchmark_t3code() -> list[dict[str, Any]]:
 
     subprocess.check_call(["git", "checkout", "--", "."], cwd=str(T3_REPO))
     vp_bin = str(T3_PKG / "node_modules" / ".bin" / "vp")
-    graph_rel = "/tmp/sfci-t3-shared-synth.json"
-    Path(graph_rel).unlink(missing_ok=True)
+    graph_rel = ".sfci/graph.json"
+    (T3_PKG / graph_rel).unlink(missing_ok=True)
 
-    rc_rec, rec_out, rec_logs, rec_s = run_action_entry(
+    rc_rec, rec_out, rec_logs, rec_s, _ = run_action_entry(
         mode="record",
         language="vitest",
         scope=T3_PKG,
@@ -168,15 +200,16 @@ def benchmark_t3code() -> list[dict[str, Any]]:
             full_s = baseline_full_s
             gt_failed = []
 
-        rc_sel, sel_out, sel_logs, sfci_s = run_action_entry(
+        rc_sel, sel_out, sel_logs, sfci_s, sel_vitest_failed = run_action_entry(
             mode="select",
             language="vitest",
             scope=T3_PKG,
             graph_path=graph_rel,
             vitest_config="../../vite.config.ts",
         )
-        reproduced = (rc_sel != 0) if expect_fail else (rc_sel == 0)
-        assert reproduced, f"t3code {label} failed reproduction (rc={rc_sel}):\n{sel_logs[-500:]}"
+        missed = sorted(set(gt_failed) - set(sel_vitest_failed)) if expect_fail else []
+        reproduced = (rc_sel != 0 and len(missed) == 0 and len(sel_vitest_failed) > 0) if expect_fail else (rc_sel == 0)
+        assert reproduced, f"t3code {label} failed reproduction (rc={rc_sel}, missed={missed}):\n{sel_logs[-500:]}"
 
         sel_total = int(sel_out.get("total-tests") or total_tests)
         sel_count = int(sel_out.get("selected-tests") or 0)
@@ -216,10 +249,10 @@ def benchmark_pytest() -> list[dict[str, Any]]:
 
     subprocess.check_call(["git", "checkout", "--", "."], cwd=str(PYTEST_REPO))
     py_bin = os.path.abspath(str(PYTEST_REPO / ".venv" / "bin" / "python"))
-    graph_rel = "/tmp/sfci-pytest-synth.json"
-    Path(graph_rel).unlink(missing_ok=True)
+    graph_rel = ".sfci/graph.json"
+    (PYTEST_REPO / graph_rel).unlink(missing_ok=True)
 
-    rc_rec, rec_out, rec_logs, rec_s = run_action_entry(
+    rc_rec, rec_out, rec_logs, rec_s, _ = run_action_entry(
         mode="record",
         language="python",
         scope=PYTEST_REPO,
@@ -260,7 +293,7 @@ def benchmark_pytest() -> list[dict[str, Any]]:
             full_s = baseline_full_s
             gt_failed = []
 
-        rc_sel, sel_out, sel_logs, sfci_s = run_action_entry(
+        rc_sel, sel_out, sel_logs, sfci_s, _ = run_action_entry(
             mode="select",
             language="python",
             scope=PYTEST_REPO,

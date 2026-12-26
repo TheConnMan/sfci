@@ -6,7 +6,7 @@ Every team keeps hand-tuning path filters, matrix shards, and package caches jus
 
 ## Drop-in GitHub Actions usage
 
-Add one step to your workflow on stock `ubuntu-latest` runners (Node.js 22.13+):
+Add one step to your workflow on stock `ubuntu-latest` runners (Node.js 22.18+):
 
 ```yaml
 - uses: actions/checkout@v4
@@ -27,8 +27,8 @@ On pushes to the default branch, `sfci` runs the full suite, records the depende
 2. `src/adapters/ts/`: TypeScript and JavaScript post-transform hasher (`oxc-transform` + `oxc-parser`), Vitest V8 setup and runner, and `node --test` adapter with preload IO hooks.
 3. `src/adapters/python/sfci_py/`: Python 3.12+ AST hasher, `sys.monitoring` tracer, `pytest_sfci` plugin, and Linux `strace` OS-boundary tracer.
 4. `tests/contracts/`: Per-port contract suites for `AstHasherPort`, `GraphStorePort`, and `VcsPort`.
-5. `benchmarks/gauntlet/`: 64-case end-to-end adversarial soundness gauntlet (46 Python + 18 TypeScript/Vitest).
-6. `benchmarks/oss-miner/`: Real historical MIT OSS commit replay report (`REPORT.md`) and controlled synthetic mutation benchmark (`SYNTHETIC_MUTATIONS.md`).
+5. `benchmarks/gauntlet/`: 90-case end-to-end adversarial soundness gauntlet (57 Python + 33 TypeScript/Vitest/Node-test).
+6. `benchmarks/oss-miner/`: Historical reverse-patch MIT OSS commit replay report (`REPORT.md`), GitHub Actions CI-pair miner (`mine.py`), and controlled synthetic mutation benchmark (`SYNTHETIC_MUTATIONS.md`).
 
 ## Verification
 

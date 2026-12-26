@@ -25,13 +25,42 @@ from pathlib import Path
 
 SYSCALL_SPEC = (
     "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,"
-    "getdents,getdents64,connect,sendto,recvfrom,execve,fork,vfork,clone"
+    "getdents,getdents64,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3"
 )
 
 _LINE_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+(\w+)\((.*)\)\s+=\s+(.+)$")
+_UNFINISHED_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+(\w+)\((.*)\s+<unfinished \.\.\.>$")
+_RESUMED_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+<\.\.\.\s+(\w+)\s+resumed>(.*)\)\s+=\s+(.+)$")
 _QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _START_MARKER_PREFIX = "/__sfci_test_start__/"
 _END_MARKER_PREFIX = "/__sfci_test_end__/"
+
+
+def _reassemble_strace_lines(log_text: str) -> list[tuple[str, str, str, str]]:
+    """Parse strace lines and reassemble <unfinished ...> / <... resumed> pairs per PID."""
+    pending: dict[tuple[str, str], str] = {}
+    parsed: list[tuple[str, str, str, str]] = []
+    for raw in log_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = _LINE_RE.match(line)
+        if m:
+            pid = m.group(1) or m.group(2) or "0"
+            parsed.append((pid, m.group(3), m.group(4), m.group(5)))
+            continue
+        mu = _UNFINISHED_RE.match(line)
+        if mu:
+            pid = mu.group(1) or mu.group(2) or "0"
+            pending[(pid, mu.group(3))] = mu.group(4)
+            continue
+        mr = _RESUMED_RE.match(line)
+        if mr:
+            pid = mr.group(1) or mr.group(2) or "0"
+            syscall = mr.group(3)
+            prefix = pending.pop((pid, syscall), "")
+            parsed.append((pid, syscall, prefix + mr.group(4), mr.group(5)))
+    return parsed
 
 
 def strace_available() -> bool:
@@ -71,6 +100,14 @@ def _rel_if_in_repo(raw_path: str, repo_root: Path, cwd: Path) -> str | None:
                 or rel == ".git"
                 or rel.startswith(".sfci/")
                 or rel.startswith(".pytest_cache/")
+                or rel.startswith(".venv/")
+                or rel == ".venv"
+                or "/.venv/" in f"/{rel}/"
+                or rel.startswith("venv/")
+                or rel == "venv"
+                or "/venv/" in f"/{rel}/"
+                or "/site-packages/" in f"/{rel}/"
+                or rel.startswith("site-packages/")
             ):
                 return None
             return rel
@@ -93,10 +130,12 @@ def _apply_syscall_line(
     fd_to_dir: dict[tuple[str, str], str],
     bucket: dict,
     execve_state: list[int],
+    *,
+    skip_first_execve: bool = True,
 ) -> None:
     if syscall == "execve":
         execve_state[0] += 1
-        if execve_state[0] > 1:
+        if not skip_first_execve or execve_state[0] > 1:
             bucket["unskippable"] = True
         return
 
@@ -104,7 +143,7 @@ def _apply_syscall_line(
         bucket["unskippable"] = True
         return
 
-    if syscall == "clone":
+    if syscall in ("clone", "clone3"):
         if "CLONE_THREAD" not in args_str:
             bucket["unskippable"] = True
         return
@@ -188,13 +227,18 @@ def parse_strace_log(log_text: str, repo_root: Path, cwd: Path | None = None) ->
     fd_to_dir: dict[tuple[str, str], str] = {}
     execve_state = [0]
 
-    for line in log_text.splitlines():
-        m = _LINE_RE.match(line.strip())
-        if not m:
-            continue
-        pid = m.group(1) or m.group(2) or "0"
+    for pid, syscall, args_str, ret_str in _reassemble_strace_lines(log_text):
         _apply_syscall_line(
-            pid, m.group(3), m.group(4), m.group(5), repo_root, base_cwd, fd_to_dir, bucket, execve_state
+            pid,
+            syscall,
+            args_str,
+            ret_str,
+            repo_root,
+            base_cwd,
+            fd_to_dir,
+            bucket,
+            execve_state,
+            skip_first_execve=True,
         )
 
     return {
@@ -213,15 +257,7 @@ def parse_strace_per_test(log_text: str, repo_root: Path, cwd: Path | None = Non
     execve_state = [0]
     active_key: str | None = None
 
-    for line in log_text.splitlines():
-        m = _LINE_RE.match(line.strip())
-        if not m:
-            continue
-        pid = m.group(1) or m.group(2) or "0"
-        syscall = m.group(3)
-        args_str = m.group(4)
-        ret_str = m.group(5)
-
+    for pid, syscall, args_str, ret_str in _reassemble_strace_lines(log_text):
         if syscall in ("stat", "lstat", "newfstatat", "statx"):
             quoted = _QUOTED_RE.findall(args_str)
             if quoted:
@@ -236,7 +272,16 @@ def parse_strace_per_test(log_text: str, repo_root: Path, cwd: Path | None = Non
 
         if active_key is not None:
             _apply_syscall_line(
-                pid, syscall, args_str, ret_str, repo_root, base_cwd, fd_to_dir, per_test[active_key], execve_state
+                pid,
+                syscall,
+                args_str,
+                ret_str,
+                repo_root,
+                base_cwd,
+                fd_to_dir,
+                per_test[active_key],
+                execve_state,
+                skip_first_execve=False,
             )
 
     return {

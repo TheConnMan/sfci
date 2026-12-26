@@ -32,10 +32,14 @@ function isIgnoredTransientPath(p: string): boolean {
     p.startsWith(".vitest-cache/") ||
     p.includes("/.vitest-cache/") ||
     p.startsWith(".venv/") ||
+    p.includes("/.venv/") ||
     p.startsWith("venv/") ||
-    p.startsWith("node_modules/") ||
-    p.includes("/node_modules/")
+    p.includes("/venv/")
   );
+}
+
+function isIgnoredUntrackedPath(p: string): boolean {
+  return isIgnoredTransientPath(p) || p.startsWith("node_modules/") || p.includes("/node_modules/");
 }
 
 export class GitVcsAdapter implements VcsPort {
@@ -77,7 +81,7 @@ export class GitVcsAdapter implements VcsPort {
     }
     for (const entry of diff.stdout.split("\0")) {
       const norm = entry.replaceAll("\\", "/");
-      if (norm) changed.add(norm);
+      if (norm && !isIgnoredTransientPath(norm)) changed.add(norm);
     }
 
     const untracked = runGit(gitRoot, [
@@ -93,9 +97,69 @@ export class GitVcsAdapter implements VcsPort {
     }
     for (const entry of untracked.stdout.split("\0")) {
       const norm = entry.replaceAll("\\", "/");
-      if (norm) changed.add(norm);
+      if (norm && !isIgnoredUntrackedPath(norm)) changed.add(norm);
     }
 
-    return [...changed].filter((p) => !isIgnoredTransientPath(p)).sort();
+    return [...changed].sort();
+  }
+
+  /**
+   * Returns files strictly added or deleted since baseCommit (never modified existing files).
+   */
+  getAddedOrDeletedFilesSince(repoRoot: string, baseCommit: string): string[] {
+    const gitRoot = this.getRepoRoot(repoRoot) ?? repoRoot;
+    const result = new Set<string>();
+
+    const diff = runGit(gitRoot, [
+      "-c",
+      "core.quotePath=false",
+      "diff",
+      "--name-status",
+      "-z",
+      "--no-renames",
+      baseCommit,
+    ]);
+    if (diff.ok) {
+      const tokens = diff.stdout.split("\0");
+      for (let i = 0; i + 1 < tokens.length; i += 2) {
+        const status = tokens[i] ?? "";
+        const rel = (tokens[i + 1] ?? "").replaceAll("\\", "/");
+        if (!rel || isIgnoredTransientPath(rel)) continue;
+        if (status === "A" || status === "D") {
+          result.add(rel);
+        }
+      }
+    }
+
+    const untracked = runGit(gitRoot, [
+      "-c",
+      "core.quotePath=false",
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    if (untracked.ok) {
+      for (const entry of untracked.stdout.split("\0")) {
+        const norm = entry.replaceAll("\\", "/");
+        if (norm && !isIgnoredUntrackedPath(norm)) result.add(norm);
+      }
+    }
+
+    return [...result].sort();
+  }
+
+  /** Returns the set of all git-tracked repo-relative file paths. */
+  getTrackedFiles(repoRoot: string): Set<string> {
+    const gitRoot = this.getRepoRoot(repoRoot) ?? repoRoot;
+    const res = runGit(gitRoot, ["-c", "core.quotePath=false", "ls-files", "-z"]);
+    const out = new Set<string>();
+    if (res.ok) {
+      for (const entry of res.stdout.split("\0")) {
+        const norm = entry.replaceAll("\\", "/");
+        if (norm) out.add(norm);
+      }
+    }
+    return out;
   }
 }

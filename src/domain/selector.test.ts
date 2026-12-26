@@ -262,12 +262,13 @@ describe("selectAffectedTests soundness invariants", () => {
     assert.equal(plan.runAll, true);
   });
 
-  it("uses exact parent dirHashes for added file inside tracked non-root directory", async () => {
+  it("uses exact parent dirHashes for proven added file inside tracked non-root directory", async () => {
     const graph = baseGraph();
     const plan = await selectAffectedTests(
       graph,
       baseSnapshot({
         changedFiles: ["migrations/002_add.sql"],
+        addedOrDeletedFiles: ["migrations/002_add.sql"],
         currentDirHashes: { migrations: "dir_v2" },
       }),
       new FakeAstHasher({}),
@@ -276,6 +277,44 @@ describe("selectAffectedTests soundness invariants", () => {
     assert.deepEqual(
       plan.selected.map((s) => s.testId),
       ["tB", "tE2E"],
+    );
+  });
+
+  it("fails open when an existing unknown file is modified alongside a sibling addition in a tracked dir", async () => {
+    const graph = baseGraph();
+    const plan = await selectAffectedTests(
+      graph,
+      baseSnapshot({
+        changedFiles: ["migrations/001_init.dat", "migrations/002_add.sql"],
+        addedOrDeletedFiles: ["migrations/002_add.sql"],
+        currentDirHashes: { migrations: "dir_v2" },
+      }),
+      new FakeAstHasher({}),
+    );
+    assert.equal(plan.runAll, true);
+    assert.match(plan.runAllReason ?? "", /001_init\.dat/);
+  });
+
+  it("unconditionally re-hashes recorded assets even when omitted from git changedFiles", async () => {
+    const graph = baseGraph();
+    const map: Record<string, string> = {
+      "config/rates.json": "cfg_v2",
+      "src/a.test.ts": "ta_v1",
+      "src/b.test.ts": "tb_v1",
+      "src/e2e.test.ts": "te_v1",
+    };
+    const plan = await selectAffectedTests(
+      graph,
+      baseSnapshot({
+        changedFiles: [],
+        hashRawFile: (p) => map[p] ?? "other",
+      }),
+      new FakeAstHasher({}),
+    );
+    assert.equal(plan.runAll, false);
+    assert.deepEqual(
+      plan.selected.map((s) => s.testId),
+      ["tA", "tE2E"],
     );
   });
 

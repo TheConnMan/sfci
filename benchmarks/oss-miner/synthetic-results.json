@@ -5,14 +5,14 @@
     "language": "TypeScript (Vitest / Vite+)",
     "case": "comment-only edit (cliRelease.ts)",
     "totalTests": 1848,
-    "selectedTests": 388,
-    "skipPct": 79.0,
+    "selectedTests": 40,
+    "skipPct": 97.8,
     "gtFailingCount": 0,
     "recall": 1.0,
-    "fullSeconds": 8.369,
-    "sfciSeconds": 2.88,
-    "speedup": 2.91,
-    "recordSeconds": 16.093
+    "fullSeconds": 8.168,
+    "sfciSeconds": 3.323,
+    "speedup": 2.46,
+    "recordSeconds": 13.985
   },
   {
     "repo": "pingdotgg/t3code (packages/shared)",
@@ -20,14 +20,14 @@
     "language": "TypeScript (Vitest / Vite+)",
     "case": "cliRelease.ts tar command bug",
     "totalTests": 1848,
-    "selectedTests": 389,
-    "skipPct": 79.0,
+    "selectedTests": 43,
+    "skipPct": 97.7,
     "gtFailingCount": 1,
     "recall": 1.0,
-    "fullSeconds": 8.265,
-    "sfciSeconds": 2.909,
-    "speedup": 2.84,
-    "recordSeconds": 16.093
+    "fullSeconds": 8.834,
+    "sfciSeconds": 3.417,
+    "speedup": 2.59,
+    "recordSeconds": 13.985
   },
   {
     "repo": "pingdotgg/t3code (packages/shared)",
@@ -35,14 +35,14 @@
     "language": "TypeScript (Vitest / Vite+)",
     "case": "threadPullRequests.ts visibility bug",
     "totalTests": 1848,
-    "selectedTests": 391,
-    "skipPct": 78.8,
+    "selectedTests": 44,
+    "skipPct": 97.6,
     "gtFailingCount": 2,
     "recall": 1.0,
-    "fullSeconds": 9.317,
-    "sfciSeconds": 3.197,
-    "speedup": 2.91,
-    "recordSeconds": 16.093
+    "fullSeconds": 8.368,
+    "sfciSeconds": 3.561,
+    "speedup": 2.35,
+    "recordSeconds": 13.985
   },
   {
     "repo": "pingdotgg/t3code (packages/shared)",
@@ -50,14 +50,14 @@
     "language": "TypeScript (Vitest / Vite+)",
     "case": "markdownTaskList.ts plainText bug",
     "totalTests": 1848,
-    "selectedTests": 388,
-    "skipPct": 79.0,
+    "selectedTests": 45,
+    "skipPct": 97.6,
     "gtFailingCount": 2,
     "recall": 1.0,
-    "fullSeconds": 8.779,
-    "sfciSeconds": 3.043,
-    "speedup": 2.88,
-    "recordSeconds": 16.093
+    "fullSeconds": 8.176,
+    "sfciSeconds": 2.877,
+    "speedup": 2.84,
+    "recordSeconds": 13.985
   },
   {
     "repo": "pingdotgg/t3code (packages/shared)",
@@ -65,14 +65,14 @@
     "language": "TypeScript (Vitest / Vite+)",
     "case": "threadSearch.ts combining mark bug",
     "totalTests": 1848,
-    "selectedTests": 391,
-    "skipPct": 78.8,
+    "selectedTests": 43,
+    "skipPct": 97.7,
     "gtFailingCount": 3,
     "recall": 1.0,
-    "fullSeconds": 8.745,
-    "sfciSeconds": 3.259,
-    "speedup": 2.68,
-    "recordSeconds": 16.093
+    "fullSeconds": 8.753,
+    "sfciSeconds": 2.817,
+    "speedup": 3.11,
+    "recordSeconds": 13.985
   },
   {
     "repo": "pingdotgg/t3code (packages/shared)",
@@ -80,14 +80,14 @@
     "language": "TypeScript (Vitest / Vite+)",
     "case": "oauthCallback.ts URL parse bug",
     "totalTests": 1848,
-    "selectedTests": 392,
-    "skipPct": 78.8,
+    "selectedTests": 45,
+    "skipPct": 97.6,
     "gtFailingCount": 2,
     "recall": 1.0,
-    "fullSeconds": 8.456,
-    "sfciSeconds": 2.973,
-    "speedup": 2.84,
-    "recordSeconds": 16.093
+    "fullSeconds": 8.198,
+    "sfciSeconds": 2.843,
+    "speedup": 2.88,
+    "recordSeconds": 13.985
   },
   {
     "repo": "pingdotgg/t3code (packages/shared)",
@@ -95,14 +95,14 @@
     "language": "TypeScript (Vitest / Vite+)",
     "case": "hostRequest.ts mask email bug",
     "totalTests": 1848,
-    "selectedTests": 389,
-    "skipPct": 79.0,
+    "selectedTests": 43,
+    "skipPct": 97.7,
     "gtFailingCount": 1,
     "recall": 1.0,
-    "fullSeconds": 8.129,
-    "sfciSeconds": 2.855,
-    "speedup": 2.85,
-    "recordSeconds": 16.093
+    "fullSeconds": 8.257,
+    "sfciSeconds": 2.787,
+    "speedup": 2.96,
+    "recordSeconds": 13.985
   },
   {
     "repo": "pytest-dev/pytest (core suite)",
@@ -110,14 +110,14 @@
     "language": "Python 3.12 (pytest)",
     "case": "comment-only edit (nodes.py)",
     "totalTests": 625,
-    "selectedTests": 27,
-    "skipPct": 95.7,
+    "selectedTests": 21,
+    "skipPct": 96.6,
     "gtFailingCount": 0,
     "recall": 1.0,
-    "fullSeconds": 15.333,
-    "sfciSeconds": 4.691,
-    "speedup": 3.27,
-    "recordSeconds": 26.363
+    "fullSeconds": 15.661,
+    "sfciSeconds": 4.883,
+    "speedup": 3.21,
+    "recordSeconds": 73.687
   },
   {
     "repo": "pytest-dev/pytest (core suite)",
@@ -129,10 +129,10 @@
     "skipPct": 0.0,
     "gtFailingCount": 45,
     "recall": 1.0,
-    "fullSeconds": 14.978,
-    "sfciSeconds": 15.967,
-    "speedup": 0.94,
-    "recordSeconds": 26.363
+    "fullSeconds": 15.445,
+    "sfciSeconds": 16.054,
+    "speedup": 0.96,
+    "recordSeconds": 73.687
   },
   {
     "repo": "pytest-dev/pytest (core suite)",
@@ -140,13 +140,13 @@
     "language": "Python 3.12 (pytest)",
     "case": "assertion/rewrite.py rewrite_asserts bug",
     "totalTests": 625,
-    "selectedTests": 324,
-    "skipPct": 48.2,
+    "selectedTests": 620,
+    "skipPct": 0.8,
     "gtFailingCount": 47,
     "recall": 1.0,
-    "fullSeconds": 15.09,
-    "sfciSeconds": 14.965,
-    "speedup": 1.01,
-    "recordSeconds": 26.363
+    "fullSeconds": 15.425,
+    "sfciSeconds": 16.122,
+    "speedup": 0.96,
+    "recordSeconds": 73.687
   }
 ]

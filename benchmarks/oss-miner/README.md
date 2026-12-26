@@ -1,14 +1,10 @@
-# sfci OSS Failure Miner (MIT-Licensed Repositories Only)
+# sfci OSS Failure Miner and Commit Replay Suite (MIT-Licensed Repositories Only)
 
-Mines historical fail-then-fix commit pairs from pull requests on strictly MIT-licensed open-source repositories (`license.spdx_id == "MIT"` verified via GitHub API) to build an empirical recall benchmark corpus.
+Two complementary empirical evaluation harnesses for strictly MIT-licensed open-source repositories (`license.spdx_id == "MIT"` verified via GitHub API):
 
-## How it works
-
-1. Verifies each repository's GitHub API `license.spdx_id == "MIT"` and rejects any non-MIT repository automatically.
-2. Fetches recent `pull_request` GitHub Actions workflow runs via official `gh api` endpoints, grouping chronologically by `(head_repo, head_branch, workflow_name)`.
-3. Detects consecutive commit pairs `(broken_sha -> fix_sha)` where a test workflow flipped from `failure` to `success`.
-4. Filters out flakes and empty reruns by requiring real code file changes in `compare/{broken_sha}...{fix_sha}`.
-5. Replays mined pairs via `replay.py` in isolated scratch checkouts using `sfci`'s real pytest plugin and Vitest V8 adapter to measure empirical recall, skip rate, and wall-clock speedup.
+1. `mine.py`: Mines historical fail-then-fix pull-request CI workflow-run pairs (`broken_sha -> fix_sha`) via official `gh api` endpoints, grouping chronologically by `(head_repo, head_branch, workflow_name)` and filtering out flakes by requiring real code diffs.
+2. `replay.py`: Replays historical production-code commits in reverse (`git diff C C~1 -- <prod_files>`) against passing HEAD checkouts through the real `src/action-entry.ts` pipeline (with Linux `strace` enabled on Python, Vitest `loadConfigFromFile` and whole-file execution without `-t`, and structured per-test failing-ID containment `gt_failed <= sel_failed` from pytest and Vitest JSON reports) to produce `REPORT.md` and `results.json`.
+3. `benchmark-oss.py`: Runs controlled synthetic mutations through the same `src/action-entry.ts` pipeline with structured per-test failing-ID verification to produce `SYNTHETIC_MUTATIONS.md`.
 
 ## Usage
 
@@ -16,4 +12,5 @@ Mines historical fail-then-fix commit pairs from pull requests on strictly MIT-l
 python3 benchmarks/oss-miner/mine.py --self-test
 python3 benchmarks/oss-miner/mine.py --prs-per-repo 150 --max-pairs-per-repo 20 --out benchmarks/oss-miner/dataset.json
 python3 benchmarks/oss-miner/replay.py
+python3 benchmarks/oss-miner/benchmark-oss.py
 ```

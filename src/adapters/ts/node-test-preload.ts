@@ -49,6 +49,48 @@ function patchProtoMethod(
   Reflect.set(proto, key, wrapper(origFn));
 }
 
+const IGNORED_NODE_ENV_KEYS = new Set([
+  "NODE_TEST_CONTEXT",
+  "FORCE_COLOR",
+  "NO_COLOR",
+  "COLORTERM",
+  "TERM",
+  "WATCH_REPORT_DEPENDENCIES",
+  "NODE_V8_COVERAGE",
+  "CI",
+  "GITHUB_ACTIONS",
+  "GITHUB_WORKFLOW",
+  "GITHUB_RUN_ID",
+  "GITHUB_RUN_NUMBER",
+  "GITHUB_JOB",
+  "GITHUB_ACTION",
+  "GITHUB_ACTOR",
+  "GITHUB_REPOSITORY",
+  "GITHUB_EVENT_NAME",
+  "GITHUB_EVENT_PATH",
+  "GITHUB_WORKSPACE",
+  "GITHUB_SHA",
+  "GITHUB_REF",
+  "GITHUB_REF_NAME",
+  "GITHUB_REF_TYPE",
+  "GITHUB_HEAD_REF",
+  "GITHUB_BASE_REF",
+  "GITHUB_OUTPUT",
+  "GITHUB_STEP_SUMMARY",
+  "GITHUB_ENV",
+  "GITHUB_PATH",
+  "RUNNER_OS",
+  "RUNNER_ARCH",
+  "RUNNER_TEMP",
+  "RUNNER_TOOL_CACHE",
+]);
+
+function isIgnoredNodeEnvKey(prop: string): boolean {
+  if (prop.startsWith("SFCI_") || prop.startsWith("NAPI_RS_")) return true;
+  if (isSecretEnvKey(prop)) return false;
+  return IGNORED_NODE_ENV_KEYS.has(prop);
+}
+
 if (ioOutPath) {
   const cjsRequire = NodeModule.createRequire(import.meta.url);
   const assets = new Set<string>();
@@ -101,6 +143,26 @@ if (ioOutPath) {
     if (rel) dirs.add(rel);
   };
 
+  const recordGlob = (pattern: unknown, opts: unknown): void => {
+    const baseCwd =
+      isRecord(opts) && opts["cwd"] !== undefined
+        ? (pathToString(opts["cwd"]) ?? process.cwd())
+        : process.cwd();
+    const patterns = Array.isArray(pattern) ? pattern : [pattern];
+    for (const pat of patterns) {
+      const s = pathToString(pat);
+      if (!s) continue;
+      const wildcardIdx = s.search(/[*?[\]{}]/);
+      const prefix = wildcardIdx === -1 ? s : s.slice(0, wildcardIdx);
+      const dirCandidate = prefix ? NodePath.resolve(baseCwd, prefix) : NodePath.resolve(baseCwd);
+      const targetDir =
+        NodeFS.existsSync(dirCandidate) && NodeFS.statSync(dirCandidate).isDirectory()
+          ? dirCandidate
+          : NodePath.dirname(dirCandidate);
+      recordDir(targetDir);
+    }
+  };
+
   const recordStat = (p: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
@@ -115,18 +177,25 @@ if (ioOutPath) {
   const mutableFS: unknown = cjsRequire("node:fs");
   const mutableFSPromises: unknown = cjsRequire("node:fs/promises");
   const mutableChildProcess: unknown = cjsRequire("node:child_process");
+  const mutableWorkerThreads: unknown = cjsRequire("node:worker_threads");
 
   if (isRecord(mutableFS)) {
-    for (const fnName of ["readFileSync", "readFile", "createReadStream"]) {
+    for (const fnName of ["readFileSync", "readFile", "createReadStream", "openSync", "open"]) {
       patchMethod(mutableFS, fnName, (orig) => (p, ...rest) => {
         recordAsset(p);
         return orig(p, ...rest);
       });
     }
-    for (const fnName of ["readdirSync", "readdir"]) {
+    for (const fnName of ["readdirSync", "readdir", "opendirSync", "opendir"]) {
       patchMethod(mutableFS, fnName, (orig) => (p, ...rest) => {
         recordDir(p);
         return orig(p, ...rest);
+      });
+    }
+    for (const fnName of ["globSync", "glob"]) {
+      patchMethod(mutableFS, fnName, (orig) => (pat, opts, ...rest) => {
+        recordGlob(pat, opts);
+        return orig(pat, opts, ...rest);
       });
     }
     for (const fnName of [
@@ -134,9 +203,13 @@ if (ioOutPath) {
       "statSync",
       "lstatSync",
       "readlinkSync",
+      "accessSync",
+      "realpathSync",
       "stat",
       "lstat",
       "readlink",
+      "access",
+      "realpath",
     ]) {
       patchMethod(mutableFS, fnName, (orig) => (p, ...rest) => {
         recordStat(p);
@@ -146,15 +219,23 @@ if (ioOutPath) {
   }
 
   if (isRecord(mutableFSPromises)) {
-    patchMethod(mutableFSPromises, "readFile", (orig) => (p, ...rest) => {
-      recordAsset(p);
-      return orig(p, ...rest);
+    for (const fnName of ["readFile", "open"]) {
+      patchMethod(mutableFSPromises, fnName, (orig) => (p, ...rest) => {
+        recordAsset(p);
+        return orig(p, ...rest);
+      });
+    }
+    for (const fnName of ["readdir", "opendir"]) {
+      patchMethod(mutableFSPromises, fnName, (orig) => (p, ...rest) => {
+        recordDir(p);
+        return orig(p, ...rest);
+      });
+    }
+    patchMethod(mutableFSPromises, "glob", (orig) => (pat, opts, ...rest) => {
+      recordGlob(pat, opts);
+      return orig(pat, opts, ...rest);
     });
-    patchMethod(mutableFSPromises, "readdir", (orig) => (p, ...rest) => {
-      recordDir(p);
-      return orig(p, ...rest);
-    });
-    for (const fnName of ["stat", "lstat", "readlink"]) {
+    for (const fnName of ["stat", "lstat", "readlink", "access", "realpath"]) {
       patchMethod(mutableFSPromises, fnName, (orig) => (p, ...rest) => {
         recordStat(p);
         return orig(p, ...rest);
@@ -179,6 +260,19 @@ if (ioOutPath) {
     }
   }
 
+  if (isRecord(mutableWorkerThreads)) {
+    const origWorker = Reflect.get(mutableWorkerThreads, "Worker");
+    if (typeof origWorker === "function") {
+      const wrappedWorker = new Proxy(origWorker, {
+        construct(target, args, newTarget) {
+          unskippable = true;
+          return Reflect.construct(target, args, newTarget);
+        },
+      });
+      Reflect.set(mutableWorkerThreads, "Worker", wrappedWorker);
+    }
+  }
+
   patchProtoMethod(
     NodeNet.Socket.prototype,
     "connect",
@@ -194,7 +288,7 @@ if (ioOutPath) {
   const rawEnv = process.env;
   const envProxy = new Proxy(rawEnv, {
     get(target, prop, receiver) {
-      if (typeof prop === "string" && !prop.startsWith("SFCI_") && prop !== "NODE_V8_COVERAGE") {
+      if (typeof prop === "string" && !isIgnoredNodeEnvKey(prop)) {
         if (isSecretEnvKey(prop)) unskippable = true;
         else envKeys.add(prop);
       }
@@ -207,7 +301,7 @@ if (ioOutPath) {
       return Reflect.deleteProperty(target, prop);
     },
     has(target, prop) {
-      if (typeof prop === "string" && !prop.startsWith("SFCI_") && prop !== "NODE_V8_COVERAGE") {
+      if (typeof prop === "string" && !isIgnoredNodeEnvKey(prop)) {
         if (isSecretEnvKey(prop)) unskippable = true;
         else envKeys.add(prop);
       }

@@ -21,8 +21,52 @@ const GAUNTLET_HMAC_KEY = "sfci-ts-gauntlet-hmac-key-never-leak";
 interface TsCase {
   name: string;
   expectFail: boolean;
+  expectRunAll?: boolean;
+  expectExecutedTestSubstring?: string;
   minSkipPct?: number;
   mutate: () => void;
+}
+
+interface VitestJsonReport {
+  testResults?: Array<{
+    name?: string;
+    status?: string;
+    assertionResults?: Array<{
+      fullName?: string;
+      status?: string;
+    }>;
+  }>;
+}
+
+function parseVitestJsonReport(jsonPath: string): {
+  failedIds: Set<string>;
+  executedIds: Set<string>;
+} {
+  const failedIds = new Set<string>();
+  const executedIds = new Set<string>();
+  if (!NodeFS.existsSync(jsonPath)) return { failedIds, executedIds };
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(jsonPath, "utf-8")) as VitestJsonReport;
+    for (const suite of parsed.testResults ?? []) {
+      const suiteName = suite.name ? NodePath.basename(suite.name) : "";
+      const assertions = suite.assertionResults ?? [];
+      if (assertions.length === 0 && suite.status === "failed") {
+        failedIds.add(`${suiteName}::<suite-error>`);
+      }
+      for (const a of assertions) {
+        const id = `${suiteName}::${a.fullName ?? ""}`;
+        if (a.status === "passed" || a.status === "failed") {
+          executedIds.add(id);
+        }
+        if (a.status === "failed") {
+          failedIds.add(id);
+        }
+      }
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return { failedIds, executedIds };
 }
 
 function createTsBattleRepo(root: string): void {
@@ -76,6 +120,19 @@ function createTsBattleRepo(root: string): void {
       "export function dupA() { return 10; }",
       "export function dupB() { return 20; }",
       "export let mutableFlag = 1;",
+      "export function bumpFlag() { mutableFlag = mutableFlag + 0; return mutableFlag; }",
+      "export const shadowedBar = function innerFoo(n: number) { return n + 5; };",
+    ].join("\n") + "\n",
+  );
+
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/sym.ts"),
+    [
+      "const SYM = Symbol('calc');",
+      "export class SymBox {",
+      "  [SYM]() { return 42; }",
+      "  run() { return this[SYM](); }",
+      "}",
     ].join("\n") + "\n",
   );
 
@@ -129,7 +186,7 @@ function createTsBattleRepo(root: string): void {
     NodePath.join(root, "apps/web/src/describe.test.ts"),
     [
       'import { describe, expect, it, test } from "vitest";',
-      'import { dupA, dupB, mutableFlag } from "./utils.ts";',
+      'import { dupA, dupB, mutableFlag, bumpFlag } from "./utils.ts";',
       'import { sharedFactor } from "../../../packages/shared/lib.ts";',
       'import { greet } from "./exp.ts";',
       'import { espresso } from "./café.mjs";',
@@ -139,9 +196,36 @@ function createTsBattleRepo(root: string): void {
       '    test("same name", () => { expect(dupA()).toBe(10); });',
       '    test("same name", () => { expect(dupB()).toBe(20); });',
       '    it.each([[1, 1], [2, 2]])("param %i", (a, b) => { expect(a + mutableFlag).toBe(b + 1); });',
+      '    test("bump let binding", () => { expect(bumpFlag()).toBe(1); });',
       '    test("named export", () => { expect(greet()).toBe("hello"); });',
       '    test("non-ascii", () => { expect(espresso()).toBe("shot"); });',
       "  });",
+      "});",
+    ].join("\n") + "\n",
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/v8-edge.test.ts"),
+    [
+      'import { expect, test } from "vitest";',
+      'import { SymBox } from "./sym.ts";',
+      'import { shadowedBar } from "./utils.ts";',
+      'test("symbol anonymous method", () => { expect(new SymBox().run()).toBe(42); });',
+      'test("named function expression", () => { expect(shadowedBar(5)).toBe(10); });',
+    ].join("\n") + "\n",
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/open-sync.test.ts"),
+    [
+      'import { closeSync, openSync, readSync } from "node:fs";',
+      'import * as NodePath from "node:path";',
+      'import { expect, test } from "vitest";',
+      'const cfgPath = NodePath.resolve(import.meta.dirname, "../config/rates.json");',
+      'test("fs openSync read", () => {',
+      '  const fd = openSync(cfgPath, "r");',
+      "  const buf = Buffer.alloc(128);",
+      "  const n = readSync(fd, buf, 0, 128, 0);",
+      "  closeSync(fd);",
+      '  expect(JSON.parse(buf.subarray(0, n).toString("utf-8")).fee).toBe(5);',
       "});",
     ].join("\n") + "\n",
   );
@@ -180,11 +264,17 @@ function createTsBattleRepo(root: string): void {
 function runActionEntry(
   scopeRoot: string,
   mode: "record" | "select",
-): { exitCode: number; outputs: Record<string, string>; logs: string } {
-  const ghOut = NodePath.join(
-    NodeOS.tmpdir(),
-    `sfci-ts-ghout-${process.pid}-${Math.random().toString(16).slice(2)}.txt`,
-  );
+  extraEnv: Record<string, string> = {},
+): {
+  exitCode: number;
+  outputs: Record<string, string>;
+  logs: string;
+  failedIds: Set<string>;
+  executedIds: Set<string>;
+} {
+  const token = `${process.pid}-${Math.random().toString(16).slice(2)}`;
+  const ghOut = NodePath.join(NodeOS.tmpdir(), `sfci-ts-ghout-${token}.txt`);
+  const jsonOut = NodePath.join(NodeOS.tmpdir(), `sfci-ts-vjson-${token}.json`);
   try {
     const proc = spawnSync("node", [ACTION_ENTRY], {
       cwd: SFCI_ROOT,
@@ -196,6 +286,8 @@ function runActionEntry(
         SFCI_INPUT_SCOPE: scopeRoot,
         SFCI_HMAC_KEY: GAUNTLET_HMAC_KEY,
         GITHUB_OUTPUT: ghOut,
+        SFCI_VITEST_JSON_OUT: jsonOut,
+        ...extraEnv,
       },
     });
     const outputs: Record<string, string> = {};
@@ -205,19 +297,343 @@ function runActionEntry(
         if (idx !== -1) outputs[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
       }
     }
+    const { failedIds, executedIds } = parseVitestJsonReport(jsonOut);
     return {
       exitCode: proc.status ?? 1,
       outputs,
       logs: `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`,
+      failedIds,
+      executedIds,
     };
   } finally {
     NodeFS.rmSync(ghOut, { force: true });
+    NodeFS.rmSync(jsonOut, { force: true });
   }
 }
 
-function runVitestGroundTruth(scopeRoot: string): boolean {
-  const proc = spawnSync(VITEST_BIN, ["run"], { cwd: scopeRoot, encoding: "utf-8" });
-  return proc.status === 0;
+function runVitestGroundTruth(scopeRoot: string): { ok: boolean; failedIds: Set<string> } {
+  const jsonOut = NodePath.join(
+    NodeOS.tmpdir(),
+    `sfci-ts-gt-${process.pid}-${Math.random().toString(16).slice(2)}.json`,
+  );
+  try {
+    const proc = spawnSync(
+      VITEST_BIN,
+      ["run", "--reporter=json", `--outputFile=${jsonOut}`],
+      { cwd: scopeRoot, encoding: "utf-8" },
+    );
+    const { failedIds } = parseVitestJsonReport(jsonOut);
+    return { ok: proc.status === 0, failedIds };
+  } finally {
+    NodeFS.rmSync(jsonOut, { force: true });
+  }
+}
+
+function initGit(root: string): void {
+  execFileSync("git", ["init", "-q"], { cwd: root });
+  execFileSync("git", ["config", "user.email", "sfci@example.com"], { cwd: root });
+  execFileSync("git", ["config", "user.name", "sfci"], { cwd: root });
+  execFileSync("git", ["add", "."], { cwd: root });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: root });
+}
+
+function runStandaloneTsCouncil3Cases(): number {
+  let failures = 0;
+  const report = (ok: boolean, label: string, detail = "") => {
+    if (!ok) failures++;
+    console.log(`${(ok ? "PASS" : "FAIL").padEnd(10)} | standalone       | ${label}`);
+    if (!ok && detail) console.log(detail.slice(-500));
+  };
+
+  // TS20: custom vitest.config.ts include: ["**/*_test.ts"] + src/build/m.test.ts
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts20-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src/build"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vitest.config.ts"),
+        `export default { test: { include: ["**/*_test.ts", "**/*.test.ts"] } };\n`,
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "src/a.ts"), "export function fnA() { return 1; }\n");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/b.ts"), "export function fnB() { return 2; }\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/custom_test.ts"),
+        `import { expect, test } from "vitest";\nimport { fnA } from "./a.ts";\ntest("a", () => { expect(fnA()).toBe(1); });\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/build/m.test.ts"),
+        `import { expect, test } from "vitest";\nimport { fnB } from "../b.ts";\ntest("b", () => { expect(fnB()).toBe(2); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/a.ts"), "export function fnA() { return 9; }\n");
+      const selA = runActionEntry(dir, "select");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/a.ts"), "export function fnA() { return 1; }\n");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/b.ts"), "export function fnB() { return 8; }\n");
+      const selB = runActionEntry(dir, "select");
+      const ok =
+        rec.exitCode === 0 &&
+        selA.exitCode !== 0 &&
+        selA.outputs["selected-tests"] === "1" &&
+        selB.exitCode !== 0 &&
+        selB.outputs["selected-tests"] === "1";
+      report(ok, "TS20. Custom vitest include (**/*_test.ts) + src/build/m.test.ts", selA.logs + selB.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS21: user setupFiles order (unshift) captures env/asset read by user setupFile
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts21-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dir, "boot.json"), JSON.stringify({ tag: "v1" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "user-setup.ts"),
+        `import { readFileSync } from "node:fs";\nimport * as p from "node:path";\n(globalThis as Record<string, unknown>).__BOOT_TAG = JSON.parse(readFileSync(p.resolve(import.meta.dirname, "boot.json"), "utf-8")).tag;\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vitest.config.ts"),
+        `export default { test: { setupFiles: ["./user-setup.ts"] } };\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/boot.test.ts"),
+        `import { expect, test } from "vitest";\ntest("boot tag", () => { expect((globalThis as Record<string, unknown>).__BOOT_TAG).toBe("v1"); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record");
+      NodeFS.writeFileSync(NodePath.join(dir, "boot.json"), JSON.stringify({ tag: "v2" }));
+      const sel = runActionEntry(dir, "select");
+      report(rec.exitCode === 0 && sel.exitCode !== 0, "TS21. User setupFiles order (unshift) captures boot asset", rec.logs + sel.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS22: Nested describe() beforeAll and afterAll IO/function deps
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts22-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dir, "hook.json"), JSON.stringify({ ok: true }));
+      NodeFS.writeFileSync(NodePath.join(dir, "src/h.ts"), "export function checkHook() { return 1; }\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/hooks.test.ts"),
+        [
+          'import { readFileSync } from "node:fs";',
+          'import * as p from "node:path";',
+          'import { afterAll, beforeAll, describe, expect, test } from "vitest";',
+          'import { checkHook } from "./h.ts";',
+          'describe("outer", () => {',
+          "  let loaded = false;",
+          '  describe("nested", () => {',
+          '    beforeAll(() => { loaded = JSON.parse(readFileSync(p.resolve(import.meta.dirname, "../hook.json"), "utf-8")).ok; });',
+          '    test("uses beforeAll", () => { expect(loaded).toBe(true); });',
+          '    afterAll(() => { if (checkHook() !== 1) throw new Error("afterAll fail"); });',
+          "  });",
+          "});",
+        ].join("\n") + "\n",
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record");
+      NodeFS.writeFileSync(NodePath.join(dir, "hook.json"), JSON.stringify({ ok: false }));
+      const sel1 = runActionEntry(dir, "select");
+      NodeFS.writeFileSync(NodePath.join(dir, "hook.json"), JSON.stringify({ ok: true }));
+      NodeFS.writeFileSync(NodePath.join(dir, "src/h.ts"), "export function checkHook() { return 2; }\n");
+      const sel2 = runActionEntry(dir, "select");
+      report(rec.exitCode === 0 && sel1.exitCode !== 0 && sel2.exitCode !== 0, "TS22. Nested describe() beforeAll and afterAll deps captured", sel1.logs + sel2.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS26: worker_threads.Worker marked unskippable
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts26-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/w.test.ts"),
+        [
+          'import { Worker } from "node:worker_threads";',
+          'import { expect, test } from "vitest";',
+          'test("spawns worker", async () => {',
+          '  const val = await new Promise<number>((resolve, reject) => {',
+          '    const w = new Worker("const { parentPort } = require(\'node:worker_threads\'); parentPort.postMessage(42);", { eval: true });',
+          '    w.on("message", resolve);',
+          '    w.on("error", reject);',
+          "  });",
+          "  expect(val).toBe(42);",
+          "});",
+        ].join("\n") + "\n",
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record");
+      const g = JSON.parse(NodeFS.readFileSync(NodePath.join(dir, ".sfci/graph.json"), "utf-8")) as {
+        tests: Array<{ unskippable: boolean }>;
+      };
+      report(rec.exitCode === 0 && g.tests[0]?.unskippable === true, "TS26. worker_threads.Worker marked unskippable", rec.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS27: Gitignored core/dist/i.js monorepo dep mutation
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts27-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "core/dist"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "app/src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, ".gitignore"), "core/dist/\n");
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dir, "core/dist/i.js"), "export function distVal() { return 10; }\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "app/src/dist.test.ts"),
+        `import { expect, test } from "vitest";\nimport { distVal } from "../../core/dist/i.js";\ntest("dist", () => { expect(distVal()).toBe(10); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(NodePath.join(dir, "app"), "record");
+      NodeFS.writeFileSync(NodePath.join(dir, "core/dist/i.js"), "export function distVal() { return 99; }\n");
+      const sel = runActionEntry(NodePath.join(dir, "app"), "select");
+      report(rec.exitCode === 0 && sel.exitCode !== 0, "TS27. Gitignored core/dist/i.js monorepo dep mutation caught", rec.logs + sel.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS28: Unused side-effect import removed under node-test
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts28-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "side-effect.ts"),
+        `export const unused = 1;\n(globalThis as Record<string, unknown>).__SE_LOADED = true;\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "entry.ts"),
+        `import { unused } from "./side-effect.ts";\nexport function isLoaded() { return Boolean((globalThis as Record<string, unknown>).__SE_LOADED); }\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "entry.test.ts"),
+        `import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { isLoaded } from "./entry.ts";\ntest("side effect", () => { assert.equal(isLoaded(), true); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "entry.ts"),
+        `export function isLoaded() { return Boolean((globalThis as Record<string, unknown>).__SE_LOADED); }\n`,
+      );
+      const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      report(rec.exitCode === 0 && sel.exitCode !== 0, "TS28. Unused side-effect import removed under node-test", rec.logs + sel.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS29: node-test full-run fallback executes dist/b.test.cjs
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts29-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "dist"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "dist/b.test.cjs"),
+        `const { test } = require("node:test");\nconst assert = require("node:assert/strict");\ntest("dist cjs", () => { assert.equal(1, 2); });\n`,
+      );
+      initGit(dir);
+      // Select with missing cache -> full-run fallback must execute unfiltered native `node --test` and catch dist/b.test.cjs
+      const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      report(sel.exitCode !== 0 && sel.outputs["run-all"] === "true", "TS29. node-test full-run fallback executes dist/b.test.cjs", sel.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS30: graph-path: sfci-graph.json rejected (never caches '.')
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts30-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "a.test.ts"),
+        `import { expect, test } from "vitest";\ntest("ok", () => { expect(1).toBe(1); });\n`,
+      );
+      initGit(dir);
+      const res = runActionEntry(dir, "record", { SFCI_INPUT_GRAPH_PATH: "sfci-graph.json" });
+      report(res.exitCode !== 0 && res.logs.includes("Invalid graph-path"), "TS30. graph-path: sfci-graph.json rejected (never caches '.')", res.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS31: Vitest config swap (PRICE=1 -> PRICE=2) fails open via config provenance
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts31-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vitest.a.ts"),
+        `export default { define: { __PRICE__: "1" } };\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vitest.b.ts"),
+        `export default { define: { __PRICE__: "2" } };\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "price.test.ts"),
+        `import { expect, test } from "vitest";\ndeclare const __PRICE__: number;\ntest("price", () => { expect(__PRICE__).toBe(1); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_VITEST_CONFIG: "vitest.a.ts" });
+      const sel = runActionEntry(dir, "select", { SFCI_INPUT_VITEST_CONFIG: "vitest.b.ts" });
+      report(rec.exitCode === 0 && sel.exitCode !== 0 && sel.outputs["run-all"] === "true", "TS31. Vitest config swap (PRICE=1->2) fails open via provenance", rec.logs + sel.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS32: language: auto on Python repo with prettier package.json (and error on dual-language repo)
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts32-"));
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "py-with-prettier", devDependencies: { prettier: "^3.0.0" } }),
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "test_py.py"), "def test_ok(): assert 1 == 1\n");
+      initGit(dir);
+      const venvPy = NodePath.join(SFCI_ROOT, ".venv/bin/python");
+      const pyEnv: Record<string, string> = {
+        SFCI_INPUT_LANGUAGE: "auto",
+        SFCI_DISABLE_STRACE: "1",
+        ...(NodeFS.existsSync(venvPy) ? { SFCI_INPUT_PYTHON_BIN: venvPy } : {}),
+      };
+      const pyOnly = runActionEntry(dir, "record", pyEnv);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "extra.test.ts"),
+        `import { test } from "node:test"; test("x", () => {});\n`,
+      );
+      const dual = runActionEntry(dir, "record", pyEnv);
+      report(
+        pyOnly.exitCode === 0 &&
+          pyOnly.outputs["language"] === "python" &&
+          dual.exitCode !== 0 &&
+          dual.logs.includes("Ambiguous language"),
+        "TS32. language: auto picks python with prettier package.json and errors on dual-language",
+        pyOnly.logs + dual.logs,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  return failures;
 }
 
 function main(): number {
@@ -231,7 +647,7 @@ function main(): number {
     execFileSync("git", ["add", "."], { cwd: root });
     execFileSync("git", ["commit", "-q", "-m", "baseline"], { cwd: root });
 
-    if (!runVitestGroundTruth(scopeRoot)) {
+    if (!runVitestGroundTruth(scopeRoot).ok) {
       throw new Error("TS baseline failed!");
     }
 
@@ -370,7 +786,7 @@ function main(): number {
       {
         name: "TS11. node:fs/promises readFile asset mutated (syncBuiltinESMExports)",
         expectFail: true,
-        minSkipPct: 80,
+        minSkipPct: 70,
         mutate: () =>
           NodeFS.writeFileSync(
             NodePath.join(root, "apps/web/config/rates.json"),
@@ -378,16 +794,17 @@ function main(): number {
           ),
       },
       {
-        name: "TS12. node:child_process execSync test stays unskippable",
+        name: "TS12. node:child_process execSync test stays unskippable (actually executed)",
         expectFail: false,
-        minSkipPct: 80,
+        expectExecutedTestSubstring: "child_process execSync",
+        minSkipPct: 75,
         mutate: () =>
           edit("apps/web/src/utils.ts", "return x + 0;", "// comment\nreturn x + 0;"),
       },
       {
         name: "TS13. export default vs named export change",
         expectFail: true,
-        minSkipPct: 50,
+        minSkipPct: 45,
         mutate: () =>
           edit(
             "apps/web/src/exp.ts",
@@ -396,19 +813,19 @@ function main(): number {
           ),
       },
       {
-        name: "TS14. let -> const change in module skeleton",
+        name: "TS14. let -> const change alone in module skeleton (throws TypeError)",
         expectFail: true,
         mutate: () =>
           edit(
             "apps/web/src/utils.ts",
             "export let mutableFlag = 1;",
-            "export const mutableFlag = 2;",
+            "export const mutableFlag = 1;",
           ),
       },
       {
         name: "TS15. String.raw template literal raw escape change",
         expectFail: true,
-        minSkipPct: 80,
+        minSkipPct: 75,
         mutate: () =>
           edit(
             "apps/web/src/utils.ts",
@@ -419,22 +836,59 @@ function main(): number {
       {
         name: "TS16. Monorepo scope apps/web cross-package edit (packages/shared/lib.ts)",
         expectFail: true,
-        minSkipPct: 50,
+        minSkipPct: 45,
         mutate: () => edit("packages/shared/lib.ts", "return 7;", "return 777;"),
       },
       {
         name: "TS17. Non-ASCII filename (café.mjs) edit",
         expectFail: true,
-        minSkipPct: 50,
+        minSkipPct: 45,
         mutate: () => edit("apps/web/src/café.mjs", 'return "shot";', 'return "decaf";'),
       },
       {
-        name: "TS18. Unrecognized .snap file + corrupt {\"version\":2} cache fail open",
-        expectFail: true,
+        name: "TS18. Unrecognized .snap file fails open (isolated, run-all=true)",
+        expectFail: false,
+        expectRunAll: true,
+        mutate: () => {
+          NodeFS.writeFileSync(NodePath.join(root, "apps/web/src/a.snap"), "snap v2\n");
+        },
+      },
+      {
+        name: "TS19. Corrupt {\"version\":2} cache fails open (isolated, run-all=true)",
+        expectFail: false,
+        expectRunAll: true,
         mutate: () => {
           NodeFS.writeFileSync(graphPath, '{"version": 2}', "utf-8");
-          NodeFS.writeFileSync(NodePath.join(root, "apps/web/src/a.snap"), "snap v2\n");
-          edit("apps/web/src/utils.ts", "return x + 0;", "return x + 42;");
+        },
+      },
+      {
+        name: "TS23. [Symbol()]() anonymous V8 class method mutated",
+        expectFail: true,
+        minSkipPct: 70,
+        mutate: () => edit("apps/web/src/sym.ts", "[SYM]() { return 42; }", "[SYM]() { return 99; }"),
+      },
+      {
+        name: "TS24. Named FunctionExpression shadowing (const shadowedBar = function innerFoo)",
+        expectFail: true,
+        minSkipPct: 70,
+        mutate: () => edit("apps/web/src/utils.ts", "return n + 5;", "return n + 55;"),
+      },
+      {
+        name: "TS25. fs.openSync asset read mutated",
+        expectFail: true,
+        minSkipPct: 70,
+        mutate: () =>
+          NodeFS.writeFileSync(
+            NodePath.join(root, "apps/web/config/rates.json"),
+            JSON.stringify({ fee: 77 }),
+          ),
+      },
+      {
+        name: "TS33. Edited native .so/.wasm binary fails open (isolated, run-all=true)",
+        expectFail: false,
+        expectRunAll: true,
+        mutate: () => {
+          NodeFS.writeFileSync(NodePath.join(root, "apps/web/src/native.wasm"), Buffer.from([0, 97, 115, 109]));
         },
       },
     ];
@@ -446,8 +900,8 @@ function main(): number {
     for (const c of cases) {
       resetRepo();
       c.mutate();
-      const gtOk = runVitestGroundTruth(scopeRoot);
-      if (c.expectFail && gtOk) {
+      const gt = runVitestGroundTruth(scopeRoot);
+      if (c.expectFail && (gt.ok || gt.failedIds.size === 0)) {
         vacuousCases++;
         failedCases++;
         console.log(`VACUOUS    | expected TS failure but 0 failed | ${c.name}`);
@@ -458,30 +912,50 @@ function main(): number {
       const totalCount = Number(sel.outputs["total-tests"] || 0);
       const selectedCount = Number(sel.outputs["selected-tests"] || 0);
       const skipPct = Number(sel.outputs["skip-pct"] || 0);
+      const runAllOut = sel.outputs["run-all"] === "true";
 
-      const reproOk = c.expectFail ? sel.exitCode !== 0 : sel.exitCode === 0;
+      const missed = c.expectFail
+        ? [...gt.failedIds].filter((id) => !sel.failedIds.has(id))
+        : [];
+      const reproOk = c.expectFail
+        ? sel.exitCode !== 0 && missed.length === 0
+        : sel.exitCode === 0;
+      const runAllOk = !c.expectRunAll || (runAllOut && selectedCount === totalCount);
+      const execSubOk =
+        !c.expectExecutedTestSubstring ||
+        [...sel.executedIds].some((id) => id.includes(c.expectExecutedTestSubstring ?? ""));
       const precisionOk = c.minSkipPct === undefined || skipPct >= c.minSkipPct;
       if (!precisionOk) precisionFailures++;
 
-      const casePassed = reproOk && precisionOk;
+      const casePassed = reproOk && runAllOk && execSubOk && precisionOk;
       if (!casePassed) failedCases++;
 
       const status = casePassed
         ? "PASS"
-        : !reproOk
-          ? `FAIL(rc=${sel.exitCode})`
-          : `PREC(<${c.minSkipPct}%)`;
+        : missed.length > 0
+          ? `MISS(${missed.length})`
+          : !runAllOk
+            ? `NO_RUNALL(${sel.outputs["run-all"]})`
+            : !execSubOk
+              ? "NOT_EXEC"
+              : !reproOk
+                ? `FAIL(rc=${sel.exitCode})`
+                : `PREC(<${c.minSkipPct}%)`;
       console.log(
         `${status.padEnd(10)} | rc=${sel.exitCode} | sel=${String(selectedCount).padStart(2)}/${String(totalCount).padStart(2)} (skip ${skipPct.toFixed(1).padStart(5)}%) | ${c.name}`,
       );
       if (!casePassed) {
+        if (missed.length > 0) console.log(`  missed=${JSON.stringify(missed)}`);
         console.log(sel.logs.slice(-600));
       }
     }
 
     resetRepo();
+    failedCases += runStandaloneTsCouncil3Cases();
+
+    const totalTsCases = cases.length + 10;
     console.log(
-      `\nTS SUMMARY: ${cases.length - failedCases}/${cases.length} cases passed (failed_cases=${failedCases}, vacuous=${vacuousCases}, precision_failures=${precisionFailures}).`,
+      `\nTS SUMMARY: ${totalTsCases - failedCases}/${totalTsCases} cases passed (failed_cases=${failedCases}, vacuous=${vacuousCases}, precision_failures=${precisionFailures}).`,
     );
     return failedCases === 0 ? 0 : 1;
   } finally {

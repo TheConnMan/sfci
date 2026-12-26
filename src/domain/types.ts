@@ -68,6 +68,8 @@ export interface WorkspaceSnapshot {
   /** Reason baseCommit validation failed, when baseCommitValid is false. */
   baseCommitError?: string | undefined;
   changedFiles: string[];
+  /** Subset of changedFiles proven to be added or deleted (never modified existing files). */
+  addedOrDeletedFiles?: string[] | undefined;
   globalHashes: Record<string, string>;
   /** True when the active HMAC key matches graph.hmacKeyFingerprint (false marks env-reading tests affected). */
   envHmacValid?: boolean | undefined;
@@ -95,11 +97,6 @@ export interface VcsPort {
 export interface GraphStorePort {
   load(path: string): DependencyGraph | undefined;
   save(path: string, graph: DependencyGraph): void;
-}
-
-export interface RuntimeTracerPort {
-  readonly language: string;
-  record(repoRoot: string, options?: Record<string, unknown>): Promise<DependencyGraph>;
 }
 
 export interface SelectionReason {

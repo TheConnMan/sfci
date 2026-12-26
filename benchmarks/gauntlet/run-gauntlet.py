@@ -88,6 +88,28 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
         "    return 777\n"
     )
 
+    (root / "app" / "singleton.py").write_text(
+        "_CFG = None\n"
+        "\n"
+        "def warm_cfg():\n"
+        "    global _CFG\n"
+        "    _CFG = 'ready-v1'\n"
+        "    return _CFG\n"
+        "\n"
+        "def read_cfg():\n"
+        "    return _CFG\n"
+    )
+
+    (root / "app" / "lazy_mod.py").write_text(
+        "LAZY_CONST = 11\n"
+    )
+
+    (root / "app" / "documented.py").write_text(
+        'def endpoint():\n'
+        '    """v1 endpoint docs"""\n'
+        '    return 1\n'
+    )
+
     (root / "conftest.py").write_text(
         "import sys\n"
         "from pathlib import Path\n"
@@ -104,6 +126,9 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
         "@pytest.fixture(scope='session')\n"
         "def conftest_tag():\n"
         "    return CONFTEST_TAG\n"
+        "\n"
+        "def pytest_runtest_setup(item):\n"
+        "    pass\n"
     )
 
     (root / "app" / "utils.py").write_text(
@@ -307,10 +332,10 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
     )
 
     (root / "test_suite.py").write_text(
-        "import asyncio, os\n"
+        "import asyncio, importlib, os\n"
         "from pathlib import Path\n"
         "import app.plugins\n"
-        "from app import utils, models, barrel, registry, io_ops, boot_cfg\n"
+        "from app import utils, models, barrel, registry, io_ops, boot_cfg, singleton, documented\n"
         "\n"
         "ROOT = Path(__file__).resolve().parent\n"
         "\n"
@@ -368,6 +393,12 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
         "def test_external_http(): assert io_ops.fetch_external_service() == 'ok-v1'\n"
         "def test_pool_1_open(): assert io_ops.pooled_tcp_ping() == 'pong-v1'\n"
         "def test_pool_2_reuse(): assert io_ops.pooled_tcp_ping() == 'pong-v1'\n"
+        "def test_singleton_1_warm(): assert singleton.warm_cfg() == 'ready-v1'\n"
+        "def test_singleton_2_read(): assert singleton.read_cfg() == 'ready-v1'\n"
+        "def test_lazy_imp_1(): assert importlib.import_module('app.lazy_mod').LAZY_CONST == 11\n"
+        "def test_lazy_imp_2(): assert importlib.import_module('app.lazy_mod').LAZY_CONST == 11\n"
+        "def test_dynamic_fixture(request): assert request.getfixturevalue('shared_seed') == 777\n"
+        "def test_docstring_inspect(): assert documented.endpoint.__doc__ == 'v1 endpoint docs'\n"
     )
 
 
@@ -401,6 +432,7 @@ def run_action_entry(
     env_overrides: dict[str, str] | None = None,
     hmac_key: str | None = GAUNTLET_HMAC_KEY,
     disable_strace: bool = True,
+    pytest_args: str = "-q --tb=no",
 ) -> tuple[int, dict[str, str], str]:
     with tempfile.NamedTemporaryFile(prefix="sfci-ghout-", suffix=".txt", delete=False) as tf:
         gh_out = Path(tf.name)
@@ -411,7 +443,7 @@ def run_action_entry(
         env["SFCI_INPUT_LANGUAGE"] = "python"
         env["SFCI_INPUT_SCOPE"] = str(root)
         env["SFCI_INPUT_PYTHON_BIN"] = PY_BIN
-        env["SFCI_INPUT_PYTEST_ARGS"] = "-q --tb=no"
+        env["SFCI_INPUT_PYTEST_ARGS"] = pytest_args
         env["GITHUB_OUTPUT"] = str(gh_out)
         if disable_strace:
             env["SFCI_DISABLE_STRACE"] = "1"
@@ -441,35 +473,176 @@ def run_action_entry(
         gh_out.unlink(missing_ok=True)
 
 
-def test_python_zero_selected_exit5() -> bool:
-    """Case 46: Pure Python repo with 0 unskippable tests -> comment edit skips 100% and exits 0 (not pytest exit 5)."""
+def _init_git(r: Path) -> None:
+    subprocess.check_call(["git", "init", "-q"], cwd=str(r))
+    subprocess.check_call(["git", "config", "user.email", "ci@example.com"], cwd=str(r))
+    subprocess.check_call(["git", "config", "user.name", "ci"], cwd=str(r))
+    subprocess.check_call(["git", "add", "."], cwd=str(r))
+    subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=str(r))
+
+
+def run_standalone_python_council3_cases() -> int:
+    """Run 7 isolated end-to-end Python cases (Cases 51-57) and return count of failures."""
+    failures = 0
+
+    def report(ok: bool, label: str, detail: str = "") -> None:
+        nonlocal failures
+        if not ok:
+            failures += 1
+        status = "PASS" if ok else "FAIL"
+        print(f"{status:10s} | standalone       | {label}")
+        if not ok and detail:
+            print(detail[:500])
+
+    # Case 51: Linux strace with ctypes.CDLL(None).system(...) external flag (strace ENABLED)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-strace-ctypes-") as td:
+        r = Path(td)
+        (r / "test_ctypes.py").write_text(
+            "import ctypes\n"
+            "from pathlib import Path\n"
+            "def test_ctypes_sys():\n"
+            "    flag = Path(__file__).resolve().parent / 'ext.flag'\n"
+            "    rc = ctypes.CDLL(None).system(f'test ! -f {flag}'.encode())\n"
+            "    assert rc == 0\n"
+            "def test_pure():\n"
+            "    assert 1 + 1 == 2\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record", disable_strace=False)
+        (r / "ext.flag").write_text("boom\n")
+        gt_rc, gt_fail = run_pytest_ground_truth(r)
+        rc_sel, outputs, out_sel = run_action_entry(r, "select", disable_strace=False)
+        sel_fail = set(parse_pytest_failed(out_sel))
+        ok = rc_rec == 0 and gt_rc != 0 and bool(gt_fail) and rc_sel != 0 and set(gt_fail) <= sel_fail
+        report(ok, "51. Linux strace captures ctypes.CDLL(None).system() external flag", out_rec + out_sel)
+
+    # Case 52: @pytest.mark.parametrize with secret env var -> zero plaintext leak in graph.json
+    with tempfile.TemporaryDirectory(prefix="sfci-py-param-secret-") as td:
+        r = Path(td)
+        secret_val = "sk_live_super_secret_param_999999"
+        (r / "test_secret_param.py").write_text(
+            "import os, pytest\n"
+            "@pytest.mark.parametrize('tok', [os.environ.get('API_SECRET_TOKEN', '')])\n"
+            "def test_tok(tok):\n"
+            "    assert len(tok) > 0\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(
+            r, "record", env_overrides={"API_SECRET_TOKEN": secret_val}
+        )
+        raw = (r / ".sfci" / "graph.json").read_text(encoding="utf-8") if (r / ".sfci" / "graph.json").exists() else ""
+        ok = rc_rec == 0 and bool(raw) and secret_val not in raw
+        report(ok, "52. @pytest.mark.parametrize secret scrubbed from graph.json", out_rec)
+
+    # Case 53: @pytest.mark.skip test -> no false executed-count invariant double full run
+    with tempfile.TemporaryDirectory(prefix="sfci-py-skip-") as td:
+        r = Path(td)
+        (r / "calc.py").write_text("def add(a, b): return a + b\n")
+        (r / "test_skip.py").write_text(
+            "import pytest, calc\n"
+            "@pytest.mark.skip(reason='known skip')\n"
+            "def test_skipped():\n"
+            "    assert False\n"
+            "def test_ok():\n"
+            "    assert calc.add(1, 2) == 3\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        (r / "test_skip.py").write_text(
+            "# comment\nimport pytest, calc\n"
+            "@pytest.mark.skip(reason='known skip')\n"
+            "def test_skipped():\n"
+            "    assert False\n"
+            "def test_ok():\n"
+            "    assert calc.add(1, 2) == 3\n"
+        )
+        rc_sel, outputs, out_sel = run_action_entry(r, "select")
+        ok = (
+            rc_rec == 0
+            and rc_sel == 0
+            and "executed-count invariant violated" not in out_sel
+        )
+        report(ok, "53. @pytest.mark.skip recorded cleanly without executed-count false alarm", out_sel)
+
+    # Case 54: Quoted pytest-args '-k "not slow"'
+    with tempfile.TemporaryDirectory(prefix="sfci-py-quoted-args-") as td:
+        r = Path(td)
+        (r / "test_q.py").write_text(
+            "def test_fast(): assert True\n"
+            "def test_slow(): assert False\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record", pytest_args='-q -k "not slow"')
+        rc_sel, outputs, out_sel = run_action_entry(r, "select", pytest_args='-q -k "not slow"')
+        ok = rc_rec == 0 and rc_sel == 0 and outputs.get("total-tests") == "1"
+        report(ok, '54. Quoted pytest-args \'-k "not slow"\' parsed cleanly', out_rec + out_sel)
+
+    # Case 55: .venv/ excluded from fileHashes, assetHashes, and dirHashes
+    with tempfile.TemporaryDirectory(prefix="sfci-py-venv-") as td:
+        r = Path(td)
+        (r / ".venv" / "lib" / "site-packages").mkdir(parents=True)
+        (r / ".venv" / "lib" / "site-packages" / "fake_dep.py").write_text("X = 1\n")
+        (r / ".venv" / "lib" / "site-packages" / "data.txt").write_text("hello\n")
+        (r / "test_v.py").write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sp = Path(__file__).resolve().parent / '.venv' / 'lib' / 'site-packages'\n"
+            "sys.path.insert(0, str(sp))\n"
+            "import fake_dep\n"
+            "def test_uses_venv():\n"
+            "    assert fake_dep.X == 1\n"
+            "    assert (sp / 'data.txt').read_text().strip() == 'hello'\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        g = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+        all_keys = list(g["fileHashes"]) + list(g["assetHashes"]) + list(g["dirHashes"])
+        leaked = [k for k in all_keys if ".venv" in k or "site-packages" in k]
+        ok = rc_rec == 0 and len(leaked) == 0
+        report(ok, "55. .venv/ and site-packages/ excluded from graph hashes", f"leaked={leaked}\n{out_rec}")
+
+    # Case 56: 2-file Python isolation (per-file collection import scoping)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-2file-iso-") as td:
+        r = Path(td)
+        (r / "mod_a.py").write_text("CONST_A = 10\ndef get_a(): return CONST_A\n")
+        (r / "mod_b.py").write_text("CONST_B = 20\ndef get_b(): return CONST_B\n")
+        (r / "test_iso_a.py").write_text("import mod_a\ndef test_a(): assert mod_a.get_a() == 10\n")
+        (r / "test_iso_b.py").write_text("import mod_b\ndef test_b(): assert mod_b.get_b() == 20\n")
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        (r / "mod_a.py").write_text("CONST_A = 99\ndef get_a(): return CONST_A\n")
+        gt_rc, gt_fail = run_pytest_ground_truth(r)
+        rc_sel, outputs, out_sel = run_action_entry(r, "select")
+        sel_fail = set(parse_pytest_failed(out_sel))
+        ok = (
+            rc_rec == 0
+            and gt_rc != 0
+            and rc_sel != 0
+            and set(gt_fail) <= sel_fail
+            and outputs.get("selected-tests") == "1"
+            and outputs.get("skipped-tests") == "1"
+        )
+        report(ok, "56. 2-file Python isolation: mod_a constant edit skips test_iso_b.py", f"out={outputs}\n{out_sel}")
+
+    # Case 57: Pure Python 0-selected exit-5 -> exit 0 + strace record
     with tempfile.TemporaryDirectory(prefix="sfci-py-exit5-") as td:
         r = Path(td)
         (r / "calc.py").write_text("def add(a, b):\n    return a + b\n")
         (r / "test_calc.py").write_text("import calc\ndef test_a(): assert calc.add(1, 2) == 3\ndef test_b(): assert calc.add(2, 3) == 5\n")
-        subprocess.check_call(["git", "init", "-q"], cwd=str(r))
-        subprocess.check_call(["git", "config", "user.email", "ci@example.com"], cwd=str(r))
-        subprocess.check_call(["git", "config", "user.name", "ci"], cwd=str(r))
-        subprocess.check_call(["git", "add", "."], cwd=str(r))
-        subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=str(r))
-
+        _init_git(r)
         rc_rec, _, out_rec = run_action_entry(r, "record", disable_strace=False)
-        assert rc_rec == 0, f"Record with strace failed: {out_rec}"
-
-        # Comment-only edit -> 0 tests selected -> pytest returns 5 -> action-entry MUST return 0!
         (r / "calc.py").write_text("# comment only\ndef add(a, b):\n    return a + b\n")
         rc_sel, outputs, out_sel = run_action_entry(r, "select")
         ok = (
-            rc_sel == 0
+            rc_rec == 0
+            and rc_sel == 0
             and outputs.get("total-tests") == "2"
             and outputs.get("selected-tests") == "0"
             and outputs.get("skipped-tests") == "2"
         )
-        status = "PASS" if ok else f"FAIL(rc={rc_sel}, out={outputs})"
-        print(f"{status:10s} | fail= 0 | sel= 0/ 2 (skip 100.0%) | 46. Python 0-selected exit-5 -> exit 0 + strace record")
-        if not ok:
-            print(out_sel)
-        return ok
+        report(ok, "57. Python 0-selected exit-5 -> exit 0 + strace record", out_rec + out_sel)
+
+    return failures
 
 
 def main() -> int:
@@ -599,59 +772,62 @@ def main() -> int:
             def write_requirements_subdir():
                 (root / "requirements").mkdir(exist_ok=True)
                 (root / "requirements" / "base.txt").write_text("pytest==9.2.0\n")
-                edit("app/utils.py", "return x + 0", "return x + 555")
 
             def write_corrupt_v2_cache():
                 graph_path.write_text('{"version": 2}', encoding="utf-8")
-                edit("app/utils.py", "return x + 1", "return x + 555")
 
-            # (name, expect_fail, mutate_fn, env_override, min_skip_pct, hmac_key_override)
+            # (name, expect_fail, mutate_fn, env_override, min_skip_pct, hmac_key_override, expect_run_all)
             cases = [
-                ("01. Comment + whitespace edit only", False, lambda: edit("app/utils.py", "return x + 0", "# benign\n    return x + 0  # ok"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("02. Single function bug in 10-fn utils.py (util_3)", True, lambda: edit("app/utils.py", "return x + 3", "return x + 999"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("03. Dynamic getattr reflection target bug (util_4)", True, lambda: edit("app/utils.py", "return x + 4", "return x + 888"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("04. Module-level constant mutation (TAX_RATE)", True, lambda: edit("app/utils.py", "TAX_RATE = 0.08", "TAX_RATE = 0.15"), None, None, GAUNTLET_HMAC_KEY),
-                ("05. Decorator wrapper bug (double_wrapper)", True, lambda: edit("app/utils.py", "return fn(x) * 2", "return fn(x) * 3"), None, None, GAUNTLET_HMAC_KEY),
-                ("06. Closure factory arg mutation (make_adder)", True, lambda: edit("app/utils.py", "add_five = make_adder(5)", "add_five = make_adder(9)"), None, None, GAUNTLET_HMAC_KEY),
-                ("07. Default parameter value mutation (mult=2->4)", True, lambda: edit("app/utils.py", "def default_arg_fn(x, mult=2):", "def default_arg_fn(x, mult=4):"), None, None, GAUNTLET_HMAC_KEY),
-                ("08. Subclass method override added (FastEngine.score)", True, lambda: edit("app/models.py", "class FastEngine(BaseEngine):\n    pass", "class FastEngine(BaseEngine):\n    def score(self, x): return x * 99"), None, None, GAUNTLET_HMAC_KEY),
-                ("09. Exception base class changed (ValueError->RuntimeError)", True, lambda: edit("app/models.py", "class DomainError(ValueError):", "class DomainError(RuntimeError):"), None, None, GAUNTLET_HMAC_KEY),
-                ("10. Barrel re-export swap (algo_v1->algo_v2)", True, lambda: edit("app/barrel.py", "algo_v1 as active_algo", "algo_v2 as active_algo"), None, None, GAUNTLET_HMAC_KEY),
-                ("11. Import-time plugin body mutated (p_alpha)", True, lambda: edit("app/plugins.py", "return x + 1", "return x + 7"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("12. Import-time second plugin added (p_beta)", True, lambda: (root / "app" / "plugins.py").write_text((root / "app" / "plugins.py").read_text() + "\n@register\ndef p_beta(x): return x + 2\n"), None, None, GAUNTLET_HMAC_KEY),
-                ("13. Import-time JSON config read at boot (config/boot.json)", True, lambda: (root / "config" / "boot.json").write_text(json.dumps({"banner": "v2"})), None, None, GAUNTLET_HMAC_KEY),
-                ("14. Import-time env var read at boot (SFCI_BOOT_TIER)", True, lambda: None, {"SFCI_BOOT_TIER": "pro"}, None, GAUNTLET_HMAC_KEY),
-                ("15. Runtime JSON config mutated (config/rates.json)", True, lambda: (root / "config" / "rates.json").write_text(json.dumps({"tax": 0.25})), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("16. Runtime env var mutated (SFCI_GAUNTLET_MODE)", True, lambda: None, {"SFCI_GAUNTLET_MODE": "staging"}, 70.0, GAUNTLET_HMAC_KEY),
-                ("17. Negative dependency: new SQL migration in migrations/", True, lambda: (root / "migrations" / "002_add.sql").write_text("ALTER TABLE t ADD c INT;"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("18. External localhost HTTP service mutated (no files changed)", True, lambda: service_state.__setitem__("http_body", b"broken-v2"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("19. Registration body edit (registry.register mutated)", True, lambda: edit("app/registry.py", "HANDLERS.append(fn)", "HANDLERS.append(lambda x: fn(x) + 100)"), None, None, GAUNTLET_HMAC_KEY),
-                ("20. lru_cache warmed by earlier test (lru_helper mutated)", True, lambda: edit("app/utils.py", "return n * 10", "return n * 99"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("21. Pooled socket reuse (TCP server mutated)", True, lambda: service_state.__setitem__("tcp_body", b"broken-tcp\n"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("22. @property added to class method (PropBox.val)", True, lambda: edit("app/models.py", "class PropBox:\n    def val(self):", "class PropBox:\n    @property\n    def val(self):"), None, None, GAUNTLET_HMAC_KEY),
-                ("23. @dataclass(frozen=True) class decorator mutated", True, lambda: edit("app/models.py", "@dataclass(frozen=False)", "@dataclass(frozen=True)"), None, None, GAUNTLET_HMAC_KEY),
-                ("24. metaclass keyword mutated (MetaA->MetaB)", True, lambda: edit("app/models.py", "class Tagged(metaclass=MetaA):", "class Tagged(metaclass=MetaB):"), None, None, GAUNTLET_HMAC_KEY),
-                ("25. @route method decorator mutated (/v1->/v2)", True, lambda: edit("app/models.py", "@route('/v1')", "@route('/v2')"), None, None, GAUNTLET_HMAC_KEY),
-                ("26. PY_RESUME generator body mutated", True, lambda: edit("app/utils.py", "yield i * 10", "yield i * 99"), None, None, GAUNTLET_HMAC_KEY),
-                ("27. Duplicate def reorder (dup_fn)", True, lambda: edit("app/utils.py", "def dup_fn():\n    return 1\n\ndef dup_fn():\n    return 2", "def dup_fn():\n    return 2\n\ndef dup_fn():\n    return 1"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("28. Path.exists() negative dep (config/feature.flag created)", True, lambda: (root / "config" / "feature.flag").write_text("on"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("29. Symlink retarget (config/active.json -> v2.json)", True, retarget_symlink, None, 70.0, GAUNTLET_HMAC_KEY),
-                ("30. sqlite3.connect local DB mutated (data/app.db)", True, mutate_sqlite, None, 70.0, GAUNTLET_HMAC_KEY),
-                ("31. os.system subprocess external state mutated", True, lambda: (root / "config" / "os_fail.flag").write_text("fail"), None, None, GAUNTLET_HMAC_KEY),
-                ("32. ProcessPoolExecutor worker mutated (pool_worker)", True, lambda: edit("app/utils.py", "return n * n", "return n * n + 1"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("33. async def helper mutated (async_calc)", True, lambda: edit("app/utils.py", "return x + 50", "return x + 999"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("34. Brand-new test file added (test_brand_new.py)", True, lambda: (root / "test_brand_new.py").write_text("def test_new_failing(): assert 1 == 2\n"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("35. New test added in existing file (test_suite.py)", True, lambda: (root / "test_suite.py").write_text((root / "test_suite.py").read_text() + "\ndef test_added_fail(): assert 2 == 3\n"), None, None, GAUNTLET_HMAC_KEY),
-                ("36. Stale baseCommit fails open (all tests run)", True, lambda: (write_stale_commit_graph(), edit("app/utils.py", "return x + 3", "return x + 777")), None, None, GAUNTLET_HMAC_KEY),
-                ("37. JSON unset env key (null -> set SFCI_OPT_FLAG)", True, lambda: None, {"SFCI_OPT_FLAG": "break"}, 70.0, GAUNTLET_HMAC_KEY),
-                ("38. Object.prototype method name (non-vacuous toString fail-open)", True, write_non_vacuous_tostring_graph, None, 70.0, GAUNTLET_HMAC_KEY),
-                ("39. Session-scoped fixture helper mutated (both tests caught)", True, lambda: edit("app/conftest_helper.py", "return 777", "return 888"), None, 70.0, GAUNTLET_HMAC_KEY),
-                ("40. conftest.py import-time helper mutated (load_initial_conftests)", True, lambda: edit("app/conftest_helper.py", "return 'conftest-v1'", "return 'conftest-v2'"), None, None, GAUNTLET_HMAC_KEY),
-                ("41. src/ layout lazy import mutated (src/mylib/core.py)", True, lambda: edit("src/mylib/core.py", "MAGIC = 42", "MAGIC = 99"), None, None, GAUNTLET_HMAC_KEY),
-                ("42. os.environb bytes env key mutated (SFCI_BYTES_FLAG)", True, lambda: None, {"SFCI_BYTES_FLAG": "on"}, 70.0, GAUNTLET_HMAC_KEY),
-                ("43. Unrecognized file requirements/base.txt fails open", True, write_requirements_subdir, None, None, GAUNTLET_HMAC_KEY),
-                ("44. Corrupt {\"version\": 2} cache fails open cleanly", True, write_corrupt_v2_cache, None, None, GAUNTLET_HMAC_KEY),
-                ("45. Missing SFCI_HMAC_KEY marks env-reading tests affected", True, lambda: None, {"SFCI_GAUNTLET_MODE": "staging"}, None, None),
+                ("01. Comment + whitespace edit only", False, lambda: edit("app/utils.py", "return x + 0", "# benign\n    return x + 0  # ok"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("02. Single function bug in 10-fn utils.py (util_3)", True, lambda: edit("app/utils.py", "return x + 3", "return x + 999"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("03. Dynamic getattr reflection target bug (util_4)", True, lambda: edit("app/utils.py", "return x + 4", "return x + 888"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("04. Module-level constant mutation (TAX_RATE)", True, lambda: edit("app/utils.py", "TAX_RATE = 0.08", "TAX_RATE = 0.15"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("05. Decorator wrapper bug (double_wrapper)", True, lambda: edit("app/utils.py", "return fn(x) * 2", "return fn(x) * 3"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("06. Closure factory arg mutation (make_adder)", True, lambda: edit("app/utils.py", "add_five = make_adder(5)", "add_five = make_adder(9)"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("07. Default parameter value mutation (mult=2->4)", True, lambda: edit("app/utils.py", "def default_arg_fn(x, mult=2):", "def default_arg_fn(x, mult=4):"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("08. Subclass method override added (FastEngine.score)", True, lambda: edit("app/models.py", "class FastEngine(BaseEngine):\n    pass", "class FastEngine(BaseEngine):\n    def score(self, x): return x * 99"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("09. Exception base class changed (ValueError->RuntimeError)", True, lambda: edit("app/models.py", "class DomainError(ValueError):", "class DomainError(RuntimeError):"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("10. Barrel re-export swap (algo_v1->algo_v2)", True, lambda: edit("app/barrel.py", "algo_v1 as active_algo", "algo_v2 as active_algo"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("11. Import-time plugin body mutated (p_alpha)", True, lambda: edit("app/plugins.py", "return x + 1", "return x + 7"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("12. Import-time second plugin added (p_beta)", True, lambda: (root / "app" / "plugins.py").write_text((root / "app" / "plugins.py").read_text() + "\n@register\ndef p_beta(x): return x + 2\n"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("13. Import-time JSON config read at boot (config/boot.json)", True, lambda: (root / "config" / "boot.json").write_text(json.dumps({"banner": "v2"})), None, None, GAUNTLET_HMAC_KEY, False),
+                ("14. Import-time env var read at boot (SFCI_BOOT_TIER)", True, lambda: None, {"SFCI_BOOT_TIER": "pro"}, None, GAUNTLET_HMAC_KEY, False),
+                ("15. Runtime JSON config mutated (config/rates.json)", True, lambda: (root / "config" / "rates.json").write_text(json.dumps({"tax": 0.25})), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("16. Runtime env var mutated (SFCI_GAUNTLET_MODE)", True, lambda: None, {"SFCI_GAUNTLET_MODE": "staging"}, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("17. Negative dependency: new SQL migration in migrations/", True, lambda: (root / "migrations" / "002_add.sql").write_text("ALTER TABLE t ADD c INT;"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("18. External localhost HTTP service mutated (no files changed)", True, lambda: service_state.__setitem__("http_body", b"broken-v2"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("19. Registration body edit (registry.register mutated)", True, lambda: edit("app/registry.py", "HANDLERS.append(fn)", "HANDLERS.append(lambda x: fn(x) + 100)"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("20. lru_cache warmed by earlier test (lru_helper mutated)", True, lambda: edit("app/utils.py", "return n * 10", "return n * 99"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("21. Pooled socket reuse (TCP server mutated)", True, lambda: service_state.__setitem__("tcp_body", b"broken-tcp\n"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("22. @property added to class method (PropBox.val)", True, lambda: edit("app/models.py", "class PropBox:\n    def val(self):", "class PropBox:\n    @property\n    def val(self):"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("23. @dataclass(frozen=True) class decorator mutated", True, lambda: edit("app/models.py", "@dataclass(frozen=False)", "@dataclass(frozen=True)"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("24. metaclass keyword mutated (MetaA->MetaB)", True, lambda: edit("app/models.py", "class Tagged(metaclass=MetaA):", "class Tagged(metaclass=MetaB):"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("25. @route method decorator mutated (/v1->/v2)", True, lambda: edit("app/models.py", "@route('/v1')", "@route('/v2')"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("26. PY_RESUME generator body mutated", True, lambda: edit("app/utils.py", "yield i * 10", "yield i * 99"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("27. Duplicate def reorder (dup_fn)", True, lambda: edit("app/utils.py", "def dup_fn():\n    return 1\n\ndef dup_fn():\n    return 2", "def dup_fn():\n    return 2\n\ndef dup_fn():\n    return 1"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("28. Path.exists() negative dep (config/feature.flag created)", True, lambda: (root / "config" / "feature.flag").write_text("on"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("29. Symlink retarget (config/active.json -> v2.json)", True, retarget_symlink, None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("30. sqlite3.connect local DB mutated (data/app.db)", True, mutate_sqlite, None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("31. os.system subprocess external state mutated", True, lambda: (root / "config" / "os_fail.flag").write_text("fail"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("32. ProcessPoolExecutor worker mutated (pool_worker)", True, lambda: edit("app/utils.py", "return n * n", "return n * n + 1"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("33. async def helper mutated (async_calc)", True, lambda: edit("app/utils.py", "return x + 50", "return x + 999"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("34. Brand-new test file added (test_brand_new.py)", True, lambda: (root / "test_brand_new.py").write_text("def test_new_failing(): assert 1 == 2\n"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("35. New test added in existing file (test_suite.py)", True, lambda: (root / "test_suite.py").write_text((root / "test_suite.py").read_text() + "\ndef test_added_fail(): assert 2 == 3\n"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("36. Stale baseCommit fails open (isolated, run-all=true)", False, write_stale_commit_graph, None, None, GAUNTLET_HMAC_KEY, True),
+                ("37. JSON unset env key (null -> set SFCI_OPT_FLAG)", True, lambda: None, {"SFCI_OPT_FLAG": "break"}, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("38. Object.prototype method name (non-vacuous toString fail-open)", True, write_non_vacuous_tostring_graph, None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("39. Session-scoped fixture helper mutated (both tests caught)", True, lambda: edit("app/conftest_helper.py", "return 777", "return 888"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("40. conftest.py import-time helper mutated (load_initial_conftests)", True, lambda: edit("app/conftest_helper.py", "return 'conftest-v1'", "return 'conftest-v2'"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("41. src/ layout lazy import mutated (src/mylib/core.py)", True, lambda: edit("src/mylib/core.py", "MAGIC = 42", "MAGIC = 99"), None, None, GAUNTLET_HMAC_KEY, False),
+                ("42. os.environb bytes env key mutated (SFCI_BYTES_FLAG)", True, lambda: None, {"SFCI_BYTES_FLAG": "on"}, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("43. Unrecognized requirements/base.txt fails open (isolated, run-all=true)", False, write_requirements_subdir, None, None, GAUNTLET_HMAC_KEY, True),
+                ("44. Corrupt {\"version\": 2} cache fails open (isolated, run-all=true)", False, write_corrupt_v2_cache, None, None, GAUNTLET_HMAC_KEY, True),
+                ("45. Missing SFCI_HMAC_KEY marks env-reading tests affected", True, lambda: None, {"SFCI_GAUNTLET_MODE": "staging"}, None, None, False),
+                ("46. global singleton warmed by test_a and asserted by test_b", True, lambda: edit("app/singleton.py", "_CFG = 'ready-v1'", "_CFG = 'broken-v2'"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("47. Function-local importlib.import_module cached in sys.modules", True, lambda: edit("app/lazy_mod.py", "LAZY_CONST = 11", "LAZY_CONST = 99"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("48. request.getfixturevalue() on cached session fixture", True, lambda: edit("app/conftest_helper.py", "return 777", "return 999"), None, 70.0, GAUNTLET_HMAC_KEY, False),
+                ("49. conftest.py::pytest_runtest_setup hook body edit fails open", True, lambda: edit("conftest.py", "def pytest_runtest_setup(item):\n    pass", "def pytest_runtest_setup(item):\n    raise RuntimeError('hook broken')"), None, None, GAUNTLET_HMAC_KEY, True),
+                ("50. Inspected function __doc__ mutation", True, lambda: edit("app/documented.py", '"""v1 endpoint docs"""', '"""v2 endpoint docs"""'), None, None, GAUNTLET_HMAC_KEY, False),
             ]
 
             failed_cases = 0
@@ -660,7 +836,7 @@ def main() -> int:
             precision_failures = 0
             repro_failures = 0
 
-            for name, expect_fail, mutate, env_ov, min_skip, hmac_ov in cases:
+            for name, expect_fail, mutate, env_ov, min_skip, hmac_ov, expect_run_all in cases:
                 reset_repo()
                 mutate()
                 gt_rc, gt_failed_list = run_pytest_ground_truth(root, env_overrides=env_ov)
@@ -676,17 +852,19 @@ def main() -> int:
                 total_c = int(outputs.get("total-tests") or len(baseline_graph["tests"]))
                 sel_c = int(outputs.get("selected-tests") or total_c)
                 skip_pct = float(outputs.get("skip-pct") or 0.0)
+                run_all_out = outputs.get("run-all") == "true"
 
                 missed = sorted(gt_failed - sel_failed) if expect_fail else []
                 repro_ok = (sel_rc != 0 and len(missed) == 0) if expect_fail else (sel_rc == 0)
+                run_all_ok = (not expect_run_all) or (run_all_out and sel_c == total_c)
                 precision_ok = min_skip is None or skip_pct >= min_skip
 
                 if not precision_ok:
                     precision_failures += 1
-                if not repro_ok:
+                if not repro_ok or not run_all_ok:
                     repro_failures += 1
 
-                case_passed = repro_ok and precision_ok
+                case_passed = repro_ok and run_all_ok and precision_ok
                 if not case_passed:
                     failed_cases += 1
                     missed_tests_total += len(missed)
@@ -695,6 +873,8 @@ def main() -> int:
                     status = "PASS"
                 elif missed:
                     status = f"MISS({len(missed)})"
+                elif not run_all_ok:
+                    status = f"NO_RUNALL({outputs.get('run-all')})"
                 elif not repro_ok:
                     status = f"NO_REPRO(rc={sel_rc})"
                 else:
@@ -706,10 +886,9 @@ def main() -> int:
                 )
 
             reset_repo()
-            if not test_python_zero_selected_exit5():
-                failed_cases += 1
+            failed_cases += run_standalone_python_council3_cases()
 
-            total_py = len(cases) + 1
+            total_py = len(cases) + 7
             print(
                 f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "

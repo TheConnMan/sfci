@@ -63,11 +63,12 @@ export function hashDirListing(dirPath: string): string {
   }
 }
 
-let cachedPythonVersion: string | undefined;
+const cachedPythonVersions = new Map<string, string>();
 
 function getCurrentPythonVersion(): string {
-  if (cachedPythonVersion !== undefined) return cachedPythonVersion;
   const pyBin = process.env["SFCI_INPUT_PYTHON_BIN"] || "python3";
+  const cached = cachedPythonVersions.get(pyBin);
+  if (cached !== undefined) return cached;
   try {
     const out = execFileSync(
       pyBin,
@@ -77,11 +78,13 @@ function getCurrentPythonVersion(): string {
       ],
       { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] },
     ).trim();
-    cachedPythonVersion = out || "UNKNOWN";
+    const resolved = out || "UNKNOWN";
+    cachedPythonVersions.set(pyBin, resolved);
+    return resolved;
   } catch {
-    cachedPythonVersion = "UNKNOWN";
+    cachedPythonVersions.set(pyBin, "UNKNOWN");
+    return "UNKNOWN";
   }
-  return cachedPythonVersion;
 }
 
 export function resolveCurrentRuntimeValue(key: string): string {
@@ -89,6 +92,7 @@ export function resolveCurrentRuntimeValue(key: string): string {
   if (key === "runtime:os") return process.platform;
   if (key === "runtime:arch") return process.arch;
   if (key === "runtime:python") return getCurrentPythonVersion();
+  if (key === "config:pytest") return (process.env["SFCI_INPUT_PYTEST_ARGS"] ?? "").trim();
   return "UNKNOWN_RUNTIME_KEY";
 }
 

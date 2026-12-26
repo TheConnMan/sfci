@@ -73,19 +73,83 @@ runs:
         SFCI_SCOPE: ${{ inputs.scope }}
         SFCI_LANG: ${{ inputs.language }}
         SFCI_GRAPH_PATH: ${{ inputs.graph-path }}
+        SFCI_PYTHON_BIN: ${{ inputs.python-bin }}
+        SFCI_VITEST_CONFIG: ${{ inputs.vitest-config }}
+        SFCI_PYTEST_ARGS: ${{ inputs.pytest-args }}
       run: |
         NODE_VER="$(node -v 2>/dev/null || echo none)"
-        NODE_MAJOR="$(printf '%s' "$NODE_VER" | sed -E 's/^v([0-9]+).*/\1/')"
-        if [ -z "$NODE_MAJOR" ] || [ "$NODE_MAJOR" -lt 22 ]; then
-          echo "::error::sfci requires Node.js >= 22.13 (found ${NODE_VER})"
+        NODE_MAJOR="$(printf '%s' "$NODE_VER" | sed -E 's/^v([0-9]+)\.([0-9]+).*/\1/')"
+        NODE_MINOR="$(printf '%s' "$NODE_VER" | sed -E 's/^v([0-9]+)\.([0-9]+).*/\2/')"
+        if [ -z "$NODE_MAJOR" ] || [ -z "$NODE_MINOR" ] || [ "$NODE_MAJOR" -lt 22 ] || { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 18 ]; }; then
+          echo "::error::sfci requires Node.js >= 22.18.0 (found ${NODE_VER})"
           exit 1
         fi
-        PY_VER="$(python3 -V 2>/dev/null | awk '{print $2}' || echo none)"
-        SCOPE_HASH="$(printf '%s' "$SFCI_SCOPE" | sha256sum | cut -c1-12)"
-        ADAPTER_VER="v0.3"
-        CACHE_PATH="$(node -e 'const p=require("node:path"); console.log(p.dirname(p.join(process.env.SFCI_SCOPE, process.env.SFCI_GRAPH_PATH)));')"
+        META_JSON="$(node -e '
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const crypto = require("node:crypto");
+          const cp = require("node:child_process");
+          const cwd = process.cwd();
+          const scopeRoot = path.resolve(cwd, process.env.SFCI_SCOPE || ".");
+          let gitRoot = scopeRoot;
+          try {
+            const out = cp.execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: scopeRoot, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+            if (out) gitRoot = path.resolve(out);
+          } catch {}
+          const graphRel = process.env.SFCI_GRAPH_PATH || ".sfci/graph.json";
+          const graphAbs = path.resolve(scopeRoot, graphRel);
+          const relToScope = path.relative(scopeRoot, graphAbs);
+          const relToGit = path.relative(gitRoot, graphAbs);
+          if (
+            !relToScope || relToScope === "." || relToScope.startsWith("..") || path.isAbsolute(relToScope) ||
+            !relToGit || relToGit === "." || relToGit.startsWith("..") || path.isAbsolute(relToGit) ||
+            path.dirname(graphAbs) === scopeRoot || path.dirname(graphAbs) === gitRoot ||
+            relToGit.split(path.sep)[0] === ".git"
+          ) {
+            console.error(`::error::Invalid sfci graph-path "${graphRel}": must resolve to a file in a dedicated subdirectory inside scope (not repo root, '.', or .git)`);
+            process.exit(1);
+          }
+          if (fs.existsSync(graphAbs) && fs.statSync(graphAbs).isDirectory()) {
+            console.error(`::error::Invalid sfci graph-path "${graphRel}": resolves to a directory`);
+            process.exit(1);
+          }
+          let pyBin = process.env.SFCI_PYTHON_BIN || "";
+          if (!pyBin) {
+            for (const c of [
+              path.join(scopeRoot, ".venv/bin/python"),
+              path.join(gitRoot, ".venv/bin/python"),
+              path.join(scopeRoot, "venv/bin/python"),
+              path.join(gitRoot, "venv/bin/python"),
+            ]) {
+              if (fs.existsSync(c)) { pyBin = c; break; }
+            }
+          }
+          pyBin = pyBin || "python3";
+          let pyVer = "none";
+          try {
+            pyVer = cp.execFileSync(pyBin, ["-c", "import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\")"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim() || "none";
+          } catch {}
+          const vitestCfg = process.env.SFCI_VITEST_CONFIG || "";
+          let vitestCfgHash = "default";
+          if (vitestCfg) {
+            const cfgAbs = path.resolve(scopeRoot, vitestCfg);
+            vitestCfgHash = fs.existsSync(cfgAbs) && fs.statSync(cfgAbs).isFile()
+              ? crypto.createHash("sha256").update(fs.readFileSync(cfgAbs)).digest("hex").slice(0, 12)
+              : "missing";
+          }
+          const pytestArgs = (process.env.SFCI_PYTEST_ARGS || "").trim();
+          const scopeHash = crypto.createHash("sha256").update(process.env.SFCI_SCOPE || ".").digest("hex").slice(0, 12);
+          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${pytestArgs}`).digest("hex").slice(0, 12);
+          const cachePath = path.relative(cwd, graphAbs) || graphAbs;
+          console.log(JSON.stringify({ pyVer, scopeHash, configHash, cachePath }));
+        ')"
+        PY_VER="$(printf '%s' "$META_JSON" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).pyVer)')"
+        SCOPE_HASH="$(printf '%s' "$META_JSON" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).scopeHash)')"
+        CONFIG_HASH="$(printf '%s' "$META_JSON" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).configHash)')"
+        CACHE_PATH="$(printf '%s' "$META_JSON" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).cachePath)')"
+        ADAPTER_VER="v0.4"
         echo "runtime=${NODE_VER}-py${PY_VER}-${ADAPTER_VER}" >> "$GITHUB_OUTPUT"
-        echo "scope_hash=${SCOPE_HASH}" >> "$GITHUB_OUTPUT"
+        echo "scope_hash=${SCOPE_HASH}-${CONFIG_HASH}" >> "$GITHUB_OUTPUT"
         echo "cache_path=${CACHE_PATH}" >> "$GITHUB_OUTPUT"
 
     - name: Install sfci runtime dependencies

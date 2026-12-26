@@ -1,5 +1,6 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import { isSecretEnvKey } from "../../domain/selector.ts";
 import type {
   DependencyGraph,
   FileHashes,
@@ -7,6 +8,7 @@ import type {
   GraphStorePort,
   TestRecord,
 } from "../../domain/types.ts";
+import { sha16 } from "../shared/crypto.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -162,6 +164,46 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
   };
 }
 
+function scrubSecretValues(graph: DependencyGraph): DependencyGraph {
+  const secretVals: string[] = [];
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!v || v.length < 6) continue;
+    if (k === "SFCI_HMAC_KEY" || isSecretEnvKey(k)) {
+      secretVals.push(v);
+    }
+  }
+  if (secretVals.length === 0) return graph;
+  const uniqueSecrets = [...new Set(secretVals)].sort((a, b) => b.length - a.length);
+
+  const redact = (text: string): { value: string; changed: boolean } => {
+    let out = text;
+    let changed = false;
+    for (const sv of uniqueSecrets) {
+      if (out.includes(sv)) {
+        out = out.replaceAll(sv, `<redacted:${sha16(sv).slice(0, 8)}>`);
+        changed = true;
+      }
+    }
+    return { value: out, changed };
+  };
+
+  const scrubbedTests = graph.tests.map((t) => {
+    const rId = redact(t.id);
+    const rName = redact(t.name);
+    if (!rId.changed && !rName.changed) return t;
+    return { ...t, id: rId.value, name: rName.value, unskippable: true };
+  });
+
+  const result: DependencyGraph = { ...graph, tests: scrubbedTests };
+  const serialized = JSON.stringify(result);
+  for (const sv of uniqueSecrets) {
+    if (serialized.includes(sv)) {
+      throw new Error("Refusing to persist sfci graph containing plaintext secret env value");
+    }
+  }
+  return result;
+}
+
 export class JsonGraphStore implements GraphStorePort {
   load(path: string): DependencyGraph | undefined {
     if (!NodeFS.existsSync(path)) return undefined;
@@ -171,8 +213,8 @@ export class JsonGraphStore implements GraphStorePort {
   }
 
   save(path: string, graph: DependencyGraph): void {
-    validateDependencyGraph(graph);
+    const safeGraph = scrubSecretValues(validateDependencyGraph(graph));
     NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true });
-    NodeFS.writeFileSync(path, `${JSON.stringify(graph, null, 2)}\n`, "utf-8");
+    NodeFS.writeFileSync(path, `${JSON.stringify(safeGraph, null, 2)}\n`, "utf-8");
   }
 }

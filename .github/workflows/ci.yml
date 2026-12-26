@@ -27,10 +27,11 @@ jobs:
         with:
           language: node-test
           scope: .
-          cache-key-prefix: sfci-dogfood-v3
+          cache-key-prefix: sfci-dogfood-v4
+          hmac-key: ${{ secrets.SFCI_HMAC_KEY || 'sfci-dogfood-public-hmac-key' }}
 
   verify:
-    name: Guardrails, unit/contract tests, and 64-case end-to-end gauntlet
+    name: Guardrails, unit/contract tests, and end-to-end gauntlet
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -61,6 +62,15 @@ jobs:
           python-version: "3.12"
       - run: npm ci
       - run: pip install pytest
+
+      - name: Cold-action install check (no node_modules)
+        shell: bash
+        run: |
+          rm -rf /tmp/sfci-cold
+          mkdir -p /tmp/sfci-cold
+          cp package.json package-lock.json /tmp/sfci-cold/
+          npm --prefix /tmp/sfci-cold ci --omit=dev --no-audit --no-fund
+          rm -rf /tmp/sfci-cold
 
       - name: Scaffold sample Python and TypeScript repos
         shell: bash

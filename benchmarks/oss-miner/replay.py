@@ -102,6 +102,36 @@ def run_cmd(
         return 124, "", "TIMEOUT", round(time.perf_counter() - t0, 3)
 
 
+def parse_vitest_json_failed(json_path: Path, cwd: Path) -> tuple[int, list[str]]:
+    if not json_path.exists():
+        return 0, []
+    raw_json = json_path.read_text(encoding="utf-8")
+    idx = raw_json.find("{")
+    if idx == -1:
+        return 0, []
+    try:
+        report = json.loads(raw_json[idx:])
+    except json.JSONDecodeError:
+        return 0, ["<parse-error>"]
+    total = int(report.get("numTotalTests", 0))
+    failed: list[str] = []
+    for fr in report.get("testResults", []):
+        raw = fr.get("name", "")
+        try:
+            rel = str(Path(raw).resolve().relative_to(cwd.resolve())).replace("\\", "/")
+        except ValueError:
+            rel = raw
+        if fr.get("status") == "failed" and not fr.get("assertionResults"):
+            failed.append(f"{rel}::<load-error>")
+        for ar in fr.get("assertionResults", []):
+            if ar.get("status") == "failed":
+                anc = ar.get("ancestorTitles") or []
+                title = ar.get("title", "")
+                full = " > ".join([*anc, title]) if anc else title
+                failed.append(f"{rel}::{full}")
+    return total, sorted(set(failed))
+
+
 def run_action_entry(
     *,
     mode: str,
@@ -111,18 +141,26 @@ def run_action_entry(
     vitest_config: str = "",
     python_bin: str = "",
     pytest_args: str = "",
-) -> tuple[int, dict[str, str], str, float]:
+    disable_strace: bool = False,
+) -> tuple[int, dict[str, str], str, float, list[str]]:
     with tempfile.NamedTemporaryFile(prefix="sfci-replay-out-", suffix=".txt", delete=False) as tf:
         gh_out = Path(tf.name)
+    with tempfile.NamedTemporaryFile(prefix="sfci-replay-vjson-", suffix=".json", delete=False) as jf:
+        vjson_out = Path(jf.name)
+    vjson_out.unlink(missing_ok=True)
     try:
         env = dict(os.environ)
         env["SFCI_INPUT_MODE"] = mode
         env["SFCI_INPUT_LANGUAGE"] = language
         env["SFCI_INPUT_SCOPE"] = str(scope)
         env["SFCI_INPUT_GRAPH_PATH"] = graph_path
-        env["SFCI_DISABLE_STRACE"] = "1"
         env["SFCI_HMAC_KEY"] = BENCH_HMAC_KEY
         env["GITHUB_OUTPUT"] = str(gh_out)
+        env["SFCI_VITEST_JSON_OUT"] = str(vjson_out)
+        if disable_strace:
+            env["SFCI_DISABLE_STRACE"] = "1"
+        else:
+            env.pop("SFCI_DISABLE_STRACE", None)
         if vitest_config:
             env["SFCI_INPUT_VITEST_CONFIG"] = vitest_config
         if python_bin:
@@ -136,9 +174,11 @@ def run_action_entry(
                 if "=" in line:
                     k, v = line.split("=", 1)
                     outputs[k.strip()] = v.strip()
-        return rc, outputs, out + "\n" + err, dur
+        _, vitest_failed = parse_vitest_json_failed(vjson_out, scope)
+        return rc, outputs, out + "\n" + err, dur, vitest_failed
     finally:
         gh_out.unlink(missing_ok=True)
+        vjson_out.unlink(missing_ok=True)
 
 
 def parse_pytest_failed(output: str) -> list[str]:
@@ -221,16 +261,15 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
     subprocess.check_call(["git", "checkout", "--", "."], cwd=str(checkout))
     subprocess.check_call(["git", "clean", "-fd", "-e", ".venv", "-e", "node_modules"], cwd=str(checkout))
 
-    slug = spec["repo"].replace("/", "__")
-    graph_path = f"/tmp/sfci-replay-{slug}.json"
-    Path(graph_path).unlink(missing_ok=True)
+    graph_path = ".sfci/graph.json"
+    (scope / graph_path).unlink(missing_ok=True)
 
     py_bin = os.path.abspath(str(checkout / spec["python_bin_rel"])) if spec["lang"] == "python" else ""
     vitest_cfg = spec.get("vitest_config", "")
     pytest_args = spec.get("pytest_args", "")
 
     print(f"\n=== Recording baseline for {spec['label']} via action-entry.ts ===")
-    rc_rec, rec_out, rec_logs, rec_s = run_action_entry(
+    rc_rec, rec_out, rec_logs, rec_s, _ = run_action_entry(
         mode="record",
         language=spec["lang"],
         scope=scope,
@@ -239,7 +278,7 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
         python_bin=py_bin,
         pytest_args=pytest_args,
     )
-    if rc_rec != 0:
+    if rc_rec != 0 or not (scope / graph_path).exists():
         print(f"Record failed for {spec['repo']} (rc={rc_rec}): {rec_logs[-400:]}")
         return []
 
@@ -258,7 +297,7 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
         if skip_shas and sha[:10] in skip_shas:
             continue
         subprocess.check_call(["git", "checkout", "--", "."], cwd=str(checkout))
-        subprocess.check_call(["git", "clean", "-fd", "-e", ".venv", "-e", "node_modules"], cwd=str(checkout))
+        subprocess.check_call(["git", "clean", "-fd", "-e", ".venv", "-e", "node_modules", "-e", ".sfci"], cwd=str(checkout))
 
         # Produce exact historical reverse diff for production files of commit `sha`
         rc_d, patch_text, _, _ = run_cmd(
@@ -289,16 +328,16 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
         # Ground truth full suite run
         if spec["lang"] == "vitest":
             gt_ok, _, gt_failed, full_s = run_vitest_gt(spec["gt_cmd_fn"](scope), scope)
-            if gt_ok or not gt_failed:
+            if gt_ok or not gt_failed or "<parse-error>" in gt_failed:
                 continue
         else:
             gt_rc, gt_out, gt_err, full_s = run_cmd([py_bin, "-m", "pytest", *pytest_args.split()], scope)
             gt_failed = parse_pytest_failed(gt_out + "\n" + gt_err)
-            if gt_rc == 0 or not gt_failed:
+            if gt_rc == 0 or gt_rc == 124 or not gt_failed:
                 continue
 
         # Run real action-entry.ts select + execution
-        rc_sel, sel_out, sel_logs, sfci_s = run_action_entry(
+        rc_sel, sel_out, sel_logs, sfci_s, sel_vitest_failed = run_action_entry(
             mode="select",
             language=spec["lang"],
             scope=scope,
@@ -308,15 +347,21 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
             pytest_args=pytest_args,
         )
 
-        if spec["lang"] == "python":
+        if rc_sel == 124:
+            # Timeout is never counted as a test failure reproduction
+            missed = list(gt_failed)
+            recall = 0.0
+            reproduced = False
+        elif spec["lang"] == "python":
             sel_failed = parse_pytest_failed(sel_logs)
             missed = sorted(set(gt_failed) - set(sel_failed))
             recall = round((len(gt_failed) - len(missed)) / max(len(gt_failed), 1), 4)
             reproduced = rc_sel != 0 and len(missed) == 0
         else:
-            missed = [] if rc_sel != 0 else gt_failed
-            recall = 1.0 if rc_sel != 0 else 0.0
-            reproduced = rc_sel != 0
+            # Structured per-test failing-ID containment from Vitest JSON reporter
+            missed = sorted(set(gt_failed) - set(sel_vitest_failed))
+            recall = round((len(gt_failed) - len(missed)) / max(len(gt_failed), 1), 4)
+            reproduced = rc_sel != 0 and len(sel_vitest_failed) > 0 and len(missed) == 0
 
         sel_total = int(sel_out.get("total-tests") or total_recorded)
         sel_count = int(sel_out.get("selected-tests") or 0)
@@ -373,27 +418,37 @@ def write_report(rows: list[dict[str, Any]], report_path: Path, results_path: Pa
         by_repo.setdefault(r["repo"], []).append(r)
 
     repo_summary_lines = [
-        "| Repo (MIT) | Replayed Commits | Recall | Avg Skip % | Median Speedup | Aggregate Speedup |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Repo (MIT) | Replayed Commits | Recall | Avg Skip % | Record (s) | Median Speedup | Aggregate Speedup |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for repo, group in by_repo.items():
         r_gt = sum(x["gtFailingCount"] for x in group)
         r_miss = sum(x["missedCount"] for x in group)
         r_rec = 100.0 if r_gt == 0 else round((r_gt - r_miss) / r_gt * 100.0, 2)
         r_skip = round(sum(x["skipPct"] for x in group) / len(group), 1)
+        r_rec_s = round(group[0].get("recordSeconds", 0.0), 2)
         r_med = round(statistics.median(x["speedup"] for x in group), 2)
         r_agg = round(sum(x["fullSeconds"] for x in group) / max(sum(x["sfciSeconds"] for x in group), 0.01), 2)
         repo_summary_lines.append(
-            f"| {repo} | {len(group)} | {r_rec:.2f}% | {r_skip:.1f}% | {r_med:.2f}x | {r_agg:.2f}x |"
+            f"| {repo} | {len(group)} | {r_rec:.2f}% | {r_skip:.1f}% | {r_rec_s:.2f}s | {r_med:.2f}x | {r_agg:.2f}x |"
+        )
+
+    skipped_notes: list[str] = []
+    recorded_github_repos = {r["githubRepo"] for r in rows}
+    if "colinhacks/zod" not in recorded_github_repos:
+        skipped_notes.append(
+            "Skipped repo note: `colinhacks/zod` uses Vitest 4 multi-project workspaces (`test.projects` referencing `./vitest.compile.config.ts` and `typecheck.enabled: true` at the repository root), so standalone `packages/zod` Vitest invocation fails on startup even without sfci."
         )
 
     lines = [
-        "# sfci Real Historical MIT OSS Commit Replay Report",
+        "# sfci Historical Reverse-Patch MIT OSS Commit Replay Report",
         "",
-        "Every row below replays a genuine historical production-code commit diff from a strictly MIT-licensed public repository through the real `src/action-entry.ts` pipeline (including fast git+fs reconciliation, AST hashing, selection, and whole-file execution without `-t`). Zero synthetic mutations are included here (see `SYNTHETIC_MUTATIONS.md` for controlled synthetic mutations).",
+        "Methodology: Each row replays a genuine historical production-code commit diff in reverse (`git diff C C~1 -- <prod_files>`) against the current passing HEAD of a strictly MIT-licensed public repository, using the real `src/action-entry.ts` pipeline (with Linux `strace` enabled on Python, Vitest `loadConfigFromFile` + whole-file execution without `-t`, and structured per-test failing-ID containment `gt_failed <= sel_failed` from both pytest and Vitest JSON reports). These are reverse-patch commit replays rather than historical CI workflow-run pairs (see `mine.py` for GitHub API CI-pair mining and `SYNTHETIC_MUTATIONS.md` for controlled synthetic mutations).",
         "",
-        f"Replayed **{len(rows)}** real historical commits across **{len(by_repo)}** MIT repositories.",
-        f"Empirical recall: **{recall_pct:.2f}%** ({total_gt - total_missed}/{total_gt} ground-truth failing tests reproduced; missed={total_missed}).",
+        *skipped_notes,
+        "",
+        f"Replayed **{len(rows)}** historical reverse-patch commits across **{len(by_repo)}** MIT repositories.",
+        f"Empirical per-test failing-ID recall: **{recall_pct:.2f}%** ({total_gt - total_missed}/{total_gt} ground-truth failing test IDs reproduced; missed={total_missed}).",
         f"Aggregate wall-clock speedup (`sum(full_s)/sum(sfci_s)`): **{agg_speedup:.2f}x** ({total_full:.2f}s full vs {total_sfci:.2f}s sfci) | Average test skip rate: **{avg_skip:.1f}%**.",
         "",
         "## Per-Repository Summary",

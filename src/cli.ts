@@ -13,6 +13,7 @@ import { PythonAstHasher } from "./adapters/python/py-hasher-port.ts";
 import { hashDirListing, hashRawFile, hmacEnvValue } from "./adapters/shared/crypto.ts";
 import { JsonGraphStore } from "./adapters/store/json-store.ts";
 import { OxcAstHasher } from "./adapters/ts/oxc-hasher.ts";
+import { discoverVitestTests, recordVitestGraph } from "./adapters/ts/vitest-runner.ts";
 import { GitVcsAdapter } from "./adapters/vcs/git-vcs.ts";
 
 class CompositeAstHasher implements AstHasherPort {
@@ -141,6 +142,25 @@ async function cmdHash(args: string[]): Promise<number> {
   return 0;
 }
 
+async function cmdRecordVitest(args: string[]): Promise<number> {
+  const repoRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
+  const graphPath = NodePath.resolve(
+    parseFlag(args, "--graph") ?? NodePath.join(repoRoot, ".sfci/graph.json"),
+  );
+  const graph = await recordVitestGraph(repoRoot, graphPath);
+  process.stdout.write(
+    `${JSON.stringify({ recorded: graph.tests.length, graphPath, baseCommit: graph.baseCommit }, null, 2)}\n`,
+  );
+  return 0;
+}
+
+async function cmdDiscoverVitest(args: string[]): Promise<number> {
+  const repoRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
+  const tests = discoverVitestTests(repoRoot);
+  process.stdout.write(`${JSON.stringify(tests, null, 2)}\n`);
+  return 0;
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
   let code = 0;
@@ -148,8 +168,12 @@ async function main(): Promise<void> {
     code = await cmdSelect(rest);
   } else if (cmd === "hash") {
     code = await cmdHash(rest);
+  } else if (cmd === "record-vitest") {
+    code = await cmdRecordVitest(rest);
+  } else if (cmd === "discover-vitest") {
+    code = await cmdDiscoverVitest(rest);
   } else {
-    process.stderr.write("Usage: sfci <select|hash> [options]\n");
+    process.stderr.write("Usage: sfci <select|hash|record-vitest|discover-vitest> [options]\n");
     code = 2;
   }
   process.exitCode = code;

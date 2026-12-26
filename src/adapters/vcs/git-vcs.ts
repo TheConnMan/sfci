@@ -50,7 +50,15 @@ export class GitVcsAdapter implements VcsPort {
     }
 
     return [...changed]
-      .filter((p) => !p.includes("/__pycache__/") && !p.startsWith("__pycache__/") && !p.startsWith(".sfci/"))
+      .filter(
+        (p) =>
+          !p.includes("/__pycache__/") &&
+          !p.startsWith("__pycache__/") &&
+          !p.startsWith(".sfci/") &&
+          !p.startsWith(".pytest_cache/") &&
+          !p.startsWith("node_modules/") &&
+          !p.includes("/node_modules/"),
+      )
       .sort();
   }
 }

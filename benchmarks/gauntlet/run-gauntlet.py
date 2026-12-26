@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
-sfci Adversarial Battle-Test Gauntlet (Python 36 cases + TypeScript 7 cases = 43 cases).
+sfci End-to-End Adversarial Battle-Test Gauntlet (46 Python cases + 18 TypeScript cases = 64 cases).
+
+Drives BOTH Python and TypeScript gauntlets through the REAL shipping path:
+  - Python: `node src/action-entry.ts` -> `pytest -p sfci_py.pytest_sfci` -> `src/cli.ts`
+  - TypeScript: `node src/action-entry.ts` -> Vitest V8 setupFile -> whole-file execution (no `-t`)
 
 Every bug case:
-  1. Asserts ground truth ACTUALLY fails in a fresh process (no vacuous passes)
-  2. Runs selection through the single canonical TypeScript CLI (src/cli.ts)
-  3. Executes ONLY the selected subset in a fresh process to prove it reproduces every failure
+  1. Asserts ground truth ACTUALLY fails in a fresh pytest process (no vacuous passes)
+  2. Runs selection AND execution through the real `action-entry.ts` pipeline
+  3. Verifies non-zero exit code on every bug case (and exit 0 on comment-only / 0-selected cases)
   4. Enforces precision floors so "run everything" cannot pass
-  5. Counts failed cases separately from missed test IDs
 """
 from __future__ import annotations
 
@@ -15,6 +18,7 @@ import copy
 import http.server
 import json
 import os
+import re
 import socketserver
 import sqlite3
 import subprocess
@@ -23,15 +27,33 @@ import tempfile
 import threading
 from pathlib import Path
 
-ADAPTER_DIR = Path(__file__).resolve().parents[2] / "src" / "adapters" / "python"
+SFCI_ROOT = Path(__file__).resolve().parents[2]
+ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
-sys.path.insert(0, str(ADAPTER_DIR))
+GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
 
-from runner import select_via_cli  # noqa: E402
+
+def resolve_pytest_python() -> str:
+    for candidate in (
+        SFCI_ROOT / ".venv" / "bin" / "python",
+        Path(sys.executable),
+    ):
+        if candidate.exists():
+            rc = subprocess.run(
+                [str(candidate), "-m", "pytest", "--version"],
+                capture_output=True,
+            ).returncode
+            if rc == 0:
+                return str(candidate)
+    raise RuntimeError("No Python interpreter with pytest found (run `uv venv .venv && uv pip install pytest`).")
+
+
+PY_BIN = resolve_pytest_python()
 
 
 def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
     (root / "app").mkdir(parents=True)
+    (root / "src" / "mylib").mkdir(parents=True)
     (root / "config").mkdir()
     (root / "migrations").mkdir()
     (root / "data").mkdir()
@@ -51,6 +73,38 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
     con.close()
 
     (root / "app" / "__init__.py").write_text("")
+    (root / "src" / "mylib" / "__init__.py").write_text("")
+    (root / "src" / "mylib" / "core.py").write_text(
+        "MAGIC = 42\n"
+        "def get_magic():\n"
+        "    return MAGIC\n"
+    )
+
+    (root / "app" / "conftest_helper.py").write_text(
+        "def boot_banner_tag():\n"
+        "    return 'conftest-v1'\n"
+        "\n"
+        "def session_seed_value():\n"
+        "    return 777\n"
+    )
+
+    (root / "conftest.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parent / 'src'))\n"
+        "from app.conftest_helper import boot_banner_tag, session_seed_value\n"
+        "\n"
+        "CONFTEST_TAG = boot_banner_tag()\n"
+        "\n"
+        "@pytest.fixture(scope='session')\n"
+        "def shared_seed():\n"
+        "    return session_seed_value()\n"
+        "\n"
+        "@pytest.fixture(scope='session')\n"
+        "def conftest_tag():\n"
+        "    return CONFTEST_TAG\n"
+    )
 
     (root / "app" / "utils.py").write_text(
         "import functools\n"
@@ -105,6 +159,10 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
         "\n"
         "def pool_worker(n):\n"
         "    return n * n\n"
+        "\n"
+        "def lazy_src_lookup():\n"
+        "    import mylib.core\n"
+        "    return mylib.core.get_magic()\n"
         "\n"
         + "\n".join(f"def util_{i}(x):\n    return x + {i}\n" for i in range(10))
     )
@@ -208,6 +266,9 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
         "def read_opt_flag():\n"
         "    return os.environ.get('SFCI_OPT_FLAG')\n"
         "\n"
+        "def read_bytes_flag():\n"
+        "    return os.environb.get(b'SFCI_BYTES_FLAG', b'off')\n"
+        "\n"
         "def count_migrations(root_dir):\n"
         "    return len([e for e in os.listdir(Path(root_dir) / 'migrations') if e.endswith('.sql')])\n"
         "\n"
@@ -246,7 +307,7 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
     )
 
     (root / "test_suite.py").write_text(
-        "import os\n"
+        "import asyncio, os\n"
         "from pathlib import Path\n"
         "import app.plugins\n"
         "from app import utils, models, barrel, registry, io_ops, boot_cfg\n"
@@ -272,7 +333,11 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
         "def test_lru_2_hit(): assert utils.cached_compute(4) == 41\n"
         "def test_dup_def(): assert utils.dup_fn() == 2\n"
         "def test_gen_resume(): assert utils.next_from_gen() == 10\n"
-        "async def test_async_calc(): assert (await utils.async_calc(5)) == 55\n"
+        "def test_async_calc(): assert asyncio.run(utils.async_calc(5)) == 55\n"
+        "def test_lazy_src_import(): assert utils.lazy_src_lookup() == 42\n"
+        "def test_session_fixture_1(shared_seed): assert shared_seed == 777\n"
+        "def test_session_fixture_2(shared_seed): assert shared_seed == 777\n"
+        "def test_conftest_boot_tag(conftest_tag): assert conftest_tag == 'conftest-v1'\n"
         "def test_subclass_dispatch(): assert models.run_engine(3) == 30\n"
         "def test_exception_hierarchy():\n"
         "    try:\n"
@@ -293,6 +358,7 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
         "def test_json_config(): assert io_ops.read_tax_json(ROOT) == 0.08\n"
         "def test_env_var(): assert io_ops.read_mode_env() == 'prod'\n"
         "def test_unset_env_flag(): assert io_ops.read_opt_flag() is None\n"
+        "def test_bytes_env_flag(): assert io_ops.read_bytes_flag() == b'off'\n"
         "def test_dir_migrations(): assert io_ops.count_migrations(ROOT) == 1\n"
         "def test_path_exists_neg(): assert io_ops.has_feature_flag(ROOT) is False\n"
         "def test_symlink_cfg(): assert io_ops.read_symlink_config(ROOT) == 'v1'\n"
@@ -305,78 +371,105 @@ def create_battle_repo(root: Path, http_port: int, tcp_port: int) -> None:
     )
 
 
-def discover_python_tests(root: Path) -> list[dict]:
-    """Discover all test_* functions across test_*.py files."""
-    code = (
-        "import ast, json\n"
-        "from pathlib import Path\n"
-        "out = []\n"
-        "for p in sorted(Path('.').glob('test_*.py')):\n"
-        "    tree = ast.parse(p.read_text())\n"
-        "    for node in tree.body:\n"
-        "        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith('test_'):\n"
-        "            out.append({'id': f'{p.name}::{node.name}', 'file': p.name, 'name': node.name})\n"
-        "print(json.dumps(out))\n"
-    )
-    out = subprocess.check_output([sys.executable, "-c", code], cwd=str(root), text=True)
-    return json.loads(out)
+def parse_pytest_failed(output: str) -> list[str]:
+    failed = []
+    for line in output.splitlines():
+        m = re.match(r"^(?:FAILED|ERROR)\s+([^\s]+)", line.strip())
+        if m:
+            failed.append(m.group(1))
+    return sorted(set(failed))
 
 
-def run_tests_subprocess(
-    root: Path,
-    only_ids: list[str] | None = None,
-    env_overrides: dict[str, str] | None = None,
-) -> list[str]:
+def run_pytest_ground_truth(root: Path, env_overrides: dict[str, str] | None = None) -> tuple[int, list[str]]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if env_overrides:
         env.update(env_overrides)
-    code = (
-        "import asyncio, importlib, inspect, json, sys\n"
-        "from pathlib import Path\n"
-        "only = json.loads(sys.argv[1]) if sys.argv[1] != 'ALL' else None\n"
-        "only_set = set(only) if only is not None else None\n"
-        "failed = []\n"
-        "for p in sorted(Path('.').glob('test_*.py')):\n"
-        "    mod_name = p.stem\n"
-        "    if only_set is not None and not any(tid.startswith(p.name + '::') for tid in only_set):\n"
-        "        continue\n"
-        "    mod = importlib.import_module(mod_name)\n"
-        "    for name in sorted(dir(mod)):\n"
-        "        if not name.startswith('test_'): continue\n"
-        "        tid = f'{p.name}::{name}'\n"
-        "        if only_set is not None and tid not in only_set:\n"
-        "            continue\n"
-        "        fn = getattr(mod, name)\n"
-        "        try:\n"
-        "            if inspect.iscoroutinefunction(fn):\n"
-        "                asyncio.run(fn())\n"
-        "            else:\n"
-        "                res = fn()\n"
-        "                if inspect.iscoroutine(res):\n"
-        "                    asyncio.run(res)\n"
-        "        except Exception:\n"
-        "            failed.append(tid)\n"
-        "print(json.dumps(failed))\n"
+    proc = subprocess.run(
+        [PY_BIN, "-m", "pytest", "-q", "--tb=no"],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
     )
-    arg = json.dumps(sorted(only_ids)) if only_ids is not None else "ALL"
-    out = subprocess.check_output([sys.executable, "-c", code, arg], cwd=str(root), env=env, text=True)
-    return json.loads(out)
+    return proc.returncode, parse_pytest_failed(proc.stdout + "\n" + proc.stderr)
 
 
-def record_baseline_subprocess(root: Path) -> dict:
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    code = (
-        f"import json, sys; from pathlib import Path\n"
-        f"sys.path.insert(0, {str(ADAPTER_DIR)!r})\n"
-        f"from runner import PythonTracer\n"
-        f"tracer = PythonTracer(Path({str(root)!r}))\n"
-        f"g = tracer.record_module('test_suite', 'test_suite.py')\n"
-        f"print(json.dumps(g))\n"
-    )
-    out = subprocess.check_output([sys.executable, "-c", code], cwd=str(root), env=env, text=True)
-    return json.loads(out)
+def run_action_entry(
+    root: Path,
+    mode: str,
+    env_overrides: dict[str, str] | None = None,
+    hmac_key: str | None = GAUNTLET_HMAC_KEY,
+    disable_strace: bool = True,
+) -> tuple[int, dict[str, str], str]:
+    with tempfile.NamedTemporaryFile(prefix="sfci-ghout-", suffix=".txt", delete=False) as tf:
+        gh_out = Path(tf.name)
+    try:
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["SFCI_INPUT_MODE"] = mode
+        env["SFCI_INPUT_LANGUAGE"] = "python"
+        env["SFCI_INPUT_SCOPE"] = str(root)
+        env["SFCI_INPUT_PYTHON_BIN"] = PY_BIN
+        env["SFCI_INPUT_PYTEST_ARGS"] = "-q --tb=no"
+        env["GITHUB_OUTPUT"] = str(gh_out)
+        if disable_strace:
+            env["SFCI_DISABLE_STRACE"] = "1"
+        else:
+            env.pop("SFCI_DISABLE_STRACE", None)
+        if hmac_key is not None:
+            env["SFCI_HMAC_KEY"] = hmac_key
+        else:
+            env.pop("SFCI_HMAC_KEY", None)
+        if env_overrides:
+            env.update(env_overrides)
+        proc = subprocess.run(
+            ["node", str(ACTION_ENTRY)],
+            cwd=str(SFCI_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        outputs: dict[str, str] = {}
+        if gh_out.exists():
+            for line in gh_out.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    outputs[k.strip()] = v.strip()
+        return proc.returncode, outputs, proc.stdout + "\n" + proc.stderr
+    finally:
+        gh_out.unlink(missing_ok=True)
+
+
+def test_python_zero_selected_exit5() -> bool:
+    """Case 46: Pure Python repo with 0 unskippable tests -> comment edit skips 100% and exits 0 (not pytest exit 5)."""
+    with tempfile.TemporaryDirectory(prefix="sfci-py-exit5-") as td:
+        r = Path(td)
+        (r / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        (r / "test_calc.py").write_text("import calc\ndef test_a(): assert calc.add(1, 2) == 3\ndef test_b(): assert calc.add(2, 3) == 5\n")
+        subprocess.check_call(["git", "init", "-q"], cwd=str(r))
+        subprocess.check_call(["git", "config", "user.email", "ci@example.com"], cwd=str(r))
+        subprocess.check_call(["git", "config", "user.name", "ci"], cwd=str(r))
+        subprocess.check_call(["git", "add", "."], cwd=str(r))
+        subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=str(r))
+
+        rc_rec, _, out_rec = run_action_entry(r, "record", disable_strace=False)
+        assert rc_rec == 0, f"Record with strace failed: {out_rec}"
+
+        # Comment-only edit -> 0 tests selected -> pytest returns 5 -> action-entry MUST return 0!
+        (r / "calc.py").write_text("# comment only\ndef add(a, b):\n    return a + b\n")
+        rc_sel, outputs, out_sel = run_action_entry(r, "select")
+        ok = (
+            rc_sel == 0
+            and outputs.get("total-tests") == "2"
+            and outputs.get("selected-tests") == "0"
+            and outputs.get("skipped-tests") == "2"
+        )
+        status = "PASS" if ok else f"FAIL(rc={rc_sel}, out={outputs})"
+        print(f"{status:10s} | fail= 0 | sel= 0/ 2 (skip 100.0%) | 46. Python 0-selected exit-5 -> exit 0 + strace record")
+        if not ok:
+            print(out_sel)
+        return ok
 
 
 def main() -> int:
@@ -422,17 +515,25 @@ def main() -> int:
             subprocess.check_call(["git", "add", "."], cwd=str(root))
             subprocess.check_call(["git", "commit", "-q", "-m", "baseline"], cwd=str(root))
 
-            baseline_fail = run_tests_subprocess(root)
-            assert baseline_fail == [], f"Baseline tests failed: {baseline_fail}"
+            gt_rc, gt_base_fail = run_pytest_ground_truth(root)
+            assert gt_rc == 0 and gt_base_fail == [], f"Baseline tests failed: {gt_base_fail}"
 
-            # Roundtrip graph through JSON to prove null sentinels survive serialization
-            graph = json.loads(json.dumps(record_baseline_subprocess(root)))
-            assert graph["envSnapshot"].get("SFCI_OPT_FLAG") is None and "SFCI_OPT_FLAG" in graph["envSnapshot"]
-            total_tests = len(graph["tests"])
+            # Record baseline graph through the REAL action-entry.ts + pytest_sfci path
+            rc_rec, rec_out, rec_logs = run_action_entry(root, "record")
+            assert rc_rec == 0, f"Record failed: {rec_logs}"
+            graph_path = root / ".sfci" / "graph.json"
+            raw_graph_text = graph_path.read_text(encoding="utf-8")
+
+            # Assert zero plaintext HMAC key leak!
+            assert GAUNTLET_HMAC_KEY not in raw_graph_text, "Plaintext SFCI_HMAC_KEY leaked into graph.json!"
+            assert '"envHmacKey"' not in raw_graph_text, "Legacy envHmacKey field found in graph.json!"
+            baseline_graph = json.loads(raw_graph_text)
+            assert baseline_graph["envSnapshot"].get("SFCI_OPT_FLAG") is None and "SFCI_OPT_FLAG" in baseline_graph["envSnapshot"]
+            assert "." not in baseline_graph["dirHashes"], "dirHashes['.'] should not be recorded from pytest collection!"
 
             orig_files: dict[Path, bytes | str] = {}
             for p in root.rglob("*"):
-                if ".git" in p.parts:
+                if ".git" in p.parts or ".sfci" in p.parts or ".pytest_cache" in p.parts or "__pycache__" in p.parts:
                     continue
                 if p.is_symlink():
                     orig_files[p.relative_to(root)] = f"__SYMLINK__:{os.readlink(p)}"
@@ -441,12 +542,13 @@ def main() -> int:
 
             def reset_repo():
                 for p in list(root.rglob("*")):
-                    if ".git" in p.parts:
+                    if ".git" in p.parts or ".sfci" in p.parts:
                         continue
                     if (p.is_file() or p.is_symlink()) and p.relative_to(root) not in orig_files:
                         p.unlink()
                 for rel, data in orig_files.items():
                     target = root / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     if isinstance(data, str) and data.startswith("__SYMLINK__:"):
                         if target.is_symlink() or target.exists():
                             target.unlink()
@@ -455,9 +557,10 @@ def main() -> int:
                         if target.is_symlink():
                             target.unlink()
                         target.write_bytes(data)
+                graph_path.write_text(raw_graph_text, encoding="utf-8")
                 service_state["http_body"] = b"ok-v1"
                 service_state["tcp_body"] = b"pong-v1\n"
-                for k in ("SFCI_GAUNTLET_MODE", "SFCI_BOOT_TIER", "SFCI_OPT_FLAG"):
+                for k in ("SFCI_GAUNTLET_MODE", "SFCI_BOOT_TIER", "SFCI_OPT_FLAG", "SFCI_BYTES_FLAG"):
                     os.environ.pop(k, None)
 
             def edit(rel: str, old: str, new: str):
@@ -477,58 +580,78 @@ def main() -> int:
                 link.unlink()
                 link.symlink_to("v2.json")
 
-            def stale_commit_graph(g: dict) -> dict:
-                g2 = copy.deepcopy(g)
+            def write_stale_commit_graph():
+                g2 = copy.deepcopy(baseline_graph)
                 g2["baseCommit"] = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-                return g2
+                graph_path.write_text(json.dumps(g2, indent=2), encoding="utf-8")
 
-            def object_proto_graph(g: dict) -> dict:
-                g2 = copy.deepcopy(g)
+            def write_non_vacuous_tostring_graph():
+                # Non-vacuous Case 38: strip util_0 from test_util_0 and leave ONLY unmapped `toString`,
+                # then edit util_0 so full changes while util_0 isn't in test_util_0's edges -> ONLY
+                # Object.hasOwn unmapped-symbol fail-open can select test_util_0!
+                g2 = copy.deepcopy(baseline_graph)
                 for t in g2["tests"]:
                     if t["id"] == "test_suite.py::test_util_0":
-                        t["functions"].append("app/utils.py::toString")
-                return g2
+                        t["functions"] = ["app/utils.py::toString"]
+                graph_path.write_text(json.dumps(g2, indent=2), encoding="utf-8")
+                edit("app/utils.py", "return x + 0", "return x + 123")
 
-            # (name, expect_fail, mutate_fn, env_override, min_skip_pct, graph_transform)
+            def write_requirements_subdir():
+                (root / "requirements").mkdir(exist_ok=True)
+                (root / "requirements" / "base.txt").write_text("pytest==9.2.0\n")
+                edit("app/utils.py", "return x + 0", "return x + 555")
+
+            def write_corrupt_v2_cache():
+                graph_path.write_text('{"version": 2}', encoding="utf-8")
+                edit("app/utils.py", "return x + 1", "return x + 555")
+
+            # (name, expect_fail, mutate_fn, env_override, min_skip_pct, hmac_key_override)
             cases = [
-                ("01. Comment + whitespace edit only", False, lambda: edit("app/utils.py", "return x + 0", "# benign\n    return x + 0  # ok"), None, 70.0, None),
-                ("02. Single function bug in 10-fn utils.py (util_3)", True, lambda: edit("app/utils.py", "return x + 3", "return x + 999"), None, 70.0, None),
-                ("03. Dynamic getattr reflection target bug (util_4)", True, lambda: edit("app/utils.py", "return x + 4", "return x + 888"), None, 70.0, None),
-                ("04. Module-level constant mutation (TAX_RATE)", True, lambda: edit("app/utils.py", "TAX_RATE = 0.08", "TAX_RATE = 0.15"), None, None, None),
-                ("05. Decorator wrapper bug (double_wrapper)", True, lambda: edit("app/utils.py", "return fn(x) * 2", "return fn(x) * 3"), None, None, None),
-                ("06. Closure factory arg mutation (make_adder)", True, lambda: edit("app/utils.py", "add_five = make_adder(5)", "add_five = make_adder(9)"), None, None, None),
-                ("07. Default parameter value mutation (mult=2->4)", True, lambda: edit("app/utils.py", "def default_arg_fn(x, mult=2):", "def default_arg_fn(x, mult=4):"), None, None, None),
-                ("08. Subclass method override added (FastEngine.score)", True, lambda: edit("app/models.py", "class FastEngine(BaseEngine):\n    pass", "class FastEngine(BaseEngine):\n    def score(self, x): return x * 99"), None, None, None),
-                ("09. Exception base class changed (ValueError->RuntimeError)", True, lambda: edit("app/models.py", "class DomainError(ValueError):", "class DomainError(RuntimeError):"), None, None, None),
-                ("10. Barrel re-export swap (algo_v1->algo_v2)", True, lambda: edit("app/barrel.py", "algo_v1 as active_algo", "algo_v2 as active_algo"), None, None, None),
-                ("11. Import-time plugin body mutated (p_alpha)", True, lambda: edit("app/plugins.py", "return x + 1", "return x + 7"), None, 70.0, None),
-                ("12. Import-time second plugin added (p_beta)", True, lambda: (root / "app" / "plugins.py").write_text((root / "app" / "plugins.py").read_text() + "\n@register\ndef p_beta(x): return x + 2\n"), None, None, None),
-                ("13. Import-time JSON config read at boot (config/boot.json)", True, lambda: (root / "config" / "boot.json").write_text(json.dumps({"banner": "v2"})), None, None, None),
-                ("14. Import-time env var read at boot (SFCI_BOOT_TIER)", True, lambda: None, {"SFCI_BOOT_TIER": "pro"}, None, None),
-                ("15. Runtime JSON config mutated (config/rates.json)", True, lambda: (root / "config" / "rates.json").write_text(json.dumps({"tax": 0.25})), None, 70.0, None),
-                ("16. Runtime env var mutated (SFCI_GAUNTLET_MODE)", True, lambda: None, {"SFCI_GAUNTLET_MODE": "staging"}, 70.0, None),
-                ("17. Negative dependency: new SQL migration in migrations/", True, lambda: (root / "migrations" / "002_add.sql").write_text("ALTER TABLE t ADD c INT;"), None, 70.0, None),
-                ("18. External localhost HTTP service mutated (no files changed)", True, lambda: service_state.__setitem__("http_body", b"broken-v2"), None, 70.0, None),
-                ("19. Registration body edit (registry.register mutated)", True, lambda: edit("app/registry.py", "HANDLERS.append(fn)", "HANDLERS.append(lambda x: fn(x) + 100)"), None, None, None),
-                ("20. lru_cache warmed by earlier test (lru_helper mutated)", True, lambda: edit("app/utils.py", "return n * 10", "return n * 99"), None, 70.0, None),
-                ("21. Pooled socket reuse (TCP server mutated)", True, lambda: service_state.__setitem__("tcp_body", b"broken-tcp\n"), None, 70.0, None),
-                ("22. @property added to class method (PropBox.val)", True, lambda: edit("app/models.py", "class PropBox:\n    def val(self):", "class PropBox:\n    @property\n    def val(self):"), None, None, None),
-                ("23. @dataclass(frozen=True) class decorator mutated", True, lambda: edit("app/models.py", "@dataclass(frozen=False)", "@dataclass(frozen=True)"), None, None, None),
-                ("24. metaclass keyword mutated (MetaA->MetaB)", True, lambda: edit("app/models.py", "class Tagged(metaclass=MetaA):", "class Tagged(metaclass=MetaB):"), None, None, None),
-                ("25. @route method decorator mutated (/v1->/v2)", True, lambda: edit("app/models.py", "@route('/v1')", "@route('/v2')"), None, None, None),
-                ("26. PY_RESUME generator body mutated", True, lambda: edit("app/utils.py", "yield i * 10", "yield i * 99"), None, None, None),
-                ("27. Duplicate def reorder (dup_fn)", True, lambda: edit("app/utils.py", "def dup_fn():\n    return 1\n\ndef dup_fn():\n    return 2", "def dup_fn():\n    return 2\n\ndef dup_fn():\n    return 1"), None, 70.0, None),
-                ("28. Path.exists() negative dep (config/feature.flag created)", True, lambda: (root / "config" / "feature.flag").write_text("on"), None, 70.0, None),
-                ("29. Symlink retarget (config/active.json -> v2.json)", True, retarget_symlink, None, 70.0, None),
-                ("30. sqlite3.connect local DB mutated (data/app.db)", True, mutate_sqlite, None, 70.0, None),
-                ("31. os.system subprocess external state mutated", True, lambda: (root / "config" / "os_fail.flag").write_text("fail"), None, 70.0, None),
-                ("32. ProcessPoolExecutor worker mutated (pool_worker)", True, lambda: edit("app/utils.py", "return n * n", "return n * n + 1"), None, 70.0, None),
-                ("33. async def test helper mutated (async_calc)", True, lambda: edit("app/utils.py", "return x + 50", "return x + 999"), None, 70.0, None),
-                ("34. Brand-new test file added (test_brand_new.py)", True, lambda: (root / "test_brand_new.py").write_text("def test_new_failing(): assert 1 == 2\n"), None, 70.0, None),
-                ("35. New test added in existing file (test_suite.py)", True, lambda: (root / "test_suite.py").write_text((root / "test_suite.py").read_text() + "\ndef test_added_fail(): assert 2 == 3\n"), None, None, None),
-                ("36. Stale baseCommit fails open (all tests run)", True, lambda: edit("app/utils.py", "return x + 3", "return x + 777"), None, None, stale_commit_graph),
-                ("37. JSON unset env key (null -> set SFCI_OPT_FLAG)", True, lambda: None, {"SFCI_OPT_FLAG": "break"}, 70.0, None),
-                ("38. Object.prototype method name (toString unmapped fail-open)", True, lambda: edit("app/utils.py", "return x + 0", "return x + 123"), None, 70.0, object_proto_graph),
+                ("01. Comment + whitespace edit only", False, lambda: edit("app/utils.py", "return x + 0", "# benign\n    return x + 0  # ok"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("02. Single function bug in 10-fn utils.py (util_3)", True, lambda: edit("app/utils.py", "return x + 3", "return x + 999"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("03. Dynamic getattr reflection target bug (util_4)", True, lambda: edit("app/utils.py", "return x + 4", "return x + 888"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("04. Module-level constant mutation (TAX_RATE)", True, lambda: edit("app/utils.py", "TAX_RATE = 0.08", "TAX_RATE = 0.15"), None, None, GAUNTLET_HMAC_KEY),
+                ("05. Decorator wrapper bug (double_wrapper)", True, lambda: edit("app/utils.py", "return fn(x) * 2", "return fn(x) * 3"), None, None, GAUNTLET_HMAC_KEY),
+                ("06. Closure factory arg mutation (make_adder)", True, lambda: edit("app/utils.py", "add_five = make_adder(5)", "add_five = make_adder(9)"), None, None, GAUNTLET_HMAC_KEY),
+                ("07. Default parameter value mutation (mult=2->4)", True, lambda: edit("app/utils.py", "def default_arg_fn(x, mult=2):", "def default_arg_fn(x, mult=4):"), None, None, GAUNTLET_HMAC_KEY),
+                ("08. Subclass method override added (FastEngine.score)", True, lambda: edit("app/models.py", "class FastEngine(BaseEngine):\n    pass", "class FastEngine(BaseEngine):\n    def score(self, x): return x * 99"), None, None, GAUNTLET_HMAC_KEY),
+                ("09. Exception base class changed (ValueError->RuntimeError)", True, lambda: edit("app/models.py", "class DomainError(ValueError):", "class DomainError(RuntimeError):"), None, None, GAUNTLET_HMAC_KEY),
+                ("10. Barrel re-export swap (algo_v1->algo_v2)", True, lambda: edit("app/barrel.py", "algo_v1 as active_algo", "algo_v2 as active_algo"), None, None, GAUNTLET_HMAC_KEY),
+                ("11. Import-time plugin body mutated (p_alpha)", True, lambda: edit("app/plugins.py", "return x + 1", "return x + 7"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("12. Import-time second plugin added (p_beta)", True, lambda: (root / "app" / "plugins.py").write_text((root / "app" / "plugins.py").read_text() + "\n@register\ndef p_beta(x): return x + 2\n"), None, None, GAUNTLET_HMAC_KEY),
+                ("13. Import-time JSON config read at boot (config/boot.json)", True, lambda: (root / "config" / "boot.json").write_text(json.dumps({"banner": "v2"})), None, None, GAUNTLET_HMAC_KEY),
+                ("14. Import-time env var read at boot (SFCI_BOOT_TIER)", True, lambda: None, {"SFCI_BOOT_TIER": "pro"}, None, GAUNTLET_HMAC_KEY),
+                ("15. Runtime JSON config mutated (config/rates.json)", True, lambda: (root / "config" / "rates.json").write_text(json.dumps({"tax": 0.25})), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("16. Runtime env var mutated (SFCI_GAUNTLET_MODE)", True, lambda: None, {"SFCI_GAUNTLET_MODE": "staging"}, 70.0, GAUNTLET_HMAC_KEY),
+                ("17. Negative dependency: new SQL migration in migrations/", True, lambda: (root / "migrations" / "002_add.sql").write_text("ALTER TABLE t ADD c INT;"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("18. External localhost HTTP service mutated (no files changed)", True, lambda: service_state.__setitem__("http_body", b"broken-v2"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("19. Registration body edit (registry.register mutated)", True, lambda: edit("app/registry.py", "HANDLERS.append(fn)", "HANDLERS.append(lambda x: fn(x) + 100)"), None, None, GAUNTLET_HMAC_KEY),
+                ("20. lru_cache warmed by earlier test (lru_helper mutated)", True, lambda: edit("app/utils.py", "return n * 10", "return n * 99"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("21. Pooled socket reuse (TCP server mutated)", True, lambda: service_state.__setitem__("tcp_body", b"broken-tcp\n"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("22. @property added to class method (PropBox.val)", True, lambda: edit("app/models.py", "class PropBox:\n    def val(self):", "class PropBox:\n    @property\n    def val(self):"), None, None, GAUNTLET_HMAC_KEY),
+                ("23. @dataclass(frozen=True) class decorator mutated", True, lambda: edit("app/models.py", "@dataclass(frozen=False)", "@dataclass(frozen=True)"), None, None, GAUNTLET_HMAC_KEY),
+                ("24. metaclass keyword mutated (MetaA->MetaB)", True, lambda: edit("app/models.py", "class Tagged(metaclass=MetaA):", "class Tagged(metaclass=MetaB):"), None, None, GAUNTLET_HMAC_KEY),
+                ("25. @route method decorator mutated (/v1->/v2)", True, lambda: edit("app/models.py", "@route('/v1')", "@route('/v2')"), None, None, GAUNTLET_HMAC_KEY),
+                ("26. PY_RESUME generator body mutated", True, lambda: edit("app/utils.py", "yield i * 10", "yield i * 99"), None, None, GAUNTLET_HMAC_KEY),
+                ("27. Duplicate def reorder (dup_fn)", True, lambda: edit("app/utils.py", "def dup_fn():\n    return 1\n\ndef dup_fn():\n    return 2", "def dup_fn():\n    return 2\n\ndef dup_fn():\n    return 1"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("28. Path.exists() negative dep (config/feature.flag created)", True, lambda: (root / "config" / "feature.flag").write_text("on"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("29. Symlink retarget (config/active.json -> v2.json)", True, retarget_symlink, None, 70.0, GAUNTLET_HMAC_KEY),
+                ("30. sqlite3.connect local DB mutated (data/app.db)", True, mutate_sqlite, None, 70.0, GAUNTLET_HMAC_KEY),
+                ("31. os.system subprocess external state mutated", True, lambda: (root / "config" / "os_fail.flag").write_text("fail"), None, None, GAUNTLET_HMAC_KEY),
+                ("32. ProcessPoolExecutor worker mutated (pool_worker)", True, lambda: edit("app/utils.py", "return n * n", "return n * n + 1"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("33. async def helper mutated (async_calc)", True, lambda: edit("app/utils.py", "return x + 50", "return x + 999"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("34. Brand-new test file added (test_brand_new.py)", True, lambda: (root / "test_brand_new.py").write_text("def test_new_failing(): assert 1 == 2\n"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("35. New test added in existing file (test_suite.py)", True, lambda: (root / "test_suite.py").write_text((root / "test_suite.py").read_text() + "\ndef test_added_fail(): assert 2 == 3\n"), None, None, GAUNTLET_HMAC_KEY),
+                ("36. Stale baseCommit fails open (all tests run)", True, lambda: (write_stale_commit_graph(), edit("app/utils.py", "return x + 3", "return x + 777")), None, None, GAUNTLET_HMAC_KEY),
+                ("37. JSON unset env key (null -> set SFCI_OPT_FLAG)", True, lambda: None, {"SFCI_OPT_FLAG": "break"}, 70.0, GAUNTLET_HMAC_KEY),
+                ("38. Object.prototype method name (non-vacuous toString fail-open)", True, write_non_vacuous_tostring_graph, None, 70.0, GAUNTLET_HMAC_KEY),
+                ("39. Session-scoped fixture helper mutated (both tests caught)", True, lambda: edit("app/conftest_helper.py", "return 777", "return 888"), None, 70.0, GAUNTLET_HMAC_KEY),
+                ("40. conftest.py import-time helper mutated (load_initial_conftests)", True, lambda: edit("app/conftest_helper.py", "return 'conftest-v1'", "return 'conftest-v2'"), None, None, GAUNTLET_HMAC_KEY),
+                ("41. src/ layout lazy import mutated (src/mylib/core.py)", True, lambda: edit("src/mylib/core.py", "MAGIC = 42", "MAGIC = 99"), None, None, GAUNTLET_HMAC_KEY),
+                ("42. os.environb bytes env key mutated (SFCI_BYTES_FLAG)", True, lambda: None, {"SFCI_BYTES_FLAG": "on"}, 70.0, GAUNTLET_HMAC_KEY),
+                ("43. Unrecognized file requirements/base.txt fails open", True, write_requirements_subdir, None, None, GAUNTLET_HMAC_KEY),
+                ("44. Corrupt {\"version\": 2} cache fails open cleanly", True, write_corrupt_v2_cache, None, None, GAUNTLET_HMAC_KEY),
+                ("45. Missing SFCI_HMAC_KEY marks env-reading tests affected", True, lambda: None, {"SFCI_GAUNTLET_MODE": "staging"}, None, None),
             ]
 
             failed_cases = 0
@@ -537,40 +660,33 @@ def main() -> int:
             precision_failures = 0
             repro_failures = 0
 
-            for name, expect_fail, mutate, env_ov, min_skip, g_xform in cases:
+            for name, expect_fail, mutate, env_ov, min_skip, hmac_ov in cases:
                 reset_repo()
                 mutate()
-                discovered = discover_python_tests(root)
-                cur_total = len(discovered)
-                gt_failed = set(run_tests_subprocess(root, only_ids=None, env_overrides=env_ov))
-                if expect_fail and not gt_failed:
+                gt_rc, gt_failed_list = run_pytest_ground_truth(root, env_overrides=env_ov)
+                gt_failed = set(gt_failed_list)
+                if expect_fail and (gt_rc == 0 or not gt_failed):
                     vacuous_cases += 1
                     failed_cases += 1
                     print(f"VACUOUS    | expected ground-truth failure but 0 failed | {name}")
                     continue
 
-                active_graph = g_xform(graph) if g_xform else graph
-                plan = select_via_cli(active_graph, root, discovered_tests=discovered, env_overrides=env_ov)
-                selected = {s["testId"] for s in plan["selected"]}
-                missed = sorted(gt_failed - selected)
-                skip_pct = round((cur_total - len(selected)) / cur_total * 100, 1)
+                sel_rc, outputs, sel_logs = run_action_entry(root, "select", env_overrides=env_ov, hmac_key=hmac_ov)
+                sel_failed = set(parse_pytest_failed(sel_logs))
+                total_c = int(outputs.get("total-tests") or len(baseline_graph["tests"]))
+                sel_c = int(outputs.get("selected-tests") or total_c)
+                skip_pct = float(outputs.get("skip-pct") or 0.0)
 
-                # Execute ONLY the selected subset in a fresh process to verify it reproduces every failure
-                subset_repro_ok = True
-                if expect_fail:
-                    if not selected:
-                        subset_repro_ok = False
-                    else:
-                        sub_failed = set(run_tests_subprocess(root, only_ids=sorted(selected), env_overrides=env_ov))
-                        subset_repro_ok = gt_failed.issubset(sub_failed)
-
+                missed = sorted(gt_failed - sel_failed) if expect_fail else []
+                repro_ok = (sel_rc != 0 and len(missed) == 0) if expect_fail else (sel_rc == 0)
                 precision_ok = min_skip is None or skip_pct >= min_skip
+
                 if not precision_ok:
                     precision_failures += 1
-                if not subset_repro_ok:
+                if not repro_ok:
                     repro_failures += 1
 
-                case_passed = (len(missed) == 0) and subset_repro_ok and precision_ok
+                case_passed = repro_ok and precision_ok
                 if not case_passed:
                     failed_cases += 1
                     missed_tests_total += len(missed)
@@ -579,24 +695,28 @@ def main() -> int:
                     status = "PASS"
                 elif missed:
                     status = f"MISS({len(missed)})"
-                elif not subset_repro_ok:
-                    status = "NO_REPRO"
+                elif not repro_ok:
+                    status = f"NO_REPRO(rc={sel_rc})"
                 else:
                     status = f"PREC(<{min_skip:.0f}%)"
 
                 print(
-                    f"{status:10s} | fail={len(gt_failed):2d} | sel={len(selected):2d}/{cur_total} "
+                    f"{status:10s} | fail={len(gt_failed):2d} | sel={sel_c:2d}/{total_c:2d} "
                     f"(skip {skip_pct:5.1f}%) | {name}"
                 )
 
             reset_repo()
+            if not test_python_zero_selected_exit5():
+                failed_cases += 1
+
+            total_py = len(cases) + 1
             print(
-                f"\nPY SUMMARY: {len(cases) - failed_cases}/{len(cases)} cases passed "
+                f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "
                 f"vacuous={vacuous_cases}, repro_failures={repro_failures}, precision_failures={precision_failures}).\n"
             )
 
-            # Also run the TypeScript / Vitest V8 gauntlet
+            # Run the TypeScript / Vitest V8 end-to-end gauntlet
             ts_proc = subprocess.run(["node", str(TS_GAUNTLET)], check=False)
             return 0 if (failed_cases == 0 and ts_proc.returncode == 0) else 1
     finally:

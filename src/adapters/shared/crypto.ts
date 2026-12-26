@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -9,6 +10,18 @@ export function sha16(data: string | Buffer): string {
 export function hmacEnvValue(hmacKey: string, value: string | undefined): string | null {
   if (value === undefined) return null;
   return NodeCrypto.createHmac("sha256", hmacKey).update(value, "utf-8").digest("hex").slice(0, 32);
+}
+
+/**
+ * Non-reversible fingerprint of the HMAC key stored in graph.json.
+ * Never reveals the key itself; only lets select mode check if SFCI_HMAC_KEY matches.
+ */
+export function hmacKeyFingerprint(hmacKey: string): string {
+  if (!hmacKey) return "";
+  return NodeCrypto.createHash("sha256")
+    .update(`sfci-hmac-key-fingerprint:${hmacKey}`, "utf-8")
+    .digest("hex")
+    .slice(0, 16);
 }
 
 export function generateEnvHmacKey(): string {
@@ -50,15 +63,58 @@ export function hashDirListing(dirPath: string): string {
   }
 }
 
-export function computeGlobalHashes(repoRoot: string, keys: string[]): Record<string, string> {
+let cachedPythonVersion: string | undefined;
+
+function getCurrentPythonVersion(): string {
+  if (cachedPythonVersion !== undefined) return cachedPythonVersion;
+  const pyBin = process.env["SFCI_INPUT_PYTHON_BIN"] || "python3";
+  try {
+    const out = execFileSync(
+      pyBin,
+      [
+        "-c",
+        "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')",
+      ],
+      { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    cachedPythonVersion = out || "UNKNOWN";
+  } catch {
+    cachedPythonVersion = "UNKNOWN";
+  }
+  return cachedPythonVersion;
+}
+
+export function resolveCurrentRuntimeValue(key: string): string {
+  if (key === "runtime:node") return process.version;
+  if (key === "runtime:os") return process.platform;
+  if (key === "runtime:arch") return process.arch;
+  if (key === "runtime:python") return getCurrentPythonVersion();
+  return "UNKNOWN_RUNTIME_KEY";
+}
+
+/**
+ * Collect global invalidation file hashes at both git root and package scope root,
+ * keyed by repo-relative path from gitRoot.
+ */
+export function collectGlobalFileHashes(
+  gitRoot: string,
+  scopeRoot: string,
+  fileNames: readonly string[],
+): Record<string, string> {
+  const absGit = NodePath.resolve(gitRoot);
+  const absScope = NodePath.resolve(scopeRoot);
+  const dirs = absGit === absScope ? [absGit] : [absGit, absScope];
   const out: Record<string, string> = {};
-  for (const key of keys) {
-    if (key.startsWith("runtime:")) {
-      // Runtime version keys are compared by exact string if present in env or omitted
-      continue;
+  for (const dir of dirs) {
+    for (const name of fileNames) {
+      const full = NodePath.join(dir, name);
+      if (NodeFS.existsSync(full) && NodeFS.statSync(full).isFile()) {
+        const rel = NodePath.relative(absGit, full).replaceAll("\\", "/");
+        if (!rel.startsWith("..")) {
+          out[rel] = hashRawFile(full);
+        }
+      }
     }
-    const full = NodePath.join(repoRoot, key);
-    out[key] = hashRawFile(full);
   }
   return out;
 }

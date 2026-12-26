@@ -20,13 +20,25 @@ inputs:
   cache-key-prefix:
     description: "Cache key prefix for the function-dependency graph"
     required: false
-    default: "sfci-v2"
+    default: "sfci-v3"
   canary-rate:
     description: "Optional fraction (0.0 to 1.0) of skipped tests to run as canary audits"
     required: false
     default: "0"
   hmac-key:
-    description: "Optional HMAC key for digesting non-secret env vars (never stores plaintext secrets)"
+    description: "Optional HMAC key for digesting non-secret env vars (never written to cache)"
+    required: false
+    default: ""
+  python-bin:
+    description: "Optional path to Python interpreter (auto-detects .venv/bin/python when omitted)"
+    required: false
+    default: ""
+  vitest-config:
+    description: "Optional path to vitest/vite config relative to scope"
+    required: false
+    default: ""
+  pytest-args:
+    description: "Optional extra space-separated arguments forwarded to pytest"
     required: false
     default: ""
 outputs:
@@ -60,14 +72,21 @@ runs:
       env:
         SFCI_SCOPE: ${{ inputs.scope }}
         SFCI_LANG: ${{ inputs.language }}
+        SFCI_GRAPH_PATH: ${{ inputs.graph-path }}
       run: |
         NODE_VER="$(node -v 2>/dev/null || echo none)"
+        NODE_MAJOR="$(printf '%s' "$NODE_VER" | sed -E 's/^v([0-9]+).*/\1/')"
+        if [ -z "$NODE_MAJOR" ] || [ "$NODE_MAJOR" -lt 22 ]; then
+          echo "::error::sfci requires Node.js >= 22.13 (found ${NODE_VER})"
+          exit 1
+        fi
         PY_VER="$(python3 -V 2>/dev/null | awk '{print $2}' || echo none)"
         SCOPE_HASH="$(printf '%s' "$SFCI_SCOPE" | sha256sum | cut -c1-12)"
-        ADAPTER_VER="v0.2"
+        ADAPTER_VER="v0.3"
+        CACHE_PATH="$(node -e 'const p=require("node:path"); console.log(p.dirname(p.join(process.env.SFCI_SCOPE, process.env.SFCI_GRAPH_PATH)));')"
         echo "runtime=${NODE_VER}-py${PY_VER}-${ADAPTER_VER}" >> "$GITHUB_OUTPUT"
         echo "scope_hash=${SCOPE_HASH}" >> "$GITHUB_OUTPUT"
-        echo "cache_path=${SFCI_SCOPE}/.sfci" >> "$GITHUB_OUTPUT"
+        echo "cache_path=${CACHE_PATH}" >> "$GITHUB_OUTPUT"
 
     - name: Install sfci runtime dependencies
       shell: bash
@@ -94,11 +113,14 @@ runs:
         SFCI_INPUT_SCOPE: ${{ inputs.scope }}
         SFCI_INPUT_GRAPH_PATH: ${{ inputs.graph-path }}
         SFCI_INPUT_CANARY_RATE: ${{ inputs.canary-rate }}
+        SFCI_INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
+        SFCI_INPUT_VITEST_CONFIG: ${{ inputs.vitest-config }}
+        SFCI_INPUT_PYTEST_ARGS: ${{ inputs.pytest-args }}
         SFCI_HMAC_KEY: ${{ inputs.hmac-key }}
       run: |
         node "${{ github.action_path }}/src/action-entry.ts"
 
-    - name: Save sfci dependency graph cache (passing default-branch runs only)
+    - name: Save sfci dependency graph cache (passing default-branch pushes only)
       if: steps.sfci.outputs.should-save-cache == 'true'
       uses: actions/cache/save@v4
       with:

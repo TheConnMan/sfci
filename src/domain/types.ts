@@ -33,20 +33,20 @@ export interface TestRecord {
 }
 
 export interface GraphMetadata {
-  scope?: string;
-  os?: string;
-  arch?: string;
-  runtimeVersion?: string;
-  adapterVersion?: string;
+  scope?: string | undefined;
+  os: string;
+  arch?: string | undefined;
+  runtimeVersion: string;
+  adapterVersion: string;
 }
 
 export interface DependencyGraph {
   version: 2;
   language: string;
   baseCommit: string;
-  /** Per-graph HMAC key (hex) used to digest non-secret env values. Secret-like keys are never stored. */
-  envHmacKey: string;
-  meta?: GraphMetadata;
+  /** Non-reversible SHA-256 fingerprint of the HMAC key used to digest envSnapshot. Never stores the key itself. */
+  hmacKeyFingerprint: string;
+  meta: GraphMetadata;
   /** Global invalidation hashes: lockfiles, runtime version, CI config. */
   globalHashes: Record<string, string>;
   /** Keyed HMAC digests for non-secret env keys observed by at least one test, with explicit null sentinel when unset. */
@@ -66,14 +66,16 @@ export interface WorkspaceSnapshot {
   /** Whether graph.baseCommit is verified reachable in VCS and changedFiles was diffed strictly from it. */
   baseCommitValid: boolean;
   /** Reason baseCommit validation failed, when baseCommitValid is false. */
-  baseCommitError?: string;
+  baseCommitError?: string | undefined;
   changedFiles: string[];
   globalHashes: Record<string, string>;
-  /** Keyed HMAC digests for envSnapshot keys using graph.envHmacKey, with explicit null sentinel when unset. */
+  /** True when the active HMAC key matches graph.hmacKeyFingerprint (false marks env-reading tests affected). */
+  envHmacValid?: boolean | undefined;
+  /** Keyed HMAC digests for envSnapshot keys, with explicit null sentinel when unset. */
   currentEnv: Record<string, string | null>;
   currentDirHashes: Record<string, string>;
   /** Live test discovery from the framework, used to schedule newly added tests and drop deleted ones. */
-  discoveredTests?: DiscoveredTest[];
+  discoveredTests?: DiscoveredTest[] | undefined;
   readText: (relPath: string) => string | undefined;
   hashRawFile: (relPath: string) => string;
 }
@@ -84,6 +86,7 @@ export interface AstHasherPort {
 }
 
 export interface VcsPort {
+  getRepoRoot(cwd: string): string | undefined;
   getHeadCommit(repoRoot: string): string | undefined;
   isCommitReachable(repoRoot: string, commit: string): boolean;
   getChangedFilesSince(repoRoot: string, baseCommit: string): string[];
@@ -108,7 +111,7 @@ export interface SelectionReason {
 
 export interface SelectionPlan {
   runAll: boolean;
-  runAllReason?: string;
+  runAllReason?: string | undefined;
   changedSymbols: string[];
   selected: SelectionReason[];
   skippedCount: number;

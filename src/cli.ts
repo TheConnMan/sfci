@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { selectAffectedTests } from "./domain/selector.ts";
-import type { DiscoveredTest, FileHashes } from "./domain/types.ts";
+import { PythonAstHasher } from "./adapters/python/py-hasher-port.ts";
 import { buildWorkspaceSnapshot, CompositeAstHasher } from "./adapters/shared/runtime.ts";
 import { JsonGraphStore } from "./adapters/store/json-store.ts";
-import { discoverVitestTests, recordVitestGraph } from "./adapters/ts/vitest-runner.ts";
+import { reconcileVitestTests, recordVitestGraph } from "./adapters/ts/vitest-runner.ts";
+import { GitVcsAdapter } from "./adapters/vcs/git-vcs.ts";
+import { selectAffectedTests } from "./domain/selector.ts";
+import type { DiscoveredTest, FileHashes } from "./domain/types.ts";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 function parseFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -13,14 +19,31 @@ function parseFlag(args: string[], flag: string): string | undefined {
   return args[idx + 1];
 }
 
+function parseDiscoveredTests(raw: unknown): DiscoveredTest[] {
+  if (!Array.isArray(raw)) throw new Error("Invalid discovered tests JSON: expected array");
+  const out: DiscoveredTest[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const id = item["id"];
+    const file = item["file"];
+    const name = item["name"];
+    if (typeof id === "string" && typeof file === "string" && typeof name === "string") {
+      out.push({ id, file, name });
+    }
+  }
+  return out;
+}
+
 async function cmdSelect(args: string[]): Promise<number> {
   const graphPath = parseFlag(args, "--graph");
-  const repoRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
+  const scopeRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
   const discoveredPath = parseFlag(args, "--discovered");
   const alwaysRunRaw = parseFlag(args, "--always-run");
 
   if (!graphPath) {
-    process.stderr.write("Usage: sfci select --graph <path> [--repo <dir>] [--discovered <json>]\n");
+    process.stderr.write(
+      "Usage: sfci select --graph <path> [--repo <dir>] [--discovered <json>]\n",
+    );
     return 2;
   }
 
@@ -31,11 +54,23 @@ async function cmdSelect(args: string[]): Promise<number> {
   }
 
   const discoveredTests = discoveredPath
-    ? (JSON.parse(NodeFS.readFileSync(NodePath.resolve(discoveredPath), "utf-8")) as DiscoveredTest[])
+    ? parseDiscoveredTests(
+        JSON.parse(NodeFS.readFileSync(NodePath.resolve(discoveredPath), "utf-8")),
+      )
     : undefined;
 
-  const snapshot = buildWorkspaceSnapshot(graph, repoRoot, discoveredTests);
-  const hasher = new CompositeAstHasher(repoRoot);
+  const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discoveredTests);
+
+  // Batch-hash all changed known .py source files in one python3 invocation
+  const changedPyFiles = snapshot.changedFiles.filter(
+    (rel) => rel.endsWith(".py") && Object.hasOwn(graph.fileHashes, rel),
+  );
+  const vcs = new GitVcsAdapter();
+  const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
+  const pyBatch =
+    changedPyFiles.length > 0 ? PythonAstHasher.batchHashFiles(gitRoot, changedPyFiles) : undefined;
+
+  const hasher = new CompositeAstHasher(scopeRoot, pyBatch);
   const alwaysRunPrefixes = alwaysRunRaw ? alwaysRunRaw.split(",").filter(Boolean) : undefined;
 
   const plan = await selectAffectedTests(graph, snapshot, hasher, { alwaysRunPrefixes });
@@ -61,12 +96,12 @@ async function cmdHash(args: string[]): Promise<number> {
 }
 
 async function cmdRecordVitest(args: string[]): Promise<number> {
-  const repoRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
+  const scopeRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
   const graphPath = NodePath.resolve(
-    parseFlag(args, "--graph") ?? NodePath.join(repoRoot, ".sfci/graph.json"),
+    parseFlag(args, "--graph") ?? NodePath.join(scopeRoot, ".sfci/graph.json"),
   );
   const configPath = parseFlag(args, "--config");
-  const graph = await recordVitestGraph(repoRoot, graphPath, configPath);
+  const graph = await recordVitestGraph(scopeRoot, graphPath, configPath);
   process.stdout.write(
     `${JSON.stringify({ recorded: graph.tests.length, graphPath, baseCommit: graph.baseCommit }, null, 2)}\n`,
   );
@@ -74,8 +109,12 @@ async function cmdRecordVitest(args: string[]): Promise<number> {
 }
 
 async function cmdDiscoverVitest(args: string[]): Promise<number> {
-  const repoRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
-  const tests = discoverVitestTests(repoRoot);
+  const scopeRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
+  const graphPath = parseFlag(args, "--graph");
+  const vcs = new GitVcsAdapter();
+  const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
+  const graph = graphPath ? new JsonGraphStore().load(NodePath.resolve(graphPath)) : undefined;
+  const tests = reconcileVitestTests(scopeRoot, gitRoot, graph);
   process.stdout.write(`${JSON.stringify(tests, null, 2)}\n`);
   return 0;
 }
@@ -99,6 +138,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  process.stderr.write(`${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
+  process.stderr.write(`${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
   process.exitCode = 1;
 });

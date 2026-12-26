@@ -5,60 +5,125 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import type { DependencyGraph, DiscoveredTest, TestRecord } from "../../domain/types.ts";
 import {
+  collectGlobalFileHashes,
   generateEnvHmacKey,
+  hashDirListing,
   hashRawFile,
+  hmacEnvValue,
+  hmacKeyFingerprint,
 } from "../shared/crypto.ts";
 import { JsonGraphStore } from "../store/json-store.ts";
 import { GitVcsAdapter } from "../vcs/git-vcs.ts";
 import { OxcAstHasher } from "./oxc-hasher.ts";
 
-export function discoverNodeTestFiles(repoRoot: string): DiscoveredTest[] {
-  const absRoot = NodePath.resolve(repoRoot);
+const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
+const PRELOAD_SCRIPT = NodePath.join(THIS_DIR, "node-test-preload.ts");
+
+const NODE_GLOBAL_FILES = [
+  "package.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "tsconfig.json",
+];
+
+const SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".sfci",
+  "dist",
+  "build",
+  "coverage",
+  ".venv",
+  "venv",
+]);
+
+const NATIVE_TEST_FILENAME_RE = /(?:\.(?:test|spec)|[-_]test|^test[-_].*|^test)\.[cm]?[jt]s$/i;
+const TEST_DIR_FILE_RE = /\.[cm]?[jt]s$/i;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === "string");
+}
+
+/**
+ * Matches Node's native `node --test` discovery:
+ * `*.test.*`, `*.spec.*`, `*-test.*`, `*_test.*`, `test-*.*`, `test.*`, and files under `test/`.
+ */
+export function discoverNodeTestFiles(scopeRoot: string, gitRoot?: string): DiscoveredTest[] {
+  const absScope = NodePath.resolve(scopeRoot);
+  const absGit = NodePath.resolve(gitRoot ?? scopeRoot);
   const out: DiscoveredTest[] = [];
-  const walk = (dir: string) => {
+
+  const walk = (dir: string, insideTestDir: boolean) => {
+    if (!NodeFS.existsSync(dir)) return;
     for (const ent of NodeFS.readdirSync(dir, { withFileTypes: true })) {
-      if (
-        ent.name === "node_modules" ||
-        ent.name === ".git" ||
-        ent.name === ".sfci" ||
-        ent.name === "dist"
-      ) {
-        continue;
-      }
+      if (SKIP_DIRS.has(ent.name)) continue;
       const full = NodePath.join(dir, ent.name);
       if (ent.isDirectory()) {
-        walk(full);
-      } else if (/\.test\.[cm]?[jt]s$/i.test(ent.name)) {
-        const rel = NodePath.relative(absRoot, full).replaceAll("\\", "/");
-        out.push({ id: rel, file: rel, name: rel });
+        const nextInTest = insideTestDir || ent.name === "test";
+        walk(full, nextInTest);
+      } else if (
+        NATIVE_TEST_FILENAME_RE.test(ent.name) ||
+        (insideTestDir && TEST_DIR_FILE_RE.test(ent.name))
+      ) {
+        const rel = NodePath.relative(absGit, full).replaceAll("\\", "/");
+        if (!rel.startsWith("..")) {
+          out.push({ id: rel, file: rel, name: rel });
+        }
       }
     }
   };
-  walk(absRoot);
+
+  walk(absScope, false);
   return out.sort((a, b) => a.id.localeCompare(b.id));
 }
 
 export async function recordNodeTestGraph(
-  repoRoot: string,
+  scopeRoot: string,
   graphPath: string,
 ): Promise<DependencyGraph> {
-  const absRoot = NodePath.resolve(repoRoot);
-  const testFiles = discoverNodeTestFiles(absRoot);
+  const absScope = NodePath.resolve(scopeRoot);
+  const vcs = new GitVcsAdapter();
+  const gitRoot = vcs.getRepoRoot(absScope) ?? absScope;
+  const scopeRel = NodePath.relative(gitRoot, absScope).replaceAll("\\", "/") || ".";
+
+  const testFiles = discoverNodeTestFiles(absScope, gitRoot);
+  if (testFiles.length === 0) {
+    throw new Error(`No node --test files discovered in ${absScope}`);
+  }
+
   const covBase = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-node-v8-"));
+  const preloadUrl = NodeURL.pathToFileURL(PRELOAD_SCRIPT).href;
 
   try {
     const tests: TestRecord[] = [];
     const refSources = new Set<string>();
+    const refAssets = new Set<string>();
+    const refDirs = new Set<string>();
+    const refEnv = new Set<string>();
     const refTestFiles = new Set<string>();
 
     for (const tf of testFiles) {
-      const covDir = NodePath.join(covBase, tf.file.replaceAll("/", "__"));
+      const safeName = tf.file.replaceAll("/", "__");
+      const covDir = NodePath.join(covBase, safeName);
+      const ioOut = NodePath.join(covBase, `${safeName}.io.json`);
       NodeFS.mkdirSync(covDir, { recursive: true });
+      const fileFull = NodePath.join(gitRoot, tf.file);
       const t0 = performance.now();
-      const proc = spawnSync(process.execPath, ["--test", tf.file], {
-        cwd: absRoot,
+      const proc = spawnSync(process.execPath, ["--import", preloadUrl, "--test", fileFull], {
+        cwd: absScope,
         encoding: "utf-8",
-        env: { ...process.env, NODE_V8_COVERAGE: covDir },
+        env: {
+          ...process.env,
+          NODE_V8_COVERAGE: covDir,
+          SFCI_NODE_IO_OUT: ioOut,
+          SFCI_GIT_ROOT: gitRoot,
+          SFCI_REPO_ROOT: absScope,
+        },
       });
       if (proc.status !== 0) {
         throw new Error(`node --test ${tf.file} failed:\n${proc.stdout}\n${proc.stderr}`);
@@ -70,50 +135,71 @@ export async function recordNodeTestGraph(
 
       for (const fname of NodeFS.readdirSync(covDir)) {
         if (!fname.endsWith(".json")) continue;
-        const data = JSON.parse(
+        const data: unknown = JSON.parse(
           NodeFS.readFileSync(NodePath.join(covDir, fname), "utf-8"),
-        ) as {
-          result?: Array<{
-            url?: string;
-            functions?: Array<{
-              functionName?: string;
-              ranges?: Array<{ count: number }>;
-            }>;
-          }>;
-        };
-        for (const script of data.result ?? []) {
-          if (!script.url || !script.url.startsWith("file://")) continue;
+        );
+        if (!isRecord(data) || !Array.isArray(data["result"])) continue;
+        for (const script of data["result"]) {
+          if (!isRecord(script) || typeof script["url"] !== "string") continue;
+          if (!script["url"].startsWith("file://")) continue;
           let fsPath: string;
           try {
-            fsPath = NodeURL.fileURLToPath(script.url);
+            fsPath = NodeURL.fileURLToPath(script["url"]);
           } catch {
             continue;
           }
           const resolved = NodePath.resolve(fsPath);
-          if (!resolved.startsWith(absRoot + NodePath.sep)) continue;
-          const rel = resolved.slice(absRoot.length + 1).replaceAll("\\", "/");
+          if (!resolved.startsWith(gitRoot + NodePath.sep)) continue;
+          const rel = resolved.slice(gitRoot.length + 1).replaceAll("\\", "/");
           if (
             rel === tf.file ||
+            rel === "src/adapters/ts/node-test-preload.ts" ||
             rel.startsWith("node_modules/") ||
             rel.includes("/node_modules/") ||
             !/\.[cm]?[jt]sx?$/i.test(rel)
           ) {
             continue;
           }
+          const fns = Array.isArray(script["functions"]) ? script["functions"] : [];
           let touched = false;
-          for (const fn of script.functions ?? []) {
-            if (!(fn.ranges ?? []).some((r) => r.count > 0)) continue;
+          for (const fn of fns) {
+            if (!isRecord(fn) || !Array.isArray(fn["ranges"])) continue;
+            const executed = fn["ranges"].some(
+              (r) => isRecord(r) && typeof r["count"] === "number" && r["count"] > 0,
+            );
+            if (!executed) continue;
             touched = true;
-            if (fn.functionName) {
-              funcs.add(`${rel}::${fn.functionName}`);
+            if (typeof fn["functionName"] === "string" && fn["functionName"]) {
+              funcs.add(`${rel}::${fn["functionName"]}`);
             }
           }
           if (touched) modules.add(rel);
         }
       }
 
+      let ioAssets: string[] = [];
+      let ioDirs: string[] = [];
+      let ioEnv: string[] = [];
+      let ioUnskippable = false;
+      if (NodeFS.existsSync(ioOut)) {
+        try {
+          const ioData: unknown = JSON.parse(NodeFS.readFileSync(ioOut, "utf-8"));
+          if (isRecord(ioData)) {
+            if (isStringArray(ioData["assets"])) ioAssets = ioData["assets"];
+            if (isStringArray(ioData["dirReads"])) ioDirs = ioData["dirReads"];
+            if (isStringArray(ioData["envKeys"])) ioEnv = ioData["envKeys"];
+            if (typeof ioData["unskippable"] === "boolean") ioUnskippable = ioData["unskippable"];
+          }
+        } catch {
+          ioUnskippable = true;
+        }
+      }
+
       refTestFiles.add(tf.file);
       for (const m of modules) refSources.add(m);
+      for (const a of ioAssets) refAssets.add(a);
+      for (const d of ioDirs) refDirs.add(d);
+      for (const e of ioEnv) refEnv.add(e);
 
       tests.push({
         id: tf.id,
@@ -122,50 +208,68 @@ export async function recordNodeTestGraph(
         durationMs,
         modules: [...modules].sort(),
         functions: [...funcs].sort(),
-        assets: [],
-        envKeys: [],
-        dirReads: [],
-        unskippable: false,
+        assets: ioAssets,
+        envKeys: ioEnv,
+        dirReads: ioDirs,
+        unskippable: ioUnskippable,
       });
     }
 
-    const hasher = new OxcAstHasher(absRoot);
+    const hasher = new OxcAstHasher(absScope);
     const fileHashes: DependencyGraph["fileHashes"] = {};
     for (const rel of [...refSources].sort()) {
-      const full = NodePath.join(absRoot, rel);
+      const full = NodePath.join(gitRoot, rel);
       if (NodeFS.existsSync(full) && NodeFS.statSync(full).isFile()) {
         fileHashes[rel] = await hasher.hashSource(rel, NodeFS.readFileSync(full, "utf-8"));
       }
     }
 
+    const assetHashes: Record<string, string> = {};
+    for (const rel of [...refAssets].sort()) {
+      assetHashes[rel] = hashRawFile(NodePath.join(gitRoot, rel));
+    }
+
+    const dirHashes: Record<string, string> = {};
+    for (const rel of [...refDirs].sort()) {
+      dirHashes[rel] = hashDirListing(NodePath.join(gitRoot, rel));
+    }
+
     const testFileHashes: Record<string, string> = {};
     for (const rel of [...refTestFiles].sort()) {
-      testFileHashes[rel] = hashRawFile(NodePath.join(absRoot, rel));
+      testFileHashes[rel] = hashRawFile(NodePath.join(gitRoot, rel));
     }
 
-    const globalHashes: Record<string, string> = {};
-    for (const cfg of ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "tsconfig.json"]) {
-      const full = NodePath.join(absRoot, cfg);
-      if (NodeFS.existsSync(full)) globalHashes[cfg] = hashRawFile(full);
+    const envHmacKey = process.env["SFCI_HMAC_KEY"] || generateEnvHmacKey();
+    const envSnapshot: Record<string, string | null> = {};
+    for (const k of [...refEnv].sort()) {
+      envSnapshot[k] = hmacEnvValue(envHmacKey, process.env[k]);
     }
+    const keyFingerprint = refEnv.size > 0 ? hmacKeyFingerprint(envHmacKey) : "";
 
-    const vcs = new GitVcsAdapter();
+    const globalHashes: Record<string, string> = {
+      ...collectGlobalFileHashes(gitRoot, absScope, NODE_GLOBAL_FILES),
+      "runtime:node": process.version,
+      "runtime:os": process.platform,
+      "runtime:arch": process.arch,
+    };
+
     const graph: DependencyGraph = {
       version: 2,
       language: "node-test",
-      baseCommit: vcs.getHeadCommit(absRoot) ?? "NO_GIT_HEAD",
-      envHmacKey: process.env.SFCI_HMAC_KEY || generateEnvHmacKey(),
+      baseCommit: vcs.getHeadCommit(gitRoot) ?? "NO_GIT_HEAD",
+      hmacKeyFingerprint: keyFingerprint,
       meta: {
+        scope: scopeRel,
         os: process.platform,
         arch: process.arch,
         runtimeVersion: `node-${process.version}`,
-        adapterVersion: "0.2.0",
+        adapterVersion: "0.3.0",
       },
       globalHashes,
-      envSnapshot: {},
-      dirHashes: {},
+      envSnapshot,
+      dirHashes,
       fileHashes,
-      assetHashes: {},
+      assetHashes,
       testFileHashes,
       tests,
     };
@@ -177,11 +281,36 @@ export async function recordNodeTestGraph(
   }
 }
 
-export function runSelectedNodeTests(repoRoot: string, files: string[]): number {
-  if (files.length === 0) return 0;
-  const proc = spawnSync(process.execPath, ["--test", ...files], {
-    cwd: NodePath.resolve(repoRoot),
-    stdio: "inherit",
+export interface NodeTestRunResult {
+  exitCode: number;
+  executedCount: number;
+}
+
+export function runSelectedNodeTests(
+  scopeRoot: string,
+  gitRoot: string,
+  files?: string[],
+): NodeTestRunResult {
+  const absScope = NodePath.resolve(scopeRoot);
+  const absGit = NodePath.resolve(gitRoot);
+  const args = ["--test"];
+  if (files && files.length > 0) {
+    for (const f of files) {
+      args.push(NodePath.join(absGit, f));
+    }
+  }
+  const proc = spawnSync(process.execPath, args, {
+    cwd: absScope,
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "pipe"],
   });
-  return proc.status ?? 1;
+  if (proc.stdout) process.stdout.write(proc.stdout);
+  if (proc.stderr) process.stderr.write(proc.stderr);
+  const combined = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
+  const mPass = combined.match(/pass\s+(\d+)/i);
+  const mFail = combined.match(/fail\s+(\d+)/i);
+  const mTests = combined.match(/tests\s+(\d+)/i);
+  const executedCount =
+    mPass || mFail ? Number(mPass?.[1] ?? 0) + Number(mFail?.[1] ?? 0) : Number(mTests?.[1] ?? 0);
+  return { exitCode: proc.status ?? 1, executedCount };
 }

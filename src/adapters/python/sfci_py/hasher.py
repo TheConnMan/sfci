@@ -65,7 +65,6 @@ def hash_python_source(source: str, filename: str = "<string>") -> dict:
                 qual = f"{prefix}.{child.name}" if prefix else child.name
                 walk(child, qual)
             else:
-                # Recurse into compound blocks (if, try, with, for, while, match, etc.)
                 walk(child, prefix)
 
     walk(tree)
@@ -79,7 +78,6 @@ def hash_python_source(source: str, filename: str = "<string>") -> dict:
         else:
             top_skeleton.append(_dump(stmt))
 
-    # Preserve duplicate-definition order (do not sort duplicate buckets)
     functions = {
         name: hs[0] if len(hs) == 1 else sha16("|".join(hs))
         for name, hs in fn_buckets.items()
@@ -89,6 +87,20 @@ def hash_python_source(source: str, filename: str = "<string>") -> dict:
         "full": sha16(_dump(tree)),
         "functions": functions,
     }
+
+
+def batch_hash(repo_root: Path, rel_paths: list[str]) -> dict[str, dict | None]:
+    out: dict[str, dict | None] = {}
+    for rel in rel_paths:
+        full = repo_root / rel
+        if not full.is_file():
+            out[rel] = None
+            continue
+        try:
+            out[rel] = hash_python_source(full.read_text(encoding="utf-8"), rel)
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            out[rel] = None
+    return out
 
 
 def self_test() -> None:
@@ -105,57 +117,50 @@ def self_test() -> None:
     )
     h0 = hash_python_source(base)
 
-    # 1. Comment/whitespace edit -> identical hashes
     h_comment = hash_python_source("# top comment\n\n" + base.replace("x * 2", "x * 2  # hi"))
     assert h_comment == h0, "Comment edit should not change hashes"
 
-    # 2. Edit function b only -> only b and full change; a and <module> stay identical
     h_b = hash_python_source(base.replace("x * 2", "x * 3"))
     assert h_b["functions"]["b"] != h0["functions"]["b"]
     assert h_b["functions"]["a"] == h0["functions"]["a"]
     assert h_b["module"] == h0["module"]
 
-    # 3. Edit top-level constant TAX -> <module> changes
     h_tax = hash_python_source(base.replace("TAX = 0.08", "TAX = 0.15"))
     assert h_tax["module"] != h0["module"]
     assert h_tax["functions"]["a"] == h0["functions"]["a"]
 
-    # 4. Add subclass method override Child.run -> <module> changes
     h_sub = hash_python_source(
         base.replace("class Child(Base):\n    pass", "class Child(Base):\n    def run(self): return 9")
     )
     assert h_sub["module"] != h0["module"]
 
-    # 5. Class decorator edit (@dataclass(frozen=False) -> frozen=True) -> <module> changes
     dc_a = "from dataclasses import dataclass\n@dataclass(frozen=False)\nclass Item:\n    x: int\n"
     dc_b = "from dataclasses import dataclass\n@dataclass(frozen=True)\nclass Item:\n    x: int\n"
     assert hash_python_source(dc_a)["module"] != hash_python_source(dc_b)["module"]
 
-    # 6. Class keyword (metaclass) edit -> <module> changes
     mc_a = "class M1(type): pass\nclass M2(type): pass\nclass C(metaclass=M1):\n    pass\n"
     mc_b = "class M1(type): pass\nclass M2(type): pass\nclass C(metaclass=M2):\n    pass\n"
     assert hash_python_source(mc_a)["module"] != hash_python_source(mc_b)["module"]
 
-    # 7. Method decorator (@property) edit -> <module> changes
     prop_a = "class Box:\n    def val(self): return 1\n"
     prop_b = "class Box:\n    @property\n    def val(self): return 1\n"
     assert hash_python_source(prop_a)["module"] != hash_python_source(prop_b)["module"]
 
-    # 8. Function return annotation edit -> <module> changes
     ret_a = "def api(x: int) -> int:\n    return x\n"
     ret_b = "def api(x: int) -> str:\n    return x\n"
     assert hash_python_source(ret_a)["module"] != hash_python_source(ret_b)["module"]
 
-    # 9. Duplicate definition reorder -> function hash changes (order preserved)
     dup_a = "def f():\n    return 1\ndef f():\n    return 2\n"
     dup_b = "def f():\n    return 2\ndef f():\n    return 1\n"
     assert hash_python_source(dup_a)["functions"]["f"] != hash_python_source(dup_b)["functions"]["f"]
 
-    # 10. Compound block recursion (def inside if/try/with/match)
     cond = "FLAG = True\nif FLAG:\n    def guarded():\n        return 1\n"
     h_cond = hash_python_source(cond)
     assert "guarded" in h_cond["functions"]
-    assert hash_python_source(cond.replace("return 1", "return 2"))["functions"]["guarded"] != h_cond["functions"]["guarded"]
+    assert (
+        hash_python_source(cond.replace("return 1", "return 2"))["functions"]["guarded"]
+        != h_cond["functions"]["guarded"]
+    )
 
     print("sfci python hasher self-test passed (10/10 invariants).")
 
@@ -163,6 +168,11 @@ def self_test() -> None:
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
         self_test()
+    elif "--batch" in sys.argv:
+        idx = sys.argv.index("--batch")
+        root = Path(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else Path.cwd()
+        paths = json.loads(sys.stdin.read())
+        print(json.dumps(batch_hash(root, paths)))
     elif "--stdin" in sys.argv:
         idx = sys.argv.index("--stdin")
         fname = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else "<stdin>"
@@ -171,4 +181,4 @@ if __name__ == "__main__":
         p = Path(sys.argv[1])
         print(json.dumps(hash_python_source(p.read_text(), str(p)), indent=2))
     else:
-        print("Usage: hasher.py --self-test | --stdin <filename> | <file.py>")
+        print("Usage: hasher.py --self-test | --batch <repo_root> | --stdin <filename> | <file.py>")

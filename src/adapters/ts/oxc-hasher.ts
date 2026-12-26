@@ -5,27 +5,22 @@ import { parseSync } from "oxc-parser";
 import { transform as oxcTransform } from "oxc-transform";
 import type { AstHasherPort, FileHashes } from "../../domain/types.ts";
 
-interface AstNode {
-  type?: string;
-  [key: string]: unknown;
-}
-
 interface TsConfigCompilerOptions {
-  experimentalDecorators?: boolean;
-  emitDecoratorMetadata?: boolean;
-  useDefineForClassFields?: boolean;
-  verbatimModuleSyntax?: boolean;
-  importsNotUsedAsValues?: string;
-  jsx?: string;
-  jsxFactory?: string;
-  jsxFragmentFactory?: string;
-  jsxImportSource?: string;
+  experimentalDecorators?: boolean | undefined;
+  emitDecoratorMetadata?: boolean | undefined;
+  useDefineForClassFields?: boolean | undefined;
+  verbatimModuleSyntax?: boolean | undefined;
+  importsNotUsedAsValues?: string | undefined;
+  jsx?: string | undefined;
+  jsxFactory?: string | undefined;
+  jsxFragmentFactory?: string | undefined;
+  jsxImportSource?: string | undefined;
 }
 
 /**
  * Only strip source-location and comment metadata from post-transform JavaScript ASTs.
- * Never strip semantic JS fields like `optional` (optional chaining `a?.b?.c`), `static`,
- * `computed`, `async`, `generator`, or `decorators`.
+ * Never strip semantic JS fields like `optional` (`a?.b?.c`), `static`, `computed`,
+ * `async`, `generator`, `decorators`, or `TemplateElement.value.raw`.
  */
 const SKIP_KEYS = new Set([
   "start",
@@ -33,19 +28,31 @@ const SKIP_KEYS = new Set([
   "span",
   "loc",
   "range",
-  "raw",
   "trailingComments",
   "leadingComments",
   "comments",
 ]);
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readString(obj: Record<string, unknown>, key: string): string | undefined {
+  const v = obj[key];
+  return typeof v === "string" ? v : undefined;
+}
+
+function readBoolean(obj: Record<string, unknown>, key: string): boolean | undefined {
+  const v = obj[key];
+  return typeof v === "boolean" ? v : undefined;
+}
+
 function stripJsonComments(text: string): string {
-  // Remove // and /* */ comments while preserving string literals
   let out = "";
   let inStr = false;
   let quote = "";
   for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
+    const ch = text[i] ?? "";
     const next = text[i + 1];
     if (inStr) {
       out += ch;
@@ -79,18 +86,93 @@ function stripJsonComments(text: string): string {
   return out.replace(/,\s*([}\]])/g, "$1");
 }
 
-function loadTsConfig(repoRoot: string): TsConfigCompilerOptions {
-  const tsconfigPath = NodePath.join(repoRoot, "tsconfig.json");
-  if (!NodeFS.existsSync(tsconfigPath)) return {};
+function resolveExtendsPath(fromFile: string, ext: string): string | undefined {
+  const dir = NodePath.dirname(fromFile);
+  if (ext.startsWith(".") || NodePath.isAbsolute(ext)) {
+    const base = NodePath.resolve(dir, ext);
+    if (NodeFS.existsSync(base) && NodeFS.statSync(base).isFile()) return base;
+    if (NodeFS.existsSync(`${base}.json`)) return `${base}.json`;
+    const nested = NodePath.join(base, "tsconfig.json");
+    if (NodeFS.existsSync(nested)) return nested;
+    return undefined;
+  }
+  // Walk up node_modules for package-based extends
+  let cur = dir;
+  while (true) {
+    const nm = NodePath.join(cur, "node_modules", ext);
+    if (NodeFS.existsSync(nm) && NodeFS.statSync(nm).isFile()) return nm;
+    if (NodeFS.existsSync(`${nm}.json`)) return `${nm}.json`;
+    const pkgTsconfig = NodePath.join(nm, "tsconfig.json");
+    if (NodeFS.existsSync(pkgTsconfig)) return pkgTsconfig;
+    const parent = NodePath.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return undefined;
+}
+
+function extractCompilerOptions(raw: unknown): TsConfigCompilerOptions {
+  if (!isRecord(raw)) return {};
+  return {
+    experimentalDecorators: readBoolean(raw, "experimentalDecorators"),
+    emitDecoratorMetadata: readBoolean(raw, "emitDecoratorMetadata"),
+    useDefineForClassFields: readBoolean(raw, "useDefineForClassFields"),
+    verbatimModuleSyntax: readBoolean(raw, "verbatimModuleSyntax"),
+    importsNotUsedAsValues: readString(raw, "importsNotUsedAsValues"),
+    jsx: readString(raw, "jsx"),
+    jsxFactory: readString(raw, "jsxFactory"),
+    jsxFragmentFactory: readString(raw, "jsxFragmentFactory"),
+    jsxImportSource: readString(raw, "jsxImportSource"),
+  };
+}
+
+function mergeDefinedOptions(
+  parent: TsConfigCompilerOptions,
+  child: TsConfigCompilerOptions,
+): TsConfigCompilerOptions {
+  return {
+    experimentalDecorators: child.experimentalDecorators ?? parent.experimentalDecorators,
+    emitDecoratorMetadata: child.emitDecoratorMetadata ?? parent.emitDecoratorMetadata,
+    useDefineForClassFields: child.useDefineForClassFields ?? parent.useDefineForClassFields,
+    verbatimModuleSyntax: child.verbatimModuleSyntax ?? parent.verbatimModuleSyntax,
+    importsNotUsedAsValues: child.importsNotUsedAsValues ?? parent.importsNotUsedAsValues,
+    jsx: child.jsx ?? parent.jsx,
+    jsxFactory: child.jsxFactory ?? parent.jsxFactory,
+    jsxFragmentFactory: child.jsxFragmentFactory ?? parent.jsxFragmentFactory,
+    jsxImportSource: child.jsxImportSource ?? parent.jsxImportSource,
+  };
+}
+
+function loadTsConfigFile(filePath: string, seen: Set<string>): TsConfigCompilerOptions {
+  const abs = NodePath.resolve(filePath);
+  if (seen.has(abs) || !NodeFS.existsSync(abs)) return {};
+  seen.add(abs);
   try {
-    const raw = NodeFS.readFileSync(tsconfigPath, "utf-8");
-    const parsed = JSON.parse(stripJsonComments(raw)) as {
-      compilerOptions?: TsConfigCompilerOptions;
-    };
-    return parsed.compilerOptions ?? {};
+    const rawText = NodeFS.readFileSync(abs, "utf-8");
+    const parsed: unknown = JSON.parse(stripJsonComments(rawText));
+    if (!isRecord(parsed)) return {};
+
+    let inherited: TsConfigCompilerOptions = {};
+    const ext = parsed["extends"];
+    const extList = typeof ext === "string" ? [ext] : Array.isArray(ext) ? ext : [];
+    for (const item of extList) {
+      if (typeof item !== "string") continue;
+      const target = resolveExtendsPath(abs, item);
+      if (target) {
+        inherited = mergeDefinedOptions(inherited, loadTsConfigFile(target, seen));
+      }
+    }
+
+    const own = extractCompilerOptions(parsed["compilerOptions"]);
+    return mergeDefinedOptions(inherited, own);
   } catch {
     return {};
   }
+}
+
+function loadTsConfig(repoRoot: string): TsConfigCompilerOptions {
+  const tsconfigPath = NodePath.join(repoRoot, "tsconfig.json");
+  return loadTsConfigFile(tsconfigPath, new Set());
 }
 
 function canonicalize(value: unknown): unknown {
@@ -99,18 +181,19 @@ function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) {
     const out: unknown[] = [];
     for (const item of value) {
-      if (item && typeof item === "object" && (item as AstNode).type === "EmptyStatement") {
-        continue;
-      }
+      if (isRecord(item) && item["type"] === "EmptyStatement") continue;
       out.push(canonicalize(item));
     }
     return out;
   }
-  const node = value as AstNode;
+  if (!isRecord(value)) return value;
+  const isLiteral = value["type"] === "Literal";
   const out: Record<string, unknown> = {};
-  for (const key of Object.keys(node).sort()) {
+  for (const key of Object.keys(value).sort()) {
     if (SKIP_KEYS.has(key)) continue;
-    const v = node[key];
+    // Strip raw quote formatting on Literal nodes only; preserve TemplateElement.value.raw!
+    if (key === "raw" && isLiteral) continue;
+    const v = value[key];
     if (v === undefined || v === null) continue;
     out[key] = canonicalize(v);
   }
@@ -122,22 +205,31 @@ function sha16(str: string): string {
 }
 
 function isFunctionLike(node: unknown): boolean {
-  if (!node || typeof node !== "object") return false;
-  const t = (node as AstNode).type;
+  if (!isRecord(node)) return false;
+  const t = node["type"];
   return (
-    t === "FunctionExpression" ||
-    t === "ArrowFunctionExpression" ||
-    t === "FunctionDeclaration"
+    t === "FunctionExpression" || t === "ArrowFunctionExpression" || t === "FunctionDeclaration"
   );
 }
 
+function getIdentifierName(node: unknown): string | undefined {
+  if (!isRecord(node)) return undefined;
+  return node["type"] === "Identifier" && typeof node["name"] === "string"
+    ? node["name"]
+    : undefined;
+}
+
 function getPropertyKeyName(key: unknown): string | undefined {
-  if (!key || typeof key !== "object") return undefined;
-  const k = key as AstNode;
-  if (k.type === "Identifier" && typeof k.name === "string") return k.name;
-  if (k.type === "PrivateIdentifier" && typeof k.name === "string") return `#${k.name}`;
-  if (k.type === "Literal" && (typeof k.value === "string" || typeof k.value === "number")) {
-    return String(k.value);
+  if (!isRecord(key)) return undefined;
+  if (key["type"] === "Identifier" && typeof key["name"] === "string") return key["name"];
+  if (key["type"] === "PrivateIdentifier" && typeof key["name"] === "string") {
+    return `#${key["name"]}`;
+  }
+  if (
+    key["type"] === "Literal" &&
+    (typeof key["value"] === "string" || typeof key["value"] === "number")
+  ) {
+    return String(key["value"]);
   }
   return undefined;
 }
@@ -157,13 +249,13 @@ function postTransformFilename(relPath: string): string {
 /**
  * TypeScript / JavaScript AST hasher backed by oxc-transform + oxc-parser.
  *
- * Transforms TS/TSX/JSX to runtime JavaScript honoring the repo's tsconfig.json flags
- * (useDefineForClassFields, experimentalDecorators, emitDecoratorMetadata, verbatimModuleSyntax,
- * jsx), fails open on any transform or parse error, and hashes the emitted JavaScript AST.
+ * Transforms TS/TSX/JSX to runtime JavaScript honoring the repo's tsconfig.json
+ * (including extends chains), fails open on any transform or parse error, and
+ * hashes the emitted JavaScript AST.
  */
 export class OxcAstHasher implements AstHasherPort {
   private readonly repoRoot: string;
-  private tsconfigCache?: TsConfigCompilerOptions;
+  private tsconfigCache: TsConfigCompilerOptions | undefined;
 
   constructor(repoRoot: string) {
     this.repoRoot = repoRoot;
@@ -188,22 +280,24 @@ export class OxcAstHasher implements AstHasherPort {
     const res = oxcTransform(relPath, code, {
       typescript: {
         allowNamespaces: true,
-        removeClassFieldsWithoutInitializer: opts.useDefineForClassFields === false,
+        allowDeclareFields: opts.useDefineForClassFields !== false,
         onlyRemoveTypeImports:
           opts.verbatimModuleSyntax === true || opts.importsNotUsedAsValues === "preserve",
       },
       decorator: {
-        legacy: opts.experimentalDecorators !== false,
+        legacy: opts.experimentalDecorators === true,
         emitDecoratorMetadata: opts.emitDecoratorMetadata === true,
       },
-      jsx: opts.jsx
+      ...(opts.jsx
         ? {
-            runtime: opts.jsx === "react" ? "classic" : "automatic",
-            pragma: opts.jsxFactory,
-            pragmaFrag: opts.jsxFragmentFactory,
-            importSource: opts.jsxImportSource,
+            jsx: {
+              runtime: opts.jsx === "react" ? ("classic" as const) : ("automatic" as const),
+              ...(opts.jsxFactory ? { pragma: opts.jsxFactory } : {}),
+              ...(opts.jsxFragmentFactory ? { pragmaFrag: opts.jsxFragmentFactory } : {}),
+              ...(opts.jsxImportSource ? { importSource: opts.jsxImportSource } : {}),
+            },
           }
-        : undefined,
+        : {}),
     });
     const fatalErrors = (res.errors ?? []).filter((e) => e.severity === "Error" || !e.severity);
     if (fatalErrors.length > 0) {
@@ -223,18 +317,18 @@ export class OxcAstHasher implements AstHasherPort {
       );
     }
 
-    const program = parsed.program as unknown as AstNode;
-    const body = Array.isArray(program.body) ? (program.body as AstNode[]) : [];
+    const program: unknown = parsed.program;
+    const rawBody = isRecord(program) && Array.isArray(program["body"]) ? program["body"] : [];
 
     const fnBuckets = new Map<string, string[]>();
     const addFn = (name: string, astObj: unknown) => {
       const h = sha16(JSON.stringify(canonicalize(astObj)));
-      let arr = fnBuckets.get(name);
-      if (!arr) {
-        arr = [];
-        fnBuckets.set(name, arr);
+      const arr = fnBuckets.get(name);
+      if (arr) {
+        arr.push(h);
+      } else {
+        fnBuckets.set(name, [h]);
       }
-      arr.push(h);
     };
 
     const collectNested = (node: unknown) => {
@@ -243,24 +337,21 @@ export class OxcAstHasher implements AstHasherPort {
         for (const item of node) collectNested(item);
         return;
       }
-      const n = node as AstNode;
-      if (n.type === "FunctionDeclaration" && n.id && typeof (n.id as AstNode).name === "string") {
-        addFn((n.id as AstNode).name as string, n);
-      } else if (
-        n.type === "VariableDeclarator" &&
-        n.id &&
-        (n.id as AstNode).type === "Identifier" &&
-        isFunctionLike(n.init)
-      ) {
-        addFn((n.id as AstNode).name as string, n.init);
-      } else if (n.type === "MethodDefinition") {
-        const mname = getPropertyKeyName(n.key);
-        if (mname && n.value) addFn(mname, n);
-      } else if (n.type === "Property" && isFunctionLike(n.value)) {
-        const pname = getPropertyKeyName(n.key);
-        if (pname) addFn(pname, n.value);
+      if (!isRecord(node)) return;
+      if (node["type"] === "FunctionDeclaration") {
+        const name = getIdentifierName(node["id"]);
+        if (name) addFn(name, node);
+      } else if (node["type"] === "VariableDeclarator" && isFunctionLike(node["init"])) {
+        const name = getIdentifierName(node["id"]);
+        if (name) addFn(name, node["init"]);
+      } else if (node["type"] === "MethodDefinition") {
+        const mname = getPropertyKeyName(node["key"]);
+        if (mname && node["value"]) addFn(mname, node);
+      } else if (node["type"] === "Property" && isFunctionLike(node["value"])) {
+        const pname = getPropertyKeyName(node["key"]);
+        if (pname) addFn(pname, node["value"]);
       }
-      for (const [k, v] of Object.entries(n)) {
+      for (const [k, v] of Object.entries(node)) {
         if (SKIP_KEYS.has(k)) continue;
         if (v && typeof v === "object") collectNested(v);
       }
@@ -268,106 +359,117 @@ export class OxcAstHasher implements AstHasherPort {
 
     const moduleSkeleton: unknown[] = [];
 
-    for (const rawStmt of body) {
-      if (rawStmt.type === "EmptyStatement") continue;
-      const isExport =
-        rawStmt.type === "ExportNamedDeclaration" || rawStmt.type === "ExportDefaultDeclaration";
-      const stmt =
-        isExport && rawStmt.declaration && typeof rawStmt.declaration === "object"
-          ? (rawStmt.declaration as AstNode)
-          : rawStmt;
+    for (const rawItem of rawBody) {
+      if (!isRecord(rawItem)) continue;
+      if (rawItem["type"] === "EmptyStatement") continue;
 
-      if (stmt.type === "FunctionDeclaration") {
-        const name =
-          stmt.id && typeof (stmt.id as AstNode).name === "string"
-            ? ((stmt.id as AstNode).name as string)
-            : "default";
+      const exportKind =
+        rawItem["type"] === "ExportDefaultDeclaration"
+          ? "default"
+          : rawItem["type"] === "ExportNamedDeclaration"
+            ? "named"
+            : "none";
+
+      const decl = rawItem["declaration"];
+      const stmt = exportKind !== "none" && isRecord(decl) ? decl : rawItem;
+
+      if (stmt["type"] === "FunctionDeclaration") {
+        const name = getIdentifierName(stmt["id"]) ?? "default";
         addFn(name, stmt);
-        collectNested(stmt.body);
+        collectNested(stmt["body"]);
         moduleSkeleton.push({
           kind: "fn",
-          export: isExport,
+          exportKind,
           name,
-          async: Boolean(stmt.async),
-          generator: Boolean(stmt.generator),
-          params: canonicalize(stmt.params),
+          async: Boolean(stmt["async"]),
+          generator: Boolean(stmt["generator"]),
+          params: canonicalize(stmt["params"]),
         });
         continue;
       }
 
-      if (stmt.type === "VariableDeclaration" && Array.isArray(stmt.declarations)) {
+      if (stmt["type"] === "VariableDeclaration" && Array.isArray(stmt["declarations"])) {
         const declSkeletons: unknown[] = [];
-        for (const d of stmt.declarations as AstNode[]) {
-          if (d.id && (d.id as AstNode).type === "Identifier" && isFunctionLike(d.init)) {
-            const name = (d.id as AstNode).name as string;
-            addFn(name, d.init);
-            collectNested(d.init);
+        for (const d of stmt["declarations"]) {
+          if (!isRecord(d)) continue;
+          const idName = getIdentifierName(d["id"]);
+          const init = d["init"];
+          if (idName && isRecord(init) && isFunctionLike(init)) {
+            addFn(idName, init);
+            collectNested(init);
             declSkeletons.push({
               kind: "fn-var",
-              name,
-              async: Boolean((d.init as AstNode).async),
-              generator: Boolean((d.init as AstNode).generator),
-              params: canonicalize((d.init as AstNode).params),
+              name: idName,
+              async: Boolean(init["async"]),
+              generator: Boolean(init["generator"]),
+              params: canonicalize(init["params"]),
             });
           } else {
             declSkeletons.push(canonicalize(d));
-            collectNested(d.init);
-          }
-        }
-        moduleSkeleton.push({ kind: "var", export: isExport, decls: declSkeletons });
-        continue;
-      }
-
-      if (stmt.type === "ClassDeclaration") {
-        const className =
-          stmt.id && typeof (stmt.id as AstNode).name === "string"
-            ? ((stmt.id as AstNode).name as string)
-            : "default";
-        const classBody = (stmt.body as AstNode | undefined)?.body;
-        const classSkeleton: unknown[] = [];
-        if (Array.isArray(classBody)) {
-          for (const member of classBody as AstNode[]) {
-            if (member.type === "MethodDefinition") {
-              const mname = getPropertyKeyName(member.key);
-              if (mname) {
-                addFn(mname, member);
-                addFn(`${className}.${mname}`, member);
-                collectNested(member.value);
-                classSkeleton.push({
-                  kind: "method",
-                  name: mname,
-                  static: Boolean(member.static),
-                  computed: Boolean(member.computed),
-                  mkind: member.kind,
-                  decorators: canonicalize(member.decorators),
-                  params: canonicalize((member.value as AstNode | undefined)?.params),
-                });
-                continue;
-              }
-            }
-            classSkeleton.push(canonicalize(member));
-            collectNested(member);
+            collectNested(init);
           }
         }
         moduleSkeleton.push({
+          kind: "var",
+          varKind: typeof stmt["kind"] === "string" ? stmt["kind"] : "var",
+          exportKind,
+          decls: declSkeletons,
+        });
+        continue;
+      }
+
+      if (stmt["type"] === "ClassDeclaration") {
+        const className = getIdentifierName(stmt["id"]) ?? "default";
+        const bodyNode = stmt["body"];
+        const classBody =
+          isRecord(bodyNode) && Array.isArray(bodyNode["body"]) ? bodyNode["body"] : [];
+        const classSkeleton: unknown[] = [];
+        for (const member of classBody) {
+          if (!isRecord(member)) continue;
+          if (member["type"] === "MethodDefinition") {
+            const mname = getPropertyKeyName(member["key"]);
+            if (mname) {
+              addFn(mname, member);
+              addFn(`${className}.${mname}`, member);
+              collectNested(member["value"]);
+              const memberVal = member["value"];
+              classSkeleton.push({
+                kind: "method",
+                name: mname,
+                static: Boolean(member["static"]),
+                computed: Boolean(member["computed"]),
+                mkind: member["kind"],
+                decorators: canonicalize(member["decorators"]),
+                params: isRecord(memberVal) ? canonicalize(memberVal["params"]) : undefined,
+              });
+              continue;
+            }
+          }
+          classSkeleton.push(canonicalize(member));
+          collectNested(member);
+        }
+        moduleSkeleton.push({
           kind: "class",
-          export: isExport,
+          exportKind,
           name: className,
-          decorators: canonicalize(stmt.decorators),
-          superClass: canonicalize(stmt.superClass),
+          decorators: canonicalize(stmt["decorators"]),
+          superClass: canonicalize(stmt["superClass"]),
           members: classSkeleton,
         });
         continue;
       }
 
-      moduleSkeleton.push(canonicalize(rawStmt));
-      collectNested(rawStmt);
+      moduleSkeleton.push(canonicalize(rawItem));
+      collectNested(rawItem);
     }
 
     // Preserve duplicate-definition order (do not sort buckets)
     const functions: Record<string, string> = {};
     for (const [name, hashes] of fnBuckets.entries()) {
-      functions[name] = hashes.length === 1 ? hashes[0]! : sha16(hashes.join("|"));
+      const first = hashes[0];
+      if (first !== undefined) {
+        functions[name] = hashes.length === 1 ? first : sha16(hashes.join("|"));
+      }
     }
 
     return {

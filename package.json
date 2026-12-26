@@ -1,17 +1,24 @@
 {
   "name": "sfci",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Stupid fast and simple CI. Test only what changed.",
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "test": "node --test src/domain/selector.test.ts src/adapters/ts/oxc-hasher.test.ts"
+    "typecheck": "tsc -p tsconfig.strict.json",
+    "lint": "biome check",
+    "arch": "node scripts/check-arch.mjs",
+    "check": "npm run typecheck && npm run lint && npm run arch",
+    "test": "node --test src/domain/selector.test.ts src/adapters/ts/oxc-hasher.test.ts tests/contracts/*.contract.test.ts"
   },
   "dependencies": {
     "oxc-parser": "^0.61.0",
     "oxc-transform": "^0.61.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@types/node": "^25.5.0",
+    "typescript": "^7.1.2",
     "vitest": "^3.0.0"
   },
   "engines": {

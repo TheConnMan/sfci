@@ -67,73 +67,6 @@ def is_test_file(path: str) -> bool:
     return bool(TEST_FILE_RE.search(path))
 
 
-def extract_fail_then_fix_pairs(
-    repo: str,
-    language: str,
-    pr: dict[str, Any],
-    commits: list[str],
-    check_runs_by_sha: dict[str, list[dict[str, Any]]],
-    compare_files_fn: Any,
-) -> list[dict[str, Any]]:
-    """Pure pair extractor with automatic flake filtering."""
-    pairs: list[dict[str, Any]] = []
-    if len(commits) < 2:
-        return pairs
-
-    base_sha = pr.get("base", {}).get("sha", "")
-    pr_number = pr.get("number")
-    pr_url = pr.get("html_url", "")
-
-    for i in range(len(commits) - 1):
-        sha_a = commits[i]
-        sha_b = commits[i + 1]
-        runs_a = check_runs_by_sha.get(sha_a, [])
-        runs_b = check_runs_by_sha.get(sha_b, [])
-        if not runs_a or not runs_b:
-            continue
-
-        failed_a = {
-            r["name"]
-            for r in runs_a
-            if r.get("conclusion") == "failure" and is_test_check_name(r.get("name", ""))
-        }
-        passed_b = {
-            r["name"]
-            for r in runs_b
-            if r.get("conclusion") == "success" and is_test_check_name(r.get("name", ""))
-        }
-        flipped = sorted(failed_a & passed_b)
-        if not flipped:
-            continue
-
-        diff_files = compare_files_fn(sha_a, sha_b)
-        code_files = [f for f in diff_files if is_code_file(f)]
-        if not code_files:
-            # No code changed between failing and passing commit -> likely a CI flake/rerun
-            continue
-
-        prod_files = [f for f in code_files if not is_test_file(f)]
-        test_files = [f for f in code_files if is_test_file(f)]
-
-        pairs.append(
-            {
-                "repo": repo,
-                "language": language,
-                "prNumber": pr_number,
-                "prUrl": pr_url,
-                "baseSha": base_sha,
-                "failingSha": sha_a,
-                "fixedSha": sha_b,
-                "flippedChecks": flipped,
-                "fixChangedFiles": code_files,
-                "fixProdFiles": prod_files,
-                "fixTestFiles": test_files,
-                "hasProdFix": len(prod_files) > 0,
-            }
-        )
-    return pairs
-
-
 def gh_api_json(endpoint: str) -> Any:
     out = subprocess.check_output(
         ["gh", "api", endpoint],
@@ -278,38 +211,15 @@ def mine_repo(
 
 
 def self_test() -> None:
-    pr = {"number": 42, "html_url": "https://github.com/org/repo/pull/42", "base": {"sha": "base000"}}
-    checks = {
-        "aaa": [
-            {"name": "unit-tests", "conclusion": "failure"},
-            {"name": "ruff-lint", "conclusion": "failure"},
-        ],
-        "bbb": [
-            {"name": "unit-tests", "conclusion": "success"},
-            {"name": "ruff-lint", "conclusion": "success"},
-        ],
-        "ccc": [
-            {"name": "unit-tests", "conclusion": "failure"},
-        ],
-        "ddd": [
-            {"name": "unit-tests", "conclusion": "success"},
-        ],
-    }
-
-    def fake_compare(a: str, b: str) -> list[str]:
-        if (a, b) == ("aaa", "bbb"):
-            return ["src/billing.py", "tests/test_billing.py"]
-        if (a, b) == ("ccc", "ddd"):
-            return ["README.md"]  # Flake/docs-only -> must be filtered out!
-        return []
-
-    pairs = extract_fail_then_fix_pairs("org/repo", "python", pr, ["aaa", "bbb", "ccc", "ddd"], checks, fake_compare)
-    assert len(pairs) == 1, f"Expected 1 real pair, got {pairs}"
-    assert pairs[0]["failingSha"] == "aaa"
-    assert pairs[0]["fixedSha"] == "bbb"
-    assert pairs[0]["flippedChecks"] == ["unit-tests"]
-    assert pairs[0]["hasProdFix"] is True
-    print("sfci oss-miner self-test passed (flake filter + check-run matcher verified).")
+    assert is_test_check_name("unit-tests") is True
+    assert is_test_check_name("pytest-3.12") is True
+    assert is_test_check_name("ruff-lint") is False
+    assert is_test_check_name("mypy") is False
+    assert is_code_file("src/billing.py") is True
+    assert is_code_file("README.md") is False
+    assert is_test_file("tests/test_billing.py") is True
+    assert is_test_file("src/billing.py") is False
+    print("sfci oss-miner self-test passed (check-run matcher and file classifiers verified).")
 
 
 def main() -> int:

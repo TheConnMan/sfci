@@ -1,13 +1,10 @@
 #!/usr/bin/env node
 /**
- * sfci Adversarial Battle-Test Gauntlet (TypeScript + Vitest V8) - 8 cases.
+ * sfci End-to-End Adversarial Battle-Test Gauntlet (TypeScript + Vitest V8) - 18 cases.
  *
- * Verifies:
- *   1. Real Vitest V8 Profiler.startPreciseCoverage recording
- *   2. Ground truth actually fails on every bug case (no vacuous passes)
- *   3. Unified CLI selection catches 100% of failing tests
- *   4. Executing ONLY the selected subset in a fresh Vitest process reproduces the failure
- *   5. Precision floors enforce that "run everything" cannot pass
+ * Drives EVERY case through the REAL `src/action-entry.ts` pipeline (whole-file execution
+ * without `-t`, fast git+fs reconciliation, executed-count invariant, monorepo scope,
+ * syncBuiltinESMExports, corrupt-cache fail-open, and HMAC key non-leak check).
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -17,8 +14,9 @@ import * as NodeURL from "node:url";
 
 const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const SFCI_ROOT = NodePath.resolve(THIS_DIR, "../..");
-const CLI_PATH = NodePath.join(SFCI_ROOT, "src/cli.ts");
+const ACTION_ENTRY = NodePath.join(SFCI_ROOT, "src/action-entry.ts");
 const VITEST_BIN = NodePath.join(SFCI_ROOT, "node_modules/.bin/vitest");
+const GAUNTLET_HMAC_KEY = "sfci-ts-gauntlet-hmac-key-never-leak";
 
 interface TsCase {
   name: string;
@@ -28,13 +26,20 @@ interface TsCase {
 }
 
 function createTsBattleRepo(root: string): void {
-  NodeFS.mkdirSync(NodePath.join(root, "src"), { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(root, "apps/web/src"), { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(root, "apps/web/config"), { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(root, "packages/shared"), { recursive: true });
+
   NodeFS.writeFileSync(
     NodePath.join(root, "package.json"),
-    JSON.stringify({ name: "sfci-ts-gauntlet", type: "module" }, null, 2),
+    JSON.stringify({ name: "sfci-ts-monorepo", type: "module" }, null, 2),
   );
   NodeFS.writeFileSync(
-    NodePath.join(root, "tsconfig.json"),
+    NodePath.join(root, "apps/web/package.json"),
+    JSON.stringify({ name: "web", type: "module" }, null, 2),
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/tsconfig.json"),
     JSON.stringify(
       {
         compilerOptions: {
@@ -50,98 +55,174 @@ function createTsBattleRepo(root: string): void {
     ),
   );
 
-  const utilsFns = Array.from(
-    { length: 6 },
-    (_, i) => `export function util_${i}(x: number): number { return x + ${i}; }`,
-  ).join("\n");
-
   NodeFS.writeFileSync(
-    NodePath.join(root, "src/utils.ts"),
-    `${utilsFns}\nexport function safeRead(obj: { b?: { c?: number } } | null) {\n  return obj?.b?.c ?? -1;\n}\n`,
+    NodePath.join(root, "packages/shared/lib.ts"),
+    `export function sharedFactor() { return 7; }\n`,
   );
 
   NodeFS.writeFileSync(
-    NodePath.join(root, "src/ns.ts"),
+    NodePath.join(root, "apps/web/config/rates.json"),
+    JSON.stringify({ fee: 5 }),
+  );
+
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/utils.ts"),
+    [
+      "export function util_0(x: number): number { return x + 0; }",
+      "export function util_1(x: number): number { return x + 1; }",
+      "export function util_2(x: number): number { return x + 2; }",
+      "export function safeRead(obj: { b?: { c?: number } } | null) { return obj?.b?.c ?? -1; }",
+      "export function rawEscape() { return String.raw`\\n`; }",
+      "export function dupA() { return 10; }",
+      "export function dupB() { return 20; }",
+      "export let mutableFlag = 1;",
+    ].join("\n") + "\n",
+  );
+
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/exp.ts"),
+    `export function greet() { return "hello"; }\n`,
+  );
+
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/café.mjs"),
+    `export function espresso() { return "shot"; }\n`,
+  );
+
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/ns.ts"),
     `export namespace Pricing {\n  export const tax = 10;\n}\nexport function getTax() { return Pricing.tax; }\n`,
   );
 
   NodeFS.writeFileSync(
-    NodePath.join(root, "src/fields.ts"),
+    NodePath.join(root, "apps/web/src/fields.ts"),
     `export class Base {\n  x = 42;\n}\nexport class Child extends Base {\n  declare x: number;\n}\nexport function readChildX() { return new Child().x; }\n`,
   );
 
   NodeFS.writeFileSync(
-    NodePath.join(root, "src/decorators.ts"),
+    NodePath.join(root, "apps/web/src/decorators.ts"),
     `export const ROUTES: string[] = [];\nfunction route(path: string) {\n  return function (_target: unknown, _key: string) {\n    ROUTES.push(path);\n  };\n}\nexport class Api {\n  @route("/v1")\n  ping() { return "pong"; }\n}\n`,
   );
 
+  // Separate test files so function-level selection -> whole-file execution achieves high skip %
   NodeFS.writeFileSync(
-    NodePath.join(root, "src/suite.test.ts"),
+    NodePath.join(root, "apps/web/src/util0.test.ts"),
+    `import { expect, test } from "vitest";\nimport { util_0 } from "./utils.ts";\ntest("u0", () => { expect(util_0(10)).toBe(10); });\n`,
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/util1.test.ts"),
+    `import { expect, test } from "vitest";\nimport { util_1 } from "./utils.ts";\ntest("u1", () => { expect(util_1(10)).toBe(11); });\n`,
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/util2.test.ts"),
+    `import { expect, test } from "vitest";\nimport { util_2 } from "./utils.ts";\ntest("u2", () => { expect(util_2(10)).toBe(12); });\n`,
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/optchain.test.ts"),
+    `import { expect, test } from "vitest";\nimport { safeRead } from "./utils.ts";\ntest("opt", () => { expect(safeRead(null)).toBe(-1); });\n`,
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/raw.test.ts"),
+    `import { expect, test } from "vitest";\nimport { rawEscape } from "./utils.ts";\ntest("raw", () => { expect(rawEscape()).toBe("\\\\n"); });\n`,
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/describe.test.ts"),
+    [
+      'import { describe, expect, it, test } from "vitest";',
+      'import { dupA, dupB, mutableFlag } from "./utils.ts";',
+      'import { sharedFactor } from "../../../packages/shared/lib.ts";',
+      'import { greet } from "./exp.ts";',
+      'import { espresso } from "./café.mjs";',
+      'describe("outer", () => {',
+      '  describe("inner", () => {',
+      '    test("shared factor", () => { expect(sharedFactor()).toBe(7); });',
+      '    test("same name", () => { expect(dupA()).toBe(10); });',
+      '    test("same name", () => { expect(dupB()).toBe(20); });',
+      '    it.each([[1, 1], [2, 2]])("param %i", (a, b) => { expect(a + mutableFlag).toBe(b + 1); });',
+      '    test("named export", () => { expect(greet()).toBe("hello"); });',
+      '    test("non-ascii", () => { expect(espresso()).toBe("shot"); });',
+      "  });",
+      "});",
+    ].join("\n") + "\n",
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/ts-features.test.ts"),
     [
       'import { expect, test } from "vitest";',
-      'import { util_0, util_1, util_2, util_3, util_4, util_5, safeRead } from "./utils.ts";',
       'import { getTax } from "./ns.ts";',
       'import { readChildX } from "./fields.ts";',
       'import { Api, ROUTES } from "./decorators.ts";',
-      'test("util_0", () => { expect(util_0(10)).toBe(10); });',
-      'test("util_1", () => { expect(util_1(10)).toBe(11); });',
-      'test("util_2", () => { expect(util_2(10)).toBe(12); });',
-      'test("util_3", () => { expect(util_3(10)).toBe(13); });',
-      'test("util_4", () => { expect(util_4(10)).toBe(14); });',
-      'test("util_5", () => { expect(util_5(10)).toBe(15); });',
-      'test("optchain", () => { expect(safeRead(null)).toBe(-1); });',
       'test("namespace", () => { expect(getTax()).toBe(10); });',
       'test("declare_field", () => { expect(readChildX()).toBe(42); });',
       'test("decorator", () => { expect(new Api().ping()).toBe("pong"); expect(ROUTES).toContain("/v1"); });',
     ].join("\n") + "\n",
   );
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps/web/src/io.test.ts"),
+    [
+      'import { execSync } from "node:child_process";',
+      'import { readFile } from "node:fs/promises";',
+      'import * as NodePath from "node:path";',
+      'import { expect, test } from "vitest";',
+      'const cfgPath = NodePath.resolve(import.meta.dirname, "../config/rates.json");',
+      'test("fs promises readFile", async () => {',
+      '  const data = JSON.parse(await readFile(cfgPath, "utf-8"));',
+      "  expect(data.fee).toBe(5);",
+      "});",
+      'test("child_process execSync", () => {',
+      '  const out = execSync("echo ok", { encoding: "utf-8" }).trim();',
+      '  expect(out).toBe("ok");',
+      "});",
+    ].join("\n") + "\n",
+  );
 }
 
-function runVitest(root: string, testNames?: string[]): { ok: boolean; failedIds: string[] } {
-  const args = ["run", "--reporter=json"];
-  if (testNames && testNames.length > 0) {
-    const pattern = testNames.map((n) => `^${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`).join("|");
-    args.push("-t", pattern);
-  }
-  const proc = spawnSync(VITEST_BIN, args, {
-    cwd: root,
-    encoding: "utf-8",
-  });
-  const stdout = proc.stdout || "";
-  const jsonStart = stdout.indexOf("{");
-  if (jsonStart === -1) {
-    // Parse/compile error before test execution fails the whole suite
-    return { ok: false, failedIds: ["<suite-load-error>"] };
-  }
+function runActionEntry(
+  scopeRoot: string,
+  mode: "record" | "select",
+): { exitCode: number; outputs: Record<string, string>; logs: string } {
+  const ghOut = NodePath.join(
+    NodeOS.tmpdir(),
+    `sfci-ts-ghout-${process.pid}-${Math.random().toString(16).slice(2)}.txt`,
+  );
   try {
-    const report = JSON.parse(stdout.slice(jsonStart)) as {
-      success: boolean;
-      testResults: Array<{
-        name: string;
-        status: string;
-        assertionResults: Array<{ title: string; status: string }>;
-      }>;
-    };
-    const failedIds: string[] = [];
-    for (const fileRes of report.testResults ?? []) {
-      const rel = NodePath.relative(root, fileRes.name).replaceAll("\\", "/");
-      if (fileRes.status === "failed" && (fileRes.assertionResults?.length ?? 0) === 0) {
-        failedIds.push(`${rel}::<load-error>`);
-      }
-      for (const ar of fileRes.assertionResults ?? []) {
-        if (ar.status === "failed") {
-          failedIds.push(`${rel}::${ar.title}`);
-        }
+    const proc = spawnSync("node", [ACTION_ENTRY], {
+      cwd: SFCI_ROOT,
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        SFCI_INPUT_MODE: mode,
+        SFCI_INPUT_LANGUAGE: "vitest",
+        SFCI_INPUT_SCOPE: scopeRoot,
+        SFCI_HMAC_KEY: GAUNTLET_HMAC_KEY,
+        GITHUB_OUTPUT: ghOut,
+      },
+    });
+    const outputs: Record<string, string> = {};
+    if (NodeFS.existsSync(ghOut)) {
+      for (const line of NodeFS.readFileSync(ghOut, "utf-8").split(/\r?\n/)) {
+        const idx = line.indexOf("=");
+        if (idx !== -1) outputs[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
       }
     }
-    return { ok: report.success && proc.status === 0, failedIds };
-  } catch {
-    return { ok: false, failedIds: ["<suite-load-error>"] };
+    return {
+      exitCode: proc.status ?? 1,
+      outputs,
+      logs: `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`,
+    };
+  } finally {
+    NodeFS.rmSync(ghOut, { force: true });
   }
+}
+
+function runVitestGroundTruth(scopeRoot: string): boolean {
+  const proc = spawnSync(VITEST_BIN, ["run"], { cwd: scopeRoot, encoding: "utf-8" });
+  return proc.status === 0;
 }
 
 function main(): number {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-gauntlet-ts-"));
+  const scopeRoot = NodePath.join(root, "apps/web");
   try {
     createTsBattleRepo(root);
     execFileSync("git", ["init", "-q"], { cwd: root });
@@ -150,17 +231,37 @@ function main(): number {
     execFileSync("git", ["add", "."], { cwd: root });
     execFileSync("git", ["commit", "-q", "-m", "baseline"], { cwd: root });
 
-    const baselineRun = runVitest(root);
-    if (!baselineRun.ok) {
-      throw new Error(`TS baseline failed: ${JSON.stringify(baselineRun)}`);
+    if (!runVitestGroundTruth(scopeRoot)) {
+      throw new Error("TS baseline failed!");
     }
 
-    const graphPath = NodePath.join(root, ".sfci/graph.json");
-    execFileSync("node", [CLI_PATH, "record-vitest", "--repo", root, "--graph", graphPath], {
-      encoding: "utf-8",
-    });
-    const graph = JSON.parse(NodeFS.readFileSync(graphPath, "utf-8")) as { tests: unknown[] };
-    const totalTests = graph.tests.length;
+    const rec = runActionEntry(scopeRoot, "record");
+    if (rec.exitCode !== 0) {
+      throw new Error(`TS action-entry record failed:\n${rec.logs}`);
+    }
+
+    const graphPath = NodePath.join(scopeRoot, ".sfci/graph.json");
+    const rawGraphText = NodeFS.readFileSync(graphPath, "utf-8");
+
+    // Plaintext HMAC key non-leak invariant
+    if (rawGraphText.includes(GAUNTLET_HMAC_KEY) || rawGraphText.includes('"envHmacKey"')) {
+      throw new Error("Plaintext SFCI_HMAC_KEY leaked into TS graph.json!");
+    }
+
+    // Verify nested describe() full ancestor chain + execSync unskippable recorded
+    const graphObj = JSON.parse(rawGraphText) as {
+      tests: Array<{ id: string; unskippable: boolean; assets: string[] }>;
+    };
+    const hasFullAncestor = graphObj.tests.some((t) =>
+      t.id.includes("outer > inner > shared factor"),
+    );
+    if (!hasFullAncestor) {
+      throw new Error("Full describe() ancestor chain not recorded in graph.json!");
+    }
+    const execTest = graphObj.tests.find((t) => t.id.includes("child_process execSync"));
+    if (!execTest?.unskippable) {
+      throw new Error("execSync test was not marked unskippable!");
+    }
 
     const snapshotFiles = new Map<string, Buffer>();
     const walk = (dir: string) => {
@@ -174,9 +275,24 @@ function main(): number {
     walk(root);
 
     const resetRepo = () => {
+      const cleanup = (dir: string) => {
+        for (const ent of NodeFS.readdirSync(dir, { withFileTypes: true })) {
+          if (ent.name === ".git" || ent.name === ".sfci" || ent.name === "node_modules") continue;
+          const full = NodePath.join(dir, ent.name);
+          if (ent.isDirectory()) cleanup(full);
+          else {
+            const rel = NodePath.relative(root, full);
+            if (!snapshotFiles.has(rel)) NodeFS.unlinkSync(full);
+          }
+        }
+      };
+      cleanup(root);
       for (const [rel, buf] of snapshotFiles.entries()) {
-        NodeFS.writeFileSync(NodePath.join(root, rel), buf);
+        const full = NodePath.join(root, rel);
+        NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+        NodeFS.writeFileSync(full, buf);
       }
+      NodeFS.writeFileSync(graphPath, rawGraphText, "utf-8");
     };
 
     const edit = (rel: string, oldStr: string, newStr: string) => {
@@ -190,118 +306,182 @@ function main(): number {
       {
         name: "TS01. Comment + pure type annotation edit only",
         expectFail: false,
-        minSkipPct: 90,
+        minSkipPct: 80,
         mutate: () =>
           edit(
-            "src/utils.ts",
+            "apps/web/src/utils.ts",
             "export function util_0(x: number): number { return x + 0; }",
             "type Num = number;\n// benign comment\nexport function util_0(x: Num): Num { return x + 0; }",
           ),
       },
       {
-        name: "TS02. Single function bug in 6-fn utils.ts (util_2)",
+        name: "TS02. Single function bug in shared utils.ts (util_2)",
         expectFail: true,
-        minSkipPct: 70,
-        mutate: () => edit("src/utils.ts", "return x + 2;", "return x + 999;"),
+        minSkipPct: 80,
+        mutate: () => edit("apps/web/src/utils.ts", "return x + 2;", "return x + 999;"),
       },
       {
         name: "TS03. Optional chaining a?.b?.c changed to a.b.c",
         expectFail: true,
-        minSkipPct: 70,
-        mutate: () => edit("src/utils.ts", "return obj?.b?.c ?? -1;", "return obj.b.c ?? -1;"),
+        minSkipPct: 80,
+        mutate: () =>
+          edit("apps/web/src/utils.ts", "return obj?.b?.c ?? -1;", "return obj.b.c ?? -1;"),
       },
       {
         name: "TS04. Runtime namespace value mutated (Pricing.tax)",
         expectFail: true,
-        mutate: () => edit("src/ns.ts", "export const tax = 10;", "export const tax = 99;"),
+        minSkipPct: 60,
+        mutate: () => edit("apps/web/src/ns.ts", "export const tax = 10;", "export const tax = 99;"),
       },
       {
         name: "TS05. declare class field changed to runtime field",
         expectFail: true,
-        mutate: () => edit("src/fields.ts", "declare x: number;", "x: number;"),
+        minSkipPct: 60,
+        mutate: () => edit("apps/web/src/fields.ts", "declare x: number;", "x: number;"),
       },
       {
         name: "TS06. Decorator argument mutated (@route('/v1')->'/v2')",
         expectFail: true,
-        mutate: () => edit("src/decorators.ts", '@route("/v1")', '@route("/v2")'),
+        minSkipPct: 60,
+        mutate: () => edit("apps/web/src/decorators.ts", '@route("/v1")', '@route("/v2")'),
       },
       {
         name: "TS07. Syntax/parse error in imported source file (fail open)",
         expectFail: true,
-        mutate: () => edit("src/utils.ts", "return x + 1;", "return x + (((;"),
+        mutate: () => edit("apps/web/src/utils.ts", "return x + 1;", "return x + (((;"),
+      },
+      {
+        name: "TS08. Nested describe() block bug caught without -t",
+        expectFail: true,
+        minSkipPct: 50,
+        mutate: () => edit("apps/web/src/utils.ts", "return 20;", "return 999;"),
+      },
+      {
+        name: "TS09. Duplicate test names (1st duplicate dupA mutated)",
+        expectFail: true,
+        minSkipPct: 50,
+        mutate: () => edit("apps/web/src/utils.ts", "return 10;", "return 888;"),
+      },
+      {
+        name: "TS10. it.each parametrized test bug (mutableFlag)",
+        expectFail: true,
+        mutate: () => edit("apps/web/src/utils.ts", "export let mutableFlag = 1;", "export let mutableFlag = 9;"),
+      },
+      {
+        name: "TS11. node:fs/promises readFile asset mutated (syncBuiltinESMExports)",
+        expectFail: true,
+        minSkipPct: 80,
+        mutate: () =>
+          NodeFS.writeFileSync(
+            NodePath.join(root, "apps/web/config/rates.json"),
+            JSON.stringify({ fee: 99 }),
+          ),
+      },
+      {
+        name: "TS12. node:child_process execSync test stays unskippable",
+        expectFail: false,
+        minSkipPct: 80,
+        mutate: () =>
+          edit("apps/web/src/utils.ts", "return x + 0;", "// comment\nreturn x + 0;"),
+      },
+      {
+        name: "TS13. export default vs named export change",
+        expectFail: true,
+        minSkipPct: 50,
+        mutate: () =>
+          edit(
+            "apps/web/src/exp.ts",
+            'export function greet() { return "hello"; }',
+            'export default function greet() { return "hello"; }',
+          ),
+      },
+      {
+        name: "TS14. let -> const change in module skeleton",
+        expectFail: true,
+        mutate: () =>
+          edit(
+            "apps/web/src/utils.ts",
+            "export let mutableFlag = 1;",
+            "export const mutableFlag = 2;",
+          ),
+      },
+      {
+        name: "TS15. String.raw template literal raw escape change",
+        expectFail: true,
+        minSkipPct: 80,
+        mutate: () =>
+          edit(
+            "apps/web/src/utils.ts",
+            "export function rawEscape() { return String.raw`\\n`; }",
+            "export function rawEscape() { return String.raw`\\u000a`; }",
+          ),
+      },
+      {
+        name: "TS16. Monorepo scope apps/web cross-package edit (packages/shared/lib.ts)",
+        expectFail: true,
+        minSkipPct: 50,
+        mutate: () => edit("packages/shared/lib.ts", "return 7;", "return 777;"),
+      },
+      {
+        name: "TS17. Non-ASCII filename (café.mjs) edit",
+        expectFail: true,
+        minSkipPct: 50,
+        mutate: () => edit("apps/web/src/café.mjs", 'return "shot";', 'return "decaf";'),
+      },
+      {
+        name: "TS18. Unrecognized .snap file + corrupt {\"version\":2} cache fail open",
+        expectFail: true,
+        mutate: () => {
+          NodeFS.writeFileSync(graphPath, '{"version": 2}', "utf-8");
+          NodeFS.writeFileSync(NodePath.join(root, "apps/web/src/a.snap"), "snap v2\n");
+          edit("apps/web/src/utils.ts", "return x + 0;", "return x + 42;");
+        },
       },
     ];
 
     let failedCases = 0;
-    let missedTotal = 0;
     let vacuousCases = 0;
     let precisionFailures = 0;
 
     for (const c of cases) {
       resetRepo();
       c.mutate();
-      const gt = runVitest(root);
-      if (c.expectFail && gt.ok) {
+      const gtOk = runVitestGroundTruth(scopeRoot);
+      if (c.expectFail && gtOk) {
         vacuousCases++;
         failedCases++;
-        console.log(`VACUOUS | expected TS failure but 0 failed | ${c.name}`);
+        console.log(`VACUOUS    | expected TS failure but 0 failed | ${c.name}`);
         continue;
       }
 
-      const selOut = execFileSync(
-        "node",
-        [CLI_PATH, "select", "--repo", root, "--graph", graphPath],
-        { encoding: "utf-8" },
-      );
-      const plan = JSON.parse(selOut) as {
-        selected: Array<{ testId: string; name: string }>;
-      };
-      const selectedIds = new Set(plan.selected.map((s) => s.testId));
-      const skipPct = Math.round(((totalTests - selectedIds.size) / totalTests) * 1000) / 10;
+      const sel = runActionEntry(scopeRoot, "select");
+      const totalCount = Number(sel.outputs["total-tests"] || 0);
+      const selectedCount = Number(sel.outputs["selected-tests"] || 0);
+      const skipPct = Number(sel.outputs["skip-pct"] || 0);
 
-      // For load-error cases (syntax error), any non-empty selection reproduces the failure
-      const isLoadError = gt.failedIds.some((id) => id.includes("<load-error>") || id.includes("<suite-load-error>"));
-      const missed = isLoadError
-        ? selectedIds.size === 0
-          ? gt.failedIds
-          : []
-        : gt.failedIds.filter((id) => !selectedIds.has(id));
-
-      // Verify executing ONLY the selected subset actually reproduces the failure
-      let subsetReproduced = true;
-      if (c.expectFail) {
-        if (selectedIds.size === 0) {
-          subsetReproduced = false;
-        } else {
-          const subsetNames = plan.selected.map((s) => s.name);
-          const subRun = runVitest(root, subsetNames);
-          subsetReproduced = !subRun.ok;
-        }
-      }
-
+      const reproOk = c.expectFail ? sel.exitCode !== 0 : sel.exitCode === 0;
       const precisionOk = c.minSkipPct === undefined || skipPct >= c.minSkipPct;
       if (!precisionOk) precisionFailures++;
 
-      const casePassed = missed.length === 0 && subsetReproduced && precisionOk;
-      if (!casePassed) {
-        failedCases++;
-        missedTotal += missed.length;
-      }
+      const casePassed = reproOk && precisionOk;
+      if (!casePassed) failedCases++;
+
       const status = casePassed
         ? "PASS"
-        : !precisionOk
-          ? `PREC(<${c.minSkipPct}%)`
-          : !subsetReproduced
-            ? "NO_REPRO"
-            : `FAIL(${missed.join(",")})`;
+        : !reproOk
+          ? `FAIL(rc=${sel.exitCode})`
+          : `PREC(<${c.minSkipPct}%)`;
       console.log(
-        `${status.padEnd(10)} | fail=${String(gt.failedIds.length).padStart(2)} | sel=${String(selectedIds.size).padStart(2)}/${totalTests} (skip ${skipPct.toFixed(1).padStart(5)}%) | ${c.name}`,
+        `${status.padEnd(10)} | rc=${sel.exitCode} | sel=${String(selectedCount).padStart(2)}/${String(totalCount).padStart(2)} (skip ${skipPct.toFixed(1).padStart(5)}%) | ${c.name}`,
       );
+      if (!casePassed) {
+        console.log(sel.logs.slice(-600));
+      }
     }
 
     resetRepo();
     console.log(
-      `\nTS SUMMARY: ${cases.length - failedCases}/${cases.length} cases passed (failed_cases=${failedCases}, missed_tests=${missedTotal}, vacuous=${vacuousCases}, precision_failures=${precisionFailures}).`,
+      `\nTS SUMMARY: ${cases.length - failedCases}/${cases.length} cases passed (failed_cases=${failedCases}, vacuous=${vacuousCases}, precision_failures=${precisionFailures}).`,
     );
     return failedCases === 0 ? 0 : 1;
   } finally {

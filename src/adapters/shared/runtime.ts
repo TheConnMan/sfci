@@ -10,62 +10,98 @@ import type {
 import { PythonAstHasher } from "../python/py-hasher-port.ts";
 import { OxcAstHasher } from "../ts/oxc-hasher.ts";
 import { GitVcsAdapter } from "../vcs/git-vcs.ts";
-import { hashDirListing, hashRawFile, hmacEnvValue } from "./crypto.ts";
+import {
+  hashDirListing,
+  hashRawFile,
+  hmacEnvValue,
+  hmacKeyFingerprint,
+  resolveCurrentRuntimeValue,
+} from "./crypto.ts";
 
 export class CompositeAstHasher implements AstHasherPort {
-  private readonly hashers: AstHasherPort[];
-  constructor(repoRoot: string) {
-    this.hashers = [new PythonAstHasher(), new OxcAstHasher(repoRoot)];
+  private readonly pyHasher: PythonAstHasher;
+  private readonly tsHasher: OxcAstHasher;
+
+  constructor(repoRoot: string, pyPrecomputed?: Map<string, FileHashes>) {
+    this.pyHasher = new PythonAstHasher(pyPrecomputed);
+    this.tsHasher = new OxcAstHasher(repoRoot);
   }
+
   canHash(relPath: string): boolean {
-    return this.hashers.some((h) => h.canHash(relPath));
+    return this.pyHasher.canHash(relPath) || this.tsHasher.canHash(relPath);
   }
+
   async hashSource(relPath: string, code: string): Promise<FileHashes> {
-    const match = this.hashers.find((h) => h.canHash(relPath));
-    if (!match) throw new Error(`No AST hasher registered for ${relPath}`);
-    return match.hashSource(relPath, code);
+    if (this.pyHasher.canHash(relPath)) return this.pyHasher.hashSource(relPath, code);
+    if (this.tsHasher.canHash(relPath)) return this.tsHasher.hashSource(relPath, code);
+    throw new Error(`No AST hasher registered for ${relPath}`);
   }
 }
 
 export function buildWorkspaceSnapshot(
   graph: DependencyGraph,
-  repoRoot: string,
+  scopeRoot: string,
   discoveredTests?: DiscoveredTest[],
 ): WorkspaceSnapshot {
   const vcs = new GitVcsAdapter();
-  const baseCommitValid = vcs.isCommitReachable(repoRoot, graph.baseCommit);
-  const changedFiles = baseCommitValid ? vcs.getChangedFilesSince(repoRoot, graph.baseCommit) : [];
+  const absScope = NodePath.resolve(scopeRoot);
+  const gitRoot = vcs.getRepoRoot(absScope) ?? absScope;
+
+  let baseCommitValid = vcs.isCommitReachable(gitRoot, graph.baseCommit);
+  let baseCommitError: string | undefined = baseCommitValid
+    ? undefined
+    : `baseCommit ${graph.baseCommit} is stale, unreachable, or not an ancestor of HEAD`;
+  let changedFiles: string[] = [];
+
+  if (baseCommitValid) {
+    try {
+      changedFiles = vcs.getChangedFilesSince(gitRoot, graph.baseCommit);
+    } catch (err) {
+      baseCommitValid = false;
+      baseCommitError = err instanceof Error ? err.message : String(err);
+      changedFiles = [];
+    }
+  }
 
   const globalHashes: Record<string, string> = {};
   for (const key of Object.keys(graph.globalHashes)) {
     globalHashes[key] = key.startsWith("runtime:")
-      ? graph.globalHashes[key]!
-      : hashRawFile(NodePath.join(repoRoot, key));
+      ? resolveCurrentRuntimeValue(key)
+      : hashRawFile(NodePath.join(gitRoot, key));
   }
 
-  const hmacKey = process.env.SFCI_HMAC_KEY || graph.envHmacKey;
+  const envKeys = Object.keys(graph.envSnapshot);
+  const activeHmacKey = process.env["SFCI_HMAC_KEY"] ?? "";
+  let envHmacValid = true;
   const currentEnv: Record<string, string | null> = {};
-  for (const key of Object.keys(graph.envSnapshot)) {
-    currentEnv[key] = hmacEnvValue(hmacKey, process.env[key]);
+
+  if (envKeys.length > 0) {
+    const expectedFp = graph.hmacKeyFingerprint;
+    if (!activeHmacKey || !expectedFp || hmacKeyFingerprint(activeHmacKey) !== expectedFp) {
+      envHmacValid = false;
+    } else {
+      for (const key of envKeys) {
+        currentEnv[key] = hmacEnvValue(activeHmacKey, process.env[key]);
+      }
+    }
   }
 
   const currentDirHashes: Record<string, string> = {};
   for (const dir of Object.keys(graph.dirHashes)) {
-    currentDirHashes[dir] = hashDirListing(NodePath.join(repoRoot, dir));
+    currentDirHashes[dir] = hashDirListing(NodePath.join(gitRoot, dir));
   }
 
   return {
     baseCommitValid,
-    baseCommitError: baseCommitValid
-      ? undefined
-      : `baseCommit ${graph.baseCommit} is stale, unreachable, or not an ancestor of HEAD`,
+    baseCommitError,
     changedFiles,
     globalHashes,
+    envHmacValid,
     currentEnv,
     currentDirHashes,
     discoveredTests,
     readText: (relPath: string) => {
-      const full = NodePath.join(repoRoot, relPath);
+      const full = NodePath.join(gitRoot, relPath);
       if (!NodeFS.existsSync(full)) return undefined;
       try {
         return NodeFS.statSync(full).isFile() ? NodeFS.readFileSync(full, "utf-8") : undefined;
@@ -73,6 +109,6 @@ export function buildWorkspaceSnapshot(
         return undefined;
       }
     },
-    hashRawFile: (relPath: string) => hashRawFile(NodePath.join(repoRoot, relPath)),
+    hashRawFile: (relPath: string) => hashRawFile(NodePath.join(gitRoot, relPath)),
   };
 }

@@ -4,16 +4,16 @@ Stupid fast and simple CI. Test only what changed.
 
 ## Architecture
 
-Hexagonal layout. Keep `src/domain/` pure TypeScript with zero framework, filesystem, process, or network imports. Every driven port (`AstHasherPort`, `GraphStorePort`, `VcsPort`, `RuntimeTracerPort`) lives under `src/adapters/` and has an in-memory fake for unit tests.
+Hexagonal layout. Keep `src/domain/` pure TypeScript with zero framework, filesystem, process, or network imports. Every driven port (`AstHasherPort`, `GraphStorePort`, `VcsPort`, `RuntimeTracerPort`) lives under `src/adapters/` and has an in-memory fake or per-port contract test suite under `tests/contracts/`.
 
 There is ONE canonical selection engine (`src/domain/selector.ts`) invoked by a single CLI for every language. Never duplicate selection logic in language adapters.
 
 ## Soundness rules
 
-1. Fail open by default. Any parse error, missing file hash, unrecognized added file, lockfile change, stale `baseCommit`, or unmapped runtime symbol schedules affected tests (or all tests when global).
-2. Never store plaintext environment variable values in any cache or graph file. Store keyed HMAC digests with explicit `null` sentinels for unset keys, and mark secret-like or full-env reads `unskippable`.
-3. Never treat a test that never executed (for example an unawaited coroutine or crashed setup) as passing or recorded.
-4. Every soundness fix must add a regression case to `benchmarks/gauntlet/` that asserts ground truth actually fails (no vacuous passes) AND executes the selected subset to confirm it reproduces the failure.
+1. Fail open by default. Any parse error, missing file hash, unrecognized changed file (outside the tiny safe-ignore allowlist), lockfile change, stale `baseCommit`, corrupt cache, or unmapped runtime symbol schedules affected tests (or all tests when global).
+2. Never store plaintext environment variable values or `SFCI_HMAC_KEY` in any cache or graph file. Store only keyed HMAC digests with explicit `null` sentinels for unset keys, a non-reversible `hmacKeyFingerprint`, and mark secret-like or full-env reads `unskippable`.
+3. Never treat a test that never executed (for example an unawaited coroutine, crashed setup, or Vitest `-t` silent skip) as passing or recorded.
+4. Every soundness fix must add a regression case to `benchmarks/gauntlet/` that asserts ground truth actually fails (no vacuous passes) AND executes through the real `src/action-entry.ts` shipping path to confirm it reproduces the failure.
 
 ## Git
 
@@ -21,4 +21,4 @@ Commit directly to feature branches (`task/<short-description>`) or `main` while
 
 ## Verification
 
-Run unit tests (`node --test src/domain/selector.test.ts`), language adapter self-tests (`python3 src/adapters/python/hasher.py --self-test`), and the adversarial gauntlet (`python3 benchmarks/gauntlet/run-gauntlet.py`) before pushing.
+Run guardrails (`npm run check`), unit and port contract tests (`npm test`), Python hasher self-test (`python3 src/adapters/python/sfci_py/hasher.py --self-test`), and the 64-case end-to-end adversarial gauntlet (`python3 benchmarks/gauntlet/run-gauntlet.py`) before pushing.

@@ -3,16 +3,15 @@
  * GitHub Action entry point for sfci.
  *
  * Designed for 100% drop-in execution on stock cold GitHub Actions runners (ubuntu-latest)
- * with standard actions/cache. Never saves caches on PRs or failed runs, fails open on
- * missing/corrupt/stale caches, supports optional canary audits, and writes a clear
- * GitHub Step Summary.
+ * with standard actions/cache. Gates cache saves strictly on default-branch push events,
+ * fails open on missing/corrupt/stale caches, enforces executed-count invariants, supports
+ * optional canary audits across all languages, and writes a clear GitHub Step Summary.
  */
 import { spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import { selectAffectedTests } from "./domain/selector.ts";
-import type { DependencyGraph, DiscoveredTest, SelectionPlan } from "./domain/types.ts";
 import { buildWorkspaceSnapshot, CompositeAstHasher } from "./adapters/shared/runtime.ts";
 import { JsonGraphStore } from "./adapters/store/json-store.ts";
 import {
@@ -20,13 +19,28 @@ import {
   recordNodeTestGraph,
   runSelectedNodeTests,
 } from "./adapters/ts/node-test-runner.ts";
-import { discoverVitestTests, recordVitestGraph, resolveVitestCommand } from "./adapters/ts/vitest-runner.ts";
+import {
+  reconcileVitestTests,
+  recordVitestGraph,
+  runVitestFiles,
+} from "./adapters/ts/vitest-runner.ts";
+import { GitVcsAdapter } from "./adapters/vcs/git-vcs.ts";
+import { selectAffectedTests } from "./domain/selector.ts";
+import type {
+  DependencyGraph,
+  DiscoveredTest,
+  SelectionPlan,
+  SelectionReason,
+} from "./domain/types.ts";
 
 const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
-const SFCI_ROOT = NodePath.resolve(THIS_DIR, "..");
 const PY_ADAPTER_DIR = NodePath.join(THIS_DIR, "adapters/python");
 
 type Lang = "python" | "vitest" | "node-test";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 function detectLanguage(scopeRoot: string, requested: string): Lang {
   const norm = requested.toLowerCase();
@@ -41,7 +55,6 @@ function detectLanguage(scopeRoot: string, requested: string): Lang {
     }
     return "node-test";
   }
-  // auto
   const pkgPath = NodePath.join(scopeRoot, "package.json");
   if (NodeFS.existsSync(pkgPath)) {
     const pkg = NodeFS.readFileSync(pkgPath, "utf-8");
@@ -62,22 +75,65 @@ function resolveMode(requested: string): "record" | "select" {
   const norm = requested.toLowerCase();
   if (norm === "record") return "record";
   if (norm === "select" || norm === "run") return "select";
-  const eventName = process.env.GITHUB_EVENT_NAME ?? "";
+  const eventName = process.env["GITHUB_EVENT_NAME"] ?? "";
   if (eventName === "pull_request" || eventName === "pull_request_target") {
     return "select";
   }
   return "record";
 }
 
+function getDefaultBranch(): string {
+  const eventPath = process.env["GITHUB_EVENT_PATH"];
+  if (eventPath && NodeFS.existsSync(eventPath)) {
+    try {
+      const parsed: unknown = JSON.parse(NodeFS.readFileSync(eventPath, "utf-8"));
+      if (isRecord(parsed) && isRecord(parsed["repository"])) {
+        const def = parsed["repository"]["default_branch"];
+        if (typeof def === "string" && def.length > 0) return def;
+      }
+    } catch {
+      // ignore malformed event payload
+    }
+  }
+  return process.env["SFCI_DEFAULT_BRANCH"] || "main";
+}
+
+/**
+ * Strictly gate cache saving on push events to the repository's default branch.
+ * Never save caches on PR runs or feature-branch pushes, even in explicit record mode.
+ */
+function isDefaultBranchPush(): boolean {
+  const eventName = process.env["GITHUB_EVENT_NAME"] ?? "";
+  const ref = process.env["GITHUB_REF"] ?? "";
+  if (eventName !== "push") return false;
+  const defaultBranch = getDefaultBranch();
+  return ref === `refs/heads/${defaultBranch}`;
+}
+
+function resolvePythonBin(scopeRoot: string, gitRoot: string): string {
+  const explicit = process.env["SFCI_INPUT_PYTHON_BIN"];
+  if (explicit) return explicit;
+  const candidates = [
+    NodePath.join(scopeRoot, ".venv/bin/python"),
+    NodePath.join(gitRoot, ".venv/bin/python"),
+    NodePath.join(scopeRoot, "venv/bin/python"),
+    NodePath.join(gitRoot, "venv/bin/python"),
+  ];
+  for (const c of candidates) {
+    if (NodeFS.existsSync(c)) return c;
+  }
+  return "python3";
+}
+
 function setOutput(key: string, value: string): void {
-  const outPath = process.env.GITHUB_OUTPUT;
+  const outPath = process.env["GITHUB_OUTPUT"];
   if (outPath) {
     NodeFS.appendFileSync(outPath, `${key}=${value}\n`, "utf-8");
   }
 }
 
 function writeSummary(lines: string[]): void {
-  const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+  const summaryPath = process.env["GITHUB_STEP_SUMMARY"];
   const body = `${lines.join("\n")}\n`;
   if (summaryPath) {
     NodeFS.appendFileSync(summaryPath, body, "utf-8");
@@ -95,12 +151,12 @@ function applyCanaryAudit(
   const skipped = allTests.filter((t) => !selectedIds.has(t.id));
   if (skipped.length === 0) return plan;
   const canaryCount = Math.min(skipped.length, Math.max(1, Math.ceil(skipped.length * canaryRate)));
-  // Deterministic-ish shuffle using Math.random
   const pool = [...skipped];
-  const added = [];
+  const added: SelectionReason[] = [];
   for (let i = 0; i < canaryCount; i++) {
     const idx = Math.floor(Math.random() * pool.length);
-    const pick = pool.splice(idx, 1)[0]!;
+    const pick = pool.splice(idx, 1)[0];
+    if (!pick) break;
     added.push({
       testId: pick.id,
       file: pick.file,
@@ -116,48 +172,212 @@ function applyCanaryAudit(
   };
 }
 
-function runPythonRecord(repoRoot: string, graphPath: string): number {
-  const env = {
-    ...process.env,
-    PYTHONDONTWRITEBYTECODE: "1",
-    PYTHONPATH: [PY_ADAPTER_DIR, repoRoot, process.env.PYTHONPATH].filter(Boolean).join(":"),
-  };
-  const proc = spawnSync("python3", ["-m", "pytest", "-p", "pytest_sfci", `--sfci-record=${graphPath}`], {
-    cwd: repoRoot,
-    env,
-    stdio: "inherit",
-  });
-  return proc.status ?? 1;
+interface PythonStats {
+  totalTests: number;
+  selectedTests: number;
+  skippedTests: number;
+  executedCount: number;
+  runAll: boolean;
+  runAllReason?: string | undefined;
 }
 
-function runPythonSelect(repoRoot: string, graphPath: string, hasValidGraph: boolean): number {
-  const env = {
+function readPythonStats(statsPath: string): PythonStats | undefined {
+  if (!NodeFS.existsSync(statsPath)) return undefined;
+  try {
+    const raw: unknown = JSON.parse(NodeFS.readFileSync(statsPath, "utf-8"));
+    if (!isRecord(raw)) return undefined;
+    const totalTests = typeof raw["totalTests"] === "number" ? raw["totalTests"] : 0;
+    const selectedTests = typeof raw["selectedTests"] === "number" ? raw["selectedTests"] : 0;
+    const skippedTests = typeof raw["skippedTests"] === "number" ? raw["skippedTests"] : 0;
+    const executedCount = typeof raw["executedCount"] === "number" ? raw["executedCount"] : 0;
+    const runAll = typeof raw["runAll"] === "boolean" ? raw["runAll"] : false;
+    const runAllReason = typeof raw["runAllReason"] === "string" ? raw["runAllReason"] : undefined;
+    return { totalTests, selectedTests, skippedTests, executedCount, runAll, runAllReason };
+  } catch {
+    return undefined;
+  }
+}
+
+function parseExtraArgs(raw: string | undefined): string[] {
+  if (!raw?.trim()) return [];
+  return raw.trim().split(/\s+/).filter(Boolean);
+}
+
+function isStraceUsable(): boolean {
+  if (process.platform !== "linux" || process.env["SFCI_DISABLE_STRACE"] === "1") return false;
+  const probe = spawnSync("strace", ["-e", "trace=none", "--", "true"], {
+    stdio: "ignore",
+    timeout: 5000,
+  });
+  return probe.status === 0;
+}
+
+const STRACE_SYSCALL_SPEC =
+  "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,getdents,getdents64,connect,sendto,recvfrom,execve,fork,vfork,clone";
+
+function runPythonRecord(
+  pythonBin: string,
+  scopeRoot: string,
+  gitRoot: string,
+  graphPath: string,
+  extraPytestArgs: string[],
+): number {
+  const baseEnv: Record<string, string | undefined> = {
     ...process.env,
     PYTHONDONTWRITEBYTECODE: "1",
-    PYTHONPATH: [PY_ADAPTER_DIR, repoRoot, process.env.PYTHONPATH].filter(Boolean).join(":"),
+    SFCI_GIT_ROOT: gitRoot,
+    PYTHONPATH: [PY_ADAPTER_DIR, scopeRoot, process.env["PYTHONPATH"]].filter(Boolean).join(":"),
   };
-  const args = hasValidGraph
-    ? ["-m", "pytest", "-p", "pytest_sfci", `--sfci-select=${graphPath}`]
-    : ["-m", "pytest"];
-  const proc = spawnSync("python3", args, {
-    cwd: repoRoot,
-    env,
-    stdio: "inherit",
-  });
-  return proc.status ?? 1;
+  const pytestArgs = [
+    "-m",
+    "pytest",
+    "-p",
+    "sfci_py.pytest_sfci",
+    `--sfci-record=${graphPath}`,
+    ...extraPytestArgs,
+  ];
+
+  if (!isStraceUsable()) {
+    const proc = spawnSync(pythonBin, pytestArgs, {
+      cwd: scopeRoot,
+      env: baseEnv,
+      stdio: "inherit",
+    });
+    return proc.status ?? 1;
+  }
+
+  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-strace-"));
+  const traceLog = NodePath.join(tmpDir, "trace.log");
+  const markerMap = NodePath.join(tmpDir, "markers.json");
+  try {
+    const env = {
+      ...baseEnv,
+      SFCI_STRACE_MARKERS: "1",
+      SFCI_STRACE_MARKER_MAP: markerMap,
+    };
+    const proc = spawnSync(
+      "strace",
+      [
+        "-f",
+        "-e",
+        `trace=${STRACE_SYSCALL_SPEC}`,
+        "-s",
+        "256",
+        "-o",
+        traceLog,
+        "--",
+        pythonBin,
+        ...pytestArgs,
+      ],
+      {
+        cwd: scopeRoot,
+        env,
+        stdio: "inherit",
+      },
+    );
+    const rc = proc.status ?? 1;
+    if (rc === 0 && NodeFS.existsSync(graphPath) && NodeFS.existsSync(traceLog)) {
+      spawnSync(
+        pythonBin,
+        [
+          "-m",
+          "sfci_py.strace_tracer",
+          "--merge",
+          traceLog,
+          markerMap,
+          graphPath,
+          gitRoot,
+          scopeRoot,
+        ],
+        { cwd: scopeRoot, env: baseEnv, stdio: "inherit" },
+      );
+    }
+    return rc;
+  } finally {
+    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function runPythonSelect(
+  pythonBin: string,
+  scopeRoot: string,
+  gitRoot: string,
+  graphPath: string,
+  hasValidGraph: boolean,
+  canaryRate: number,
+  extraPytestArgs: string[],
+): { exitCode: number; stats: PythonStats | undefined } {
+  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-py-stats-"));
+  const statsPath = NodePath.join(tmpDir, "stats.json");
+  try {
+    const env = {
+      ...process.env,
+      PYTHONDONTWRITEBYTECODE: "1",
+      SFCI_GIT_ROOT: gitRoot,
+      PYTHONPATH: [PY_ADAPTER_DIR, scopeRoot, process.env["PYTHONPATH"]].filter(Boolean).join(":"),
+    };
+    const args = hasValidGraph
+      ? [
+          "-m",
+          "pytest",
+          "-p",
+          "sfci_py.pytest_sfci",
+          `--sfci-select=${graphPath}`,
+          `--sfci-canary-rate=${canaryRate}`,
+          `--sfci-stats-out=${statsPath}`,
+          ...extraPytestArgs,
+        ]
+      : ["-m", "pytest", ...extraPytestArgs];
+    const proc = spawnSync(pythonBin, args, {
+      cwd: scopeRoot,
+      env,
+      stdio: "inherit",
+    });
+    const rawRc = proc.status ?? 1;
+    const stats = readPythonStats(statsPath);
+
+    // Treat pytest exit code 5 (no tests collected/run) as 0 ONLY when sfci intentionally
+    // deselected every collected test (totalTests > 0 and selectedTests === 0).
+    let exitCode = rawRc;
+    if (rawRc === 5 && stats && stats.totalTests > 0 && stats.selectedTests === 0) {
+      exitCode = 0;
+    } else if (rawRc === 0 && stats && stats.selectedTests > 0 && stats.executedCount === 0) {
+      // Executed-count invariant: selected tests silently executed 0 tests -> fail open!
+      process.stderr.write(
+        "sfci: executed-count invariant violated (selected > 0 but executed === 0); failing open to full pytest run.\n",
+      );
+      const fallback = spawnSync(pythonBin, ["-m", "pytest", ...extraPytestArgs], {
+        cwd: scopeRoot,
+        env,
+        stdio: "inherit",
+      });
+      exitCode = fallback.status ?? 1;
+    }
+
+    return { exitCode, stats };
+  } finally {
+    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 async function main(): Promise<void> {
   const t0 = performance.now();
-  const requestedMode = process.env.SFCI_INPUT_MODE || "auto";
-  const requestedLang = process.env.SFCI_INPUT_LANGUAGE || "auto";
-  const scope = process.env.SFCI_INPUT_SCOPE || ".";
-  const graphRel = process.env.SFCI_INPUT_GRAPH_PATH || ".sfci/graph.json";
-  const canaryRate = Math.max(0, Math.min(1, Number(process.env.SFCI_INPUT_CANARY_RATE || "0") || 0));
+  const requestedMode = process.env["SFCI_INPUT_MODE"] || "auto";
+  const requestedLang = process.env["SFCI_INPUT_LANGUAGE"] || "auto";
+  const scope = process.env["SFCI_INPUT_SCOPE"] || ".";
+  const graphRel = process.env["SFCI_INPUT_GRAPH_PATH"] || ".sfci/graph.json";
+  const vitestConfig = process.env["SFCI_INPUT_VITEST_CONFIG"] || undefined;
+  const extraPytestArgs = parseExtraArgs(process.env["SFCI_INPUT_PYTEST_ARGS"]);
+  const canaryRate = Math.max(
+    0,
+    Math.min(1, Number(process.env["SFCI_INPUT_CANARY_RATE"] || "0") || 0),
+  );
 
-  const repoRoot = NodePath.resolve(process.cwd(), scope);
-  const graphPath = NodePath.resolve(repoRoot, graphRel);
-  const lang = detectLanguage(repoRoot, requestedLang);
+  const scopeRoot = NodePath.resolve(process.cwd(), scope);
+  const vcs = new GitVcsAdapter();
+  const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
+  const graphPath = NodePath.resolve(scopeRoot, graphRel);
+  const lang = detectLanguage(scopeRoot, requestedLang);
   const mode = resolveMode(requestedMode);
 
   setOutput("mode", mode);
@@ -168,16 +388,17 @@ async function main(): Promise<void> {
     let totalTests = 0;
     try {
       if (lang === "python") {
-        rc = runPythonRecord(repoRoot, graphPath);
+        const pyBin = resolvePythonBin(scopeRoot, gitRoot);
+        rc = runPythonRecord(pyBin, scopeRoot, gitRoot, graphPath, extraPytestArgs);
         if (rc === 0 && NodeFS.existsSync(graphPath)) {
-          const g = JSON.parse(NodeFS.readFileSync(graphPath, "utf-8")) as DependencyGraph;
-          totalTests = g.tests.length;
+          const loaded = new JsonGraphStore().load(graphPath);
+          totalTests = loaded ? loaded.tests.length : 0;
         }
       } else if (lang === "vitest") {
-        const g = await recordVitestGraph(repoRoot, graphPath);
+        const g = await recordVitestGraph(scopeRoot, graphPath, vitestConfig);
         totalTests = g.tests.length;
       } else {
-        const g = await recordNodeTestGraph(repoRoot, graphPath);
+        const g = await recordNodeTestGraph(scopeRoot, graphPath);
         totalTests = g.tests.length;
       }
     } catch (err) {
@@ -186,7 +407,7 @@ async function main(): Promise<void> {
     }
 
     const wallS = ((performance.now() - t0) / 1000).toFixed(2);
-    const shouldSave = rc === 0 && NodeFS.existsSync(graphPath);
+    const shouldSave = rc === 0 && NodeFS.existsSync(graphPath) && isDefaultBranchPush();
     setOutput("run-all", "true");
     setOutput("total-tests", String(totalTests));
     setOutput("selected-tests", String(totalTests));
@@ -206,7 +427,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Select mode: load graph with fail-open on missing or corrupt cache
+  // Select mode: load and strictly validate graph, failing open on any error
   let graph: DependencyGraph | undefined;
   let loadFailureReason: string | undefined;
   try {
@@ -217,24 +438,52 @@ async function main(): Promise<void> {
   }
 
   if (lang === "python") {
-    // Let pytest_sfci handle live discovery + selection via src/cli.ts (or fail open to full pytest)
-    const rc = runPythonSelect(repoRoot, graphPath, Boolean(graph));
+    const pyBin = resolvePythonBin(scopeRoot, gitRoot);
+    const { exitCode, stats } = runPythonSelect(
+      pyBin,
+      scopeRoot,
+      gitRoot,
+      graphPath,
+      Boolean(graph),
+      canaryRate,
+      extraPytestArgs,
+    );
     const wallS = ((performance.now() - t0) / 1000).toFixed(2);
-    setOutput("run-all", graph ? "false" : "true");
+    const totalTests = stats?.totalTests ?? 0;
+    const selectedTests = stats?.selectedTests ?? totalTests;
+    const skippedTests = stats?.skippedTests ?? 0;
+    const runAll = !graph || (stats?.runAll ?? true);
+    const skipPct = totalTests === 0 ? 0 : Math.round((skippedTests / totalTests) * 1000) / 10;
+
+    setOutput("run-all", runAll ? "true" : "false");
+    setOutput("total-tests", String(totalTests));
+    setOutput("selected-tests", String(selectedTests));
+    setOutput("skipped-tests", String(skippedTests));
+    setOutput("skip-pct", skipPct.toFixed(1));
     setOutput("wall-seconds", wallS);
     setOutput("should-save-cache", "false");
-    writeSummary([
+
+    const summaryLines = [
       "## sfci Summary",
       "",
-      `Mode: **select** (${lang}) | Wall time: **${wallS}s**${loadFailureReason ? ` | Fail-open: ${loadFailureReason}` : ""}`,
-    ]);
-    process.exitCode = rc;
+      "| Mode | Language | Total Tests | Selected | Skipped | Wall Time |",
+      "| --- | --- | ---: | ---: | ---: | ---: |",
+      `| select | ${lang} | ${totalTests} | ${selectedTests} | ${skippedTests} (${skipPct.toFixed(1)}%) | ${wallS}s |`,
+    ];
+    const reason = loadFailureReason ?? stats?.runAllReason;
+    if (runAll && reason) {
+      summaryLines.push("", `Fail-open reason: \`${reason}\``);
+    }
+    writeSummary(summaryLines);
+    process.exitCode = exitCode;
     return;
   }
 
   // Vitest or node-test selection
   const discovered =
-    lang === "vitest" ? discoverVitestTests(repoRoot) : discoverNodeTestFiles(repoRoot);
+    lang === "vitest"
+      ? reconcileVitestTests(scopeRoot, gitRoot, graph)
+      : discoverNodeTestFiles(scopeRoot, gitRoot);
 
   let plan: SelectionPlan;
   if (!graph) {
@@ -249,29 +498,66 @@ async function main(): Promise<void> {
       fileLevelWouldRunCount: discovered.length,
     };
   } else {
-    const snapshot = buildWorkspaceSnapshot(graph, repoRoot, discovered);
-    const hasher = new CompositeAstHasher(repoRoot);
+    const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discovered);
+    const hasher = new CompositeAstHasher(scopeRoot);
     plan = await selectAffectedTests(graph, snapshot, hasher);
     plan = applyCanaryAudit(plan, discovered, canaryRate);
   }
 
   let rc = 0;
-  if (plan.selected.length > 0) {
-    if (lang === "vitest") {
-      const vitestCmd = resolveVitestCommand(repoRoot);
-      const args = [...vitestCmd.prefix, "run"];
-      if (!plan.runAll) {
-        const files = [...new Set(plan.selected.map((s) => s.file))];
-        const pattern = plan.selected
-          .map((s) => `^${s.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)
-          .join("|");
-        args.push(...files, "-t", pattern);
+  let effectiveRunAll = plan.runAll;
+  let effectiveReason = plan.runAllReason;
+
+  if (lang === "vitest") {
+    if (plan.runAll) {
+      const res = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
+      rc = res.exitCode;
+      if (rc === 0 && res.executedCount === 0 && discovered.length > 0) {
+        process.stderr.write("sfci: Vitest executed 0 tests on full run; failing.\n");
+        rc = 1;
       }
-      const proc = spawnSync(vitestCmd.bin, args, { cwd: repoRoot, stdio: "inherit" });
-      rc = proc.status ?? 1;
-    } else {
-      const files = [...new Set(plan.selected.map((s) => s.file))];
-      rc = runSelectedNodeTests(repoRoot, files);
+    } else if (plan.selected.length > 0) {
+      // Execute whole selected test files WITHOUT -t (100% sound for describe() blocks)
+      const selectedFiles = [...new Set(plan.selected.map((s) => s.file))].sort();
+      const res = runVitestFiles(scopeRoot, gitRoot, selectedFiles, vitestConfig);
+      if (res.exitCode === 0 && res.executedCount === 0) {
+        process.stderr.write(
+          "sfci: executed-count invariant violated (Vitest executed 0 tests for selected files); failing open to full suite.\n",
+        );
+        effectiveRunAll = true;
+        effectiveReason = "executed-count invariant violated (0 tests executed)";
+        const fallback = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
+        rc = fallback.exitCode === 0 && fallback.executedCount === 0 ? 1 : fallback.exitCode;
+      } else {
+        rc = res.exitCode;
+      }
+    }
+  } else {
+    // node-test
+    if (discovered.length === 0) {
+      // Never silently exit 0 when discovery finds 0 files; delegate to native node --test
+      effectiveRunAll = true;
+      effectiveReason = "0 test files discovered; falling back to native node --test";
+      const res = runSelectedNodeTests(scopeRoot, gitRoot);
+      rc = res.exitCode;
+    } else if (plan.runAll) {
+      const allFiles = [...new Set(discovered.map((t) => t.file))].sort();
+      const res = runSelectedNodeTests(scopeRoot, gitRoot, allFiles);
+      rc = res.exitCode;
+    } else if (plan.selected.length > 0) {
+      const selectedFiles = [...new Set(plan.selected.map((s) => s.file))].sort();
+      const res = runSelectedNodeTests(scopeRoot, gitRoot, selectedFiles);
+      if (res.exitCode === 0 && res.executedCount === 0) {
+        process.stderr.write(
+          "sfci: executed-count invariant violated (node --test executed 0 tests); failing open.\n",
+        );
+        effectiveRunAll = true;
+        effectiveReason = "executed-count invariant violated (0 tests executed)";
+        const fallback = runSelectedNodeTests(scopeRoot, gitRoot);
+        rc = fallback.exitCode;
+      } else {
+        rc = res.exitCode;
+      }
     }
   }
 
@@ -279,7 +565,7 @@ async function main(): Promise<void> {
   const skipPct =
     plan.totalCount === 0 ? 0 : Math.round((plan.skippedCount / plan.totalCount) * 1000) / 10;
 
-  setOutput("run-all", plan.runAll ? "true" : "false");
+  setOutput("run-all", effectiveRunAll ? "true" : "false");
   setOutput("total-tests", String(plan.totalCount));
   setOutput("selected-tests", String(plan.selected.length));
   setOutput("skipped-tests", String(plan.skippedCount));
@@ -294,8 +580,8 @@ async function main(): Promise<void> {
     "| --- | --- | ---: | ---: | ---: | ---: |",
     `| select | ${lang} | ${plan.totalCount} | ${plan.selected.length} | ${plan.skippedCount} (${skipPct.toFixed(1)}%) | ${wallS}s |`,
   ];
-  if (plan.runAll && plan.runAllReason) {
-    summaryLines.push("", `Fail-open reason: \`${plan.runAllReason}\``);
+  if (effectiveRunAll && effectiveReason) {
+    summaryLines.push("", `Fail-open reason: \`${effectiveReason}\``);
   } else if (plan.selected.length > 0) {
     const sampleReasons = plan.selected.slice(0, 5).map((s) => `${s.testId} (${s.why})`);
     summaryLines.push("", `Selected sample: ${sampleReasons.join("; ")}`);
@@ -305,6 +591,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  process.stderr.write(`${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
+  process.stderr.write(`${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
   process.exitCode = 1;
 });

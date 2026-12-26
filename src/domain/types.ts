@@ -7,6 +7,12 @@ export interface FileHashes {
   functions: Record<string, string>;
 }
 
+export interface DiscoveredTest {
+  id: string;
+  file: string;
+  name: string;
+}
+
 export interface TestRecord {
   id: string;
   file: string;
@@ -18,22 +24,33 @@ export interface TestRecord {
   functions: string[];
   /** Non-code files read during this test (JSON, YAML, SQL, fixtures). */
   assets: string[];
-  /** Environment variable names read during this test. */
+  /** Non-secret environment variable names read during this test. */
   envKeys: string[];
   /** Directory paths listed/globbed during this test (guards against negative dependencies). */
   dirReads: string[];
-  /** True when the test opened an external socket, hit a DB/service, or was explicitly marked unskippable. */
+  /** True when the test opened an external socket, hit a DB/service, read secrets/full env, spawned a subprocess, or was pinned. */
   unskippable: boolean;
 }
 
+export interface GraphMetadata {
+  scope?: string;
+  os?: string;
+  arch?: string;
+  runtimeVersion?: string;
+  adapterVersion?: string;
+}
+
 export interface DependencyGraph {
-  version: 1;
+  version: 2;
   language: string;
   baseCommit: string;
+  /** Per-graph HMAC key (hex) used to digest non-secret env values. Secret-like keys are never stored. */
+  envHmacKey: string;
+  meta?: GraphMetadata;
   /** Global invalidation hashes: lockfiles, runtime version, CI config. */
   globalHashes: Record<string, string>;
-  /** Recorded environment variable values for keys observed by at least one test. */
-  envSnapshot: Record<string, string | undefined>;
+  /** Keyed HMAC digests for non-secret env keys observed by at least one test, with explicit null sentinel when unset. */
+  envSnapshot: Record<string, string | null>;
   /** Recorded directory entry listings (sorted filenames hash) for directories observed via readdir/glob. */
   dirHashes: Record<string, string>;
   /** relPath -> FileHashes for every source file referenced by recorded tests. */
@@ -46,10 +63,17 @@ export interface DependencyGraph {
 }
 
 export interface WorkspaceSnapshot {
+  /** Whether graph.baseCommit is verified reachable in VCS and changedFiles was diffed strictly from it. */
+  baseCommitValid: boolean;
+  /** Reason baseCommit validation failed, when baseCommitValid is false. */
+  baseCommitError?: string;
   changedFiles: string[];
   globalHashes: Record<string, string>;
-  currentEnv: Record<string, string | undefined>;
+  /** Keyed HMAC digests for envSnapshot keys using graph.envHmacKey, with explicit null sentinel when unset. */
+  currentEnv: Record<string, string | null>;
   currentDirHashes: Record<string, string>;
+  /** Live test discovery from the framework, used to schedule newly added tests and drop deleted ones. */
+  discoveredTests?: DiscoveredTest[];
   readText: (relPath: string) => string | undefined;
   hashRawFile: (relPath: string) => string;
 }
@@ -57,6 +81,22 @@ export interface WorkspaceSnapshot {
 export interface AstHasherPort {
   canHash(relPath: string): boolean;
   hashSource(relPath: string, code: string): Promise<FileHashes>;
+}
+
+export interface VcsPort {
+  getHeadCommit(repoRoot: string): string | undefined;
+  isCommitReachable(repoRoot: string, commit: string): boolean;
+  getChangedFilesSince(repoRoot: string, baseCommit: string): string[];
+}
+
+export interface GraphStorePort {
+  load(path: string): DependencyGraph | undefined;
+  save(path: string, graph: DependencyGraph): void;
+}
+
+export interface RuntimeTracerPort {
+  readonly language: string;
+  record(repoRoot: string, options?: Record<string, unknown>): Promise<DependencyGraph>;
 }
 
 export interface SelectionReason {

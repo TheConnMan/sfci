@@ -13,30 +13,104 @@ Captures per-test:
 """
 from __future__ import annotations
 
-import builtins
 import hashlib
+import hmac
 import importlib
 import json
 import os
+import re
+import secrets
 import socket
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable
 
 from hasher import hash_python_source, sha16
 
+CLI_SCRIPT = Path(__file__).resolve().parents[2] / "cli.ts"
+
+SECRET_ENV_PATTERNS = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"secret",
+        r"token",
+        r"password",
+        r"passwd",
+        r"api[_-]?key",
+        r"private[_-]?key",
+        r"access[_-]?key",
+        r"auth",
+        r"credential",
+        r"cookie",
+        r"session",
+        r"^aws_",
+        r"^gcp_",
+        r"^azure_",
+        r"^github_",
+        r"^stripe_",
+        r"^openai_",
+        r"^anthropic_",
+        r"^database_url$",
+        r"^redis_url$",
+        r"^pgpassword$",
+    )
+]
+
+
+def is_secret_env_key(name: str) -> bool:
+    return any(p.search(name) for p in SECRET_ENV_PATTERNS)
+
+
+def hmac_env_value(hmac_key: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    return hmac.new(hmac_key.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def get_git_head(repo_root: Path) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out or "NO_GIT_HEAD"
+    except Exception:
+        return "NO_GIT_HEAD"
+
+
+IGNORED_DIR_ENTRIES = {"__pycache__", ".pytest_cache", ".git", ".sfci"}
+
 
 def hash_dir_listing(dir_path: Path) -> str:
     if not dir_path.exists() or not dir_path.is_dir():
         return "MISSING"
-    entries = sorted(e.name for e in os.scandir(dir_path))
+    entries = sorted(
+        e.name
+        for e in os.scandir(dir_path)
+        if e.name not in IGNORED_DIR_ENTRIES and not e.name.endswith(".pyc")
+    )
     return sha16("\n".join(entries))
 
 
 def hash_raw_file(path: Path) -> str:
-    if not path.exists():
+    try:
+        st = os.lstat(path)
+    except OSError:
         return "MISSING"
+    if os.path.islink(path):
+        target = os.readlink(path)
+        try:
+            resolved_content = sha16(path.read_bytes().decode("latin1"))
+        except OSError:
+            resolved_content = "DANGLING"
+        return sha16(f"SYMLINK:{target}:{resolved_content}")
+    if not path.is_file():
+        return "NOT_A_FILE"
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
@@ -255,7 +329,9 @@ class PythonTracer:
 
         asset_hashes = {rel: hash_raw_file(self.repo_root / rel) for rel in sorted(referenced_assets)}
         dir_hashes = {rel: hash_dir_listing(self.repo_root / rel) for rel in sorted(referenced_dirs)}
-        env_snapshot = {k: os.environ.get(k) for k in sorted(referenced_env)}
+        env_hmac_key = os.environ.get("SFCI_HMAC_KEY") or secrets.token_hex(16)
+        safe_env_keys = sorted(k for k in referenced_env if not is_secret_env_key(k))
+        env_snapshot = {k: hmac_env_value(env_hmac_key, os.environ.get(k)) for k in safe_env_keys}
         test_file_hashes = {rel: hash_raw_file(self.repo_root / rel) for rel in sorted(referenced_test_files)}
 
         global_hashes = {}
@@ -265,9 +341,10 @@ class PythonTracer:
                 global_hashes[lock_name] = hash_raw_file(lp)
 
         return {
-            "version": 1,
+            "version": 2,
             "language": "python",
-            "baseCommit": "HEAD",
+            "baseCommit": get_git_head(self.repo_root),
+            "envHmacKey": env_hmac_key,
             "globalHashes": global_hashes,
             "envSnapshot": env_snapshot,
             "dirHashes": dir_hashes,
@@ -278,95 +355,24 @@ class PythonTracer:
         }
 
 
-def select_affected_python(graph: dict, repo_root: Path) -> dict:
-    """Fail-open selector mirroring src/domain/selector.ts for Python workspaces."""
-    repo_root = repo_root.resolve()
-    total = len(graph["tests"])
-
-    # 1. Global lockfile check
-    for lock_name, old_h in graph.get("globalHashes", {}).items():
-        cur_h = hash_raw_file(repo_root / lock_name)
-        if cur_h != old_h:
-            return {
-                "runAll": True,
-                "reason": f"global input changed: {lock_name}",
-                "selected": [t["id"] for t in graph["tests"]],
-                "total": total,
-            }
-
-    changed_symbols: set[str] = set()
-    full_ast_changed: set[str] = set()
-    changed_assets: set[str] = set()
-    changed_test_files: set[str] = set()
-
-    for rel, old_h in graph["testFileHashes"].items():
-        if hash_raw_file(repo_root / rel) != old_h:
-            changed_test_files.add(rel)
-
-    for rel, old_h in graph["assetHashes"].items():
-        if hash_raw_file(repo_root / rel) != old_h:
-            changed_assets.add(rel)
-
-    for rel, old_fh in graph["fileHashes"].items():
-        p = repo_root / rel
-        if not p.exists():
-            changed_symbols.add(f"{rel}::<module>")
-            full_ast_changed.add(rel)
-            continue
-        new_fh = hash_python_source(p.read_text(encoding="utf-8"), rel)
-        if new_fh["full"] != old_fh["full"]:
-            full_ast_changed.add(rel)
-        if new_fh["module"] != old_fh["module"]:
-            changed_symbols.add(f"{rel}::<module>")
-        all_fns = set(old_fh["functions"]) | set(new_fh["functions"])
-        for fn in all_fns:
-            if old_fh["functions"].get(fn) != new_fh["functions"].get(fn):
-                changed_symbols.add(f"{rel}::{fn}")
-
-    changed_env = {k for k, v in graph["envSnapshot"].items() if os.environ.get(k) != v}
-    changed_dirs = {
-        d for d, old_h in graph["dirHashes"].items() if hash_dir_listing(repo_root / d) != old_h
-    }
-
-    selected = []
-    reasons = {}
-    for t in graph["tests"]:
-        why = None
-        if t["unskippable"]:
-            why = "unskippable (socket/external IO)"
-        elif t["file"] in changed_test_files:
-            why = f"test file changed: {t['file']}"
-        elif any(a in changed_assets for a in t["assets"]):
-            why = "asset changed"
-        elif any(k in changed_env for k in t["envKeys"]):
-            why = "env changed"
-        elif any(d in changed_dirs for d in t["dirReads"]):
-            why = "dir listing changed"
-        elif any(f"{m}::<module>" in changed_symbols for m in t["modules"]):
-            why = "module skeleton changed"
-        else:
-            for edge in t["functions"]:
-                if edge in changed_symbols:
-                    why = f"function changed: {edge}"
-                    break
-                mod_rel, fn_name = edge.rsplit("::", 1)
-                if (
-                    mod_rel in full_ast_changed
-                    and fn_name != "<module>"
-                    and mod_rel in graph["fileHashes"]
-                    and fn_name not in graph["fileHashes"][mod_rel]["functions"]
-                ):
-                    why = f"unmapped symbol fail-open: {edge}"
-                    break
-        if why:
-            selected.append(t["id"])
-            reasons[t["id"]] = why
-
-    return {
-        "runAll": False,
-        "changedSymbols": sorted(changed_symbols),
-        "selected": selected,
-        "reasons": reasons,
-        "skipped": total - len(selected),
-        "total": total,
-    }
+def select_via_cli(
+    graph: dict,
+    repo_root: Path,
+    discovered_tests: list[dict] | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> dict:
+    """Invoke the single canonical TypeScript selection CLI (src/cli.ts)."""
+    with tempfile.TemporaryDirectory(prefix="sfci-cli-") as td:
+        td_path = Path(td)
+        graph_path = td_path / "graph.json"
+        graph_path.write_text(json.dumps(graph), encoding="utf-8")
+        cmd = ["node", str(CLI_SCRIPT), "select", "--graph", str(graph_path), "--repo", str(repo_root.resolve())]
+        if discovered_tests is not None:
+            disc_path = td_path / "discovered.json"
+            disc_path.write_text(json.dumps(discovered_tests), encoding="utf-8")
+            cmd.extend(["--discovered", str(disc_path)])
+        env = dict(os.environ)
+        if env_overrides:
+            env.update(env_overrides)
+        out = subprocess.check_output(cmd, env=env, text=True)
+        return json.loads(out)

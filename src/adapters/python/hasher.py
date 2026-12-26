@@ -113,8 +113,12 @@ def self_test() -> None:
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
         self_test()
+    elif "--stdin" in sys.argv:
+        idx = sys.argv.index("--stdin")
+        fname = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else "<stdin>"
+        print(json.dumps(hash_python_source(sys.stdin.read(), fname)))
     elif len(sys.argv) > 1:
         p = Path(sys.argv[1])
         print(json.dumps(hash_python_source(p.read_text(), str(p)), indent=2))
     else:
-        print("Usage: hasher.py --self-test | <file.py>")
+        print("Usage: hasher.py --self-test | --stdin <filename> | <file.py>")

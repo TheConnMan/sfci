@@ -20,7 +20,7 @@ from pathlib import Path
 ADAPTER_DIR = Path(__file__).resolve().parents[2] / "src" / "adapters" / "python"
 sys.path.insert(0, str(ADAPTER_DIR))
 
-from runner import select_affected_python  # noqa: E402
+from runner import select_via_cli  # noqa: E402
 
 
 def create_battle_repo(root: Path, port: int) -> None:
@@ -226,15 +226,24 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="sfci-gauntlet-py-") as td:
             root = Path(td)
             create_battle_repo(root, port)
+            subprocess.check_call(["git", "init", "-q"], cwd=str(root))
+            subprocess.check_call(["git", "config", "user.email", "sfci@example.com"], cwd=str(root))
+            subprocess.check_call(["git", "config", "user.name", "sfci"], cwd=str(root))
+            subprocess.check_call(["git", "add", "."], cwd=str(root))
+            subprocess.check_call(["git", "commit", "-q", "-m", "baseline"], cwd=str(root))
             assert run_ground_truth_subprocess(root) == []
 
             graph = record_baseline_subprocess(root)
             total_tests = len(graph["tests"])
-            orig_files = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            orig_files = {
+                p.relative_to(root): p.read_bytes()
+                for p in root.rglob("*")
+                if p.is_file() and ".git" not in p.parts
+            }
 
             def reset_repo():
                 for p in list(root.rglob("*")):
-                    if p.is_file() and p.relative_to(root) not in orig_files:
+                    if p.is_file() and ".git" not in p.parts and p.relative_to(root) not in orig_files:
                         p.unlink()
                 for rel, data in orig_files.items():
                     (root / rel).write_bytes(data)
@@ -280,8 +289,8 @@ def main() -> int:
                     vacuous += 1
                     print(f"VACUOUS | expected ground-truth failure but 0 failed! | {name}")
                     continue
-                plan = select_affected_python(graph, root)
-                selected = set(plan["selected"])
+                plan = select_via_cli(graph, root, env_overrides=env_ov)
+                selected = {s["testId"] for s in plan["selected"]}
                 missed = sorted(gt_failed - selected)
                 missed_total += len(missed)
                 skip_pct = round((total_tests - len(selected)) / total_tests * 100, 1)

@@ -1,42 +1,115 @@
-# sfci
+<img src="sfci.svg" width="520" alt="sfci · Stupid Fast CI">
 
-Stupid fast and simple CI. Test only what changed.
+# Stupid fast and simple CI. Test only what changed.
 
-Every team keeps hand-tuning path filters, matrix shards, and package caches just to keep PR CI tolerable. `sfci` replaces brittle CI config with deterministic function-level regression test selection: hash normalized runtime functions plus module skeletons, record per-test code and IO dependencies on the default branch, and on every PR run only the tests whose inputs changed, backed by a mandatory full merge-queue run and a public MIT OSS recall benchmark.
+[Save the logo](sfci.svg?raw=true) and open it locally in a browser to roll the drum one click at a time.
 
-## Drop-in GitHub Actions usage
+Most teams spend weeks tuning path filters, matrix shards, and custom caching rules just to keep pull request CI bearable. Every time a shared utility or monorepo package changes, the filters either run too much or quietly miss a broken test.
 
-Add one step to your workflow on stock `ubuntu-latest` runners (Node.js 22.18+):
+`sfci` replaces hand-maintained CI filters with deterministic dependency-graph test and lint selection on stock GitHub Actions runners (`ubuntu-latest`, standard `actions/cache`, zero custom containers). On `main`, `sfci` records which functions, modules, files, directories, and environment variables every test actually touched. On every pull request, `sfci` hashes each changed file's normalized runtime AST and runs only the tests and lint targets whose real inputs changed, failing open to the full suite whenever anything is unknown, corrupt, or ambiguous.
+
+## Drop-in GitHub Actions setup
+
+Add `sfci` to your workflow alongside your existing Node.js 22.18+ (and Python 3.12+ if testing Python) setup and a `merge_group` trigger so merges always run the full suite:
 
 ```yaml
-- uses: actions/checkout@v4
-  with:
-    fetch-depth: 0
-- uses: TheConnMan/sfci@v1
-  with:
-    language: auto
-    scope: .
-    hmac-key: ${{ secrets.SFCI_HMAC_KEY }}
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - uses: TheConnMan/sfci@v1
+        with:
+          language: auto
+          scope: .
+          hmac-key: ${{ secrets.SFCI_HMAC_KEY }}
 ```
 
-On pushes to the default branch, `sfci` runs the full suite, records the dependency graph (storing only non-reversible HMAC digests for non-secret env vars and never persisting `SFCI_HMAC_KEY`), and saves it via `actions/cache`. On pull requests, `sfci` restores the baseline graph, diffs strictly from `graph.baseCommit`, selects only affected tests, executes whole selected Vitest files without `-t` (or deselected pytest items via `sfci_py.pytest_sfci`), and fails open on any missing, corrupt, or unrecognized input.
+1. On `push` to `main`, `sfci` runs your full test suite, records the dependency graph, and caches `.sfci/graph.json` through standard `actions/cache`. Nothing is ever committed to your repository.
+2. On `pull_request`, `sfci` restores the `main` graph, diffs strictly against `graph.baseCommit`, selects only affected tests (running whole Vitest files without `-t` or deselected pytest items via `sfci_py.pytest_sfci`), and executes nothing else.
+3. On `merge_group`, `sfci` runs the full suite unconditionally as your merge-queue backstop.
 
-## Repository layout
+## Selective linting and typechecking (`sfci lint`)
 
-1. `src/domain/`: Pure dependency graph types and fail-open selection engine with zero framework or IO imports, enforced by `scripts/check-arch.mjs`.
-2. `src/adapters/ts/`: TypeScript and JavaScript post-transform hasher (`oxc-transform` + `oxc-parser`), Vitest V8 setup and runner, and `node --test` adapter with preload IO hooks.
-3. `src/adapters/python/sfci_py/`: Python 3.12+ AST hasher, `sys.monitoring` tracer, `pytest_sfci` plugin, and Linux `strace` OS-boundary tracer.
-4. `tests/contracts/`: Per-port contract suites for `AstHasherPort`, `GraphStorePort`, and `VcsPort`.
-5. `benchmarks/gauntlet/`: 90-case end-to-end adversarial soundness gauntlet (57 Python + 33 TypeScript/Vitest/Node-test).
-6. `benchmarks/oss-miner/`: Historical reverse-patch MIT OSS commit replay report (`REPORT.md`), GitHub Actions CI-pair miner (`mine.py`), and controlled synthetic mutation benchmark (`SYNTHETIC_MUTATIONS.md`).
-
-## Verification
+Tests are rarely the only slow step in CI. `sfci lint` applies the same AST engine to linting and typechecking:
 
 ```bash
-npm run check
-npm test
+node src/cli.ts lint --tool auto --base origin/main --scope .
+```
+
+1. Single-file linters (`biome`, `ruff`, `prettier`, and non-type-aware `eslint`) run only on changed files matching that tool's extensions, skipping 100% on docs-only changes and failing open to a full lint whenever any linter config, `package.json`, `pyproject.toml`, or lockfile changes.
+2. Type-aware linting and `tsc` hash each file's exported type and value signature separately from its internal function bodies. Editing a function body re-checks only that file; changing an exported type, return signature, or export list propagates transitively to every importing file.
+
+## Local dev loop for humans and coding agents
+
+Run `sfci` locally so your inner loop (or coding agent) executes only the tests affected by your uncommitted edits:
+
+```bash
+# Once on a clean baseline commit
+SFCI_INPUT_MODE=record SFCI_INPUT_LANGUAGE=auto SFCI_INPUT_SCOPE=. node src/action-entry.ts
+
+# On every edit during development
+SFCI_INPUT_MODE=select SFCI_INPUT_LANGUAGE=auto SFCI_INPUT_SCOPE=. node src/action-entry.ts
+```
+
+## How we guarantee affected tests run
+
+The first question any senior engineer asks is simple: how do you know a real regression will not slip through? `sfci` is engineered fail-open across five explicit layers rather than relying on static import heuristics.
+
+1. **Normalized runtime AST hashing.** TypeScript and JavaScript files are transformed with `oxc-transform` (honoring `tsconfig.json` `extends` chains) and parsed with `oxc-parser`; Python files are parsed with `ast`. Comments and erased type annotations produce identical hashes, while runtime semantics (`a?.b?.c` vs `a.b.c`, `let` vs `const`, `export default` vs named export, `declare` fields, decorators, `String.raw`, docstrings, metaclasses, and duplicate definitions) always invalidate. A full-hash backstop automatically invalidates `<module>` if a file's runtime AST changes without any named symbol moving.
+2. **Runtime code and OS-boundary IO tracing.** Vitest and `node --test` capture V8 precise function coverage plus hooked `node:fs`, `node:fs/promises`, `process.env`, `child_process`, `worker_threads`, and `net` reads across the full file lifecycle (including `setupFiles`, `beforeAll`, `afterAll`, and `globalSetup` closures). Python 3.12+ uses `sys.monitoring` (`PY_START` and `PY_RESUME`), per-module import frames, `FixtureDef`-keyed shared fixture tracking, `lru_cache`/`cached_property` hooks, and Linux `strace` (`openat`, `stat`, `readlink`, `chdir`, `connect`, `execve`, `clone3`) to catch C extensions and subprocesses.
+3. **Strict fail-open invariants.** Unrecognized changed files (`.snap`, `.wasm`, `.so`, `.css`, `.vue`, `requirements/base.txt`), config files (`pytest.ini`, `conftest.py`, `vitest.config.*`, `.env*`), lockfiles, parse errors, stale `baseCommit`, corrupt or incomplete caches, missing provenance fields, and gitignored recorded assets (such as monorepo `dist/` outputs) all fail open automatically. Only a tiny explicit allowlist (`*.md`, `LICENSE`, `.gitignore`, `.editorconfig`) is ignored when untracked.
+4. **Zero plaintext secrets in cache.** `SFCI_HMAC_KEY` is never persisted (only a non-reversible fingerprint is stored). Non-secret environment variables are stored as keyed HMAC digests with explicit `null` sentinels for unset keys, secret-pattern env vars mark tests unskippable, and serialized graphs (including parametrized test IDs) are scrubbed and verified against secret and URL-credential values before caching.
+5. **Adversarial gauntlet and mandatory merge-queue backstop.** Every release must pass a 114-case end-to-end adversarial gauntlet (73 Python with Linux `strace` enabled and 41 TypeScript/Vitest/Node cases) plus structured per-test failing-ID replay benchmarks on strictly MIT-licensed public repositories, paired with a full `merge_group` run before merge.
+
+## Verified numbers (commit `7668bb7`)
+
+All measurements below ran through the real `src/action-entry.ts` shipping path with structured per-test failing-ID verification (`gt_failed <= sel_failed`), zero warm containers, and zero custom runners.
+
+| Benchmark | Scope | Verified Result | Recall / Pass Rate | Notes |
+| --- | --- | --- | --- | --- |
+| Live cold GitHub Actions (`TheConnMan/sfci`) | Dogfood job (`ubuntu-latest`) | **14s** wall clock | 100% green | [Run 52031947124](https://github.com/TheConnMan/sfci/actions/runs/52031947124) |
+| Live cold GitHub Actions (`TheConnMan/sfci`) | Cold `--omit=dev` action E2E | **22s** wall clock | 100% green | Executes `action-entry.ts` from clean `--omit=dev` install |
+| Adversarial soundness gauntlet | 73 Python (`strace` on) + 41 TS/Node | **114 / 114** pass | **100.00%** (0 missed) | Includes randomized differential mutation tests |
+| Historical MIT reverse-patch replays | `pingdotgg/t3code` (`packages/shared`, 1,848 tests) | **88.9% avg skip** (8.2s to 3.5s, **2.35x**) | **100.00%** (32 / 32 IDs) | Structured Vitest JSON failing-ID match ([REPORT.md](benchmarks/oss-miner/REPORT.md)) |
+| Historical MIT reverse-patch replays | `pytest-dev/pytest` (self-hosting core suite) | **0.1% avg skip** (0.94x, fails open) | **100.00%** (24 / 24 IDs) | Self-hosting core edits touch pytest itself ([REPORT.md](benchmarks/oss-miner/REPORT.md)) |
+| Synthetic mutation suite | `t3code` + `pytest` (10 cases) | **69.6% avg skip** (1.86x aggregate) | **100.00%** (103 / 103 IDs) | Controlled single-bug mutations ([SYNTHETIC_MUTATIONS.md](benchmarks/oss-miner/SYNTHETIC_MUTATIONS.md)) |
+
+Expanded multi-repo MIT replay results (10 non-self-hosting Python and TypeScript repositories) and live cold `ubuntu-latest` fork numbers on `pingdotgg/t3code` are in progress and will be added directly to this table once verified.
+
+## Supported runtimes
+
+1. **TypeScript and JavaScript:** Vitest 2/3/4 (including Vite+ `vp test`) and Node.js built-in `node --test` on Node.js 22.18+.
+2. **Python:** pytest on Python 3.12+ (`sys.monitoring`, plus automatic Linux `strace` OS-boundary tracing when installed).
+3. **Linters and typecheckers:** Biome, ESLint, Ruff, Prettier, and TypeScript (`tsc`).
+
+## Architecture and local verification
+
+`sfci` follows a strict hexagonal layout enforced by AST checks (`scripts/check-arch.mjs`): `src/domain/` has zero framework, filesystem, process, or network imports, and every driven port (`AstHasherPort`, `GraphStorePort`, `VcsPort`, `LintRunner`) has per-port contract tests under `tests/contracts/`.
+
+```bash
+npm run check                                           # strict tsc + Biome + AST architecture guard
+npm test                                                # 53 unit, lint, signature, and port contract tests
 python3 src/adapters/python/sfci_py/hasher.py --self-test
-python3 benchmarks/gauntlet/run-gauntlet.py
+python3 benchmarks/gauntlet/run-gauntlet.py             # 114 end-to-end adversarial cases
 ```
 
 See [DESIGN.md](DESIGN.md) for the full architecture and Phase 2 cross-process E2E test selection design.
+
+## License
+
+MIT

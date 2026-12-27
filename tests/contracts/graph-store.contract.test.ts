@@ -83,6 +83,31 @@ describe("GraphStorePort contract: JsonGraphStore", () => {
     }
   });
 
+  it("redacts a short HMAC key but leaves other short secret-like values alone", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-store-key-"));
+    const saved = { ...process.env };
+    try {
+      process.env["SFCI_HMAC_KEY"] = "zQ7";
+      process.env["MY_TOKEN"] = "wor";
+      const store = new JsonGraphStore();
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      const base = validGraph();
+      store.save(graphPath, {
+        ...base,
+        tests: base.tests.map((t) => ({ ...t, id: `${t.id} zQ7`, name: "works zQ7" })),
+      });
+      const raw = NodeFS.readFileSync(graphPath, "utf-8");
+      assert.ok(!raw.includes("zQ7") && raw.includes("works <redacted:"));
+      assert.equal(store.load(graphPath)?.tests[0]?.unskippable, true);
+    } finally {
+      for (const key of ["SFCI_HMAC_KEY", "MY_TOKEN"]) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects function references that do not resolve to a hashed source file", () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-store-fn-"));
     try {

@@ -14,7 +14,8 @@ Captures per-test:
   6. Directory listings via os.listdir() / os.scandir() (ignoring __pycache__ and root '.').
   7. Keyed HMAC digests for non-secret env vars (both os.environ and os.environb) with
      non-reversible hmacKeyFingerprint (NEVER writes SFCI_HMAC_KEY to graph.json).
-  8. Outbound sockets, subprocesses, os.system, and forks auto-mark tests unskippable.
+  8. Outbound sockets auto-mark tests unskippable. So do subprocesses, os.system, and forks
+     unless strace is tracing them, in which case strace_tracer records what the child did.
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import types
 import weakref
 from pathlib import Path
 from typing import Any
@@ -45,10 +47,18 @@ from .hasher import hash_python_source, sha16
 # be read through hooked os.environ during recording, or the lookup itself
 # is recorded as a per-test env dependency (SFCI_DEBUG_TAINT).
 _DEBUG_TAINT_PATH = os.environ.get("SFCI_DEBUG_TAINT")
+# The environment sfci was started with, before any conftest or plugin edits os.environ.
+_AMBIENT_ENV = {
+    k.decode("utf-8", "replace"): v.decode("utf-8", "replace") for k, v in os.environb.items()
+}
+# True when a parent `strace -f` sees every syscall of this process and its children.
+_STRACE_ACTIVE = os.environ.get("SFCI_STRACE_MARKERS") == "1"
 
 SFCI_SRC_DIR = Path(__file__).resolve().parents[3]
 CLI_SCRIPT = SFCI_SRC_DIR / "cli.ts"
 SECRET_PATTERNS_PATH = SFCI_SRC_DIR / "domain" / "secret-patterns.json"
+
+AMBIENT_NOISE_PATH = SFCI_SRC_DIR / "adapters" / "shared" / "ambient-env-noise.json"
 
 SECRET_ENV_PATTERNS = [
     re.compile(p, re.IGNORECASE)
@@ -60,8 +70,10 @@ IGNORED_ENV_KEYS = {
     "COLUMNS",
     "LINES",
     "PYTEST_CURRENT_TEST",
-    "PYTEST_ADDOPTS",
     "PYTEST_VERSION",
+    "PYTEST_XDIST_WORKER",
+    "PYTEST_XDIST_WORKER_COUNT",
+    "PYTEST_XDIST_TESTRUNUID",
     "TERM",
     "NO_COLOR",
     "FORCE_COLOR",
@@ -86,7 +98,6 @@ IGNORED_ENV_PREFIXES = (
     "SFCI_STRACE_",
     "SFCI_VITEST_",
     "SFCI_NODE_",
-    "PYTEST_",
 )
 
 # Benign interpreter/process/library runtime keys. Reads of these never become
@@ -113,6 +124,7 @@ RUNTIME_ENV_KEYS = {
     "VIRTUAL_ENV",
     "CONDA_PREFIX",
     "PSYCOPG_IMPL",
+    "PYTEST_DEBUG_TEMPROOT",
 }
 
 RUNTIME_ENV_PREFIXES = (
@@ -126,6 +138,34 @@ RUNTIME_ENV_PREFIXES = (
 
 def is_secret_env_key(name: str) -> bool:
     return any(p.search(name) for p in SECRET_ENV_PATTERNS)
+
+
+# Synthetic envKeys entry carried by every test that ran an exec'd child process. Its digest
+# covers the whole inherited environment. Must match AMBIENT_ENV_SENTINEL in shared/crypto.ts.
+AMBIENT_ENV_SENTINEL = "__SFCI_AMBIENT_ENV__"
+_AMBIENT_NOISE = json.loads(AMBIENT_NOISE_PATH.read_text(encoding="utf-8"))
+
+
+def ambient_env_material() -> tuple[str, list[str]]:
+    """Return (canonical non-secret ambient env, ambient secret-like key names).
+
+    Mirrors ambientEnvMaterial in shared/crypto.ts byte for byte. Secret-like variables contribute
+    only their names, so a secret that first appears at select time still reruns the test.
+    """
+    exact = set(_AMBIENT_NOISE["exact"])
+    harness = tuple(_AMBIENT_NOISE["harnessPrefixes"])
+    volatile = tuple(_AMBIENT_NOISE["volatilePrefixes"])
+    parts: list[str] = []
+    secret_keys: list[str] = []
+    for key in sorted(_AMBIENT_ENV):
+        if key in exact or key.startswith(harness):
+            continue
+        if is_secret_env_key(key):
+            secret_keys.append(key)
+            parts.append(f"{key}\0")
+        elif not key.startswith(volatile):
+            parts.append(f"{key}={_AMBIENT_ENV[key]}\0")
+    return "".join(parts), secret_keys
 
 
 def hmac_env_value(hmac_key: str, value: str | None) -> str | None:
@@ -236,7 +276,9 @@ def _collect_secret_needles() -> list[tuple[str, str]]:
         is_hmac = k == "SFCI_HMAC_KEY"
         if not is_hmac and not is_secret_env_key(k):
             continue
-        min_len = 4 if is_hmac else 6
+        # The HMAC key must never leak at any length. Other values need a floor, or a secret-like
+        # variable set to "1" or "ok" would redact ordinary text.
+        min_len = 1 if is_hmac else 6
         if len(v) < min_len:
             continue
 
@@ -308,20 +350,24 @@ def find_leaked_secret_in_json(serialized: str) -> str | None:
     return None
 
 
+_INTERNED_FIELDS = ("modules", "functions", "assets", "envKeys", "dirReads")
+
+
 def decode_graph_string_table(graph: dict) -> dict:
     """Resolve optional stringTable integer indices in test edge arrays back to strings in place."""
     table = graph.pop("stringTable", None)
     if not isinstance(table, list):
         return graph
     for t in graph.get("tests", []):
-        if not isinstance(t, dict):
-            continue
-        for field in ("modules", "functions", "assets", "envKeys", "dirReads"):
-            vals = t.get(field)
-            if isinstance(vals, list):
-                t[field] = [
-                    table[v] if isinstance(v, int) and 0 <= v < len(table) else v for v in vals
-                ]
+        for record in (t, t.get("mutates")) if isinstance(t, dict) else ():
+            if not isinstance(record, dict):
+                continue
+            for field in _INTERNED_FIELDS:
+                vals = record.get(field)
+                if isinstance(vals, list):
+                    record[field] = [
+                        table[v] if isinstance(v, int) and 0 <= v < len(table) else v for v in vals
+                    ]
     return graph
 
 
@@ -339,22 +385,25 @@ def encode_graph_string_table(graph: dict) -> dict:
         index_map[val] = idx
         return idx
 
+    def encode_edges(record: dict) -> dict:
+        return {
+            field: [intern(s) if isinstance(s, str) else s for s in record.get(field, ())]
+            for field in _INTERNED_FIELDS
+        }
+
     encoded_tests = []
     for t in graph.get("tests", []):
-        encoded_tests.append(
-            {
-                "id": t["id"],
-                "file": t["file"],
-                "name": t["name"],
-                "durationMs": t["durationMs"],
-                "modules": [intern(s) if isinstance(s, str) else s for s in t.get("modules", ())],
-                "functions": [intern(s) if isinstance(s, str) else s for s in t.get("functions", ())],
-                "assets": [intern(s) if isinstance(s, str) else s for s in t.get("assets", ())],
-                "envKeys": [intern(s) if isinstance(s, str) else s for s in t.get("envKeys", ())],
-                "dirReads": [intern(s) if isinstance(s, str) else s for s in t.get("dirReads", ())],
-                "unskippable": t["unskippable"],
-            }
-        )
+        encoded = {
+            "id": t["id"],
+            "file": t["file"],
+            "name": t["name"],
+            "durationMs": t["durationMs"],
+            **encode_edges(t),
+            "unskippable": t["unskippable"],
+        }
+        if "mutates" in t:
+            encoded["mutates"] = {**t["mutates"], **encode_edges(t["mutates"])}
+        encoded_tests.append(encoded)
 
     out = dict(graph)
     out["stringTable"] = table
@@ -636,13 +685,31 @@ def _new_dep_frame() -> dict[str, Any]:
         "assets": set(),
         "dirs": set(),
         "env": set(),
+        # strace scopes holding the IO of child processes started under this frame
+        "scopes": set(),
         "unskippable": False,
     }
 
 
+def merge_frame_into(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    """Fold one dependency frame into another."""
+    for field in ("funcs", "assets", "dirs", "env", "scopes"):
+        dst[field].update(src[field])
+    if src["unskippable"]:
+        dst["unskippable"] = True
+
+
+# Strace scope keys currently open in this process, innermost last.
+_strace_scope_stack: list[str] = []
+
+
 def _emit_strace_scope(action: str, key: str) -> None:
-    if not os.environ.get("SFCI_STRACE_MARKERS"):
+    if not _STRACE_ACTIVE:
         return
+    if action == "push":
+        _strace_scope_stack.append(key)
+    elif key in _strace_scope_stack:
+        _strace_scope_stack.remove(key)
     try:
         os.lstat(f"/__sfci_scope_{action}__/{key}")
     except OSError:
@@ -674,7 +741,7 @@ class PythonTracer:
         self._lru_dep_cache: dict[tuple[int, Any], dict[str, Any]] = {}
         self._cached_prop_dep_cache: dict[tuple[int, int], dict[str, Any]] = {}
         self._dep_frame_stack: list[dict[str, Any]] = []
-        self._repo_package_names: set[str] = self._discover_repo_packages()
+        self.repo_package_names: set[str] = self._discover_repo_packages()
         self._mod_strace_idx = 0
         self._mod_strace_markers: dict[str, str] = {}
         self._conftest_strace_markers: list[str] = []
@@ -683,6 +750,7 @@ class PythonTracer:
         self._current_assets: set[str] = set()
         self._current_dirs: set[str] = set()
         self._current_env: set[str] = set()
+        self._current_scopes: set[str] = set()
         self._current_unskippable = False
         # Non-secret runtime env keys observed during recording (names only).
         # build_graph turns them into fail-open globalHashes; they never affect
@@ -744,7 +812,7 @@ class PythonTracer:
 
     def _check_site_packages_shadow(self, path_str: str | None, mod_name: str | None = None) -> bool:
         """If an imported module lives in site-packages/dist-packages but matches a repo package, fail open."""
-        if not path_str or not self._repo_package_names:
+        if not path_str or not self.repo_package_names:
             return False
         norm = path_str.replace("\\", "/")
         marker = None
@@ -763,7 +831,7 @@ class PythonTracer:
             first = first[:-3]
         if first:
             cand_names.add(first)
-        if cand_names & self._repo_package_names:
+        if cand_names & self.repo_package_names:
             self._mark_unskippable()
             return True
         return False
@@ -771,16 +839,18 @@ class PythonTracer:
     def get_module_import_frame(self, rel: str) -> dict[str, Any] | None:
         return self._module_import_frames.get(rel)
 
-    def snapshot_current(self) -> tuple[set, set, set, set, bool]:
-        return (
-            set(self._current_funcs),
-            set(self._current_assets),
-            set(self._current_dirs),
-            set(self._current_env),
-            self._current_unskippable,
-        )
+    def snapshot_current(self) -> dict[str, Any]:
+        """Copy the live dependency buckets as a frame."""
+        return {
+            "funcs": set(self._current_funcs),
+            "assets": set(self._current_assets),
+            "dirs": set(self._current_dirs),
+            "env": set(self._current_env),
+            "scopes": set(self._current_scopes),
+            "unskippable": self._current_unskippable,
+        }
 
-    def capture_conftest_import(self, mod: Any, before: tuple[set, set, set, set, bool]) -> None:
+    def capture_conftest_import(self, mod: Any, before: dict[str, Any]) -> None:
         """Record import-time activity delta as the conftest frame for mod.
 
         Called around the import that loaded mod. Only repo conftest.py
@@ -793,13 +863,11 @@ class PythonTracer:
         rel = self._rel_code_filename(mod_file)
         if rel is None or Path(rel).name != "conftest.py":
             return
-        b_funcs, b_assets, b_dirs, b_env, b_unskippable = before
         frame = self._conftest_import_frames.setdefault(rel, _new_dep_frame())
-        frame["funcs"].update(self._current_funcs - b_funcs)
-        frame["assets"].update(self._current_assets - b_assets)
-        frame["dirs"].update(self._current_dirs - b_dirs)
-        frame["env"].update(self._current_env - b_env)
-        if self._current_unskippable and not b_unskippable:
+        after = self.snapshot_current()
+        for field in ("funcs", "assets", "dirs", "env", "scopes"):
+            frame[field].update(after[field] - before[field])
+        if after["unskippable"] and not before["unskippable"]:
             frame["unskippable"] = True
 
     def _get_class_qualnames(self, rel: str) -> set[str]:
@@ -905,6 +973,47 @@ class PythonTracer:
         for frame in self._dep_frame_stack:
             frame["env"].add(key)
 
+    def _add_strace_scope(self, key: str) -> None:
+        self._current_scopes.add(key)
+        for frame in self._dep_frame_stack:
+            frame["scopes"].add(key)
+
+    def _record_spawn(self, event: str) -> None:
+        """Leave a spawned process to strace when strace can attribute it, else fail open.
+
+        The open strace scope is recorded in the same frames `unskippable` would have reached, so
+        a cached fixture, lru_cache hit, or shared singleton that started the process carries the
+        child's file and env dependencies to every test that reuses it.
+        """
+        if not _STRACE_ACTIVE or not _strace_scope_stack:
+            self._mark_unskippable()
+            return
+        if event == "subprocess.Popen":
+            # preexec_fn runs repo bytecode in the forked child, where neither sys.monitoring
+            # nor strace can see it. C builtins such as os.setsid carry no repo code.
+            f = sys._getframe(1)
+            while f is not None and f.f_code.co_name != "_execute_child":
+                f = f.f_back
+            preexec_fn = f.f_locals.get("preexec_fn") if f is not None else None
+            if preexec_fn is not None and not isinstance(preexec_fn, types.BuiltinFunctionType):
+                self._mark_unskippable()
+                return
+        self._add_strace_scope(_strace_scope_stack[-1])
+
+    def _mark_socket_unskippable(self, family: Any, addr: Any) -> None:
+        """Taint for a peer this process never bound.
+
+        A loopback or unix peer may be a server child of this test. strace sees the bind of
+        every traced process and flags the same connect when none of them owns the endpoint.
+        """
+        if _STRACE_ACTIVE and _strace_scope_stack:
+            if family == socket.AF_UNIX:
+                return
+            host = addr[0] if isinstance(addr, tuple) and addr else None
+            if host == "::1" or (isinstance(host, str) and re.fullmatch(r"127(\.\d+){3}", host)):
+                return
+        self._mark_unskippable()
+
     def _mark_unskippable(self) -> None:
         if not self._current_unskippable and _DEBUG_TAINT_PATH:
             import traceback
@@ -923,15 +1032,11 @@ class PythonTracer:
         self._current_assets.update(frame["assets"])
         self._current_dirs.update(frame["dirs"])
         self._current_env.update(frame["env"])
+        self._current_scopes.update(frame["scopes"])
         if frame["unskippable"]:
             self._current_unskippable = True
         for parent in self._dep_frame_stack:
-            parent["funcs"].update(frame["funcs"])
-            parent["assets"].update(frame["assets"])
-            parent["dirs"].update(frame["dirs"])
-            parent["env"].update(frame["env"])
-            if frame["unskippable"]:
-                parent["unskippable"] = True
+            merge_frame_into(parent, frame)
 
     def _path_is_in_tempdir(self, raw: str) -> bool:
         try:
@@ -1171,9 +1276,13 @@ class PythonTracer:
                 db_str = db_arg.decode("utf-8", "ignore") if isinstance(db_arg, bytes) else str(db_arg)
                 uri_path = db_str[len("file:") :].split("?", 1)[0] if db_str.startswith("file:") else db_str
                 if uri_path not in (":memory:", "") and not uri_path.startswith(":memory:"):
-                    rel = self._rel(Path(uri_path), resolve_symlinks=False)
-                    if rel and rel != ".":
+                    named = self._rel(Path(uri_path), resolve_symlinks=False)
+                    real = self._rel(Path(uri_path), resolve_symlinks=True)
+                    rels = [rel for rel in (named, real) if rel and rel != "."]
+                    for rel in rels:
                         self._add_asset(rel)
+                    if rels:
+                        pass
                     elif self._path_is_in_tempdir(uri_path):
                         # Test-created DB under the system temp dir (tmp_path
                         # style). Its contents are produced during the test
@@ -1193,13 +1302,16 @@ class PythonTracer:
             elif isinstance(addr_arg, (str, bytes)) and not addr_arg:
                 pass
             else:
-                self._mark_unskippable()
+                self._mark_socket_unskippable(family, addr_arg)
         elif event in (
             "subprocess.Popen",
             "os.system",
             "os.posix_spawn",
-            "os.fork",
         ):
+            self._record_spawn(event)
+        elif event in ("os.fork", "os.forkpty"):
+            # These return into Python bytecode in the child. Repo code that runs there before an
+            # execve is seen by neither sys.monitoring nor strace.
             self._mark_unskippable()
 
     def _on_py_event(self, code, offset):
@@ -1229,27 +1341,34 @@ class PythonTracer:
             prior = self._module_mutator_edges.get(mod)
             if prior is None:
                 continue
-            edges["funcs"].update(prior["funcs"])
-            edges["assets"].update(prior["assets"])
-            edges["dirs"].update(prior["dirs"])
-            edges["env"].update(prior["env"])
-            if prior["unskippable"]:
-                edges["unskippable"] = True
+            merge_frame_into(edges, prior)
 
-    def record_test_mutator_state(self, edges: dict[str, Any]) -> None:
-        """Record module-level state mutators executed during a test for downstream tests."""
+    def record_test_mutator_state(self, edges: dict[str, Any]) -> dict[str, Any] | None:
+        """Record module-level state mutators executed during a test for downstream tests.
+
+        Returns the `mutates` entry of the test record: the modules whose state the test changed and
+        the edges a later test touching them inherits. An incremental record that skips this test
+        still needs both.
+        """
         mutated_mods: set[str] = set()
         for rel, qual in edges["funcs"]:
             if rel.endswith(".py") and qual in self._get_mutator_qualnames(rel):
                 mutated_mods.add(rel)
         for mod in mutated_mods:
             bucket = self._module_mutator_edges.setdefault(mod, _new_dep_frame())
-            bucket["funcs"].update(edges["funcs"])
-            bucket["assets"].update(edges["assets"])
-            bucket["dirs"].update(edges["dirs"])
-            bucket["env"].update(edges["env"])
-            if edges["unskippable"]:
-                bucket["unskippable"] = True
+            merge_frame_into(bucket, edges)
+        if not mutated_mods:
+            return None
+        return {
+            "modules": sorted(mutated_mods),
+            "functions": sorted(f"{f}::{q}" for f, q in edges["funcs"]),
+            "assets": sorted(edges["assets"]),
+            "envKeys": sorted(edges["env"]),
+            "dirReads": sorted(edges["dirs"]),
+            "unskippable": edges["unskippable"],
+            # Replaced by the IO of those strace scopes when the trace is merged
+            "scopes": sorted(edges["scopes"]),
+        }
 
     def _record_imported_module(self, mod: Any) -> None:
         if not self._active or mod is None:
@@ -1364,12 +1483,7 @@ class PythonTracer:
                 if existing is None:
                     tracer._module_import_frames[rel] = frame
                 else:
-                    existing["funcs"].update(frame["funcs"])
-                    existing["assets"].update(frame["assets"])
-                    existing["dirs"].update(frame["dirs"])
-                    existing["env"].update(frame["env"])
-                    if frame["unskippable"]:
-                        existing["unskippable"] = True
+                    merge_frame_into(existing, frame)
 
         def hooked_import(name, globals=None, locals=None, fromlist=(), level=0):
             __tracebackhide__ = True
@@ -1508,41 +1622,50 @@ class PythonTracer:
             _record_stat_path(path, missing=False)
             return orig_readlink(path, *args, **kwargs)
 
+        def _mark_peer_unskippable(sock_self):
+            try:
+                peer = sock_self.getpeername()
+            except OSError:
+                peer = None
+            tracer._mark_socket_unskippable(getattr(sock_self, "family", None), peer)
+
         def hooked_sock_send(sock_self, *args, **kwargs):
             if tracer._active and not tracer._sock_is_hermetic(sock_self):
-                tracer._mark_unskippable()
+                _mark_peer_unskippable(sock_self)
             return orig_sock_send(sock_self, *args, **kwargs)
 
         def hooked_sock_sendall(sock_self, *args, **kwargs):
             if tracer._active and not tracer._sock_is_hermetic(sock_self):
-                tracer._mark_unskippable()
+                _mark_peer_unskippable(sock_self)
             return orig_sock_sendall(sock_self, *args, **kwargs)
 
         def hooked_sock_recv(sock_self, *args, **kwargs):
             if tracer._active and not tracer._sock_is_hermetic(sock_self):
-                tracer._mark_unskippable()
+                _mark_peer_unskippable(sock_self)
             return orig_sock_recv(sock_self, *args, **kwargs)
 
         def hooked_sock_recv_into(sock_self, *args, **kwargs):
             if tracer._active and not tracer._sock_is_hermetic(sock_self):
-                tracer._mark_unskippable()
+                _mark_peer_unskippable(sock_self)
             return orig_sock_recv_into(sock_self, *args, **kwargs)
 
         def hooked_sock_sendto(sock_self, *args, **kwargs):
-            if tracer._active and not tracer._sock_is_hermetic(sock_self):
-                addr = kwargs.get("address", args[2] if len(args) > 2 else None)
+            if tracer._active:
+                # sendto(data, address) or sendto(data, flags, address). The address is always
+                # checked, because one datagram socket can reach a different endpoint per call.
+                addr = args[-1] if len(args) > 1 else None
                 family = getattr(sock_self, "family", None)
                 if not tracer._sock_addr_is_local_bound(family, addr):
-                    tracer._mark_unskippable()
+                    tracer._mark_socket_unskippable(family, addr)
             return orig_sock_sendto(sock_self, *args, **kwargs)
 
         def hooked_sock_recvfrom(sock_self, *args, **kwargs):
             res = orig_sock_recvfrom(sock_self, *args, **kwargs)
-            if tracer._active and not tracer._sock_is_hermetic(sock_self):
-                peer = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+            peer = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+            if tracer._active and (peer or not tracer._sock_is_hermetic(sock_self)):
                 family = getattr(sock_self, "family", None)
                 if not tracer._sock_addr_is_local_bound(family, peer):
-                    tracer._mark_unskippable()
+                    tracer._mark_socket_unskippable(family, peer)
             return res
 
         def hooked_sock_bind(sock_self, *args, **kwargs):
@@ -1779,6 +1902,7 @@ class PythonTracer:
         self._current_assets = set()
         self._current_dirs = set()
         self._current_env = set()
+        self._current_scopes = set()
         self._current_unskippable = False
 
     def start_capture(self) -> None:
@@ -1870,7 +1994,7 @@ class PythonTracer:
                 "os": sys.platform,
                 "arch": arch,
                 "runtimeVersion": f"python-{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-                "adapterVersion": "0.4.0",
+                "adapterVersion": "0.5.0",
             },
             "globalHashes": global_hashes,
             "envSnapshot": env_snapshot,
@@ -1906,6 +2030,11 @@ def select_via_cli(
             disc_path.write_text(json.dumps(discovered_tests), encoding="utf-8")
             cmd.extend(["--discovered", str(disc_path)])
         env = dict(os.environ)
+        # A conftest may have edited os.environ since startup. Child processes were digested
+        # against the environment sfci started with, so hand the CLI that same view.
+        hmac_key = _AMBIENT_ENV.get("SFCI_HMAC_KEY")
+        if hmac_key:
+            env["SFCI_AMBIENT_ENV_DIGEST"] = str(hmac_env_value(hmac_key, ambient_env_material()[0]))
         if env_overrides:
             env.update(env_overrides)
         out = subprocess.check_output(cmd, env=env, text=True)

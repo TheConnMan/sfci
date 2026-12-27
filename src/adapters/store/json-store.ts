@@ -264,7 +264,7 @@ function collectSecretNeedles(): Array<{ needle: string; envKey: string }> {
     if (!v) continue;
     const isHmac = k === "SFCI_HMAC_KEY";
     if (!isHmac && !isSecretEnvKey(k)) continue;
-    const minLen = isHmac ? 4 : 6;
+    const minLen = isHmac ? 1 : 6;
     if (v.length < minLen) continue;
 
     const addVariants = (raw: string) => {

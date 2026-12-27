@@ -6,6 +6,8 @@ Usage:
     pytest -p sfci_py.pytest_sfci --sfci-record=.sfci/graph.json
   Select and run only affected tests:
     pytest -p sfci_py.pytest_sfci --sfci-select=.sfci/graph.json
+  Record only the tests named in a JSON list (incremental record):
+    pytest -p sfci_py.pytest_sfci --sfci-record=out.json --sfci-incremental-select=ids.json
 
 Hooks into pytest_load_initial_conftests (before conftest.py executes!), pytest_fixture_setup
 (caching fixture dependencies per fixture instance and propagating to every requesting test,
@@ -28,9 +30,11 @@ import pytest
 from .runner import (
     PythonTracer,
     _emit_strace_scope,
+    _new_dep_frame,
     compute_transitive_imports,
     find_leaked_secret_in_json,
     get_git_root,
+    merge_frame_into,
     safe_write_graph_json,
     scrub_secret_values_in_graph,
     select_via_cli,
@@ -52,6 +56,18 @@ def pytest_addoption(parser: Any) -> None:
         action="store",
         default=None,
         help="Path to sfci dependency graph JSON to select only affected tests.",
+    )
+    group.addoption(
+        "--sfci-incremental-select",
+        action="store",
+        default=None,
+        help="Path to a JSON list of canonical test IDs; every other collected test is deselected.",
+    )
+    group.addoption(
+        "--sfci-collect-out",
+        action="store",
+        default=None,
+        help="Path to write the collected tests as JSON [{id, file, name}], for use with --collect-only.",
     )
     group.addoption(
         "--sfci-canary-rate",
@@ -237,12 +253,16 @@ class SfciPytestPlugin:
         stats_out: str | None = None,
         xdist_worker_id: str | None = None,
         is_xdist_controller: bool = False,
+        incremental_ids_path: str | None = None,
+        collect_out: str | None = None,
     ):
         self.scope_root = scope_root.resolve()
         env_git = os.environ.get("SFCI_GIT_ROOT")
         self.git_root = Path(env_git).resolve() if env_git else get_git_root(self.scope_root)
         self.record_path = Path(record_path) if record_path else None
         self.select_path = Path(select_path) if select_path else None
+        self.incremental_ids_path = Path(incremental_ids_path) if incremental_ids_path else None
+        self.collect_out = Path(collect_out) if collect_out else None
         self.canary_rate = max(0.0, min(1.0, canary_rate))
         self.stats_out = Path(stats_out) if stats_out else None
         self._xdist_worker_id = xdist_worker_id
@@ -258,17 +278,11 @@ class SfciPytestPlugin:
 
         self.tracer: PythonTracer | None = (
             PythonTracer(self.scope_root, git_root=self.git_root, marker_prefix=self._marker_prefix)
-            if (self.record_path and not self._is_xdist_controller)
+            if (self.record_path and not self._is_xdist_controller and not self.collect_out)
             else None
         )
 
-        self._conftest_frame: dict[str, Any] = {
-            "funcs": set(),
-            "assets": set(),
-            "dirs": set(),
-            "env": set(),
-            "unskippable": False,
-        }
+        self._conftest_frame: dict[str, Any] = _new_dep_frame()
         self._file_import_deps: dict[str, dict[str, Any]] = {}
         self._active_collect_frames: dict[str, tuple[str, dict[str, Any]]] = {}
 
@@ -387,12 +401,7 @@ class SfciPytestPlugin:
     def _flush_current_to_conftest(self) -> None:
         if self.tracer is None:
             return
-        self._conftest_frame["funcs"].update(self.tracer._current_funcs)
-        self._conftest_frame["assets"].update(self.tracer._current_assets)
-        self._conftest_frame["dirs"].update(self.tracer._current_dirs)
-        self._conftest_frame["env"].update(self.tracer._current_env)
-        if self.tracer._current_unskippable:
-            self._conftest_frame["unskippable"] = True
+        merge_frame_into(self._conftest_frame, self.tracer.snapshot_current())
         self.tracer.reset_current()
 
     def _rel_item_file(self, item: Any) -> str:
@@ -439,12 +448,7 @@ class SfciPytestPlugin:
             if existing is None:
                 self._file_import_deps[rel_file] = frame
             else:
-                existing["funcs"].update(frame["funcs"])
-                existing["assets"].update(frame["assets"])
-                existing["dirs"].update(frame["dirs"])
-                existing["env"].update(frame["env"])
-                if frame["unskippable"]:
-                    existing["unskippable"] = True
+                merge_frame_into(existing, frame)
             self.tracer.reset_current()
 
     def pytest_collection_finish(self, session: Any) -> None:
@@ -452,11 +456,43 @@ class SfciPytestPlugin:
             self.tracer.stop_capture()
             self._flush_current_to_conftest()
             self.tracer._in_collection = False
+        if self.collect_out is not None:
+            self.collect_out.write_text(json.dumps(self._describe_items(session.items)), encoding="utf-8")
+
+    def _describe_items(self, items: list[Any]) -> list[dict[str, str]]:
+        return [
+            {"id": self._canonical_id(it), "file": self._rel_item_file(it), "name": it.name} for it in items
+        ]
+
+    def _keep_only(self, config: Any, items: list[Any], selected_ids: set[str]) -> None:
+        """Deselect every collected item whose canonical ID is not selected."""
+        kept = []
+        deselected = []
+        for it in items:
+            (kept if self._canonical_id(it) in selected_ids else deselected).append(it)
+
+        self._stats["selectedTests"] = len(kept)
+        self._stats["skippedTests"] = len(deselected)
+        self._stats["runAll"] = False
+
+        if deselected:
+            # On partial selection runs, disable pytest-cov fail-under so healthy repos
+            # with --cov-fail-under in addopts do not falsely fail zero-impact PRs.
+            if hasattr(config.option, "cov_fail_under"):
+                config.option.cov_fail_under = None
+            if hasattr(config.option, "no_cov"):
+                config.option.no_cov = True
+            config.hook.pytest_deselected(items=deselected)
+            items[:] = kept
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, session: Any, config: Any, items: list[Any]) -> None:
         self._stats["totalTests"] = len(items)
         self._stats["selectedTests"] = len(items)
+        if self.incremental_ids_path is not None:
+            ids = json.loads(self.incremental_ids_path.read_text(encoding="utf-8"))
+            self._keep_only(config, items, set(ids))
+            return
         if not self.select_path:
             return
         if not self.select_path.exists():
@@ -470,15 +506,9 @@ class SfciPytestPlugin:
                 self._stats["runAll"] = True
                 self._stats["runAllReason"] = "invalid or incompatible graph schema"
                 return
-            discovered = [
-                {
-                    "id": self._canonical_id(it),
-                    "file": self._rel_item_file(it),
-                    "name": it.name,
-                }
-                for it in items
-            ]
-            plan = select_via_cli(self.select_path, self.scope_root, discovered_tests=discovered)
+            plan = select_via_cli(
+                self.select_path, self.scope_root, discovered_tests=self._describe_items(items)
+            )
         except Exception as exc:
             # Fail open cleanly on any corrupt cache or CLI error
             self._stats["runAll"] = True
@@ -503,27 +533,7 @@ class SfciPytestPlugin:
                 for cid in rng.sample(skipped_ids, canary_n):
                     selected_ids.add(cid)
 
-        kept = []
-        deselected = []
-        for it in items:
-            if self._canonical_id(it) in selected_ids:
-                kept.append(it)
-            else:
-                deselected.append(it)
-
-        self._stats["selectedTests"] = len(kept)
-        self._stats["skippedTests"] = len(deselected)
-        self._stats["runAll"] = False
-
-        if deselected:
-            # On partial selection runs, disable pytest-cov fail-under so healthy repos
-            # with --cov-fail-under in addopts do not falsely fail zero-impact PRs.
-            if hasattr(config.option, "cov_fail_under"):
-                config.option.cov_fail_under = None
-            if hasattr(config.option, "no_cov"):
-                config.option.no_cov = True
-            config.hook.pytest_deselected(items=deselected)
-            items[:] = kept
+        self._keep_only(config, items, selected_ids)
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_fixture_setup(self, fixturedef: Any, request: Any):
@@ -592,24 +602,13 @@ class SfciPytestPlugin:
             if own_frame is not None:
                 self.tracer.pop_dep_frame()
             tfile = self._rel_item_file(item)
-            merged = {
-                "funcs": set(self.tracer._current_funcs),
-                "assets": set(self.tracer._current_assets),
-                "dirs": set(self.tracer._current_dirs),
-                "env": set(self.tracer._current_env),
-                "unskippable": self.tracer._current_unskippable,
-            }
+            merged = self.tracer.snapshot_current()
             for src_frame in (
                 *self._ancestor_conftest_frames(tfile),
                 self._file_import_deps.get(tfile),
             ):
                 if src_frame is not None:
-                    merged["funcs"].update(src_frame["funcs"])
-                    merged["assets"].update(src_frame["assets"])
-                    merged["dirs"].update(src_frame["dirs"])
-                    merged["env"].update(src_frame["env"])
-                    if src_frame["unskippable"]:
-                        merged["unskippable"] = True
+                    merge_frame_into(merged, src_frame)
 
             # Resolve exact FixtureDef identities for this item (no global name clobbering)
             resolved_fdefs: dict[int, Any] = {}
@@ -643,12 +642,7 @@ class SfciPytestPlugin:
                 if fkey is not None:
                     cached = self._fixture_deps.get(fkey)
                     if cached is not None:
-                        merged["funcs"].update(cached["funcs"])
-                        merged["assets"].update(cached["assets"])
-                        merged["dirs"].update(cached["dirs"])
-                        merged["env"].update(cached["env"])
-                        if cached["unskippable"]:
-                            merged["unskippable"] = True
+                        merge_frame_into(merged, cached)
                     fix_mkey = self._fixture_strace_key.get(fkey)
                     if fix_mkey is not None:
                         self._item_strace_fixtures.setdefault(nid, set()).add(fix_mkey)
@@ -706,26 +700,25 @@ class SfciPytestPlugin:
                     seen_import_mods.add(m)
                     mframe = self.tracer.get_module_import_frame(m)
                     if mframe is not None:
-                        edges["funcs"].update(mframe["funcs"])
-                        edges["assets"].update(mframe["assets"])
-                        edges["dirs"].update(mframe["dirs"])
-                        edges["env"].update(mframe["env"])
-                        if mframe["unskippable"]:
-                            edges["unskippable"] = True
+                        merge_frame_into(edges, mframe)
                         for nf, _ in mframe["funcs"]:
                             if nf != tfile and nf not in seen_import_mods:
                                 mod_queue.append(nf)
 
                 touched_mods = set(self._transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
                 touched_mods.discard(tfile)
+                mutates = None
                 if passed_full:
                     own = edges.pop("own", edges)
                     self.tracer.apply_prior_mutator_state(touched_mods, edges)
-                    self.tracer.record_test_mutator_state(own)
+                    mutates = self.tracer.record_test_mutator_state(own)
 
                 test_mods = set(self._transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
                 test_mods.discard(tfile)
                 prod_funcs = sorted(f"{f}::{q}" for f, q in edges["funcs"] if f != tfile)
+
+                if edges["scopes"]:
+                    self._item_strace_fixtures.setdefault(nid, set()).update(edges["scopes"])
 
                 self._ref_test_files.add(tfile)
                 self._ref_sources.update(test_mods)
@@ -745,6 +738,7 @@ class SfciPytestPlugin:
                         "envKeys": sorted(edges["env"]),
                         "dirReads": sorted(edges["dirs"]),
                         "unskippable": edges["unskippable"],
+                        **({"mutates": mutates} if mutates else {}),
                     }
                 )
             else:
@@ -874,17 +868,21 @@ def _register_plugin_once(config: Any, raw_args: list[str] | None = None) -> Non
     select_path = config.getoption("--sfci-select", default=None)
     canary_rate = config.getoption("--sfci-canary-rate", default=0.0) or 0.0
     stats_out = config.getoption("--sfci-stats-out", default=None)
+    incremental_ids = config.getoption("--sfci-incremental-select", default=None)
+    collect_out = config.getoption("--sfci-collect-out", default=None)
     if raw_args is not None:
         record_path = record_path or _parse_arg_value(raw_args, "--sfci-record")
         select_path = select_path or _parse_arg_value(raw_args, "--sfci-select")
         stats_out = stats_out or _parse_arg_value(raw_args, "--sfci-stats-out")
+        incremental_ids = incremental_ids or _parse_arg_value(raw_args, "--sfci-incremental-select")
+        collect_out = collect_out or _parse_arg_value(raw_args, "--sfci-collect-out")
         raw_canary = _parse_arg_value(raw_args, "--sfci-canary-rate")
         if raw_canary is not None:
             try:
                 canary_rate = float(raw_canary)
             except ValueError:
                 pass
-    if record_path or select_path:
+    if record_path or select_path or collect_out:
         env_scope = os.environ.get("SFCI_SCOPE_ROOT")
         scope_root = Path(env_scope).resolve() if env_scope else Path(str(config.rootpath))
         _, is_xdist_controller, xdist_worker_id = _detect_xdist_role(config)
@@ -904,6 +902,8 @@ def _register_plugin_once(config: Any, raw_args: list[str] | None = None) -> Non
             stats_out=stats_out,
             xdist_worker_id=xdist_worker_id,
             is_xdist_controller=is_xdist_controller,
+            incremental_ids_path=incremental_ids,
+            collect_out=collect_out,
         )
         config.pluginmanager.register(plugin, name="sfci_plugin")
 

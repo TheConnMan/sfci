@@ -44,7 +44,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci
-      - run: pip install pytest
+      - run: pip install pytest pytest-xdist
       - run: npm run check
       - run: npm test
       - run: python3 src/adapters/python/sfci_py/hasher.py --self-test

@@ -459,8 +459,114 @@ function isStraceSeccompUsable(): boolean {
   return probe.status === 0;
 }
 
+// Keep in sync with SYSCALL_SPEC in strace_tracer.py (asserted by action-entry.test.ts).
 const STRACE_SYSCALL_SPEC =
-  "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,getdents,getdents64,chdir,fchdir,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3,bind,getsockname,accept,accept4";
+  "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,getdents,getdents64,chdir,fchdir,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3,bind,getsockname,accept,accept4,sendmsg,sendmmsg,?access,?faccessat,?faccessat2,?openat2,?creat,?execveat,?mkdir,?mkdirat,?symlink,?symlinkat,?link,?linkat,?rename,?renameat,?renameat2,?io_uring_setup";
+
+function pythonAdapterEnv(
+  pythonBin: string,
+  scopeRoot: string,
+  gitRoot: string,
+): Record<string, string | undefined> {
+  return {
+    ...process.env,
+    PYTHONDONTWRITEBYTECODE: "1",
+    SFCI_GIT_ROOT: gitRoot,
+    SFCI_SCOPE_ROOT: scopeRoot,
+    SFCI_INPUT_PYTHON_BIN: pythonBin,
+    PYTHONPATH: [PY_ADAPTER_DIR, scopeRoot, process.env["PYTHONPATH"]].filter(Boolean).join(":"),
+  };
+}
+
+/**
+ * Run pytest under the sfci recorder (and strace when usable) and move the finished graph to
+ * `graphPath`. The graph stays in a temp dir until strace IO is merged, because before that
+ * merge it lacks every child-process dependency and must never be selectable.
+ */
+function runInstrumentedPytest(
+  pythonBin: string,
+  scopeRoot: string,
+  gitRoot: string,
+  graphPath: string,
+  pytestArgs: string[],
+): { exitCode: number; graphSaved: boolean } {
+  const baseEnv = pythonAdapterEnv(pythonBin, scopeRoot, gitRoot);
+  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-record-"));
+  const tmpGraph = NodePath.join(tmpDir, "graph.json");
+  const args = [
+    "-m",
+    "pytest",
+    "-p",
+    "sfci_py.pytest_sfci",
+    `--sfci-record=${tmpGraph}`,
+    ...pytestArgs,
+  ];
+  try {
+    let exitCode: number;
+    if (isStraceUsable()) {
+      const traceLog = NodePath.join(tmpDir, "trace.log");
+      const markerMap = NodePath.join(tmpDir, "markers.json");
+      const straceArgs = ["-f"];
+      if (isStraceSeccompUsable()) straceArgs.push("--seccomp-bpf");
+      straceArgs.push(
+        "-y",
+        "-e",
+        `trace=${STRACE_SYSCALL_SPEC}`,
+        "-s",
+        "256",
+        "-o",
+        traceLog,
+        "--",
+      );
+      const proc = spawnSync("strace", [...straceArgs, pythonBin, ...args], {
+        cwd: scopeRoot,
+        env: {
+          ...baseEnv,
+          SFCI_STRACE_MARKERS: "1",
+          SFCI_STRACE_MARKER_MAP: markerMap,
+        },
+        stdio: "inherit",
+      });
+      exitCode = proc.status ?? 1;
+      if (exitCode === 0 && NodeFS.existsSync(tmpGraph)) {
+        const mergeProc = spawnSync(
+          pythonBin,
+          [
+            "-m",
+            "sfci_py.strace_tracer",
+            "--merge",
+            traceLog,
+            markerMap,
+            tmpGraph,
+            gitRoot,
+            scopeRoot,
+          ],
+          { cwd: scopeRoot, env: baseEnv, stdio: "inherit" },
+        );
+        if (mergeProc.status !== 0) {
+          process.stderr.write(
+            `sfci: strace_tracer --merge failed (exit ${mergeProc.status ?? 1}); discarding incomplete graph.\n`,
+          );
+          NodeFS.rmSync(tmpGraph, { force: true });
+        }
+      }
+    } else {
+      const proc = spawnSync(pythonBin, args, { cwd: scopeRoot, env: baseEnv, stdio: "inherit" });
+      exitCode = proc.status ?? 1;
+    }
+    if (exitCode !== 0) return { exitCode, graphSaved: false };
+    if (!NodeFS.existsSync(tmpGraph)) {
+      // A passing run that yields no trustworthy graph also invalidates the previous one
+      NodeFS.rmSync(graphPath, { force: true });
+      return { exitCode, graphSaved: false };
+    }
+    NodeFS.mkdirSync(NodePath.dirname(graphPath), { recursive: true });
+    NodeFS.copyFileSync(tmpGraph, graphPath);
+    return { exitCode, graphSaved: true };
+  } finally {
+    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
 
 function runPythonRecord(
   pythonBin: string,
@@ -469,116 +575,133 @@ function runPythonRecord(
   graphPath: string,
   extraPytestArgs: string[],
 ): { exitCode: number; graphSaved: boolean } {
-  const baseEnv: Record<string, string | undefined> = {
-    ...process.env,
-    PYTHONDONTWRITEBYTECODE: "1",
-    SFCI_GIT_ROOT: gitRoot,
-    SFCI_SCOPE_ROOT: scopeRoot,
-    SFCI_INPUT_PYTHON_BIN: pythonBin,
-    PYTHONPATH: [PY_ADAPTER_DIR, scopeRoot, process.env["PYTHONPATH"]].filter(Boolean).join(":"),
+  const runPlain = (reason: string): { exitCode: number; graphSaved: boolean } => {
+    process.stderr.write(`sfci: ${reason}; failing open to plain pytest run (no cache save).\n`);
+    const plain = spawnSync(pythonBin, ["-m", "pytest", ...extraPytestArgs], {
+      cwd: scopeRoot,
+      env: pythonAdapterEnv(pythonBin, scopeRoot, gitRoot),
+      stdio: "inherit",
+    });
+    return { exitCode: plain.status ?? 1, graphSaved: false };
   };
 
   if (!isPythonMonitoringSupported(pythonBin)) {
-    process.stderr.write(
-      "sfci: Python < 3.12 lacks sys.monitoring; failing open to plain pytest run (skipping cache save).\n",
-    );
-    const plain = spawnSync(pythonBin, ["-m", "pytest", ...extraPytestArgs], {
-      cwd: scopeRoot,
-      env: baseEnv,
-      stdio: "inherit",
-    });
-    return { exitCode: plain.status ?? 1, graphSaved: false };
+    return runPlain("Python < 3.12 lacks sys.monitoring");
   }
-
-  const pytestArgs = [
-    "-m",
-    "pytest",
-    "-p",
-    "sfci_py.pytest_sfci",
-    `--sfci-record=${graphPath}`,
-    ...extraPytestArgs,
-  ];
-
-  const runPlainFallback = (reason: string): { exitCode: number; graphSaved: boolean } => {
-    process.stderr.write(`sfci: ${reason}; failing open to plain pytest run (no cache save).\n`);
+  const rec = runInstrumentedPytest(pythonBin, scopeRoot, gitRoot, graphPath, extraPytestArgs);
+  if (rec.exitCode === 3 || rec.exitCode === 4) {
     NodeFS.rmSync(graphPath, { force: true });
-    const plain = spawnSync(pythonBin, ["-m", "pytest", ...extraPytestArgs], {
-      cwd: scopeRoot,
-      env: baseEnv,
-      stdio: "inherit",
-    });
-    return { exitCode: plain.status ?? 1, graphSaved: false };
-  };
-
-  if (!isStraceUsable()) {
-    const proc = spawnSync(pythonBin, pytestArgs, {
-      cwd: scopeRoot,
-      env: baseEnv,
-      stdio: "inherit",
-    });
-    const rc = proc.status ?? 1;
-    if (rc === 3 || rc === 4) {
-      return runPlainFallback(`instrumented pytest exited with code ${rc}`);
-    }
-    return { exitCode: rc, graphSaved: rc === 0 && NodeFS.existsSync(graphPath) };
+    return runPlain(`instrumented pytest exited with code ${rec.exitCode}`);
   }
+  return rec;
+}
 
-  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-strace-"));
-  const traceLog = NodePath.join(tmpDir, "trace.log");
-  const markerMap = NodePath.join(tmpDir, "markers.json");
+interface IncrementalRecord {
+  exitCode: number;
+  graphSaved: boolean;
+  totalTests: number;
+  selectedTests: number;
+}
+
+/**
+ * Bring a warm cached graph up to HEAD by re-recording only the tests selection says are
+ * affected. Returns undefined whenever anything is uncertain, and the caller then records the
+ * full suite.
+ */
+function runPythonIncrementalRecord(
+  pythonBin: string,
+  scopeRoot: string,
+  gitRoot: string,
+  graphPath: string,
+  extraPytestArgs: string[],
+): IncrementalRecord | undefined {
+  if (!isPythonMonitoringSupported(pythonBin)) return undefined;
+  const fallBack = (reason: string): undefined => {
+    process.stderr.write(`sfci: ${reason}; recording the full suite.\n`);
+    return undefined;
+  };
+  const discovered = collectPythonTests(pythonBin, scopeRoot, gitRoot, extraPytestArgs);
+  if (!discovered || discovered.length === 0) return fallBack("test discovery found no tests");
+  const plan = selectPythonPlan(pythonBin, scopeRoot, graphPath, discovered);
+  if (!plan) return fallBack("selection against the cached graph failed");
+  if (plan.runAll) return fallBack(plan.runAllReason ?? "selection requires every test");
+
+  const discoveredIds = [...new Set(discovered.map((t) => t.id))];
+  const selectedIds = [...new Set(plan.selected.map((s) => s.testId))].sort();
+  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-incremental-"));
   try {
-    const env = {
-      ...baseEnv,
-      SFCI_STRACE_MARKERS: "1",
-      SFCI_STRACE_MARKER_MAP: markerMap,
-    };
-    const straceArgs = ["-f"];
-    if (isStraceSeccompUsable()) straceArgs.push("--seccomp-bpf");
-    straceArgs.push(
-      "-y",
-      "-e",
-      `trace=${STRACE_SYSCALL_SPEC}`,
-      "-s",
-      "256",
-      "-o",
-      traceLog,
-      "--",
-      pythonBin,
-      ...pytestArgs,
+    let subset: string | undefined;
+    if (selectedIds.length > 0) {
+      subset = NodePath.join(tmpDir, "subset.json");
+      const idsPath = NodePath.join(tmpDir, "ids.json");
+      const statsPath = NodePath.join(tmpDir, "stats.json");
+      NodeFS.writeFileSync(idsPath, JSON.stringify(selectedIds), "utf-8");
+      const rec = runInstrumentedPytest(pythonBin, scopeRoot, gitRoot, subset, [
+        `--sfci-incremental-select=${idsPath}`,
+        `--sfci-stats-out=${statsPath}`,
+        ...extraPytestArgs,
+      ]);
+      const stats = readPythonStats(statsPath);
+      if (rec.exitCode >= 3 || !stats) {
+        return fallBack(`incremental pytest exited with code ${rec.exitCode}`);
+      }
+      if (stats.selectedTests < selectedIds.length) {
+        return fallBack(
+          `pytest collected ${stats.selectedTests} of ${selectedIds.length} selected tests`,
+        );
+      }
+      if (
+        rec.exitCode === 0 &&
+        stats.executedCount === 0 &&
+        stats.skippedRuntimeCount < stats.selectedTests
+      ) {
+        return fallBack("executed-count invariant violated (selected > 0 but executed === 0)");
+      }
+      if (rec.exitCode !== 0) {
+        // A real failure. Keep the previous graph, which is still valid for its own commit.
+        return {
+          exitCode: rec.exitCode,
+          graphSaved: false,
+          totalTests: discoveredIds.length,
+          selectedTests: selectedIds.length,
+        };
+      }
+      if (!rec.graphSaved) return fallBack("the incremental recording produced no graph");
+    }
+
+    const mergedPath = NodePath.join(tmpDir, "merged.json");
+    const planPath = NodePath.join(tmpDir, "plan.json");
+    NodeFS.writeFileSync(
+      planPath,
+      JSON.stringify({
+        prior: graphPath,
+        subset: subset ?? null,
+        out: mergedPath,
+        discovered: discoveredIds,
+        selected: selectedIds,
+      }),
+      "utf-8",
     );
-    const proc = spawnSync("strace", straceArgs, {
+    const merge = spawnSync(pythonBin, ["-m", "sfci_py.incremental", planPath, gitRoot], {
       cwd: scopeRoot,
-      env,
+      env: pythonAdapterEnv(pythonBin, scopeRoot, gitRoot),
       stdio: "inherit",
     });
-    const rc = proc.status ?? 1;
-    if (rc === 3 || rc === 4) {
-      return runPlainFallback(`strace-instrumented pytest exited with code ${rc}`);
-    }
-    if (rc === 0 && NodeFS.existsSync(graphPath) && NodeFS.existsSync(traceLog)) {
-      const mergeProc = spawnSync(
-        pythonBin,
-        [
-          "-m",
-          "sfci_py.strace_tracer",
-          "--merge",
-          traceLog,
-          markerMap,
-          graphPath,
-          gitRoot,
-          scopeRoot,
-        ],
-        { cwd: scopeRoot, env: baseEnv, stdio: "inherit" },
+    if (merge.status !== 0) return fallBack("merging the incremental graph failed");
+    try {
+      new JsonGraphStore().load(mergedPath);
+    } catch (err) {
+      return fallBack(
+        `merged graph failed validation (${err instanceof Error ? err.message : String(err)})`,
       );
-      if (mergeProc.status !== 0) {
-        process.stderr.write(
-          `sfci: strace_tracer --merge failed (exit ${mergeProc.status ?? 1}); discarding incomplete graph.\n`,
-        );
-        NodeFS.rmSync(graphPath, { force: true });
-        return { exitCode: 0, graphSaved: false };
-      }
     }
-    return { exitCode: rc, graphSaved: rc === 0 && NodeFS.existsSync(graphPath) };
+    NodeFS.copyFileSync(mergedPath, graphPath);
+    return {
+      exitCode: 0,
+      graphSaved: true,
+      totalTests: discoveredIds.length,
+      selectedTests: selectedIds.length,
+    };
   } finally {
     NodeFS.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -596,14 +719,7 @@ function runPythonSelect(
   const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-py-stats-"));
   const statsPath = NodePath.join(tmpDir, "stats.json");
   try {
-    const env = {
-      ...process.env,
-      PYTHONDONTWRITEBYTECODE: "1",
-      SFCI_GIT_ROOT: gitRoot,
-      SFCI_SCOPE_ROOT: scopeRoot,
-      SFCI_INPUT_PYTHON_BIN: pythonBin,
-      PYTHONPATH: [PY_ADAPTER_DIR, scopeRoot, process.env["PYTHONPATH"]].filter(Boolean).join(":"),
-    };
+    const env = pythonAdapterEnv(pythonBin, scopeRoot, gitRoot);
     const junitOut = process.env["SFCI_PYTEST_JUNIT_OUT"]?.trim();
     const junitArgs = junitOut ? [`--junitxml=${junitOut}`] : [];
     const args = hasValidGraph
@@ -972,39 +1088,55 @@ function parseRustFailures(
   return failures;
 }
 
+/** Collect canonical test IDs through the pytest plugin, or undefined when collection fails. */
 function collectPythonTests(
   pythonBin: string,
   scopeRoot: string,
   gitRoot: string,
   extraPytestArgs: string[],
-): DiscoveredTest[] {
-  const proc = spawnSync(pythonBin, ["-m", "pytest", "--collect-only", "-q", ...extraPytestArgs], {
-    cwd: scopeRoot,
-    encoding: "utf-8",
-    env: {
-      ...process.env,
-      PYTHONDONTWRITEBYTECODE: "1",
-      SFCI_GIT_ROOT: gitRoot,
-      SFCI_SCOPE_ROOT: scopeRoot,
-    },
-  });
-  const out = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
-  const tests: DiscoveredTest[] = [];
-  for (const rawLine of out.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("=") || line.includes(" collected")) continue;
-    if (!line.includes(".py")) continue;
-    const filePart = line.split("::", 1)[0] ?? line;
-    const file = toGitRel(gitRoot, scopeRoot, filePart);
-    const suffix = line.includes("::") ? line.slice(line.indexOf("::") + 2) : "";
-    const id = suffix ? `${file}::${suffix}` : file;
-    const name = suffix ? (suffix.split("::").pop() ?? suffix) : file;
-    tests.push({ id, file, name });
+): DiscoveredTest[] | undefined {
+  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-collect-"));
+  const outPath = NodePath.join(tmpDir, "collected.json");
+  try {
+    const proc = spawnSync(
+      pythonBin,
+      [
+        "-m",
+        "pytest",
+        "-p",
+        "sfci_py.pytest_sfci",
+        "--collect-only",
+        `--sfci-collect-out=${outPath}`,
+        ...extraPytestArgs,
+      ],
+      {
+        cwd: scopeRoot,
+        env: pythonAdapterEnv(pythonBin, scopeRoot, gitRoot),
+        stdio: "ignore",
+      },
+    );
+    if (proc.status !== 0) return undefined;
+    const raw: unknown = JSON.parse(NodeFS.readFileSync(outPath, "utf-8"));
+    if (!Array.isArray(raw)) return undefined;
+    const tests: DiscoveredTest[] = [];
+    for (const item of raw) {
+      if (!isRecord(item)) return undefined;
+      const { id, file, name } = item;
+      if (typeof id !== "string" || typeof file !== "string" || typeof name !== "string") {
+        return undefined;
+      }
+      tests.push({ id, file, name });
+    }
+    return tests;
+  } catch {
+    return undefined;
+  } finally {
+    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
   }
-  return tests;
 }
 
 function selectPythonPlan(
+  pythonBin: string,
   scopeRoot: string,
   graphPath: string,
   discovered: DiscoveredTest[],
@@ -1025,7 +1157,12 @@ function selectPythonPlan(
         "--discovered",
         discPath,
       ],
-      { encoding: "utf-8", cwd: scopeRoot },
+      {
+        encoding: "utf-8",
+        cwd: scopeRoot,
+        env: { ...process.env, SFCI_INPUT_PYTHON_BIN: pythonBin },
+        maxBuffer: 256 * 1024 * 1024,
+      },
     );
     if (proc.status !== 0) return undefined;
     const parsed: unknown = JSON.parse(proc.stdout ?? "");
@@ -1200,8 +1337,9 @@ async function computeAuditSelection(
 ): Promise<AuditSelection> {
   if (lang === "python") {
     const pyBin = resolvePythonBin(scopeRoot, gitRoot);
-    const discovered = collectPythonTests(pyBin, scopeRoot, gitRoot, extraPytestArgs);
-    const plan = selectPythonPlan(scopeRoot, graphPath, discovered);
+    const discovered = collectPythonTests(pyBin, scopeRoot, gitRoot, extraPytestArgs) ?? [];
+    const plan =
+      discovered.length > 0 ? selectPythonPlan(pyBin, scopeRoot, graphPath, discovered) : undefined;
     if (!plan) {
       return {
         runAll: true,
@@ -1337,13 +1475,26 @@ async function main(): Promise<void> {
     let rc = 0;
     let totalTests = 0;
     let graphSaved = false;
+    let incremental: IncrementalRecord | undefined;
     try {
       if (lang === "python") {
         const pyBin = resolvePythonBin(scopeRoot, gitRoot);
-        const rec = runPythonRecord(pyBin, scopeRoot, gitRoot, graphPath, extraPytestArgs);
+        if (loadValidatedGraph(graphPath, graphRel, lang, scopeRel).graph) {
+          incremental = runPythonIncrementalRecord(
+            pyBin,
+            scopeRoot,
+            gitRoot,
+            graphPath,
+            extraPytestArgs,
+          );
+        }
+        const rec =
+          incremental ?? runPythonRecord(pyBin, scopeRoot, gitRoot, graphPath, extraPytestArgs);
         rc = rec.exitCode;
         graphSaved = rec.graphSaved;
-        if (rc === 0 && graphSaved && NodeFS.existsSync(graphPath)) {
+        if (incremental) {
+          totalTests = incremental.totalTests;
+        } else if (rc === 0 && graphSaved && NodeFS.existsSync(graphPath)) {
           const loaded = new JsonGraphStore().load(graphPath);
           totalTests = loaded ? loaded.tests.length : 0;
         }
@@ -1436,11 +1587,14 @@ async function main(): Promise<void> {
       !dirtyTracked &&
       NodeFS.existsSync(graphPath) &&
       isDefaultBranchPush();
-    setOutput("run-all", "true");
+    const selectedTests = incremental ? incremental.selectedTests : totalTests;
+    const skippedTests = totalTests - selectedTests;
+    const skipPct = (totalTests === 0 ? 0 : (skippedTests / totalTests) * 100).toFixed(1);
+    setOutput("run-all", incremental ? "false" : "true");
     setOutput("total-tests", String(totalTests));
-    setOutput("selected-tests", String(totalTests));
-    setOutput("skipped-tests", "0");
-    setOutput("skip-pct", "0.0");
+    setOutput("selected-tests", String(selectedTests));
+    setOutput("skipped-tests", String(skippedTests));
+    setOutput("skip-pct", skipPct);
     setOutput("wall-seconds", wallS);
     setOutput("should-save-cache", shouldSave ? "true" : "false");
 
@@ -1449,7 +1603,7 @@ async function main(): Promise<void> {
       "",
       "| Mode | Language | Total Tests | Selected | Skipped | Wall Time | Cache Saved |",
       "| --- | --- | ---: | ---: | ---: | ---: | --- |",
-      `| record | ${lang} | ${totalTests} | ${totalTests} | 0 (0.0%) | ${wallS}s | ${shouldSave ? "yes" : "no"} |`,
+      `| ${incremental ? "record (incremental)" : "record"} | ${lang} | ${totalTests} | ${selectedTests} | ${skippedTests} (${skipPct}%) | ${wallS}s | ${shouldSave ? "yes" : "no"} |`,
     ]);
     process.exitCode = rc;
     return;

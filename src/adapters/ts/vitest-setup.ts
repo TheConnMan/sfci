@@ -15,6 +15,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { afterAll, afterEach, beforeEach } from "vitest";
 import { isSecretEnvKey } from "../../domain/selector.ts";
+import { ENV_KEYS_SENTINEL } from "../shared/crypto.ts";
 
 const cjsRequire = NodeModule.createRequire(import.meta.url);
 
@@ -485,8 +486,9 @@ if (shardDir) {
       return Reflect.has(target, prop);
     },
     ownKeys(target) {
-      if (inTest) currentUnskippable = true;
-      else if (callerIsRepoCode()) fileLifecycleUnskippable = true;
+      if (inTest || callerIsRepoCode()) {
+        addEnv(ENV_KEYS_SENTINEL);
+      }
       return Reflect.ownKeys(target);
     },
   });

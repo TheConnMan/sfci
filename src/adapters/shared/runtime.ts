@@ -17,6 +17,7 @@ import {
   hmacEnvValue,
   hmacKeyFingerprint,
   resolveCurrentRuntimeValue,
+  resolveEnvValueForHmac,
 } from "./crypto.ts";
 
 export const CURRENT_ADAPTER_VERSION = "0.4.0";
@@ -132,7 +133,7 @@ export function buildWorkspaceSnapshot(
       envHmacValid = false;
     } else {
       for (const key of envKeys) {
-        currentEnv[key] = hmacEnvValue(activeHmacKey, process.env[key]);
+        currentEnv[key] = hmacEnvValue(activeHmacKey, resolveEnvValueForHmac(key));
       }
     }
   }

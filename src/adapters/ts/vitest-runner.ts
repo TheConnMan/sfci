@@ -11,6 +11,7 @@ import {
   hashRawFile,
   hmacEnvValue,
   hmacKeyFingerprint,
+  resolveEnvValueForHmac,
 } from "../shared/crypto.ts";
 import { JsonGraphStore } from "../store/json-store.ts";
 import { GitVcsAdapter } from "../vcs/git-vcs.ts";
@@ -550,7 +551,7 @@ export async function recordVitestGraph(
     const envHmacKey = process.env["SFCI_HMAC_KEY"] || generateEnvHmacKey();
     const envSnapshot: Record<string, string | null> = {};
     for (const k of [...refEnv].sort()) {
-      envSnapshot[k] = hmacEnvValue(envHmacKey, process.env[k]);
+      envSnapshot[k] = hmacEnvValue(envHmacKey, resolveEnvValueForHmac(k));
     }
     const keyFingerprint = refEnv.size > 0 ? hmacKeyFingerprint(envHmacKey) : "";
 

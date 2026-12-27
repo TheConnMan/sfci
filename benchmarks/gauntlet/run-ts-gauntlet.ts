@@ -724,7 +724,7 @@ function runStandaloneTsCouncil4Cases(): number {
     }
   }
 
-  // TS35: Vitest import-time Object.keys(process.env) marks file unskippable
+  // TS35: Vitest import-time Object.keys(process.env) skips when env unchanged AND catches new env var
   {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts35-"));
     try {
@@ -740,13 +740,18 @@ function runStandaloneTsCouncil4Cases(): number {
       );
       initGit(dir);
       const rec = runActionEntry(dir, "record");
-      const g = JSON.parse(NodeFS.readFileSync(NodePath.join(dir, ".sfci/graph.json"), "utf-8")) as {
-        tests: Array<{ unskippable: boolean }>;
-      };
+      const selClean = runActionEntry(dir, "select");
+      const selAdded = runActionEntry(dir, "select", { APP_BOOM: "1" });
+      const ok =
+        rec.exitCode === 0 &&
+        selClean.exitCode === 0 &&
+        selClean.outputs["selected-tests"] === "0" &&
+        selAdded.exitCode !== 0 &&
+        selAdded.failedIds.size > 0;
       report(
-        rec.exitCode === 0 && g.tests[0]?.unskippable === true,
-        "TS35. Vitest import-time Object.keys(process.env) marks file unskippable",
-        rec.logs,
+        ok,
+        "TS35. Vitest import-time Object.keys(process.env) skips unchanged env and catches added key",
+        rec.logs + selClean.logs + selAdded.logs,
       );
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });

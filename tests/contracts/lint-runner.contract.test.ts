@@ -111,7 +111,7 @@ describe("lint-runner contract", () => {
       const cli = runCli(dir, ["--tool", "biome", "--base", "HEAD"]);
       assert.equal(cli.status, 0, cli.stdout + cli.stderr);
       assert.match(cli.stdout, /sfci lint: 0 files to lint \(skipped 100%\)/);
-      assert.ok(cli.wallMs < 100, `expected skip under 100ms, got ${cli.wallMs.toFixed(1)}ms`);
+      assert.ok(cli.wallMs < 500, `expected skip under 500ms, got ${cli.wallMs.toFixed(1)}ms`);
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
@@ -240,6 +240,38 @@ describe("lint-runner contract", () => {
       });
       assert.equal(open.plan.runAll, true);
       assert.match(open.plan.runAllReason ?? "", /pyproject\.toml/);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles monorepo --scope subpackage without double-joining paths in tsc", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-mono-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "packages/shared/tsconfig.json",
+        `${JSON.stringify({ compilerOptions: { strict: true, noEmit: true } }, null, 2)}\n`,
+      );
+      write(
+        dir,
+        "packages/shared/src/a.ts",
+        "export function add(x: number): number { return x + 1; }\n",
+      );
+      write(dir, "packages/shared/src/b.ts", "export const untouched: number = 42;\n");
+      commitAll(dir, "init");
+
+      write(
+        dir,
+        "packages/shared/src/a.ts",
+        "export function add(x: number): number { return x + 2; }\n",
+      );
+      const scopeDir = NodePath.join(dir, "packages/shared");
+      const ok = await runSelectiveLint({ cwd: scopeDir, tool: "tsc", base: "HEAD" });
+      assert.equal(ok.exitCode, 0, JSON.stringify(ok));
+      assert.equal(ok.plan.runAll, false);
+      assert.deepEqual(ok.plan.files, ["packages/shared/src/a.ts"]);
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }

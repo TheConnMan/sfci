@@ -7,6 +7,82 @@ export function sha16(data: string | Buffer): string {
   return NodeCrypto.createHash("sha256").update(data).digest("hex").slice(0, 16);
 }
 
+export const ENV_KEYS_SENTINEL = "__SFCI_ENV_KEYS__";
+
+const ENV_KEYS_CHURN_EXACT = new Set([
+  "PWD",
+  "OLDPWD",
+  "SHLVL",
+  "_",
+  "TERM",
+  "COLUMNS",
+  "LINES",
+  "FORCE_COLOR",
+  "NO_COLOR",
+  "CLICOLOR",
+  "CLICOLOR_FORCE",
+  "CI",
+  "GITHUB_ACTIONS",
+  "GITHUB_SHA",
+  "GITHUB_REF",
+  "GITHUB_REF_NAME",
+  "GITHUB_REF_PROTECTED",
+  "GITHUB_REF_TYPE",
+  "GITHUB_HEAD_REF",
+  "GITHUB_BASE_REF",
+  "GITHUB_JOB",
+  "GITHUB_ENV",
+  "GITHUB_PATH",
+  "GITHUB_OUTPUT",
+  "GITHUB_STEP_SUMMARY",
+  "GITHUB_STATE",
+  "GITHUB_WORKSPACE",
+  "GITHUB_REPOSITORY",
+  "GITHUB_REPOSITORY_ID",
+  "GITHUB_REPOSITORY_OWNER",
+  "GITHUB_REPOSITORY_OWNER_ID",
+  "GITHUB_RETENTION_DAYS",
+  "GITHUB_SERVER_URL",
+  "GITHUB_API_URL",
+  "GITHUB_GRAPHQL_URL",
+  "GITHUB_TRIGGERING_ACTOR",
+  "GITHUB_ACTOR",
+  "GITHUB_ACTOR_ID",
+  "VIRTUAL_ENV",
+  "NODE_TEST_CONTEXT",
+  "WATCH_REPORT_DEPENDENCIES",
+]);
+
+const ENV_KEYS_CHURN_PREFIXES = [
+  "SFCI_",
+  "VITEST",
+  "GITHUB_RUN_",
+  "GITHUB_EVENT_",
+  "GITHUB_WORKFLOW",
+  "GITHUB_ACTION",
+  "RUNNER_",
+  "ACTIONS_",
+  "npm_",
+  "PNPM_",
+  "UV_",
+  "NAPI_RS_",
+];
+
+function isEnvKeysChurnName(name: string): boolean {
+  if (ENV_KEYS_CHURN_EXACT.has(name)) return true;
+  return ENV_KEYS_CHURN_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+export function resolveEnvValueForHmac(key: string): string | undefined {
+  if (key === ENV_KEYS_SENTINEL) {
+    return Object.keys(process.env)
+      .filter((k) => !isEnvKeysChurnName(k))
+      .sort()
+      .join("\n");
+  }
+  return process.env[key];
+}
+
 export function hmacEnvValue(hmacKey: string, value: string | undefined): string | null {
   if (value === undefined) return null;
   return NodeCrypto.createHmac("sha256", hmacKey).update(value, "utf-8").digest("hex").slice(0, 32);

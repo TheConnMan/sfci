@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import {
@@ -274,7 +273,7 @@ function hasCycle(graph: Map<string, string[]>): boolean {
 }
 
 function runTsc(cwd: string, gitRoot: string, files: string[], runAll: boolean): LintCommandResult {
-  const bin = resolveBin(cwd, gitRoot, ["tsc"]);
+  const bin = resolveBin(cwd, gitRoot, ["tsc", "tsgo"]);
   if (!bin) return { exitCode: 2, stdout: "", stderr: "tsc binary not found\n" };
   const tsconfig = findTsconfig(cwd, gitRoot);
   if (runAll) {
@@ -285,54 +284,69 @@ function runTsc(cwd: string, gitRoot: string, files: string[], runAll: boolean):
   }
   if (files.length === 0) return { exitCode: 0, stdout: "", stderr: "" };
 
-  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-tsc-"));
-  const tmpConfig = NodePath.join(tmpDir, "tsconfig.json");
+  const absFiles = files.map((f) => NodePath.resolve(gitRoot, f));
+  const tmpName = `.sfci-tsconfig-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`;
+  const tmpConfig = NodePath.join(cwd, tmpName);
   try {
-    const config: Record<string, unknown> = {
-      compilerOptions: {
-        noEmit: true,
-        strict: true,
-        skipLibCheck: true,
-        module: "NodeNext",
-        moduleResolution: "NodeNext",
-        target: "ES2023",
-        allowImportingTsExtensions: true,
-      },
-      // Override inherited include/exclude so selective runs do not recheck the whole project.
-      include: [],
-      exclude: [],
-      files: files.map((f) => NodePath.resolve(cwd, f)),
-    };
-    if (tsconfig) config["extends"] = tsconfig;
+    const config: Record<string, unknown> = tsconfig
+      ? {
+          extends: toPosix(NodePath.relative(cwd, tsconfig)).startsWith(".")
+            ? toPosix(NodePath.relative(cwd, tsconfig))
+            : `./${toPosix(NodePath.relative(cwd, tsconfig))}`,
+          compilerOptions: {
+            noEmit: true,
+          },
+          include: [],
+          exclude: [],
+          files: absFiles,
+        }
+      : {
+          compilerOptions: {
+            noEmit: true,
+            strict: true,
+            skipLibCheck: true,
+            module: "NodeNext",
+            moduleResolution: "NodeNext",
+            target: "ES2023",
+            allowImportingTsExtensions: true,
+          },
+          include: [],
+          exclude: [],
+          files: absFiles,
+        };
     NodeFS.writeFileSync(tmpConfig, `${JSON.stringify(config, null, 2)}\n`);
     return spawnTool(bin, ["--noEmit", "--pretty", "false", "-p", tmpConfig], cwd);
   } finally {
-    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+    NodeFS.rmSync(tmpConfig, { force: true });
   }
 }
 
 export class DefaultLintCommandRunner implements LintCommandRunner {
   run(tool: LintTool, files: string[], cwd: string, runAll: boolean): LintCommandResult {
     const gitRoot = new GitVcsAdapter().getRepoRoot(cwd) ?? cwd;
+    const relFiles = files.map((f) => {
+      const rel = toPosix(NodePath.relative(cwd, NodePath.resolve(gitRoot, f)));
+      return rel || ".";
+    });
     if (tool === "biome") {
       const bin = resolveBin(cwd, gitRoot, ["biome"]);
       if (!bin) return { exitCode: 2, stdout: "", stderr: "biome binary not found\n" };
-      return spawnTool(bin, runAll ? ["check"] : ["check", ...files], cwd);
+      return spawnTool(bin, runAll ? ["check"] : ["check", ...relFiles], cwd);
     }
     if (tool === "eslint") {
       const bin = resolveBin(cwd, gitRoot, ["eslint"]);
       if (!bin) return { exitCode: 2, stdout: "", stderr: "eslint binary not found\n" };
-      return spawnTool(bin, runAll ? ["."] : files, cwd);
+      return spawnTool(bin, runAll ? ["."] : relFiles, cwd);
     }
     if (tool === "ruff") {
       const bin = resolveBin(cwd, gitRoot, ["ruff"]);
       if (!bin) return { exitCode: 2, stdout: "", stderr: "ruff binary not found\n" };
-      return spawnTool(bin, runAll ? ["check", "."] : ["check", ...files], cwd);
+      return spawnTool(bin, runAll ? ["check", "."] : ["check", ...relFiles], cwd);
     }
     if (tool === "prettier") {
       const bin = resolveBin(cwd, gitRoot, ["prettier"]);
       if (!bin) return { exitCode: 2, stdout: "", stderr: "prettier binary not found\n" };
-      return spawnTool(bin, runAll ? ["--check", "."] : ["--check", ...files], cwd);
+      return spawnTool(bin, runAll ? ["--check", "."] : ["--check", ...relFiles], cwd);
     }
     return runTsc(cwd, gitRoot, files, runAll);
   }

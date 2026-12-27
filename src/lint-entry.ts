@@ -9,6 +9,7 @@
 import { spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import {
   isLintableFile,
   isLintConfigFile,
@@ -92,14 +93,12 @@ function canSkipWithoutRunner(scope: string, tool: LintTool | "auto", base: stri
   );
 }
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+export async function runLintCli(args: string[]): Promise<number> {
   if (args.includes("--help") || args.includes("-h")) {
     process.stdout.write(
-      "Usage: node src/lint-entry.ts [--tool auto|biome|eslint|ruff|prettier|tsc] [--base <ref>] [--scope <dir>]\n",
+      "Usage: sfci lint [--tool auto|biome|eslint|ruff|prettier|tsc] [--base <ref>] [--scope <dir>]\n",
     );
-    process.exitCode = 0;
-    return;
+    return 0;
   }
 
   const tool = parseLintTool(parseFlag(args, "--tool") ?? "auto");
@@ -108,8 +107,7 @@ async function main(): Promise<void> {
 
   if (canSkipWithoutRunner(scope, tool, base)) {
     process.stdout.write("sfci lint: 0 files to lint (skipped 100%)\n");
-    process.exitCode = 0;
-    return;
+    return 0;
   }
 
   const { runSelectiveLint } = await import("./adapters/lint/lint-runner.ts");
@@ -120,10 +118,19 @@ async function main(): Promise<void> {
     scope: ".",
   });
   process.stdout.write(result.stdout);
-  process.exitCode = result.exitCode;
+  return result.exitCode;
 }
 
-main().catch((err) => {
-  process.stderr.write(`${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
-  process.exitCode = 1;
-});
+if (
+  process.argv[1] &&
+  NodeURL.pathToFileURL(NodePath.resolve(process.argv[1])).href === import.meta.url
+) {
+  runLintCli(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err) => {
+      process.stderr.write(`${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
+      process.exitCode = 1;
+    });
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-sfci End-to-End Adversarial Battle-Test Gauntlet (46 Python cases + 18 TypeScript cases = 64 cases).
+sfci End-to-End Adversarial Battle-Test Gauntlet (73 Python cases + 41 TypeScript/Node cases = 114 cases).
 
 Drives BOTH Python and TypeScript gauntlets through the REAL shipping path:
   - Python: `node src/action-entry.ts` -> `pytest -p sfci_py.pytest_sfci` -> `src/cli.ts`
@@ -431,7 +431,7 @@ def run_action_entry(
     mode: str,
     env_overrides: dict[str, str] | None = None,
     hmac_key: str | None = GAUNTLET_HMAC_KEY,
-    disable_strace: bool = True,
+    disable_strace: bool = False,
     pytest_args: str = "-q --tb=no",
 ) -> tuple[int, dict[str, str], str]:
     with tempfile.NamedTemporaryFile(prefix="sfci-ghout-", suffix=".txt", delete=False) as tf:
@@ -494,27 +494,44 @@ def run_standalone_python_council3_cases() -> int:
         if not ok and detail:
             print(detail[:500])
 
-    # Case 51: Linux strace with ctypes.CDLL(None).system(...) external flag (strace ENABLED)
-    with tempfile.TemporaryDirectory(prefix="sfci-py-strace-ctypes-") as td:
+    # Case 51: Linux strace with ctypes.CDLL(None).system(...) external flag OUTSIDE repo
+    with (
+        tempfile.TemporaryDirectory(prefix="sfci-py-strace-ctypes-") as td,
+        tempfile.TemporaryDirectory(prefix="sfci-py-strace-ext-") as ext_td,
+    ):
         r = Path(td)
+        ext_flag = Path(ext_td) / "ext.flag"
         (r / "test_ctypes.py").write_text(
             "import ctypes\n"
-            "from pathlib import Path\n"
             "def test_ctypes_sys():\n"
-            "    flag = Path(__file__).resolve().parent / 'ext.flag'\n"
-            "    rc = ctypes.CDLL(None).system(f'test ! -f {flag}'.encode())\n"
+            f"    rc = ctypes.CDLL(None).system('test ! -f {ext_flag}'.encode())\n"
             "    assert rc == 0\n"
             "def test_pure():\n"
             "    assert 1 + 1 == 2\n"
         )
         _init_git(r)
         rc_rec, _, out_rec = run_action_entry(r, "record", disable_strace=False)
-        (r / "ext.flag").write_text("boom\n")
+        g51 = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8")) if (r / ".sfci" / "graph.json").exists() else {}
+        ctypes_rec = [t for t in g51.get("tests", []) if "test_ctypes_sys" in t["id"]]
+        is_unskippable = bool(ctypes_rec and ctypes_rec[0]["unskippable"] is True)
+        ext_flag.write_text("boom\n")
         gt_rc, gt_fail = run_pytest_ground_truth(r)
         rc_sel, outputs, out_sel = run_action_entry(r, "select", disable_strace=False)
         sel_fail = set(parse_pytest_failed(out_sel))
-        ok = rc_rec == 0 and gt_rc != 0 and bool(gt_fail) and rc_sel != 0 and set(gt_fail) <= sel_fail
-        report(ok, "51. Linux strace captures ctypes.CDLL(None).system() external flag", out_rec + out_sel)
+        ok = (
+            rc_rec == 0
+            and is_unskippable
+            and outputs.get("run-all") == "false"
+            and gt_rc != 0
+            and bool(gt_fail)
+            and rc_sel != 0
+            and set(gt_fail) <= sel_fail
+        )
+        report(
+            ok,
+            "51. Linux strace captures ctypes.CDLL(None).system() external flag (outside repo, run-all=false)",
+            f"unskippable={is_unskippable} out={outputs}\n{out_rec}{out_sel}",
+        )
 
     # Case 52: @pytest.mark.parametrize with secret env var -> zero plaintext leak in graph.json
     with tempfile.TemporaryDirectory(prefix="sfci-py-param-secret-") as td:
@@ -641,6 +658,449 @@ def run_standalone_python_council3_cases() -> int:
             and outputs.get("skipped-tests") == "2"
         )
         report(ok, "57. Python 0-selected exit-5 -> exit 0 + strace record", out_rec + out_sel)
+
+    return failures
+
+
+def run_standalone_python_council4_cases() -> int:
+    """Run 16 isolated Council #4 regression cases (Cases 58-73) and return failure count."""
+    import random
+
+    failures = 0
+
+    def report(ok: bool, label: str, detail: str = "") -> None:
+        nonlocal failures
+        if not ok:
+            failures += 1
+        status = "PASS" if ok else "FAIL"
+        print(f"{status:10s} | council4         | {label}")
+        if not ok and detail:
+            print(detail[:500])
+
+    # Case 58: 2-file Python cached import-time VALUE = default() + s.json + BOOT_ENV
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-58-") as td:
+        r = Path(td)
+        (r / "s.json").write_text(json.dumps({"v": 1}))
+        (r / "defaults.py").write_text("def default_val():\n    return 10\n")
+        (r / "shared_mod.py").write_text(
+            "import json, os\n"
+            "from pathlib import Path\n"
+            "from defaults import default_val\n"
+            "VALUE = default_val()\n"
+            "DATA = json.loads((Path(__file__).resolve().parent / 's.json').read_text())['v']\n"
+            "BOOT = os.environ.get('SFCI_C4_BOOT', 'dev')\n"
+        )
+        (r / "test_a.py").write_text(
+            "import shared_mod\n"
+            "def test_a(): assert shared_mod.VALUE == 10\n"
+        )
+        (r / "test_b.py").write_text(
+            "import shared_mod\n"
+            "def test_b_val(): assert shared_mod.VALUE == 10\n"
+            "def test_b_data(): assert shared_mod.DATA == 1\n"
+            "def test_b_boot(): assert shared_mod.BOOT == 'dev'\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        # 1) Mutate defaults.default_val -> test_b_val must fail too
+        (r / "defaults.py").write_text("def default_val():\n    return 99\n")
+        _, gt1 = run_pytest_ground_truth(r)
+        rc1, _, out1 = run_action_entry(r, "select")
+        ok1 = rc1 != 0 and set(gt1) <= set(parse_pytest_failed(out1)) and any("test_b_val" in x for x in gt1)
+        (r / "defaults.py").write_text("def default_val():\n    return 10\n")
+        # 2) Mutate s.json -> test_b_data must fail
+        (r / "s.json").write_text(json.dumps({"v": 2}))
+        _, gt2 = run_pytest_ground_truth(r)
+        rc2, _, out2 = run_action_entry(r, "select")
+        ok2 = rc2 != 0 and set(gt2) <= set(parse_pytest_failed(out2)) and any("test_b_data" in x for x in gt2)
+        (r / "s.json").write_text(json.dumps({"v": 1}))
+        # 3) Mutate SFCI_C4_BOOT -> test_b_boot must fail
+        _, gt3 = run_pytest_ground_truth(r, env_overrides={"SFCI_C4_BOOT": "prod"})
+        rc3, _, out3 = run_action_entry(r, "select", env_overrides={"SFCI_C4_BOOT": "prod"})
+        ok3 = rc3 != 0 and set(gt3) <= set(parse_pytest_failed(out3)) and any("test_b_boot" in x for x in gt3)
+        report(rc_rec == 0 and ok1 and ok2 and ok3, "58. 2-file cached import-time VALUE=default() + s.json + BOOT_ENV", f"{ok1},{ok2},{ok3}\n{out_rec}{out1}{out2}{out3}")
+
+    # Case 59: strace shared session fixture C/open IO propagated to 2nd consumer test
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-59-") as td:
+        r = Path(td)
+        (r / "cfg.txt").write_text("alpha")
+        (r / "conftest.py").write_text(
+            "import ctypes, pytest\n"
+            "from pathlib import Path\n"
+            "@pytest.fixture(scope='session')\n"
+            "def c_cfg():\n"
+            "    libc = ctypes.CDLL(None)\n"
+            "    p = str(Path(__file__).resolve().parent / 'cfg.txt').encode()\n"
+            "    fd = libc.open(p, 0)\n"
+            "    buf = ctypes.create_string_buffer(32)\n"
+            "    n = libc.read(fd, buf, 32)\n"
+            "    libc.close(fd)\n"
+            "    return buf.raw[:n].decode()\n"
+        )
+        (r / "test_s1.py").write_text("def test_first(c_cfg): assert c_cfg == 'alpha'\n")
+        (r / "test_s2.py").write_text("def test_second(c_cfg): assert c_cfg == 'alpha'\n")
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record", disable_strace=False)
+        (r / "cfg.txt").write_text("beta")
+        _, gt = run_pytest_ground_truth(r)
+        rc_sel, _, out_sel = run_action_entry(r, "select", disable_strace=False)
+        sel_f = set(parse_pytest_failed(out_sel))
+        ok = rc_rec == 0 and len(gt) == 2 and rc_sel != 0 and set(gt) <= sel_f
+        report(ok, "59. strace shared session fixture C/open IO propagated to 2nd test", f"gt={gt} sel={sel_f}\n{out_rec}{out_sel}")
+
+    # Case 60: strace monkeypatch.chdir() relative C/open path resolved cleanly
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-60-") as td:
+        r = Path(td)
+        (r / "sub").mkdir()
+        (r / "sub" / "rel.txt").write_text("ok")
+        (r / "test_chdir.py").write_text(
+            "import ctypes\n"
+            "from pathlib import Path\n"
+            "def test_rel_c_open(monkeypatch):\n"
+            "    monkeypatch.chdir(Path(__file__).resolve().parent / 'sub')\n"
+            "    libc = ctypes.CDLL(None)\n"
+            "    fd = libc.open(b'rel.txt', 0)\n"
+            "    buf = ctypes.create_string_buffer(16)\n"
+            "    n = libc.read(fd, buf, 16)\n"
+            "    libc.close(fd)\n"
+            "    assert buf.raw[:n].decode() == 'ok'\n"
+            "def test_unrelated():\n"
+            "    assert 1 == 1\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record", disable_strace=False)
+        (r / "sub" / "rel.txt").write_text("bad")
+        _, gt = run_pytest_ground_truth(r)
+        rc_sel, outputs, out_sel = run_action_entry(r, "select", disable_strace=False)
+        sel_f = set(parse_pytest_failed(out_sel))
+        ok = rc_rec == 0 and bool(gt) and rc_sel != 0 and set(gt) <= sel_f and outputs.get("run-all") == "false"
+        report(ok, "60. strace monkeypatch.chdir() relative C/open path resolved cleanly", f"out={outputs} gt={gt} sel={sel_f}\n{out_sel}")
+
+    # Case 61: strace import-time C/open IO captured for importing tests
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-61-") as td:
+        r = Path(td)
+        (r / "boot.bin").write_text("v1")
+        (r / "c_loader.py").write_text(
+            "import ctypes\n"
+            "from pathlib import Path\n"
+            "def _read():\n"
+            "    libc = ctypes.CDLL(None)\n"
+            "    p = str(Path(__file__).resolve().parent / 'boot.bin').encode()\n"
+            "    fd = libc.open(p, 0)\n"
+            "    buf = ctypes.create_string_buffer(16)\n"
+            "    n = libc.read(fd, buf, 16)\n"
+            "    libc.close(fd)\n"
+            "    return buf.raw[:n].decode()\n"
+            "BOOT_VAL = _read()\n"
+        )
+        (r / "test_c1.py").write_text("import c_loader\ndef test_1(): assert c_loader.BOOT_VAL == 'v1'\n")
+        (r / "test_c2.py").write_text("import c_loader\ndef test_2(): assert c_loader.BOOT_VAL == 'v1'\n")
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record", disable_strace=False)
+        (r / "boot.bin").write_text("v2")
+        _, gt = run_pytest_ground_truth(r)
+        rc_sel, _, out_sel = run_action_entry(r, "select", disable_strace=False)
+        sel_f = set(parse_pytest_failed(out_sel))
+        ok = rc_rec == 0 and len(gt) == 2 and rc_sel != 0 and set(gt) <= sel_f
+        report(ok, "61. strace import-time C/open IO captured for all importing tests", f"gt={gt} sel={sel_f}\n{out_sel}")
+
+    # Case 62: functools.cached_property hit replay
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-62-") as td:
+        r = Path(td)
+        (r / "cp_mod.py").write_text(
+            "import functools\n"
+            "def compute_seed():\n"
+            "    return 42\n"
+            "class Holder:\n"
+            "    @functools.cached_property\n"
+            "    def val(self):\n"
+            "        return compute_seed()\n"
+            "HOLDER = Holder()\n"
+        )
+        (r / "test_cp.py").write_text(
+            "from cp_mod import HOLDER\n"
+            "def test_warm(): assert HOLDER.val == 42\n"
+            "def test_hit(): assert HOLDER.val == 42\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        (r / "cp_mod.py").write_text((r / "cp_mod.py").read_text().replace("return 42", "return 99"))
+        _, gt = run_pytest_ground_truth(r)
+        rc_sel, _, out_sel = run_action_entry(r, "select")
+        sel_f = set(parse_pytest_failed(out_sel))
+        ok = rc_rec == 0 and len(gt) == 2 and rc_sel != 0 and set(gt) <= sel_f
+        report(ok, "62. functools.cached_property hit replay catches 2nd test", f"gt={gt} sel={sel_f}\n{out_sel}")
+
+    # Case 63: Fixture name clobbering across modules
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-63-") as td:
+        r = Path(td)
+        (r / "helper_a.py").write_text("def val_a(): return 'A'\n")
+        (r / "helper_b.py").write_text("def val_b(): return 'B'\n")
+        (r / "test_fix_a.py").write_text(
+            "import pytest, helper_a\n"
+            "@pytest.fixture(scope='module')\n"
+            "def db(): return helper_a.val_a()\n"
+            "def test_a1(db): assert db == 'A'\n"
+            "def test_a2(db): assert db == 'A'\n"
+        )
+        (r / "test_fix_b.py").write_text(
+            "import pytest, helper_b\n"
+            "@pytest.fixture(scope='module')\n"
+            "def db(): return helper_b.val_b()\n"
+            "def test_b1(db): assert db == 'B'\n"
+            "def test_b2(db): assert db == 'B'\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        (r / "helper_a.py").write_text("def val_a(): return 'A2'\n")
+        _, gt = run_pytest_ground_truth(r)
+        rc_sel, outputs, out_sel = run_action_entry(r, "select")
+        sel_f = set(parse_pytest_failed(out_sel))
+        ok = rc_rec == 0 and len(gt) == 2 and rc_sel != 0 and set(gt) <= sel_f and outputs.get("selected-tests") == "2"
+        report(ok, "63. Fixture identity by id(fixturedef) prevents cross-module name clobber", f"out={outputs} gt={gt} sel={sel_f}\n{out_sel}")
+
+    # Case 64: self._d and ClassDef state mutator across tests
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-64-") as td:
+        r = Path(td)
+        (r / "store.py").write_text(
+            "def seed_val():\n"
+            "    return 'v1'\n"
+            "class Cache:\n"
+            "    items = {}\n"
+            "    def __init__(self):\n"
+            "        self._d = {}\n"
+            "    def put(self, k):\n"
+            "        self._d[k] = seed_val()\n"
+            "        Cache.items[k] = self._d[k]\n"
+            "    def get(self, k):\n"
+            "        return self._d.get(k)\n"
+            "GLOBAL_CACHE = Cache()\n"
+        )
+        (r / "test_mut.py").write_text(
+            "from store import GLOBAL_CACHE\n"
+            "def test_write():\n"
+            "    GLOBAL_CACHE.put('k')\n"
+            "    assert GLOBAL_CACHE.get('k') == 'v1'\n"
+            "def test_read():\n"
+            "    assert GLOBAL_CACHE.get('k') == 'v1'\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        (r / "store.py").write_text((r / "store.py").read_text().replace("'v1'", "'v2'"))
+        _, gt = run_pytest_ground_truth(r)
+        rc_sel, _, out_sel = run_action_entry(r, "select")
+        sel_f = set(parse_pytest_failed(out_sel))
+        ok = rc_rec == 0 and len(gt) == 2 and rc_sel != 0 and set(gt) <= sel_f
+        report(ok, "64. self._d and ClassDef state mutator propagates edges to reader test", f"gt={gt} sel={sel_f}\n{out_sel}")
+
+    # Case 65: Installed src/ package from site-packages (pip install .) marks unskippable
+    with (
+        tempfile.TemporaryDirectory(prefix="sfci-py-c4-65-") as td,
+        tempfile.TemporaryDirectory(prefix="sfci-py-c4-sp-") as sp_td,
+    ):
+        r = Path(td)
+        sp = Path(sp_td) / "site-packages"
+        (r / "src" / "instpkg").mkdir(parents=True)
+        (r / "src" / "instpkg" / "__init__.py").write_text("def greet(): return 'hi'\n")
+        (sp / "instpkg").mkdir(parents=True)
+        (sp / "instpkg" / "__init__.py").write_text("def greet(): return 'hi'\n")
+        (r / "test_inst.py").write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(sp)!r})\n"
+            "import instpkg\n"
+            "def test_greet(): assert instpkg.greet() == 'hi'\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        g = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8")) if (r / ".sfci" / "graph.json").exists() else {}
+        ok = rc_rec == 0 and bool(g.get("tests")) and g["tests"][0]["unskippable"] is True
+        report(ok, "65. Installed src/ package in site-packages marks test unskippable", f"graph={g.get('tests')}\n{out_rec}")
+
+    # Case 66: Python source-read-as-text (.py read as raw asset catches comment edit)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-66-") as td:
+        r = Path(td)
+        (r / "mod.py").write_text("def f():\n    return 1\n")
+        (r / "test_lint_style.py").write_text(
+            "from pathlib import Path\n"
+            "def test_no_todo():\n"
+            "    txt = (Path(__file__).resolve().parent / 'mod.py').read_text()\n"
+            "    assert 'TODO' not in txt\n"
+            "def test_unrelated():\n"
+            "    assert 1 == 1\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        (r / "mod.py").write_text("# TODO fix\ndef f():\n    return 1\n")
+        _, gt = run_pytest_ground_truth(r)
+        rc_sel, outputs, out_sel = run_action_entry(r, "select")
+        sel_f = set(parse_pytest_failed(out_sel))
+        ok = rc_rec == 0 and bool(gt) and rc_sel != 0 and set(gt) <= sel_f
+        report(ok, "66. Python source-read-as-text (.py raw asset catches comment edit)", f"out={outputs} gt={gt} sel={sel_f}\n{out_sel}")
+
+    # Case 67: pytest.ini read-as-asset still fails open globally (run-all=true)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-67-") as td:
+        r = Path(td)
+        (r / "pytest.ini").write_text("[pytest]\naddopts = -q\n")
+        (r / "test_ini.py").write_text(
+            "from pathlib import Path\n"
+            "def test_reads_ini():\n"
+            "    assert '[pytest]' in (Path(__file__).resolve().parent / 'pytest.ini').read_text()\n"
+            "def test_other():\n"
+            "    assert 1 == 1\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        (r / "pytest.ini").write_text("[pytest]\naddopts = -q --strict-markers\n")
+        rc_sel, outputs, out_sel = run_action_entry(r, "select")
+        ok = rc_rec == 0 and rc_sel == 0 and outputs.get("run-all") == "true" and outputs.get("selected-tests") == "2"
+        report(ok, "67. pytest.ini read-as-asset still fails open globally (run-all=true)", f"out={outputs}\n{out_sel}")
+
+    # Case 68: Tracked src/tool/venv/core.py never filtered out of git diff
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-68-") as td:
+        r = Path(td)
+        (r / "src" / "tool" / "venv").mkdir(parents=True)
+        (r / "src" / "tool" / "__init__.py").write_text("")
+        (r / "src" / "tool" / "venv" / "__init__.py").write_text("")
+        (r / "src" / "tool" / "venv" / "core.py").write_text("def version(): return 1\n")
+        (r / "test_venv_pkg.py").write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, str(Path(__file__).resolve().parent / 'src'))\n"
+            "from tool.venv.core import version\n"
+            "def test_ver(): assert version() == 1\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        (r / "src" / "tool" / "venv" / "core.py").write_text("def version(): return 2\n")
+        _, gt = run_pytest_ground_truth(r)
+        rc_sel, _, out_sel = run_action_entry(r, "select")
+        sel_f = set(parse_pytest_failed(out_sel))
+        ok = rc_rec == 0 and bool(gt) and rc_sel != 0 and set(gt) <= sel_f
+        report(ok, "68. Tracked src/tool/venv/core.py never filtered out of git diff", f"gt={gt} sel={sel_f}\n{out_sel}")
+
+    # Case 69: DB_URL + multiline PRIVATE_PEM_KEY scrubbed from graph.json
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-69-") as td:
+        r = Path(td)
+        db_url = "postgres://admin:superpass99@db.internal:5432/prod"
+        pem_val = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"
+        (r / "test_secrets.py").write_text(
+            "import os, pytest\n"
+            "@pytest.mark.parametrize('u', [os.environ.get('DB_URL', ''), os.environ.get('PRIVATE_PEM_KEY', '')])\n"
+            "def test_s(u): assert len(u) > 0\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(
+            r, "record", env_overrides={"DB_URL": db_url, "PRIVATE_PEM_KEY": pem_val}
+        )
+        raw = (r / ".sfci" / "graph.json").read_text(encoding="utf-8") if (r / ".sfci" / "graph.json").exists() else ""
+        ok = (
+            rc_rec == 0
+            and bool(raw)
+            and "superpass99" not in raw
+            and "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw" not in raw
+        )
+        report(ok, "69. DB_URL + multiline PRIVATE_PEM_KEY scrubbed from graph.json", out_rec)
+
+    # Case 70: POSTGRES_PASSWORD=postgres benign collision skips cache save without crashing
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-70-") as td:
+        r = Path(td)
+        (r / "postgres.py").write_text("def ping(): return 'ok'\n")
+        (r / "test_pg.py").write_text("import postgres\ndef test_ping(): assert postgres.ping() == 'ok'\n")
+        _init_git(r)
+        rc_rec, outputs, out_rec = run_action_entry(
+            r,
+            "record",
+            env_overrides={
+                "POSTGRES_PASSWORD": "postgres",
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": "refs/heads/main",
+            },
+        )
+        ok = (
+            rc_rec == 0
+            and outputs.get("should-save-cache") == "false"
+            and not (r / ".sfci" / "graph.json").exists()
+        )
+        report(ok, "70. POSTGRES_PASSWORD=postgres benign collision skips cache save (exit 0)", f"out={outputs}\n{out_rec}")
+
+    # Case 71: Dirty working tree tracked file refuses should-save-cache=true
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-71-") as td:
+        r = Path(td)
+        (r / "calc.py").write_text("def f(): return 1\n")
+        (r / "test_c.py").write_text("import calc\ndef test_f(): assert calc.f() == 1\n")
+        _init_git(r)
+        # Dirty tracked file without committing
+        (r / "calc.py").write_text("# dirty local edit\ndef f(): return 1\n")
+        rc_rec, outputs, out_rec = run_action_entry(
+            r,
+            "record",
+            env_overrides={
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": "refs/heads/main",
+            },
+        )
+        ok = rc_rec == 0 and outputs.get("should-save-cache") == "false"
+        report(ok, "71. Dirty working tree tracked file sets should-save-cache=false", f"out={outputs}\n{out_rec}")
+
+    # Case 72: Stripped envSnapshot: {} rejected by graph cross-ref integrity (fails open)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-72-") as td:
+        r = Path(td)
+        (r / "test_env_xref.py").write_text(
+            "import os\n"
+            "def test_e(): assert os.environ.get('MY_FLAG', 'a') == 'a'\n"
+            "def test_other(): assert 1 == 1\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        gp = r / ".sfci" / "graph.json"
+        g = json.loads(gp.read_text(encoding="utf-8"))
+        g["envSnapshot"] = {}
+        gp.write_text(json.dumps(g, indent=2), encoding="utf-8")
+        rc_sel, outputs, out_sel = run_action_entry(r, "select")
+        ok = rc_rec == 0 and rc_sel == 0 and outputs.get("run-all") == "true"
+        report(ok, "72. Stripped envSnapshot: {} rejected by cross-ref integrity (run-all=true)", f"out={outputs}\n{out_sel}")
+
+    # Case 73: Fast 10-trial randomized differential mutation test (0 misses)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-73-") as td:
+        r = Path(td)
+        (r / "ops.py").write_text(
+            "BASE = 1\n"
+            + "\n".join(f"def op_{i}(x):\n    return x + {i} + BASE\n" for i in range(6))
+        )
+        (r / "data.json").write_text(json.dumps({"k": 5}))
+        (r / "test_ops.py").write_text(
+            "import json, os, ops\n"
+            "from pathlib import Path\n"
+            + "\n".join(f"def test_op_{i}(): assert ops.op_{i}(10) == {11 + i}\n" for i in range(6))
+            + "def test_json(): assert json.loads((Path(__file__).resolve().parent / 'data.json').read_text())['k'] == 5\n"
+            + "def test_env(): assert os.environ.get('SFCI_RAND_MODE', 'ok') == 'ok'\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        orig_ops = (r / "ops.py").read_text()
+        orig_json = (r / "data.json").read_text()
+        rng = random.Random(42)
+        rand_misses = 0
+        for trial in range(10):
+            (r / "ops.py").write_text(orig_ops)
+            (r / "data.json").write_text(orig_json)
+            env_ov = None
+            kind = rng.choice(["fn", "const", "json", "env"])
+            if kind == "fn":
+                idx = rng.randrange(6)
+                (r / "ops.py").write_text(orig_ops.replace(f"return x + {idx} + BASE", f"return x + {idx + 99} + BASE"))
+            elif kind == "const":
+                (r / "ops.py").write_text(orig_ops.replace("BASE = 1", "BASE = 99"))
+            elif kind == "json":
+                (r / "data.json").write_text(json.dumps({"k": 99}))
+            else:
+                env_ov = {"SFCI_RAND_MODE": "broken"}
+            gt_rc, gt_f = run_pytest_ground_truth(r, env_overrides=env_ov)
+            rc_s, _, out_s = run_action_entry(r, "select", env_overrides=env_ov)
+            sel_f = set(parse_pytest_failed(out_s))
+            if gt_rc == 0 or not gt_f or rc_s == 0 or not (set(gt_f) <= sel_f):
+                rand_misses += 1
+        report(rc_rec == 0 and rand_misses == 0, "73. 10-trial randomized differential mutation test (0 misses)", f"rand_misses={rand_misses}\n{out_rec}")
 
     return failures
 
@@ -887,8 +1347,9 @@ def main() -> int:
 
             reset_repo()
             failed_cases += run_standalone_python_council3_cases()
+            failed_cases += run_standalone_python_council4_cases()
 
-            total_py = len(cases) + 7
+            total_py = len(cases) + 7 + 16
             print(
                 f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "

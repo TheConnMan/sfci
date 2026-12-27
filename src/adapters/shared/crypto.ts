@@ -93,6 +93,7 @@ export function resolveCurrentRuntimeValue(key: string): string {
   if (key === "runtime:arch") return process.arch;
   if (key === "runtime:python") return getCurrentPythonVersion();
   if (key === "config:pytest") return (process.env["SFCI_INPUT_PYTEST_ARGS"] ?? "").trim();
+  if (key === "config:node-test") return (process.env["SFCI_INPUT_NODE_TEST_ARGS"] ?? "").trim();
   return "UNKNOWN_RUNTIME_KEY";
 }
 

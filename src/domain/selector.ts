@@ -49,16 +49,34 @@ const CONFIG_BASENAMES = new Set([
   "makefile",
 ]);
 
+const SAFE_TRACKED_DIR_EXTENSIONS = new Set([
+  ".sql",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".txt",
+  ".csv",
+  ".xml",
+  ".toml",
+  ".html",
+]);
+
 function immediateParentDir(relPath: string): string {
   const idx = relPath.lastIndexOf("/");
   return idx === -1 ? "." : relPath.slice(0, idx);
 }
 
+function fileExtensionLower(relPath: string): string {
+  const base = relPath.split("/").pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  return dot <= 0 ? "" : base.slice(dot).toLowerCase();
+}
+
 /**
- * Exempts an unrecognized file ONLY when it is a proven addition or deletion directly inside
- * a tracked non-root directory whose listing hash actually changed (so dirReads catches it).
- * Never lets dirHashes["."] disable fail-open across the repository, and never exempts
- * modifications to existing unknown files alongside a sibling addition.
+ * Exempts an unrecognized file ONLY when it is a proven addition or deletion of a known
+ * plain data/asset extension directly inside a tracked non-root directory whose listing
+ * hash actually changed (so dirReads catches it). Never lets a single test's directory
+ * read exempt unknown binary/style/snapshot/doc types (.wasm, .snap, .css, .dat, .md, etc.).
  */
 function isCoveredByTrackedParentDir(
   relPath: string,
@@ -67,6 +85,7 @@ function isCoveredByTrackedParentDir(
   addedOrDeletedSet: Set<string>,
 ): boolean {
   if (!addedOrDeletedSet.has(relPath)) return false;
+  if (!SAFE_TRACKED_DIR_EXTENSIONS.has(fileExtensionLower(relPath))) return false;
   const parent = immediateParentDir(relPath);
   if (parent === "." || parent === "") return false;
   if (!Object.hasOwn(graphDirHashes, parent)) return false;
@@ -184,6 +203,9 @@ export async function selectAffectedTests(
     const baseName = rel.split("/").pop()?.toLowerCase() ?? "";
     if (baseName === "conftest.py") {
       return runAllPlan(graph, `pytest conftest changed: ${rel}`, liveTests);
+    }
+    if (CONFIG_BASENAMES.has(baseName) || baseName.startsWith(".env")) {
+      return runAllPlan(graph, `config or env file changed: ${rel}`, liveTests);
     }
     const isKnownTestFile = Object.hasOwn(graph.testFileHashes, rel) || discoveredFiles.has(rel);
     const isKnownAsset = Object.hasOwn(graph.assetHashes, rel);

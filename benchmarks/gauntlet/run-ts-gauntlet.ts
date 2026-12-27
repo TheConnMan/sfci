@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * sfci End-to-End Adversarial Battle-Test Gauntlet (TypeScript + Vitest V8) - 18 cases.
+ * sfci End-to-End Adversarial Battle-Test Gauntlet (TypeScript + Vitest V8 + Node) - 41 cases.
  *
  * Drives EVERY case through the REAL `src/action-entry.ts` pipeline (whole-file execution
  * without `-t`, fast git+fs reconciliation, executed-count invariant, monorepo scope,
@@ -50,17 +50,19 @@ function parseVitestJsonReport(jsonPath: string): {
     for (const suite of parsed.testResults ?? []) {
       const suiteName = suite.name ? NodePath.basename(suite.name) : "";
       const assertions = suite.assertionResults ?? [];
-      if (assertions.length === 0 && suite.status === "failed") {
-        failedIds.add(`${suiteName}::<suite-error>`);
-      }
+      let anyAssertionFailed = false;
       for (const a of assertions) {
         const id = `${suiteName}::${a.fullName ?? ""}`;
         if (a.status === "passed" || a.status === "failed") {
           executedIds.add(id);
         }
         if (a.status === "failed") {
+          anyAssertionFailed = true;
           failedIds.add(id);
         }
+      }
+      if (suite.status === "failed" && !anyAssertionFailed) {
+        failedIds.add(`${suiteName}::<suite-error>`);
       }
     }
   } catch {
@@ -368,17 +370,27 @@ function runStandaloneTsCouncil3Cases(): number {
       initGit(dir);
       const rec = runActionEntry(dir, "record");
       NodeFS.writeFileSync(NodePath.join(dir, "src/a.ts"), "export function fnA() { return 9; }\n");
+      const gtA = runVitestGroundTruth(dir);
       const selA = runActionEntry(dir, "select");
+      const okA =
+        gtA.failedIds.size > 0 &&
+        selA.exitCode !== 0 &&
+        [...gtA.failedIds].every((id) => selA.failedIds.has(id)) &&
+        selA.outputs["selected-tests"] === "1";
       NodeFS.writeFileSync(NodePath.join(dir, "src/a.ts"), "export function fnA() { return 1; }\n");
       NodeFS.writeFileSync(NodePath.join(dir, "src/b.ts"), "export function fnB() { return 8; }\n");
+      const gtB = runVitestGroundTruth(dir);
       const selB = runActionEntry(dir, "select");
-      const ok =
-        rec.exitCode === 0 &&
-        selA.exitCode !== 0 &&
-        selA.outputs["selected-tests"] === "1" &&
+      const okB =
+        gtB.failedIds.size > 0 &&
         selB.exitCode !== 0 &&
+        [...gtB.failedIds].every((id) => selB.failedIds.has(id)) &&
         selB.outputs["selected-tests"] === "1";
-      report(ok, "TS20. Custom vitest include (**/*_test.ts) + src/build/m.test.ts", selA.logs + selB.logs);
+      report(
+        rec.exitCode === 0 && okA && okB,
+        "TS20. Custom vitest include (**/*_test.ts) + src/build/m.test.ts",
+        selA.logs + selB.logs,
+      );
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
@@ -406,8 +418,14 @@ function runStandaloneTsCouncil3Cases(): number {
       initGit(dir);
       const rec = runActionEntry(dir, "record");
       NodeFS.writeFileSync(NodePath.join(dir, "boot.json"), JSON.stringify({ tag: "v2" }));
+      const gt = runVitestGroundTruth(dir);
       const sel = runActionEntry(dir, "select");
-      report(rec.exitCode === 0 && sel.exitCode !== 0, "TS21. User setupFiles order (unshift) captures boot asset", rec.logs + sel.logs);
+      const ok =
+        rec.exitCode === 0 &&
+        gt.failedIds.size > 0 &&
+        sel.exitCode !== 0 &&
+        [...gt.failedIds].every((id) => sel.failedIds.has(id));
+      report(ok, "TS21. User setupFiles order (unshift) captures boot asset", rec.logs + sel.logs);
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
@@ -441,11 +459,25 @@ function runStandaloneTsCouncil3Cases(): number {
       initGit(dir);
       const rec = runActionEntry(dir, "record");
       NodeFS.writeFileSync(NodePath.join(dir, "hook.json"), JSON.stringify({ ok: false }));
+      const gt1 = runVitestGroundTruth(dir);
       const sel1 = runActionEntry(dir, "select");
+      const ok1 =
+        gt1.failedIds.size > 0 &&
+        sel1.exitCode !== 0 &&
+        [...gt1.failedIds].every((id) => sel1.failedIds.has(id));
       NodeFS.writeFileSync(NodePath.join(dir, "hook.json"), JSON.stringify({ ok: true }));
       NodeFS.writeFileSync(NodePath.join(dir, "src/h.ts"), "export function checkHook() { return 2; }\n");
+      const gt2 = runVitestGroundTruth(dir);
       const sel2 = runActionEntry(dir, "select");
-      report(rec.exitCode === 0 && sel1.exitCode !== 0 && sel2.exitCode !== 0, "TS22. Nested describe() beforeAll and afterAll deps captured", sel1.logs + sel2.logs);
+      const ok2 =
+        gt2.failedIds.size > 0 &&
+        sel2.exitCode !== 0 &&
+        [...gt2.failedIds].every((id) => sel2.failedIds.has(id));
+      report(
+        rec.exitCode === 0 && ok1 && ok2,
+        "TS22. Nested describe() beforeAll and afterAll deps captured",
+        sel1.logs + sel2.logs,
+      );
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
@@ -499,8 +531,14 @@ function runStandaloneTsCouncil3Cases(): number {
       initGit(dir);
       const rec = runActionEntry(NodePath.join(dir, "app"), "record");
       NodeFS.writeFileSync(NodePath.join(dir, "core/dist/i.js"), "export function distVal() { return 99; }\n");
+      const gt = runVitestGroundTruth(NodePath.join(dir, "app"));
       const sel = runActionEntry(NodePath.join(dir, "app"), "select");
-      report(rec.exitCode === 0 && sel.exitCode !== 0, "TS27. Gitignored core/dist/i.js monorepo dep mutation caught", rec.logs + sel.logs);
+      const ok =
+        rec.exitCode === 0 &&
+        gt.failedIds.size > 0 &&
+        sel.exitCode !== 0 &&
+        [...gt.failedIds].every((id) => sel.failedIds.has(id));
+      report(ok, "TS27. Gitignored core/dist/i.js monorepo dep mutation caught", rec.logs + sel.logs);
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
@@ -627,6 +665,271 @@ function runStandaloneTsCouncil3Cases(): number {
           dual.logs.includes("Ambiguous language"),
         "TS32. language: auto picks python with prettier package.json and errors on dual-language",
         pyOnly.logs + dual.logs,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  return failures;
+}
+
+function runStandaloneTsCouncil4Cases(): number {
+  let failures = 0;
+  const report = (ok: boolean, label: string, detail = "") => {
+    if (!ok) failures++;
+    console.log(`${(ok ? "PASS" : "FAIL").padEnd(10)} | council4         | ${label}`);
+    if (!ok && detail) console.log(detail.slice(-500));
+  };
+
+  // TS34: Vitest test.globalSetup transitive helper edit fails open (run-all=true)
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts34-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "gs-helper.ts"),
+        `export function seedPort() { return "8080"; }\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "global-setup.ts"),
+        `import { seedPort } from "./gs-helper.ts";\nexport function setup() { process.env.SFCI_GS_PORT = seedPort(); }\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vitest.config.ts"),
+        `export default { test: { globalSetup: ["./global-setup.ts"] } };\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/gs.test.ts"),
+        `import { expect, test } from "vitest";\ntest("gs port", () => { expect(process.env.SFCI_GS_PORT).toBe("8080"); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "gs-helper.ts"),
+        `export function seedPort() { return "9090"; }\n`,
+      );
+      const gt = runVitestGroundTruth(dir);
+      const sel = runActionEntry(dir, "select");
+      const ok =
+        rec.exitCode === 0 &&
+        gt.failedIds.size > 0 &&
+        sel.exitCode !== 0 &&
+        sel.outputs["run-all"] === "true" &&
+        [...gt.failedIds].every((id) => sel.failedIds.has(id));
+      report(ok, "TS34. Vitest test.globalSetup transitive helper edit fails open", rec.logs + sel.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS35: Vitest import-time Object.keys(process.env) marks file unskippable
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts35-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/env-enum.ts"),
+        `export const KEYS = Object.keys(process.env).filter((k) => k.startsWith("APP_"));\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/enum.test.ts"),
+        `import { expect, test } from "vitest";\nimport { KEYS } from "./env-enum.ts";\ntest("enum", () => { expect(KEYS.length).toBe(0); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record");
+      const g = JSON.parse(NodeFS.readFileSync(NodePath.join(dir, ".sfci/graph.json"), "utf-8")) as {
+        tests: Array<{ unskippable: boolean }>;
+      };
+      report(
+        rec.exitCode === 0 && g.tests[0]?.unskippable === true,
+        "TS35. Vitest import-time Object.keys(process.env) marks file unskippable",
+        rec.logs,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS36: Vitest sequence.hooks: "list" afterAll mutation caught
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts36-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vitest.config.ts"),
+        `export default { test: { sequence: { hooks: "list" } } };\n`,
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "src/after.ts"), `export function check() { return 1; }\n`);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/list.test.ts"),
+        `import { afterAll, expect, test } from "vitest";\nimport { check } from "./after.ts";\ntest("ok", () => { expect(1).toBe(1); });\nafterAll(() => { if (check() !== 1) throw new Error("afterAll broke"); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/after.ts"), `export function check() { return 2; }\n`);
+      const gt = runVitestGroundTruth(dir);
+      const sel = runActionEntry(dir, "select");
+      const ok =
+        rec.exitCode === 0 &&
+        gt.failedIds.size > 0 &&
+        sel.exitCode !== 0 &&
+        [...gt.failedIds].every((id) => sel.failedIds.has(id));
+      report(ok, 'TS36. Vitest sequence.hooks: "list" afterAll mutation caught', rec.logs + sel.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS37: Vitest source-read-as-text (.ts read as raw asset catches comment edit)
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts37-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dir, "src/app.ts"), `export const x = 1;\n`);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/lint.test.ts"),
+        `import { readFileSync } from "node:fs";\nimport * as p from "node:path";\nimport { expect, test } from "vitest";\ntest("no todo", () => { expect(readFileSync(p.resolve(import.meta.dirname, "app.ts"), "utf-8")).not.toContain("TODO"); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/app.ts"), `// TODO fix\nexport const x = 1;\n`);
+      const gt = runVitestGroundTruth(dir);
+      const sel = runActionEntry(dir, "select");
+      const ok =
+        rec.exitCode === 0 &&
+        gt.failedIds.size > 0 &&
+        sel.exitCode !== 0 &&
+        [...gt.failedIds].every((id) => sel.failedIds.has(id));
+      report(ok, "TS37. Vitest source-read-as-text (.ts raw asset catches comment edit)", rec.logs + sel.logs);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS38: Node node-test source-read-as-text (.ts read as raw asset catches comment edit)
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts38-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dir, "app.ts"), `export const x = 1;\n`);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "lint.test.ts"),
+        `import assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\nimport * as p from "node:path";\nimport { test } from "node:test";\ntest("no todo", () => { assert.equal(readFileSync(p.resolve(import.meta.dirname, "app.ts"), "utf-8").includes("TODO"), false); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(NodePath.join(dir, "app.ts"), `// TODO fix\nexport const x = 1;\n`);
+      const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      report(
+        rec.exitCode === 0 && sel.exitCode !== 0,
+        "TS38. Node node-test source-read-as-text (.ts raw asset catches comment edit)",
+        rec.logs + sel.logs,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS39: Symlink linkdir -> . graph-path rejected
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts39-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "a.test.ts"),
+        `import { test } from "node:test"; test("ok", () => {});\n`,
+      );
+      NodeFS.symlinkSync(".", NodePath.join(dir, "linkdir"));
+      initGit(dir);
+      const res = runActionEntry(dir, "record", {
+        SFCI_INPUT_LANGUAGE: "node-test",
+        SFCI_INPUT_GRAPH_PATH: "linkdir/graph.json",
+      });
+      report(
+        res.exitCode !== 0 && res.logs.includes("symlink"),
+        "TS39. Symlink linkdir -> . graph-path rejected",
+        res.logs,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS40: node-test .spec.cjs full-run fallback executes .spec.cjs
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts40-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "check.spec.cjs"),
+        `const { test } = require("node:test");\nconst assert = require("node:assert/strict");\ntest("spec cjs", () => { assert.equal(1, 2); });\n`,
+      );
+      initGit(dir);
+      const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      report(
+        sel.exitCode !== 0 && sel.outputs["run-all"] === "true",
+        "TS40. node-test .spec.cjs full-run fallback executes .spec.cjs",
+        sel.logs,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS41: node-test recursive readdirSync nested .md addition + GITHUB_REF env read tracked
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts41-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "docs/sub"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "docs/sub/a.md"), "# a\n");
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "docs.test.ts"),
+        [
+          'import assert from "node:assert/strict";',
+          'import { readdirSync } from "node:fs";',
+          'import * as p from "node:path";',
+          'import { test } from "node:test";',
+          'test("docs count", () => {',
+          '  const entries = readdirSync(p.resolve(import.meta.dirname, "docs"), { recursive: true });',
+          '  assert.equal(entries.filter((e) => String(e).endsWith(".md")).length, 1);',
+          "});",
+        ].join("\n") + "\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "ref.test.ts"),
+        [
+          'import assert from "node:assert/strict";',
+          'import { test } from "node:test";',
+          'test("github ref", () => {',
+          '  assert.equal(process.env.GITHUB_REF || "refs/heads/main", "refs/heads/main");',
+          "});",
+        ].join("\n") + "\n",
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", {
+        SFCI_INPUT_LANGUAGE: "node-test",
+        GITHUB_REF: "refs/heads/main",
+      });
+      NodeFS.writeFileSync(NodePath.join(dir, "docs/sub/b.md"), "# b\n");
+      const sel1 = runActionEntry(dir, "select", {
+        SFCI_INPUT_LANGUAGE: "node-test",
+        GITHUB_REF: "refs/heads/main",
+      });
+      NodeFS.unlinkSync(NodePath.join(dir, "docs/sub/b.md"));
+      const sel2 = runActionEntry(dir, "select", {
+        SFCI_INPUT_LANGUAGE: "node-test",
+        GITHUB_REF: "refs/heads/feature",
+      });
+      report(
+        rec.exitCode === 0 && sel1.exitCode !== 0 && sel2.exitCode !== 0,
+        "TS41. node-test recursive readdirSync nested .md + GITHUB_REF env read tracked",
+        sel1.logs + sel2.logs,
       );
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
@@ -952,8 +1255,9 @@ function main(): number {
 
     resetRepo();
     failedCases += runStandaloneTsCouncil3Cases();
+    failedCases += runStandaloneTsCouncil4Cases();
 
-    const totalTsCases = cases.length + 10;
+    const totalTsCases = cases.length + 10 + 8;
     console.log(
       `\nTS SUMMARY: ${totalTsCases - failedCases}/${totalTsCases} cases passed (failed_cases=${failedCases}, vacuous=${vacuousCases}, precision_failures=${precisionFailures}).`,
     );

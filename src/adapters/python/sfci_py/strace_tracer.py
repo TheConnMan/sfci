@@ -8,32 +8,34 @@ numpy, native libraries, os.system, ProcessPoolExecutor, Path.exists, symlinks):
   - stat / lstat / newfstatat / statx: repo paths (including ENOENT) -> assets + parent dirReads
   - readlink / readlinkat: symlink paths -> assets
   - getdents / getdents64: directory listings -> dirReads
+  - chdir / fchdir: per-PID working directory tracking (supports monkeypatch.chdir)
   - connect / sendto / recvfrom: network/socket IO -> unskippable
   - execve / fork / vfork / clone (non-thread): subprocesses -> unskippable
 
-Also supports per-test attribution via `/__sfci_test_start__/<idx>` and `/__sfci_test_end__/<idx>`
-lstat markers emitted by `pytest_sfci` during record mode.
+Supports nested scope attribution via `/__sfci_scope_push__/<key>` and
+`/__sfci_scope_pop__/<key>` lstat markers emitted by `pytest_sfci` and `runner`
+for tests, fixtures, test files, and imported modules.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
-import shutil
-import subprocess
-import tempfile
 from pathlib import Path
 
 SYSCALL_SPEC = (
     "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,"
-    "getdents,getdents64,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3"
+    "getdents,getdents64,chdir,fchdir,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3"
 )
 
 _LINE_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+(\w+)\((.*)\)\s+=\s+(.+)$")
 _UNFINISHED_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+(\w+)\((.*)\s+<unfinished \.\.\.>$")
 _RESUMED_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+<\.\.\.\s+(\w+)\s+resumed>(.*)\)\s+=\s+(.+)$")
 _QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
-_START_MARKER_PREFIX = "/__sfci_test_start__/"
-_END_MARKER_PREFIX = "/__sfci_test_end__/"
+_FD_PATH_RE = re.compile(r"^\s*(\d+)<([^>]+)>")
+_RET_FD_RE = re.compile(r"^\s*(\d+)")
+_PUSH_MARKER_PREFIX = "/__sfci_scope_push__/"
+_POP_MARKER_PREFIX = "/__sfci_scope_pop__/"
 
 
 def _reassemble_strace_lines(log_text: str) -> list[tuple[str, str, str, str]]:
@@ -63,21 +65,6 @@ def _reassemble_strace_lines(log_text: str) -> list[tuple[str, str, str, str]]:
     return parsed
 
 
-def strace_available() -> bool:
-    strace_bin = shutil.which("strace")
-    if not strace_bin:
-        return False
-    try:
-        proc = subprocess.run(
-            [strace_bin, "-e", "trace=none", "--", "true"],
-            capture_output=True,
-            timeout=5,
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
-
-
 def _rel_if_in_repo(raw_path: str, repo_root: Path, cwd: Path) -> str | None:
     if not raw_path or raw_path.startswith("/proc/") or raw_path.startswith("/sys/"):
         return None
@@ -92,22 +79,16 @@ def _rel_if_in_repo(raw_path: str, repo_root: Path, cwd: Path) -> str | None:
             return "."
         if norm_str.startswith(root_str + os.sep):
             rel = norm_str[len(root_str) + 1 :].replace("\\", "/")
+            wrapped = f"/{rel}/"
             if (
-                "/__pycache__/" in f"/{rel}/"
-                or rel.startswith("__pycache__/")
-                or rel == "__pycache__"
-                or rel.startswith(".git/")
-                or rel == ".git"
-                or rel.startswith(".sfci/")
-                or rel.startswith(".pytest_cache/")
-                or rel.startswith(".venv/")
-                or rel == ".venv"
-                or "/.venv/" in f"/{rel}/"
-                or rel.startswith("venv/")
-                or rel == "venv"
-                or "/venv/" in f"/{rel}/"
-                or "/site-packages/" in f"/{rel}/"
-                or rel.startswith("site-packages/")
+                "/__pycache__/" in wrapped
+                or "/.git/" in wrapped
+                or "/.sfci/" in wrapped
+                or "/.pytest_cache/" in wrapped
+                or "/.venv/" in wrapped
+                or "/venv/" in wrapped
+                or "/site-packages/" in wrapped
+                or "/node_modules/" in wrapped
             ):
                 return None
             return rel
@@ -120,6 +101,64 @@ def _empty_bucket() -> dict:
     return {"assets": set(), "dirReads": set(), "unskippable": False}
 
 
+def _resolve_dirfd_cwd(args_str: str, pid: str, pid_cwd: dict[str, Path], base_cwd: Path, fd_to_abs: dict[tuple[str, str], Path]) -> Path:
+    m = _FD_PATH_RE.match(args_str)
+    if m:
+        return Path(m.group(2))
+    first = args_str.split(",", 1)[0].strip()
+    if first.isdigit() and (pid, first) in fd_to_abs:
+        return fd_to_abs[(pid, first)]
+    return pid_cwd.get(pid, base_cwd)
+
+
+def _update_cwd_and_fds(
+    pid: str,
+    syscall: str,
+    args_str: str,
+    ret_str: str,
+    base_cwd: Path,
+    pid_cwd: dict[str, Path],
+    fd_to_abs: dict[tuple[str, str], Path],
+) -> None:
+    cur_cwd = pid_cwd.get(pid, base_cwd)
+    if syscall == "chdir" and ret_str.startswith("0"):
+        quoted = _QUOTED_RE.findall(args_str)
+        if quoted:
+            p = Path(quoted[0])
+            new_cwd = p if p.is_absolute() else (cur_cwd / p)
+            pid_cwd[pid] = Path(os.path.normpath(str(new_cwd)))
+    elif syscall == "fchdir" and ret_str.startswith("0"):
+        m = _FD_PATH_RE.match(args_str)
+        if m:
+            pid_cwd[pid] = Path(os.path.normpath(m.group(2)))
+        else:
+            fd = args_str.split(",", 1)[0].strip()
+            if (pid, fd) in fd_to_abs:
+                pid_cwd[pid] = fd_to_abs[(pid, fd)]
+    elif syscall in ("fork", "vfork", "clone", "clone3"):
+        m = _RET_FD_RE.match(ret_str)
+        if m and m.group(1) != "0":
+            pid_cwd[m.group(1)] = cur_cwd
+    elif syscall in ("open", "openat") and "O_DIRECTORY" in args_str:
+        m_ret = _RET_FD_RE.match(ret_str)
+        if m_ret:
+            fd = m_ret.group(1)
+            m_ret_path = re.search(r"<([^>]+)>", ret_str)
+            if m_ret_path:
+                fd_to_abs[(pid, fd)] = Path(os.path.normpath(m_ret_path.group(1)))
+            else:
+                quoted = _QUOTED_RE.findall(args_str)
+                if quoted:
+                    eff_cwd = (
+                        _resolve_dirfd_cwd(args_str, pid, pid_cwd, base_cwd, fd_to_abs)
+                        if syscall == "openat"
+                        else cur_cwd
+                    )
+                    p = Path(quoted[0])
+                    abs_p = p if p.is_absolute() else (eff_cwd / p)
+                    fd_to_abs[(pid, fd)] = Path(os.path.normpath(str(abs_p)))
+
+
 def _apply_syscall_line(
     pid: str,
     syscall: str,
@@ -127,16 +166,12 @@ def _apply_syscall_line(
     ret_str: str,
     repo_root: Path,
     base_cwd: Path,
-    fd_to_dir: dict[tuple[str, str], str],
+    pid_cwd: dict[str, Path],
+    fd_to_abs: dict[tuple[str, str], Path],
     bucket: dict,
-    execve_state: list[int],
-    *,
-    skip_first_execve: bool = True,
 ) -> None:
     if syscall == "execve":
-        execve_state[0] += 1
-        if not skip_first_execve or execve_state[0] > 1:
-            bucket["unskippable"] = True
+        bucket["unskippable"] = True
         return
 
     if syscall in ("fork", "vfork"):
@@ -159,17 +194,21 @@ def _apply_syscall_line(
             bucket["unskippable"] = True
         return
 
+    cur_cwd = pid_cwd.get(pid, base_cwd)
+
     if syscall in ("open", "openat"):
         quoted = _QUOTED_RE.findall(args_str)
         if not quoted:
             return
-        rel = _rel_if_in_repo(quoted[0], repo_root, base_cwd)
+        eff_cwd = (
+            _resolve_dirfd_cwd(args_str, pid, pid_cwd, base_cwd, fd_to_abs)
+            if syscall == "openat"
+            else cur_cwd
+        )
+        rel = _rel_if_in_repo(quoted[0], repo_root, eff_cwd)
         if rel is None:
             return
         if "O_DIRECTORY" in args_str:
-            fd = ret_str.split()[0]
-            if fd.isdigit():
-                fd_to_dir[(pid, fd)] = rel
             if rel != ".":
                 bucket["dirReads"].add(rel)
         elif "ENOENT" in ret_str:
@@ -184,17 +223,29 @@ def _apply_syscall_line(
         return
 
     if syscall in ("getdents", "getdents64"):
-        fd = args_str.split(",", 1)[0].strip()
-        rel_dir = fd_to_dir.get((pid, fd))
-        if rel_dir is not None and rel_dir != ".":
-            bucket["dirReads"].add(rel_dir)
+        m = _FD_PATH_RE.match(args_str)
+        abs_dir: Path | None = None
+        if m:
+            abs_dir = Path(m.group(2))
+        else:
+            fd = args_str.split(",", 1)[0].strip()
+            abs_dir = fd_to_abs.get((pid, fd))
+        if abs_dir is not None:
+            rel_dir = _rel_if_in_repo(str(abs_dir), repo_root, cur_cwd)
+            if rel_dir is not None and rel_dir != ".":
+                bucket["dirReads"].add(rel_dir)
         return
 
     if syscall in ("stat", "lstat", "newfstatat", "statx"):
         quoted = _QUOTED_RE.findall(args_str)
         if not quoted or not quoted[0]:
             return
-        rel = _rel_if_in_repo(quoted[0], repo_root, base_cwd)
+        eff_cwd = (
+            _resolve_dirfd_cwd(args_str, pid, pid_cwd, base_cwd, fd_to_abs)
+            if syscall in ("newfstatat", "statx")
+            else cur_cwd
+        )
+        rel = _rel_if_in_repo(quoted[0], repo_root, eff_cwd)
         if rel is None or rel == ".":
             return
         if "ENOENT" in ret_str:
@@ -205,9 +256,7 @@ def _apply_syscall_line(
                 bucket["assets"].add(rel)
         elif not rel.endswith(".py"):
             full = repo_root / rel
-            if full.is_dir():
-                bucket["dirReads"].add(rel)
-            else:
+            if not full.is_dir():
                 bucket["assets"].add(rel)
         return
 
@@ -215,62 +264,48 @@ def _apply_syscall_line(
         quoted = _QUOTED_RE.findall(args_str)
         if not quoted:
             return
-        rel = _rel_if_in_repo(quoted[0], repo_root, base_cwd)
+        eff_cwd = (
+            _resolve_dirfd_cwd(args_str, pid, pid_cwd, base_cwd, fd_to_abs)
+            if syscall == "readlinkat"
+            else cur_cwd
+        )
+        rel = _rel_if_in_repo(quoted[0], repo_root, eff_cwd)
         if rel and rel != "." and not rel.endswith(".py"):
             bucket["assets"].add(rel)
 
 
-def parse_strace_log(log_text: str, repo_root: Path, cwd: Path | None = None) -> dict:
+def parse_strace_per_scope(log_text: str, repo_root: Path, cwd: Path | None = None) -> dict[str, dict]:
+    """Parse a scope-marker-delimited strace log into per-scope IO summaries."""
     repo_root = repo_root.resolve()
     base_cwd = (cwd or repo_root).resolve()
-    bucket = _empty_bucket()
-    fd_to_dir: dict[tuple[str, str], str] = {}
-    execve_state = [0]
+    per_scope: dict[str, dict] = {}
+    pid_cwd: dict[str, Path] = {}
+    fd_to_abs: dict[tuple[str, str], Path] = {}
+    scope_stack: list[str] = []
 
     for pid, syscall, args_str, ret_str in _reassemble_strace_lines(log_text):
-        _apply_syscall_line(
-            pid,
-            syscall,
-            args_str,
-            ret_str,
-            repo_root,
-            base_cwd,
-            fd_to_dir,
-            bucket,
-            execve_state,
-            skip_first_execve=True,
-        )
+        _update_cwd_and_fds(pid, syscall, args_str, ret_str, base_cwd, pid_cwd, fd_to_abs)
 
-    return {
-        "assets": sorted(bucket["assets"]),
-        "dirReads": sorted(bucket["dirReads"]),
-        "unskippable": bucket["unskippable"],
-    }
-
-
-def parse_strace_per_test(log_text: str, repo_root: Path, cwd: Path | None = None) -> dict[str, dict]:
-    """Parse a marker-delimited strace log into per-test IO summaries keyed by marker ID."""
-    repo_root = repo_root.resolve()
-    base_cwd = (cwd or repo_root).resolve()
-    per_test: dict[str, dict] = {}
-    fd_to_dir: dict[tuple[str, str], str] = {}
-    execve_state = [0]
-    active_key: str | None = None
-
-    for pid, syscall, args_str, ret_str in _reassemble_strace_lines(log_text):
         if syscall in ("stat", "lstat", "newfstatat", "statx"):
             quoted = _QUOTED_RE.findall(args_str)
             if quoted:
                 raw_p = quoted[0]
-                if raw_p.startswith(_START_MARKER_PREFIX):
-                    active_key = raw_p[len(_START_MARKER_PREFIX) :]
-                    per_test.setdefault(active_key, _empty_bucket())
+                if raw_p.startswith(_PUSH_MARKER_PREFIX):
+                    key = raw_p[len(_PUSH_MARKER_PREFIX) :]
+                    scope_stack.append(key)
+                    per_scope.setdefault(key, _empty_bucket())
                     continue
-                if raw_p.startswith(_END_MARKER_PREFIX):
-                    active_key = None
+                if raw_p.startswith(_POP_MARKER_PREFIX):
+                    key = raw_p[len(_POP_MARKER_PREFIX) :]
+                    if scope_stack and scope_stack[-1] == key:
+                        scope_stack.pop()
+                    elif key in scope_stack:
+                        idx = len(scope_stack) - 1 - scope_stack[::-1].index(key)
+                        scope_stack.pop(idx)
                     continue
 
-        if active_key is not None:
+        if scope_stack:
+            active_key = scope_stack[-1]
             _apply_syscall_line(
                 pid,
                 syscall,
@@ -278,10 +313,9 @@ def parse_strace_per_test(log_text: str, repo_root: Path, cwd: Path | None = Non
                 ret_str,
                 repo_root,
                 base_cwd,
-                fd_to_dir,
-                per_test[active_key],
-                execve_state,
-                skip_first_execve=False,
+                pid_cwd,
+                fd_to_abs,
+                per_scope[active_key],
             )
 
     return {
@@ -290,53 +324,19 @@ def parse_strace_per_test(log_text: str, repo_root: Path, cwd: Path | None = Non
             "dirReads": sorted(v["dirReads"]),
             "unskippable": v["unskippable"],
         }
-        for k, v in per_test.items()
+        for k, v in per_scope.items()
     }
 
 
-def trace_command_with_strace(
-    cmd: list[str],
-    repo_root: Path,
-    cwd: Path | None = None,
-    env: dict[str, str] | None = None,
-) -> tuple[int, str, str, dict]:
-    """Run cmd under strace on Linux and return (returncode, stdout, stderr, io_summary)."""
-    strace_bin = shutil.which("strace")
-    work_cwd = cwd or repo_root
-    if not strace_bin:
-        proc = subprocess.run(cmd, cwd=str(work_cwd), env=env, capture_output=True, text=True)
-        return proc.returncode, proc.stdout, proc.stderr, {
-            "assets": [],
-            "dirReads": [],
-            "unskippable": False,
-            "straceAvailable": False,
-        }
-
-    with tempfile.NamedTemporaryFile(prefix="sfci-strace-", suffix=".log", delete=False) as tf:
-        trace_path = Path(tf.name)
-    try:
-        full_cmd = [
-            strace_bin,
-            "-f",
-            "-e",
-            f"trace={SYSCALL_SPEC}",
-            "-s",
-            "256",
-            "-o",
-            str(trace_path),
-            "--",
-            *cmd,
-        ]
-        proc = subprocess.run(full_cmd, cwd=str(work_cwd), env=env, capture_output=True, text=True)
-        log_text = trace_path.read_text(encoding="utf-8", errors="ignore") if trace_path.exists() else ""
-        summary = parse_strace_log(log_text, repo_root, work_cwd)
-        summary["straceAvailable"] = True
-        return proc.returncode, proc.stdout, proc.stderr, summary
-    finally:
-        try:
-            trace_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+def _merge_io_into_test(test_entry: dict, io_data: dict, new_assets: set[str], new_dirs: set[str]) -> None:
+    if io_data["assets"]:
+        test_entry["assets"] = sorted(set(test_entry["assets"]) | set(io_data["assets"]))
+        new_assets.update(io_data["assets"])
+    if io_data["dirReads"]:
+        test_entry["dirReads"] = sorted(set(test_entry["dirReads"]) | set(io_data["dirReads"]))
+        new_dirs.update(io_data["dirReads"])
+    if io_data["unskippable"]:
+        test_entry["unskippable"] = True
 
 
 def merge_strace_into_graph(
@@ -346,39 +346,55 @@ def merge_strace_into_graph(
     git_root: Path,
     scope_root: Path,
 ) -> None:
-    """Merge per-test OS-boundary strace IO signals into a recorded graph.json."""
-    import json
-    from .runner import hash_dir_listing, hash_raw_file
+    """Merge per-test, per-fixture, per-file, and per-module OS-boundary strace IO into graph.json."""
+    from .runner import hash_dir_listing, hash_raw_file, safe_write_graph_json
 
     if not log_path.exists() or not marker_map_path.exists() or not graph_path.exists():
         return
     log_text = log_path.read_text(encoding="utf-8", errors="ignore")
-    marker_to_nid: dict[str, str] = json.loads(marker_map_path.read_text(encoding="utf-8"))
-    per_marker = parse_strace_per_test(log_text, git_root, scope_root)
+    marker_meta: dict = json.loads(marker_map_path.read_text(encoding="utf-8"))
+    per_scope = parse_strace_per_scope(log_text, git_root, scope_root)
     graph = json.loads(graph_path.read_text(encoding="utf-8"))
 
+    test_markers: dict[str, str] = marker_meta.get("tests", {})
+    file_markers: dict[str, str] = marker_meta.get("files", {})
+    mod_markers: dict[str, str] = marker_meta.get("modules", {})
+    conftest_markers: list[str] = marker_meta.get("conftestMarkers", [])
+    test_fixtures: dict[str, list[str]] = marker_meta.get("testFixtures", {})
+
     nid_to_io: dict[str, dict] = {}
-    for marker, io_data in per_marker.items():
-        nid = marker_to_nid.get(marker)
-        if nid:
-            nid_to_io[nid] = io_data
+    for mkey, nid in test_markers.items():
+        if mkey in per_scope:
+            nid_to_io[nid] = per_scope[mkey]
+
+    file_to_io: dict[str, list[dict]] = {}
+    for mkey, rel_file in file_markers.items():
+        if mkey in per_scope:
+            file_to_io.setdefault(rel_file, []).append(per_scope[mkey])
+
+    mod_to_io: dict[str, list[dict]] = {}
+    for mkey, rel_mod in mod_markers.items():
+        if mkey in per_scope:
+            mod_to_io.setdefault(rel_mod, []).append(per_scope[mkey])
+
+    conftest_ios = [per_scope[mkey] for mkey in conftest_markers if mkey in per_scope]
 
     new_assets: set[str] = set()
     new_dirs: set[str] = set()
     for t in graph.get("tests", []):
-        io_data = nid_to_io.get(t["id"])
-        if not io_data:
-            continue
-        if io_data["assets"]:
-            merged_assets = sorted(set(t["assets"]) | set(io_data["assets"]))
-            t["assets"] = merged_assets
-            new_assets.update(io_data["assets"])
-        if io_data["dirReads"]:
-            merged_dirs = sorted(set(t["dirReads"]) | set(io_data["dirReads"]))
-            t["dirReads"] = merged_dirs
-            new_dirs.update(io_data["dirReads"])
-        if io_data["unskippable"]:
-            t["unskippable"] = True
+        nid = t["id"]
+        if nid in nid_to_io:
+            _merge_io_into_test(t, nid_to_io[nid], new_assets, new_dirs)
+        for io_data in file_to_io.get(t.get("file", ""), ()):
+            _merge_io_into_test(t, io_data, new_assets, new_dirs)
+        for mod in t.get("modules", ()):
+            for io_data in mod_to_io.get(mod, ()):
+                _merge_io_into_test(t, io_data, new_assets, new_dirs)
+        for io_data in conftest_ios:
+            _merge_io_into_test(t, io_data, new_assets, new_dirs)
+        for fix_mkey in test_fixtures.get(nid, ()):
+            if fix_mkey in per_scope:
+                _merge_io_into_test(t, per_scope[fix_mkey], new_assets, new_dirs)
 
     asset_hashes = graph.setdefault("assetHashes", {})
     for rel in sorted(new_assets):
@@ -390,7 +406,7 @@ def merge_strace_into_graph(
         if rel not in dir_hashes:
             dir_hashes[rel] = hash_dir_listing(git_root / rel)
 
-    graph_path.write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
+    safe_write_graph_json(graph_path, graph)
 
 
 if __name__ == "__main__":
@@ -404,4 +420,3 @@ if __name__ == "__main__":
             Path(sys.argv[5]),
             Path(sys.argv[6]),
         )
-

@@ -253,11 +253,33 @@ if (shardDir) {
     return undefined;
   };
 
+  const gitRootUrl = NodeURL.pathToFileURL(gitRoot).href;
+
+  const callerIsRepoCode = (): boolean => {
+    const stack = new Error().stack ?? "";
+    for (const line of stack.split("\n").slice(2, 16)) {
+      if (
+        line.includes("node_modules") ||
+        line.includes("vitest-setup.ts") ||
+        line.includes("node:internal")
+      ) {
+        continue;
+      }
+      if (line.includes(gitRoot) || line.includes(gitRootUrl)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const recordAsset = (p: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
     const rel = toRepoRel(s);
-    if (rel && rel !== "." && !/\.[cm]?[jt]sx?$/i.test(rel)) {
+    if (!rel || rel === ".") return;
+    if (/\.[cm]?[jt]sx?$/i.test(rel)) {
+      if (callerIsRepoCode()) addAsset(rel);
+    } else {
       addAsset(rel);
     }
   };
@@ -464,6 +486,7 @@ if (shardDir) {
     },
     ownKeys(target) {
       if (inTest) currentUnskippable = true;
+      else if (callerIsRepoCode()) fileLifecycleUnskippable = true;
       return Reflect.ownKeys(target);
     },
   });
@@ -595,6 +618,30 @@ if (shardDir) {
     });
   });
 
+  let shardFilePath: string | undefined;
+
+  const flushShard = (): void => {
+    if (recorded.length === 0) return;
+    for (const rec of recorded) {
+      const modSet = new Set([...rec.modules, ...fileLifecycleModules]);
+      modSet.delete(rec.file);
+      rec.modules = [...modSet].sort();
+      rec.functions = [...new Set([...rec.functions, ...fileLifecycleFuncs])].sort();
+      rec.assets = [...new Set([...rec.assets, ...fileLifecycleAssets])].sort();
+      rec.envKeys = [...new Set([...rec.envKeys, ...fileLifecycleEnv])].sort();
+      rec.dirReads = [...new Set([...rec.dirReads, ...fileLifecycleDirs])].sort();
+      rec.unskippable = rec.unskippable || fileLifecycleUnskippable;
+    }
+    NodeFS.mkdirSync(shardDir, { recursive: true });
+    if (!shardFilePath) {
+      shardFilePath = NodePath.join(
+        shardDir,
+        `shard-${process.pid}-${NodeCrypto.randomBytes(4).toString("hex")}.json`,
+      );
+    }
+    NodeFS.writeFileSync(shardFilePath, JSON.stringify(recorded, null, 2), "utf-8");
+  };
+
   afterAll(async () => {
     inTest = false;
     try {
@@ -607,24 +654,14 @@ if (shardDir) {
     } catch {
       // ignore disconnect errors
     }
-    if (recorded.length > 0) {
-      // Merge file-level lifecycle edges (import, user setupFiles, beforeAll, afterAll) into every test
-      for (const rec of recorded) {
-        const modSet = new Set([...rec.modules, ...fileLifecycleModules]);
-        modSet.delete(rec.file);
-        rec.modules = [...modSet].sort();
-        rec.functions = [...new Set([...rec.functions, ...fileLifecycleFuncs])].sort();
-        rec.assets = [...new Set([...rec.assets, ...fileLifecycleAssets])].sort();
-        rec.envKeys = [...new Set([...rec.envKeys, ...fileLifecycleEnv])].sort();
-        rec.dirReads = [...new Set([...rec.dirReads, ...fileLifecycleDirs])].sort();
-        rec.unskippable = rec.unskippable || fileLifecycleUnskippable;
-      }
-      NodeFS.mkdirSync(shardDir, { recursive: true });
-      const shardFile = NodePath.join(
-        shardDir,
-        `shard-${process.pid}-${NodeCrypto.randomBytes(4).toString("hex")}.json`,
-      );
-      NodeFS.writeFileSync(shardFile, JSON.stringify(recorded, null, 2), "utf-8");
+    flushShard();
+  });
+
+  process.on("exit", () => {
+    try {
+      flushShard();
+    } catch {
+      // ignore late flush errors on worker exit
     }
   });
 }

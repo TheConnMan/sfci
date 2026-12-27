@@ -57,32 +57,6 @@ const IGNORED_NODE_ENV_KEYS = new Set([
   "TERM",
   "WATCH_REPORT_DEPENDENCIES",
   "NODE_V8_COVERAGE",
-  "CI",
-  "GITHUB_ACTIONS",
-  "GITHUB_WORKFLOW",
-  "GITHUB_RUN_ID",
-  "GITHUB_RUN_NUMBER",
-  "GITHUB_JOB",
-  "GITHUB_ACTION",
-  "GITHUB_ACTOR",
-  "GITHUB_REPOSITORY",
-  "GITHUB_EVENT_NAME",
-  "GITHUB_EVENT_PATH",
-  "GITHUB_WORKSPACE",
-  "GITHUB_SHA",
-  "GITHUB_REF",
-  "GITHUB_REF_NAME",
-  "GITHUB_REF_TYPE",
-  "GITHUB_HEAD_REF",
-  "GITHUB_BASE_REF",
-  "GITHUB_OUTPUT",
-  "GITHUB_STEP_SUMMARY",
-  "GITHUB_ENV",
-  "GITHUB_PATH",
-  "RUNNER_OS",
-  "RUNNER_ARCH",
-  "RUNNER_TEMP",
-  "RUNNER_TOOL_CACHE",
 ]);
 
 function isIgnoredNodeEnvKey(prop: string): boolean {
@@ -129,18 +103,67 @@ if (ioOutPath) {
     return undefined;
   };
 
+  const gitRootUrl = NodeURL.pathToFileURL(gitRoot).href;
+  const origReaddirSync = NodeFS.readdirSync;
+
+  const callerIsRepoCode = (): boolean => {
+    const stack = new Error().stack ?? "";
+    for (const line of stack.split("\n").slice(2, 16)) {
+      if (
+        line.includes("node_modules") ||
+        line.includes("node-test-preload.ts") ||
+        line.includes("node:internal")
+      ) {
+        continue;
+      }
+      if (line.includes(gitRoot) || line.includes(gitRootUrl)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const recordAsset = (p: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
     const rel = toRepoRel(s);
-    if (rel && rel !== "." && !/\.[cm]?[jt]sx?$/i.test(rel)) assets.add(rel);
+    if (!rel || rel === ".") return;
+    if (/\.[cm]?[jt]sx?$/i.test(rel)) {
+      if (callerIsRepoCode()) assets.add(rel);
+    } else {
+      assets.add(rel);
+    }
   };
 
-  const recordDir = (p: unknown): void => {
+  const recordDirRecursive = (p: unknown, opts: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
     const rel = toRepoRel(s);
-    if (rel) dirs.add(rel);
+    if (!rel) return;
+    dirs.add(rel);
+    const recursive = isRecord(opts) && opts["recursive"] === true;
+    if (recursive) {
+      try {
+        const abs = NodePath.resolve(s.startsWith("file://") ? NodeURL.fileURLToPath(s) : s);
+        const stack = [abs];
+        while (stack.length > 0) {
+          const d = stack.pop();
+          if (!d) continue;
+          for (const ent of origReaddirSync(d, { withFileTypes: true })) {
+            if (ent.isDirectory() && ent.name !== "node_modules" && ent.name !== ".git") {
+              const sub = NodePath.join(d, ent.name);
+              const subRel = toRepoRel(sub);
+              if (subRel) {
+                dirs.add(subRel);
+                stack.push(sub);
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore recursive walk errors
+      }
+    }
   };
 
   const recordGlob = (pattern: unknown, opts: unknown): void => {
@@ -159,7 +182,7 @@ if (ioOutPath) {
         NodeFS.existsSync(dirCandidate) && NodeFS.statSync(dirCandidate).isDirectory()
           ? dirCandidate
           : NodePath.dirname(dirCandidate);
-      recordDir(targetDir);
+      recordDirRecursive(targetDir, { recursive: true });
     }
   };
 
@@ -187,9 +210,9 @@ if (ioOutPath) {
       });
     }
     for (const fnName of ["readdirSync", "readdir", "opendirSync", "opendir"]) {
-      patchMethod(mutableFS, fnName, (orig) => (p, ...rest) => {
-        recordDir(p);
-        return orig(p, ...rest);
+      patchMethod(mutableFS, fnName, (orig) => (p, opts, ...rest) => {
+        recordDirRecursive(p, opts);
+        return orig(p, opts, ...rest);
       });
     }
     for (const fnName of ["globSync", "glob"]) {
@@ -226,9 +249,9 @@ if (ioOutPath) {
       });
     }
     for (const fnName of ["readdir", "opendir"]) {
-      patchMethod(mutableFSPromises, fnName, (orig) => (p, ...rest) => {
-        recordDir(p);
-        return orig(p, ...rest);
+      patchMethod(mutableFSPromises, fnName, (orig) => (p, opts, ...rest) => {
+        recordDirRecursive(p, opts);
+        return orig(p, opts, ...rest);
       });
     }
     patchMethod(mutableFSPromises, "glob", (orig) => (pat, opts, ...rest) => {

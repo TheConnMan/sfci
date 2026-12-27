@@ -2,12 +2,17 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { PythonAstHasher } from "./adapters/python/py-hasher-port.ts";
-import { buildWorkspaceSnapshot, CompositeAstHasher } from "./adapters/shared/runtime.ts";
+import {
+  buildWorkspaceSnapshot,
+  CompositeAstHasher,
+  validateGraphProvenance,
+} from "./adapters/shared/runtime.ts";
 import { JsonGraphStore } from "./adapters/store/json-store.ts";
 import { reconcileVitestTests, recordVitestGraph } from "./adapters/ts/vitest-runner.ts";
 import { GitVcsAdapter } from "./adapters/vcs/git-vcs.ts";
 import { selectAffectedTests } from "./domain/selector.ts";
 import type { DiscoveredTest, FileHashes } from "./domain/types.ts";
+import { runLintCli } from "./lint-entry.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -59,14 +64,41 @@ async function cmdSelect(args: string[]): Promise<number> {
       )
     : undefined;
 
+  const vcs = new GitVcsAdapter();
+  const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
+  const scopeRel = NodePath.relative(gitRoot, scopeRoot).replaceAll("\\", "/") || ".";
+  const provErr = validateGraphProvenance(graph, undefined, scopeRel);
+  if (provErr) {
+    const targets = (discoveredTests ?? graph.tests).map((t) => ({
+      testId: t.id,
+      file: t.file,
+      name: t.name,
+      why: provErr,
+    }));
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          runAll: true,
+          runAllReason: provErr,
+          changedSymbols: [],
+          selected: targets,
+          skippedCount: 0,
+          totalCount: targets.length,
+          fileLevelWouldRunCount: targets.length,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return 0;
+  }
+
   const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discoveredTests);
 
   // Batch-hash all changed known .py source files in one python3 invocation
   const changedPyFiles = snapshot.changedFiles.filter(
     (rel) => rel.endsWith(".py") && Object.hasOwn(graph.fileHashes, rel),
   );
-  const vcs = new GitVcsAdapter();
-  const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
   const pyBatch =
     changedPyFiles.length > 0 ? PythonAstHasher.batchHashFiles(gitRoot, changedPyFiles) : undefined;
 
@@ -124,6 +156,8 @@ async function main(): Promise<void> {
   let code = 0;
   if (cmd === "select") {
     code = await cmdSelect(rest);
+  } else if (cmd === "lint") {
+    code = await runLintCli(rest);
   } else if (cmd === "hash") {
     code = await cmdHash(rest);
   } else if (cmd === "record-vitest") {
@@ -131,7 +165,9 @@ async function main(): Promise<void> {
   } else if (cmd === "discover-vitest") {
     code = await cmdDiscoverVitest(rest);
   } else {
-    process.stderr.write("Usage: sfci <select|hash|record-vitest|discover-vitest> [options]\n");
+    process.stderr.write(
+      "Usage: sfci <select|lint|hash|record-vitest|discover-vitest> [options]\n",
+    );
     code = 2;
   }
   process.exitCode = code;

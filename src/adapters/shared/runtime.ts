@@ -19,6 +19,32 @@ import {
   resolveCurrentRuntimeValue,
 } from "./crypto.ts";
 
+export const CURRENT_ADAPTER_VERSION = "0.4.0";
+
+export function validateGraphProvenance(
+  graph: DependencyGraph,
+  expectedLang: string | undefined,
+  scopeRel: string,
+): string | undefined {
+  if (expectedLang !== undefined && graph.language !== expectedLang) {
+    return `graph language mismatch: cached ${graph.language}, expected ${expectedLang}`;
+  }
+  const graphScope = graph.meta.scope ?? ".";
+  if (graphScope !== scopeRel) {
+    return `graph scope mismatch: cached ${graphScope}, expected ${scopeRel}`;
+  }
+  if (graph.meta.adapterVersion !== CURRENT_ADAPTER_VERSION) {
+    return `graph adapterVersion mismatch: cached ${graph.meta.adapterVersion}, expected ${CURRENT_ADAPTER_VERSION}`;
+  }
+  if (graph.meta.os !== process.platform) {
+    return `graph OS mismatch: cached ${graph.meta.os}, expected ${process.platform}`;
+  }
+  if (graph.meta.arch && graph.meta.arch !== process.arch) {
+    return `graph arch mismatch: cached ${graph.meta.arch}, expected ${process.arch}`;
+  }
+  return undefined;
+}
+
 export class CompositeAstHasher implements AstHasherPort {
   private readonly pyHasher: PythonAstHasher;
   private readonly tsHasher: OxcAstHasher;

@@ -73,9 +73,20 @@ export function discoverNodeTestFiles(scopeRoot: string, gitRoot?: string): Disc
   return out.sort((a, b) => a.id.localeCompare(b.id));
 }
 
+export class NodeTestFailureError extends Error {
+  readonly exitCode: number;
+
+  constructor(message: string, exitCode: number) {
+    super(message);
+    this.name = "NodeTestFailureError";
+    this.exitCode = exitCode;
+  }
+}
+
 export async function recordNodeTestGraph(
   scopeRoot: string,
   graphPath: string,
+  extraNodeTestArgs: string[] = [],
 ): Promise<DependencyGraph> {
   const absScope = NodePath.resolve(scopeRoot);
   const vcs = new GitVcsAdapter();
@@ -87,6 +98,7 @@ export async function recordNodeTestGraph(
     throw new Error(`No node --test files discovered in ${absScope}`);
   }
 
+  const extraFlags = extraNodeTestArgs.filter((a) => a.startsWith("-"));
   const covBase = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-node-v8-"));
   const preloadUrl = NodeURL.pathToFileURL(PRELOAD_SCRIPT).href;
 
@@ -105,19 +117,30 @@ export async function recordNodeTestGraph(
       NodeFS.mkdirSync(covDir, { recursive: true });
       const fileFull = NodePath.join(gitRoot, tf.file);
       const t0 = performance.now();
-      const proc = spawnSync(process.execPath, ["--import", preloadUrl, "--test", fileFull], {
-        cwd: absScope,
-        encoding: "utf-8",
-        env: {
-          ...process.env,
-          NODE_V8_COVERAGE: covDir,
-          SFCI_NODE_IO_OUT: ioOut,
-          SFCI_GIT_ROOT: gitRoot,
-          SFCI_REPO_ROOT: absScope,
+      const proc = spawnSync(
+        process.execPath,
+        ["--import", preloadUrl, "--test", ...extraFlags, fileFull],
+        {
+          cwd: absScope,
+          encoding: "utf-8",
+          env: {
+            ...process.env,
+            NODE_V8_COVERAGE: covDir,
+            SFCI_NODE_IO_OUT: ioOut,
+            SFCI_GIT_ROOT: gitRoot,
+            SFCI_REPO_ROOT: absScope,
+          },
         },
-      });
+      );
       if (proc.status !== 0) {
-        throw new Error(`node --test ${tf.file} failed:\n${proc.stdout}\n${proc.stderr}`);
+        const combined = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
+        if (/\bfail\s+[1-9]\d*/i.test(combined)) {
+          throw new NodeTestFailureError(
+            `node --test ${tf.file} failed:\n${combined}`,
+            proc.status ?? 1,
+          );
+        }
+        throw new Error(`node --test ${tf.file} failed:\n${combined}`);
       }
       const durationMs = Math.round((performance.now() - t0) * 100) / 100;
 
@@ -243,6 +266,7 @@ export async function recordNodeTestGraph(
 
     const globalHashes: Record<string, string> = {
       ...collectGlobalFileHashes(gitRoot, absScope, NODE_GLOBAL_FILES),
+      "config:node-test": extraNodeTestArgs.join(" ").trim(),
       "runtime:node": process.version,
       "runtime:os": process.platform,
       "runtime:arch": process.arch,
@@ -286,13 +310,25 @@ export function runSelectedNodeTests(
   scopeRoot: string,
   gitRoot: string,
   files?: string[],
+  extraNodeTestArgs: string[] = [],
 ): NodeTestRunResult {
   const absScope = NodePath.resolve(scopeRoot);
   const absGit = NodePath.resolve(gitRoot);
   const args = ["--test"];
   if (files && files.length > 0) {
+    const extraFlags = extraNodeTestArgs.filter((a) => a.startsWith("-"));
+    args.push(...extraFlags);
     for (const f of files) {
       args.push(NodePath.join(absGit, f));
+    }
+  } else if (extraNodeTestArgs.length > 0) {
+    args.push(...extraNodeTestArgs);
+  } else {
+    // Pass discovered files explicitly on full runs so *.spec.cjs and other
+    // discovered test files are never dropped by Node's narrower default globs.
+    const discovered = discoverNodeTestFiles(absScope, absGit);
+    for (const tf of discovered) {
+      args.push(NodePath.join(absGit, tf.file));
     }
   }
   const proc = spawnSync(process.execPath, args, {

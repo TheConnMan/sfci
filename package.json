@@ -9,7 +9,7 @@
     "lint": "biome check",
     "arch": "node scripts/check-arch.mjs",
     "check": "npm run typecheck && npm run lint && npm run arch",
-    "test": "node --test src/domain/selector.test.ts src/adapters/ts/oxc-hasher.test.ts tests/contracts/*.contract.test.ts"
+    "test": "node --test src/domain/selector.test.ts src/domain/lint-selector.test.ts src/adapters/ts/oxc-hasher.test.ts src/adapters/ts/signature-hasher.test.ts tests/contracts/*.contract.test.ts"
   },
   "dependencies": {
     "oxc-parser": "^0.61.0",

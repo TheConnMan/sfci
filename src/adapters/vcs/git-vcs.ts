@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import type { VcsPort } from "../../domain/types.ts";
 
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
@@ -30,16 +32,41 @@ function isIgnoredTransientPath(p: string): boolean {
     p.startsWith(".vitest/") ||
     p.includes("/.vitest/") ||
     p.startsWith(".vitest-cache/") ||
-    p.includes("/.vitest-cache/") ||
-    p.startsWith(".venv/") ||
-    p.includes("/.venv/") ||
-    p.startsWith("venv/") ||
-    p.includes("/venv/")
+    p.includes("/.vitest-cache/")
   );
 }
 
-function isIgnoredUntrackedPath(p: string): boolean {
-  return isIgnoredTransientPath(p) || p.startsWith("node_modules/") || p.includes("/node_modules/");
+function isInsideUntrackedVenv(
+  gitRoot: string,
+  rel: string,
+  venvCache: Map<string, boolean>,
+): boolean {
+  const parts = rel.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const dirRel = parts.slice(0, i).join("/");
+    const cached = venvCache.get(dirRel);
+    if (cached !== undefined) {
+      if (cached) return true;
+      continue;
+    }
+    const hasPyvenv = NodeFS.existsSync(NodePath.join(gitRoot, dirRel, "pyvenv.cfg"));
+    venvCache.set(dirRel, hasPyvenv);
+    if (hasPyvenv) return true;
+  }
+  return false;
+}
+
+function isIgnoredUntrackedPath(
+  gitRoot: string,
+  p: string,
+  venvCache: Map<string, boolean>,
+): boolean {
+  return (
+    isIgnoredTransientPath(p) ||
+    p.startsWith("node_modules/") ||
+    p.includes("/node_modules/") ||
+    isInsideUntrackedVenv(gitRoot, p, venvCache)
+  );
 }
 
 export class GitVcsAdapter implements VcsPort {
@@ -95,9 +122,10 @@ export class GitVcsAdapter implements VcsPort {
     if (!untracked.ok) {
       throw new Error(`git ls-files failed in ${gitRoot}: ${untracked.stderr}`);
     }
+    const venvCache = new Map<string, boolean>();
     for (const entry of untracked.stdout.split("\0")) {
       const norm = entry.replaceAll("\\", "/");
-      if (norm && !isIgnoredUntrackedPath(norm)) changed.add(norm);
+      if (norm && !isIgnoredUntrackedPath(gitRoot, norm, venvCache)) changed.add(norm);
     }
 
     return [...changed].sort();
@@ -140,9 +168,10 @@ export class GitVcsAdapter implements VcsPort {
       "-z",
     ]);
     if (untracked.ok) {
+      const venvCache = new Map<string, boolean>();
       for (const entry of untracked.stdout.split("\0")) {
         const norm = entry.replaceAll("\\", "/");
-        if (norm && !isIgnoredUntrackedPath(norm)) result.add(norm);
+        if (norm && !isIgnoredUntrackedPath(gitRoot, norm, venvCache)) result.add(norm);
       }
     }
 
@@ -161,5 +190,13 @@ export class GitVcsAdapter implements VcsPort {
       }
     }
     return out;
+  }
+
+  /** Returns true if any git-tracked file has uncommitted modifications relative to HEAD. */
+  hasDirtyTrackedFiles(repoRoot: string): boolean {
+    const gitRoot = this.getRepoRoot(repoRoot) ?? repoRoot;
+    const res = runGit(gitRoot, ["status", "--porcelain", "--untracked-files=no"]);
+    if (!res.ok) return true;
+    return res.stdout.trim().length > 0;
   }
 }

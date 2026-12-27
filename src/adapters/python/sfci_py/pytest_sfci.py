@@ -23,7 +23,14 @@ from typing import Any
 
 import pytest
 
-from .runner import PythonTracer, compute_transitive_imports, get_git_root, select_via_cli
+from .runner import (
+    PythonTracer,
+    _emit_strace_scope,
+    compute_transitive_imports,
+    get_git_root,
+    safe_write_graph_json,
+    select_via_cli,
+)
 
 _NO_PARAM = object()
 
@@ -72,15 +79,6 @@ def _validate_graph_shape(raw: Any) -> bool:
     return True
 
 
-def _emit_strace_marker(kind: str, key: str) -> None:
-    if not os.environ.get("SFCI_STRACE_MARKERS"):
-        return
-    try:
-        os.lstat(f"/__sfci_test_{kind}__/{key}")
-    except OSError:
-        pass
-
-
 class SfciPytestPlugin:
     def __init__(
         self,
@@ -113,7 +111,8 @@ class SfciPytestPlugin:
 
         # Fixture dependency cache: keyed by (id(fixturedef), param_repr)
         self._fixture_deps: dict[tuple[int, str], dict[str, Any]] = {}
-        self._fixture_name_to_latest_key: dict[str, tuple[int, str]] = {}
+        self._fixture_latest_by_id: dict[int, tuple[int, str]] = {}
+        self._fixture_strace_key: dict[tuple[int, str], str] = {}
         self._orig_getfixturevalue: Any = None
 
         self._transitive_cache: dict[str, set[str]] = {}
@@ -122,8 +121,16 @@ class SfciPytestPlugin:
         self._item_edges: dict[str, dict[str, Any]] = {}
         self._item_own_frames: dict[str, dict[str, Any]] = {}
         self._item_fixture_names: dict[str, tuple[str, ...]] = {}
+        self._item_strace_fixtures: dict[str, set[str]] = {}
+        self._current_nid: str | None = None
+
         self._test_marker_idx = 0
-        self._marker_to_nid: dict[str, str] = {}
+        self._file_marker_idx = 0
+        self._fix_marker_idx = 0
+        self._test_strace_markers: dict[str, str] = {}
+        self._file_strace_markers: dict[str, str] = {}
+        self._active_test_marker: dict[str, str] = {}
+        self._active_file_marker: dict[str, str] = {}
 
         self._recorded_tests: list[dict] = []
         self._ref_sources: set[str] = set()
@@ -157,11 +164,22 @@ class SfciPytestPlugin:
         def wrapped_getfixturevalue(req_self: Any, argname: str) -> Any:
             val = orig(req_self, argname)
             if plugin.tracer is not None and plugin.tracer._active:
-                fkey = plugin._fixture_name_to_latest_key.get(argname)
-                if fkey is not None:
-                    cached = plugin._fixture_deps.get(fkey)
-                    if cached is not None:
-                        plugin.tracer.merge_dep_frame(cached)
+                fdefs_map = getattr(req_self, "_fixture_defs", None)
+                fd = fdefs_map.get(argname) if isinstance(fdefs_map, dict) else None
+                if fd is None:
+                    arg2 = getattr(req_self, "_arg2fixturedefs", None)
+                    defs = arg2.get(argname) if isinstance(arg2, dict) else None
+                    if defs:
+                        fd = defs[-1]
+                if fd is not None:
+                    fkey = plugin._fixture_latest_by_id.get(id(fd))
+                    if fkey is not None:
+                        cached = plugin._fixture_deps.get(fkey)
+                        if cached is not None:
+                            plugin.tracer.merge_dep_frame(cached)
+                        fix_mkey = plugin._fixture_strace_key.get(fkey)
+                        if fix_mkey is not None and plugin._current_nid is not None:
+                            plugin._item_strace_fixtures.setdefault(plugin._current_nid, set()).add(fix_mkey)
             return val
 
         pytest.FixtureRequest.getfixturevalue = wrapped_getfixturevalue  # type: ignore[method-assign]
@@ -205,11 +223,19 @@ class SfciPytestPlugin:
             rel_file = self._rel_item_file(collector)
             frame = self.tracer.push_dep_frame()
             self._active_collect_frames[str(collector.nodeid)] = (rel_file, frame)
+            fmkey = f"file:{self._file_marker_idx}"
+            self._file_marker_idx += 1
+            self._file_strace_markers[fmkey] = rel_file
+            self._active_file_marker[str(collector.nodeid)] = fmkey
+            _emit_strace_scope("push", fmkey)
             self.tracer.start_capture()
 
     def pytest_collectreport(self, report: Any) -> None:
         if self.tracer is None:
             return
+        fmkey = self._active_file_marker.pop(str(report.nodeid), None)
+        if fmkey is not None:
+            _emit_strace_scope("pop", fmkey)
         entry = self._active_collect_frames.pop(str(report.nodeid), None)
         if entry is not None:
             rel_file, _ = entry
@@ -308,30 +334,38 @@ class SfciPytestPlugin:
             return
         param = getattr(request, "param", _NO_PARAM)
         fkey = (id(fixturedef), repr(param))
+        fix_mkey = f"fix:{self._fix_marker_idx}"
+        self._fix_marker_idx += 1
         frame = self.tracer.push_dep_frame()
+        _emit_strace_scope("push", fix_mkey)
         self.tracer.start_capture()
         try:
             yield
         finally:
+            _emit_strace_scope("pop", fix_mkey)
             self.tracer.pop_dep_frame()
             self._fixture_deps[fkey] = frame
-            self._fixture_name_to_latest_key[fixturedef.argname] = fkey
+            self._fixture_latest_by_id[id(fixturedef)] = fkey
+            self._fixture_strace_key[fkey] = fix_mkey
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item: Any) -> None:
         if self.tracer is None:
             return
         nid = self._canonical_id(item)
+        self._current_nid = nid
         self._item_start[nid] = time.perf_counter()
         self._item_phases[nid] = {}
         self._item_fixture_names[nid] = tuple(getattr(item, "fixturenames", ()))
+        self._item_strace_fixtures.setdefault(nid, set())
         self.tracer.reset_current()
         self._item_own_frames[nid] = self.tracer.push_dep_frame()
 
-        marker = str(self._test_marker_idx)
+        tmkey = f"test:{self._test_marker_idx}"
         self._test_marker_idx += 1
-        self._marker_to_nid[marker] = nid
-        _emit_strace_marker("start", marker)
+        self._test_strace_markers[tmkey] = nid
+        self._active_test_marker[nid] = tmkey
+        _emit_strace_scope("push", tmkey)
         self.tracer.start_capture()
 
     def pytest_runtest_call(self, item: Any) -> None:
@@ -352,7 +386,10 @@ class SfciPytestPlugin:
         nid = self._canonical_id(item)
         if call.when == "teardown":
             self.tracer.stop_capture()
-            _emit_strace_marker("end", nid)
+            tmkey = self._active_test_marker.pop(nid, None)
+            if tmkey is not None:
+                _emit_strace_scope("pop", tmkey)
+            self._current_nid = None
             own_frame = self._item_own_frames.pop(nid, None)
             if own_frame is not None:
                 self.tracer.pop_dep_frame()
@@ -372,8 +409,36 @@ class SfciPytestPlugin:
                     merged["env"].update(src_frame["env"])
                     if src_frame["unskippable"]:
                         merged["unskippable"] = True
+
+            # Resolve exact FixtureDef identities for this item (no global name clobbering)
+            resolved_fdefs: dict[int, Any] = {}
+            req = getattr(item, "_request", None)
+            req_fdefs = getattr(req, "_fixture_defs", None)
+            if isinstance(req_fdefs, dict):
+                for fd in req_fdefs.values():
+                    resolved_fdefs[id(fd)] = fd
+            finfo = getattr(item, "_fixtureinfo", None)
+            name2fdefs = getattr(finfo, "name2fixturedefs", None)
+            callspec = getattr(item, "callspec", None)
+            callspec_params = getattr(callspec, "params", {}) if callspec is not None else {}
             for fname in self._item_fixture_names.pop(nid, ()):
-                fkey = self._fixture_name_to_latest_key.get(fname)
+                fd = req_fdefs.get(fname) if isinstance(req_fdefs, dict) else None
+                if fd is None and isinstance(name2fdefs, dict):
+                    defs = name2fdefs.get(fname)
+                    if defs:
+                        fd = defs[-1]
+                if fd is not None:
+                    resolved_fdefs[id(fd)] = fd
+
+            for fd_id, fd in resolved_fdefs.items():
+                argname = getattr(fd, "argname", None)
+                fkey = None
+                if argname in callspec_params:
+                    cand = (fd_id, repr(callspec_params[argname]))
+                    if cand in self._fixture_deps:
+                        fkey = cand
+                if fkey is None:
+                    fkey = self._fixture_latest_by_id.get(fd_id)
                 if fkey is not None:
                     cached = self._fixture_deps.get(fkey)
                     if cached is not None:
@@ -383,6 +448,10 @@ class SfciPytestPlugin:
                         merged["env"].update(cached["env"])
                         if cached["unskippable"]:
                             merged["unskippable"] = True
+                    fix_mkey = self._fixture_strace_key.get(fkey)
+                    if fix_mkey is not None:
+                        self._item_strace_fixtures.setdefault(nid, set()).add(fix_mkey)
+
             merged["own"] = own_frame or merged
             self._item_edges[nid] = merged
 
@@ -426,6 +495,26 @@ class SfciPytestPlugin:
                 if tfile not in self._transitive_cache:
                     self._transitive_cache[tfile] = compute_transitive_imports(self.git_root, tfile)
                 dur_ms = round((time.perf_counter() - self._item_start.pop(nid, time.perf_counter())) * 1000, 2)
+                # Merge cached per-module import frames transitively (fixes sys.modules cache hits across files)
+                seen_import_mods: set[str] = set()
+                mod_queue = list(set(self._transitive_cache[tfile]) | {f for f, _ in edges["funcs"]})
+                while mod_queue:
+                    m = mod_queue.pop()
+                    if m == tfile or m in seen_import_mods:
+                        continue
+                    seen_import_mods.add(m)
+                    mframe = self.tracer.get_module_import_frame(m)
+                    if mframe is not None:
+                        edges["funcs"].update(mframe["funcs"])
+                        edges["assets"].update(mframe["assets"])
+                        edges["dirs"].update(mframe["dirs"])
+                        edges["env"].update(mframe["env"])
+                        if mframe["unskippable"]:
+                            edges["unskippable"] = True
+                        for nf, _ in mframe["funcs"]:
+                            if nf != tfile and nf not in seen_import_mods:
+                                mod_queue.append(nf)
+
                 touched_mods = set(self._transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
                 touched_mods.discard(tfile)
                 if passed_full:
@@ -481,10 +570,22 @@ class SfciPytestPlugin:
                 marker_map_path = os.environ.get("SFCI_STRACE_MARKER_MAP")
                 if marker_map_path:
                     Path(marker_map_path).write_text(
-                        json.dumps(self._marker_to_nid), encoding="utf-8"
+                        json.dumps(
+                            {
+                                "tests": self._test_strace_markers,
+                                "files": self._file_strace_markers,
+                                "modules": self.tracer._mod_strace_markers,
+                                "conftestMarkers": self.tracer._conftest_strace_markers,
+                                "testFixtures": {
+                                    nid: sorted(fkeys)
+                                    for nid, fkeys in self._item_strace_fixtures.items()
+                                    if fkeys
+                                },
+                            }
+                        ),
+                        encoding="utf-8",
                     )
-                self.record_path.parent.mkdir(parents=True, exist_ok=True)
-                self.record_path.write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
+                safe_write_graph_json(self.record_path, graph)
         finally:
             self._uninstall_getfixturevalue_hook()
             self.tracer.uninstall()
@@ -518,7 +619,8 @@ def _register_plugin_once(config: Any, raw_args: list[str] | None = None) -> Non
             except ValueError:
                 pass
     if record_path or select_path:
-        scope_root = Path(str(config.rootpath))
+        env_scope = os.environ.get("SFCI_SCOPE_ROOT")
+        scope_root = Path(env_scope).resolve() if env_scope else Path(str(config.rootpath))
         plugin = SfciPytestPlugin(
             scope_root,
             record_path,

@@ -41,6 +41,10 @@ inputs:
     description: "Optional extra space-separated arguments forwarded to pytest"
     required: false
     default: ""
+  node-test-args:
+    description: "Optional extra space-separated arguments forwarded to node --test"
+    required: false
+    default: ""
 outputs:
   mode:
     description: "Effective execution mode (record or select)"
@@ -76,6 +80,7 @@ runs:
         SFCI_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_VITEST_CONFIG: ${{ inputs.vitest-config }}
         SFCI_PYTEST_ARGS: ${{ inputs.pytest-args }}
+        SFCI_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
       run: |
         NODE_VER="$(node -v 2>/dev/null || echo none)"
         NODE_MAJOR="$(printf '%s' "$NODE_VER" | sed -E 's/^v([0-9]+)\.([0-9]+).*/\1/')"
@@ -98,21 +103,49 @@ runs:
           } catch {}
           const graphRel = process.env.SFCI_GRAPH_PATH || ".sfci/graph.json";
           const graphAbs = path.resolve(scopeRoot, graphRel);
-          const relToScope = path.relative(scopeRoot, graphAbs);
-          const relToGit = path.relative(gitRoot, graphAbs);
-          if (
-            !relToScope || relToScope === "." || relToScope.startsWith("..") || path.isAbsolute(relToScope) ||
-            !relToGit || relToGit === "." || relToGit.startsWith("..") || path.isAbsolute(relToGit) ||
-            path.dirname(graphAbs) === scopeRoot || path.dirname(graphAbs) === gitRoot ||
-            relToGit.split(path.sep)[0] === ".git"
-          ) {
-            console.error(`::error::Invalid sfci graph-path "${graphRel}": must resolve to a file in a dedicated subdirectory inside scope (not repo root, '.', or .git)`);
-            process.exit(1);
+          const realScope = fs.realpathSync(scopeRoot);
+          const realGit = fs.realpathSync(gitRoot);
+          const checkBounds = (targetAbs, baseScope, baseGit) => {
+            const relToScope = path.relative(baseScope, targetAbs);
+            const relToGit = path.relative(baseGit, targetAbs);
+            if (
+              !relToScope || relToScope === "." || relToScope.startsWith("..") || path.isAbsolute(relToScope) ||
+              !relToGit || relToGit === "." || relToGit.startsWith("..") || path.isAbsolute(relToGit) ||
+              path.dirname(targetAbs) === baseScope || path.dirname(targetAbs) === baseGit ||
+              relToGit.split(path.sep)[0] === ".git"
+            ) {
+              console.error(`::error::Invalid sfci graph-path "${graphRel}": must resolve to a file in a dedicated subdirectory inside scope (not repo root, '.', or .git)`);
+              process.exit(1);
+            }
+          };
+          checkBounds(graphAbs, scopeRoot, gitRoot);
+          const relSegs = path.relative(scopeRoot, graphAbs).split(path.sep).filter(Boolean);
+          let curSeg = scopeRoot;
+          let deepestExisting = scopeRoot;
+          let remIdx = 0;
+          for (let i = 0; i < relSegs.length; i++) {
+            curSeg = path.join(curSeg, relSegs[i]);
+            let lst;
+            try { lst = fs.lstatSync(curSeg); } catch { lst = undefined; }
+            if (lst) {
+              if (lst.isSymbolicLink()) {
+                console.error(`::error::Invalid sfci graph-path "${graphRel}": symlink segment "${relSegs[i]}" is not allowed`);
+                process.exit(1);
+              }
+              deepestExisting = curSeg;
+              remIdx = i + 1;
+            } else {
+              break;
+            }
           }
-          if (fs.existsSync(graphAbs) && fs.statSync(graphAbs).isDirectory()) {
-            console.error(`::error::Invalid sfci graph-path "${graphRel}": resolves to a directory`);
-            process.exit(1);
-          }
+          const realGraphAbs = path.join(fs.realpathSync(deepestExisting), ...relSegs.slice(remIdx));
+          checkBounds(realGraphAbs, realScope, realGit);
+          try {
+            if (fs.lstatSync(graphAbs).isDirectory()) {
+              console.error(`::error::Invalid sfci graph-path "${graphRel}": resolves to a directory`);
+              process.exit(1);
+            }
+          } catch {}
           let pyBin = process.env.SFCI_PYTHON_BIN || "";
           if (!pyBin) {
             for (const c of [
@@ -138,8 +171,9 @@ runs:
               : "missing";
           }
           const pytestArgs = (process.env.SFCI_PYTEST_ARGS || "").trim();
+          const nodeTestArgs = (process.env.SFCI_NODE_TEST_ARGS || "").trim();
           const scopeHash = crypto.createHash("sha256").update(process.env.SFCI_SCOPE || ".").digest("hex").slice(0, 12);
-          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${pytestArgs}`).digest("hex").slice(0, 12);
+          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${pytestArgs}:${nodeTestArgs}`).digest("hex").slice(0, 12);
           const cachePath = path.relative(cwd, graphAbs) || graphAbs;
           console.log(JSON.stringify({ pyVer, scopeHash, configHash, cachePath }));
         ')"
@@ -180,6 +214,7 @@ runs:
         SFCI_INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_INPUT_VITEST_CONFIG: ${{ inputs.vitest-config }}
         SFCI_INPUT_PYTEST_ARGS: ${{ inputs.pytest-args }}
+        SFCI_INPUT_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
         SFCI_HMAC_KEY: ${{ inputs.hmac-key }}
       run: |
         node "${{ github.action_path }}/src/action-entry.ts"

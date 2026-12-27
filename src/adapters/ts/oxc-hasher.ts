@@ -171,8 +171,18 @@ function loadTsConfigFile(filePath: string, seen: Set<string>): TsConfigCompiler
 }
 
 function loadTsConfig(repoRoot: string): TsConfigCompilerOptions {
-  const tsconfigPath = NodePath.join(repoRoot, "tsconfig.json");
-  return loadTsConfigFile(tsconfigPath, new Set());
+  let cur = NodePath.resolve(repoRoot);
+  while (true) {
+    const tsconfigPath = NodePath.join(cur, "tsconfig.json");
+    if (NodeFS.existsSync(tsconfigPath)) {
+      return loadTsConfigFile(tsconfigPath, new Set());
+    }
+    if (NodeFS.existsSync(NodePath.join(cur, ".git"))) break;
+    const parent = NodePath.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return {};
 }
 
 function canonicalize(value: unknown): unknown {

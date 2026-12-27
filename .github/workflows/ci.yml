@@ -63,14 +63,33 @@ jobs:
       - run: npm ci
       - run: pip install pytest
 
-      - name: Cold-action install check (no node_modules)
+      - name: Cold-action install check and real execution (--omit=dev, no devDependencies)
         shell: bash
         run: |
-          rm -rf /tmp/sfci-cold
-          mkdir -p /tmp/sfci-cold
-          cp package.json package-lock.json /tmp/sfci-cold/
+          rm -rf /tmp/sfci-cold /tmp/sfci-cold-target
+          mkdir -p /tmp/sfci-cold /tmp/sfci-cold-target/src
+          cp package.json package-lock.json action.yml /tmp/sfci-cold/
+          cp -r src /tmp/sfci-cold/src
           npm --prefix /tmp/sfci-cold ci --omit=dev --no-audit --no-fund
-          rm -rf /tmp/sfci-cold
+
+          cat <<'EOF' > /tmp/sfci-cold-target/package.json
+          {"name":"cold-target","type":"module","devDependencies":{"vitest":"^3.0.0"}}
+          EOF
+          npm --prefix /tmp/sfci-cold-target install --no-audit --no-fund
+          cat <<'EOF' > /tmp/sfci-cold-target/src/calc.ts
+          export function inc(x: number) { return x + 1; }
+          EOF
+          cat <<'EOF' > /tmp/sfci-cold-target/src/calc.test.ts
+          import { expect, test } from "vitest";
+          import { inc } from "./calc.ts";
+          test("increments", () => { expect(inc(1)).toBe(2); });
+          EOF
+          (cd /tmp/sfci-cold-target && git init -q && git config user.email ci@example.com && git config user.name ci && git add . && git commit -q -m init)
+
+          SFCI_INPUT_MODE=record SFCI_INPUT_LANGUAGE=vitest SFCI_INPUT_SCOPE=/tmp/sfci-cold-target node /tmp/sfci-cold/src/action-entry.ts
+          echo "// comment only" >> /tmp/sfci-cold-target/src/calc.ts
+          SFCI_INPUT_MODE=select SFCI_INPUT_LANGUAGE=vitest SFCI_INPUT_SCOPE=/tmp/sfci-cold-target node /tmp/sfci-cold/src/action-entry.ts
+          rm -rf /tmp/sfci-cold /tmp/sfci-cold-target
 
       - name: Scaffold sample Python and TypeScript repos
         shell: bash

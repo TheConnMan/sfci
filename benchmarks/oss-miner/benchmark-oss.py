@@ -16,6 +16,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -56,12 +57,33 @@ def parse_vitest_json_failed(json_path: Path, cwd: Path) -> list[str]:
             rel = str(Path(raw).resolve().relative_to(cwd.resolve())).replace("\\", "/")
         except ValueError:
             rel = raw
-        for ar in fr.get("assertionResults", []):
+        assertions = fr.get("assertionResults") or []
+        any_ar_failed = False
+        for ar in assertions:
             if ar.get("status") == "failed":
+                any_ar_failed = True
                 anc = ar.get("ancestorTitles") or []
                 title = ar.get("title", "")
                 full = " > ".join([*anc, title]) if anc else title
                 failed.append(f"{rel}::{full}")
+        if fr.get("status") == "failed" and not any_ar_failed:
+            failed.append(f"{rel}::<suite-error>")
+    return sorted(set(failed))
+
+
+def parse_junit_failed(junit_path: Path) -> list[str]:
+    if not junit_path.exists():
+        return []
+    try:
+        root = ET.parse(junit_path).getroot()
+    except ET.ParseError:
+        return ["<junit-parse-error>"]
+    failed: list[str] = []
+    for tc in root.iter("testcase"):
+        if tc.find("failure") is not None or tc.find("error") is not None:
+            cls = tc.attrib.get("classname", "")
+            name = tc.attrib.get("name", "")
+            failed.append(f"{cls}::{name}" if cls else name)
     return sorted(set(failed))
 
 
@@ -79,7 +101,10 @@ def run_action_entry(
         gh_out = Path(tf.name)
     with tempfile.NamedTemporaryFile(prefix="sfci-bench-vjson-", suffix=".json", delete=False) as jf:
         vjson_out = Path(jf.name)
+    with tempfile.NamedTemporaryFile(prefix="sfci-bench-junit-", suffix=".xml", delete=False) as xf:
+        junit_out = Path(xf.name)
     vjson_out.unlink(missing_ok=True)
+    junit_out.unlink(missing_ok=True)
     try:
         env = dict(os.environ)
         env["SFCI_INPUT_MODE"] = mode
@@ -89,6 +114,9 @@ def run_action_entry(
         env["SFCI_HMAC_KEY"] = "sfci-benchmark-hmac-key"
         env["GITHUB_OUTPUT"] = str(gh_out)
         env["SFCI_VITEST_JSON_OUT"] = str(vjson_out)
+        if language == "python":
+            prev_addopts = env.get("PYTEST_ADDOPTS", "").strip()
+            env["PYTEST_ADDOPTS"] = f"{prev_addopts} --junitxml={junit_out}".strip()
         if vitest_config:
             env["SFCI_INPUT_VITEST_CONFIG"] = vitest_config
         if python_bin:
@@ -102,11 +130,16 @@ def run_action_entry(
                 if "=" in line:
                     k, v = line.split("=", 1)
                     outputs[k.strip()] = v.strip()
-        vitest_failed = parse_vitest_json_failed(vjson_out, scope)
-        return rc, outputs, out + "\n" + err, dur, vitest_failed
+        failed_ids = (
+            parse_junit_failed(junit_out)
+            if language == "python"
+            else parse_vitest_json_failed(vjson_out, scope)
+        )
+        return rc, outputs, out + "\n" + err, dur, failed_ids
     finally:
         gh_out.unlink(missing_ok=True)
         vjson_out.unlink(missing_ok=True)
+        junit_out.unlink(missing_ok=True)
 
 
 def run_vitest_gt(cmd: list[str], cwd: Path) -> tuple[bool, int, list[str], float]:
@@ -126,22 +159,32 @@ def run_vitest_gt(cmd: list[str], cwd: Path) -> tuple[bool, int, list[str], floa
             rel = str(Path(raw).resolve().relative_to(cwd.resolve())).replace("\\", "/")
         except ValueError:
             rel = raw
-        for ar in fr.get("assertionResults", []):
+        assertions = fr.get("assertionResults") or []
+        any_ar_failed = False
+        for ar in assertions:
             if ar.get("status") == "failed":
+                any_ar_failed = True
                 anc = ar.get("ancestorTitles") or []
                 title = ar.get("title", "")
                 full = " > ".join([*anc, title]) if anc else title
                 failed.append(f"{rel}::{full}")
+        if fr.get("status") == "failed" and not any_ar_failed:
+            failed.append(f"{rel}::<suite-error>")
     return bool(report.get("success")) and rc == 0, total, sorted(set(failed)), dur_s
 
 
-def parse_pytest_failed(output: str) -> list[str]:
-    out = []
-    for line in output.splitlines():
-        m = re.match(r"^(?:FAILED|ERROR)\s+([^\s]+)", line.strip())
-        if m:
-            out.append(m.group(1))
-    return sorted(set(out))
+def run_pytest_gt(py_bin: str, pytest_args: str, cwd: Path) -> tuple[int, list[str], float]:
+    with tempfile.NamedTemporaryFile(prefix="sfci-bench-gt-junit-", suffix=".xml", delete=False) as xf:
+        junit_out = Path(xf.name)
+    junit_out.unlink(missing_ok=True)
+    try:
+        rc, _, _, dur = run_cmd(
+            [py_bin, "-m", "pytest", f"--junitxml={junit_out}", *pytest_args.split()],
+            cwd,
+        )
+        return rc, parse_junit_failed(junit_out), dur
+    finally:
+        junit_out.unlink(missing_ok=True)
 
 
 def benchmark_t3code() -> list[dict[str, Any]]:
@@ -286,14 +329,13 @@ def benchmark_pytest() -> list[dict[str, Any]]:
             target.write_text(txt.replace(old, new, 1), encoding="utf-8")
 
         if expect_fail:
-            _, out_gt, err_gt, full_s = run_cmd([py_bin, "-m", "pytest", *PYTEST_ARGS.split()], PYTEST_REPO)
-            gt_failed = parse_pytest_failed(out_gt + "\n" + err_gt)
+            _, gt_failed, full_s = run_pytest_gt(py_bin, PYTEST_ARGS, PYTEST_REPO)
             assert len(gt_failed) > 0, f"Vacuous case: {label}"
         else:
             full_s = baseline_full_s
             gt_failed = []
 
-        rc_sel, sel_out, sel_logs, sfci_s, _ = run_action_entry(
+        rc_sel, sel_out, sel_logs, sfci_s, sel_failed = run_action_entry(
             mode="select",
             language="python",
             scope=PYTEST_REPO,
@@ -301,9 +343,8 @@ def benchmark_pytest() -> list[dict[str, Any]]:
             python_bin=py_bin,
             pytest_args=PYTEST_ARGS,
         )
-        sel_failed = parse_pytest_failed(sel_logs)
         missed = sorted(set(gt_failed) - set(sel_failed)) if expect_fail else []
-        reproduced = (rc_sel != 0 and len(missed) == 0) if expect_fail else (rc_sel == 0)
+        reproduced = (rc_sel != 0 and len(missed) == 0 and len(sel_failed) > 0) if expect_fail else (rc_sel == 0)
         assert reproduced, f"pytest {label} missed={missed} rc={rc_sel}"
 
         sel_total = int(sel_out.get("total-tests") or total_tests)

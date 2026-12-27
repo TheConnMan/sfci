@@ -19,13 +19,12 @@ Captures per-test:
 from __future__ import annotations
 
 import ast
-import asyncio
 import builtins
 import functools
 import hashlib
 import hmac
 import importlib
-import inspect
+import importlib.machinery
 import json
 import os
 import platform
@@ -35,9 +34,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .hasher import hash_python_source, sha16
 
@@ -71,6 +69,7 @@ IGNORED_ENV_KEYS = {
     "SFCI_HMAC_KEY",
     "SFCI_GIT_ROOT",
     "SFCI_REPO_ROOT",
+    "SFCI_SCOPE_ROOT",
     "SFCI_DISABLE_STRACE",
     "SFCI_DEFAULT_BRANCH",
 }
@@ -184,26 +183,51 @@ def _normalized_arch() -> str:
     return m or "unknown"
 
 
-def scrub_secret_values_in_graph(graph: dict) -> dict:
-    """Redact any non-trivial secret-matching env var values from persisted graph metadata/test IDs."""
-    secret_vals: list[str] = []
+_URL_CRED_RE = re.compile(r"://[^/\s@\"'\\]+:[^/\s@\"'\\]+@")
+
+
+def _collect_secret_needles() -> list[tuple[str, str]]:
+    """Return (needle, env_key_name) pairs for all active secret-like env vars, longest first."""
+    needles: dict[str, str] = {}
     for k, v in os.environ.items():
-        if not v or len(v) < 6:
+        if not v:
             continue
-        if k == "SFCI_HMAC_KEY" or is_secret_env_key(k):
-            secret_vals.append(v)
-    if not secret_vals:
-        return graph
-    # Sort longest-first to avoid partial substring replacement issues
-    secret_vals = sorted(set(secret_vals), key=len, reverse=True)
+        is_hmac = k == "SFCI_HMAC_KEY"
+        if not is_hmac and not is_secret_env_key(k):
+            continue
+        min_len = 4 if is_hmac else 6
+        if len(v) < min_len:
+            continue
+
+        def add_variants(raw: str, key_name: str = k) -> None:
+            for cand in (raw, json.dumps(raw)[1:-1], repr(raw)[1:-1]):
+                if len(cand) >= min_len and cand not in needles:
+                    needles[cand] = key_name
+
+        add_variants(v)
+        if "\n" in v or "\r" in v:
+            for line in v.splitlines():
+                stripped = line.strip()
+                if len(stripped) >= 8:
+                    add_variants(stripped)
+
+    return sorted(needles.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+
+def scrub_secret_values_in_graph(graph: dict) -> dict:
+    """Redact secret-matching env values and URL credentials from persisted graph metadata/test IDs."""
+    needles = _collect_secret_needles()
 
     def redact_str(text: str) -> tuple[str, bool]:
         changed = False
         out = text
-        for sv in secret_vals:
+        for sv, _ in needles:
             if sv in out:
                 out = out.replace(sv, f"<redacted:{sha16(sv)[:8]}>")
                 changed = True
+        if _URL_CRED_RE.search(out):
+            out = _URL_CRED_RE.sub("://<redacted>@", out)
+            changed = True
         return out, changed
 
     for t in graph.get("tests", []):
@@ -213,11 +237,96 @@ def scrub_secret_values_in_graph(graph: dict) -> dict:
             t["id"] = new_id
             t["name"] = new_name
             t["unskippable"] = True
+
+    global_hashes = graph.get("globalHashes")
+    if isinstance(global_hashes, dict):
+        for gk, gv in list(global_hashes.items()):
+            if isinstance(gv, str):
+                new_gv, c = redact_str(gv)
+                if c:
+                    global_hashes[gk] = new_gv
+
+    meta = graph.get("meta")
+    if isinstance(meta, dict):
+        for mk, mv in list(meta.items()):
+            if isinstance(mv, str):
+                new_mv, c = redact_str(mv)
+                if c:
+                    meta[mk] = new_mv
+
     return graph
 
 
+def find_leaked_secret_in_json(serialized: str) -> str | None:
+    """Return the offending env key name (or 'URL_CREDENTIALS') if serialized JSON leaks a secret."""
+    if _URL_CRED_RE.search(serialized):
+        return "URL_CREDENTIALS"
+    for sv, key_name in _collect_secret_needles():
+        if sv in serialized:
+            return key_name
+    return None
+
+
+def safe_write_graph_json(graph_path: Path, graph: dict) -> bool:
+    """Scrub, verify zero secret leakage in final JSON, and write graph_path.
+
+    On a residual leak or benign collision (e.g. POSTGRES_PASSWORD=postgres matching src/postgres.js),
+    logs a clear warning naming only the key (never the value), removes graph_path, and returns False
+    so the build fails open cleanly without crashing.
+    """
+    scrub_secret_values_in_graph(graph)
+    payload = json.dumps(graph, indent=2) + "\n"
+    leaked_key = find_leaked_secret_in_json(payload)
+    if leaked_key is not None:
+        sys.stderr.write(
+            f"sfci: warning: serialized graph matched secret-like env value ({leaked_key}); "
+            "skipping cache save to prevent secret leakage.\n"
+        )
+        try:
+            graph_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    graph_path.parent.mkdir(parents=True, exist_ok=True)
+    graph_path.write_text(payload, encoding="utf-8")
+    return True
+
+
+def _root_name(node: ast.AST) -> str | None:
+    cur = node
+    while isinstance(cur, (ast.Attribute, ast.Subscript)):
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        return cur.id
+    return None
+
+
+def _find_class_qualnames(path: Path) -> set[str]:
+    """Return all ClassDef qualnames in a Python file so class-body frames map to <module>."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return set()
+    classes: set[str] = set()
+
+    def walk_defs(node: ast.AST, prefix: str = "") -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{prefix}.{child.name}" if prefix else child.name
+                walk_defs(child, f"{qual}.<locals>")
+            elif isinstance(child, ast.ClassDef):
+                qual = f"{prefix}.{child.name}" if prefix else child.name
+                classes.add(qual)
+                walk_defs(child, qual)
+            else:
+                walk_defs(child, prefix)
+
+    walk_defs(tree)
+    return classes
+
+
 def _find_state_mutator_qualnames(path: Path) -> set[str]:
-    """Identify functions in a Python file that mutate module-level/shared state or return closures."""
+    """Identify functions in a Python file that mutate module-level, class-level, or self/cls state."""
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, SyntaxError, UnicodeDecodeError):
@@ -231,6 +340,8 @@ def _find_state_mutator_qualnames(path: Path) -> set[str]:
                     module_globals.add(target.id)
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             module_globals.add(stmt.target.id)
+        elif isinstance(stmt, ast.ClassDef):
+            module_globals.add(stmt.name)
 
     mutator_methods = {
         "append",
@@ -247,7 +358,13 @@ def _find_state_mutator_qualnames(path: Path) -> set[str]:
     }
     mutators: set[str] = set()
 
-    def fn_mutates_state(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    def fn_mutates_state(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, in_class: bool) -> bool:
+        pos_args = fn_node.args.posonlyargs + fn_node.args.args
+        receiver = pos_args[0].arg if pos_args and pos_args[0].arg in ("self", "cls") else None
+        state_roots = set(module_globals)
+        if in_class and receiver is not None:
+            state_roots.add(receiver)
+
         for node in ast.walk(fn_node):
             if node is fn_node:
                 continue
@@ -256,33 +373,39 @@ def _find_state_mutator_qualnames(path: Path) -> set[str]:
             if isinstance(node, (ast.Assign, ast.AugAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for t in targets:
-                    if isinstance(t, (ast.Subscript, ast.Attribute)) and isinstance(t.value, ast.Name):
-                        if t.value.id in module_globals:
+                    if isinstance(t, (ast.Subscript, ast.Attribute)):
+                        root = _root_name(t.value)
+                        if root in state_roots:
                             return True
+            if isinstance(node, ast.AnnAssign) and node.value is not None:
+                if isinstance(node.target, (ast.Subscript, ast.Attribute)):
+                    root = _root_name(node.target.value)
+                    if root in state_roots:
+                        return True
             if isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name) and node.func.id == "setattr":
                     return True
                 if (
                     isinstance(node.func, ast.Attribute)
                     and node.func.attr in mutator_methods
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in module_globals
+                    and _root_name(node.func.value) in state_roots
                 ):
                     return True
         return False
 
-    def walk_defs(node: ast.AST, prefix: str = "") -> None:
+    def walk_defs(node: ast.AST, prefix: str = "", in_class: bool = False) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qual = f"{prefix}.{child.name}" if prefix else child.name
-                if fn_mutates_state(child):
+                if fn_mutates_state(child, in_class):
                     mutators.add(qual)
-                walk_defs(child, f"{qual}.<locals>")
+                walk_defs(child, f"{qual}.<locals>", in_class=False)
             elif isinstance(child, ast.ClassDef):
                 qual = f"{prefix}.{child.name}" if prefix else child.name
-                walk_defs(child, qual)
+                module_globals.add(child.name)
+                walk_defs(child, qual, in_class=True)
             else:
-                walk_defs(child, prefix)
+                walk_defs(child, prefix, in_class=in_class)
 
     walk_defs(tree)
     return mutators
@@ -420,6 +543,15 @@ def _new_dep_frame() -> dict[str, Any]:
     }
 
 
+def _emit_strace_scope(action: str, key: str) -> None:
+    if not os.environ.get("SFCI_STRACE_MARKERS"):
+        return
+    try:
+        os.lstat(f"/__sfci_scope_{action}__/{key}")
+    except OSError:
+        pass
+
+
 class PythonTracer:
     """Drop-in per-test dependency recorder for Python 3.12+."""
 
@@ -433,9 +565,16 @@ class PythonTracer:
         self._tool_id: int | None = None
         self._filename_cache: dict[str, str | None] = {}
         self._mutator_cache: dict[str, set[str]] = {}
+        self._class_qualnames_cache: dict[str, set[str]] = {}
         self._module_mutator_edges: dict[str, dict[str, Any]] = {}
+        self._module_import_frames: dict[str, dict[str, Any]] = {}
         self._lru_dep_cache: dict[tuple[int, Any], dict[str, Any]] = {}
+        self._cached_prop_dep_cache: dict[tuple[int, int], dict[str, Any]] = {}
         self._dep_frame_stack: list[dict[str, Any]] = []
+        self._repo_package_names: set[str] = self._discover_repo_packages()
+        self._mod_strace_idx = 0
+        self._mod_strace_markers: dict[str, str] = {}
+        self._conftest_strace_markers: list[str] = []
 
         self._current_funcs: set[tuple[str, str]] = set()
         self._current_assets: set[str] = set()
@@ -445,6 +584,152 @@ class PythonTracer:
 
         self._orig_hooks: dict[str, Any] = {}
         self._hooks_installed = False
+
+    def _discover_repo_packages(self) -> set[str]:
+        """Discover top-level Python package/module names owned by this repo (for site-packages detection)."""
+        pkgs: set[str] = set()
+        skip = {
+            "tests",
+            "test",
+            "docs",
+            "doc",
+            "benchmarks",
+            "benchmark",
+            "scripts",
+            "build",
+            "dist",
+            "node_modules",
+            "venv",
+            ".venv",
+            "__pycache__",
+        }
+        bases = [self.repo_root, self.repo_root / "src", self.scope_root, self.scope_root / "src"]
+        seen_bases: set[Path] = set()
+        for base in bases:
+            try:
+                resolved = base.resolve()
+            except OSError:
+                continue
+            if resolved in seen_bases or not resolved.is_dir():
+                continue
+            seen_bases.add(resolved)
+            is_src_dir = resolved.name == "src"
+            try:
+                for ent in os.scandir(resolved):
+                    if ent.name.startswith(".") or ent.name in skip:
+                        continue
+                    if ent.is_dir():
+                        init_py = Path(ent.path) / "__init__.py"
+                        if init_py.is_file():
+                            pkgs.add(ent.name)
+                        elif is_src_dir and any(Path(ent.path).glob("*.py")):
+                            pkgs.add(ent.name)
+                    elif is_src_dir and ent.is_file() and ent.name.endswith(".py") and ent.name != "__init__.py":
+                        pkgs.add(Path(ent.name).stem)
+            except OSError:
+                continue
+        return pkgs
+
+    def _check_site_packages_shadow(self, path_str: str | None, mod_name: str | None = None) -> bool:
+        """If an imported module lives in site-packages/dist-packages but matches a repo package, fail open."""
+        if not path_str or not self._repo_package_names:
+            return False
+        norm = path_str.replace("\\", "/")
+        marker = None
+        for m in ("/site-packages/", "/dist-packages/"):
+            if m in norm:
+                marker = m
+                break
+        if marker is None:
+            return False
+        cand_names: set[str] = set()
+        if mod_name:
+            cand_names.add(mod_name.split(".", 1)[0])
+        tail = norm.split(marker, 1)[1]
+        first = tail.split("/", 1)[0]
+        if first.endswith(".py"):
+            first = first[:-3]
+        if first:
+            cand_names.add(first)
+        if cand_names & self._repo_package_names:
+            self._mark_unskippable()
+            return True
+        return False
+
+    def get_module_import_frame(self, rel: str) -> dict[str, Any] | None:
+        return self._module_import_frames.get(rel)
+
+    def _get_class_qualnames(self, rel: str) -> set[str]:
+        cached = self._class_qualnames_cache.get(rel)
+        if cached is not None:
+            return cached
+        found = _find_class_qualnames(self.repo_root / rel)
+        self._class_qualnames_cache[rel] = found
+        return found
+
+    def _normalize_py_qualname(self, rel: str, qualname: str) -> str:
+        """Map comprehension/lambda qualnames to enclosing named function and class bodies to <module>."""
+        q = qualname
+        anon_suffixes = (
+            ".<locals>.<genexpr>",
+            ".<locals>.<lambda>",
+            ".<locals>.<listcomp>",
+            ".<locals>.<dictcomp>",
+            ".<locals>.<setcomp>",
+        )
+        changed = True
+        while changed:
+            changed = False
+            for suf in anon_suffixes:
+                if q.endswith(suf):
+                    q = q[: -len(suf)]
+                    changed = True
+        if q in ("<genexpr>", "<lambda>", "<listcomp>", "<dictcomp>", "<setcomp>", ""):
+            return "<module>"
+        if q in self._get_class_qualnames(rel):
+            if ".<locals>." in q:
+                return q.rsplit(".<locals>.", 1)[0]
+            return "<module>"
+        return q
+
+    def _caller_is_repo_code(self) -> bool:
+        try:
+            f = sys._getframe(2)
+        except ValueError:
+            return False
+        depth = 0
+        while f is not None and depth < 14:
+            fn = f.f_code.co_filename
+            if self._rel_code_filename(fn) is not None:
+                return True
+            if "_pytest" in fn or "pluggy" in fn or "importlib" in fn or fn.startswith("<frozen "):
+                return False
+            f = f.f_back
+            depth += 1
+        return False
+
+    def _is_loader_or_harness_open(self) -> bool:
+        try:
+            f = sys._getframe(2)
+        except ValueError:
+            return True
+        depth = 0
+        while f is not None and depth < 14:
+            fn = f.f_code.co_filename
+            if self._rel_code_filename(fn) is not None:
+                return False
+            if (
+                "importlib" in fn
+                or fn.startswith("<frozen ")
+                or "_pytest" in fn
+                or "pluggy" in fn
+                or "sfci_py" in fn
+                or fn.endswith(("linecache.py", "traceback.py", "tokenize.py", "inspect.py"))
+            ):
+                return True
+            f = f.f_back
+            depth += 1
+        return True
 
     def push_dep_frame(self) -> dict[str, Any]:
         frame = _new_dep_frame()
@@ -549,19 +834,32 @@ class PythonTracer:
             self._add_env(key)
 
     def _on_audit(self, event: str, args: tuple) -> None:
+        if self._in_hook:
+            return
+        self._in_hook = True
+        try:
+            self._on_audit_inner(event, args)
+        finally:
+            self._in_hook = False
+
+    def _on_audit_inner(self, event: str, args: tuple) -> None:
         if event == "open":
             path_arg = args[0] if args else None
             if isinstance(path_arg, (str, bytes, os.PathLike)):
                 p_str = path_arg.decode("utf-8", "ignore") if isinstance(path_arg, bytes) else path_arg
                 p = Path(p_str)
                 rel = self._rel(p, resolve_symlinks=False)
-                if rel and rel != "." and not rel.endswith(".py"):
-                    self._add_asset(rel)
                 rel_res = self._rel(p, resolve_symlinks=True)
-                if rel_res and rel_res != "." and not rel_res.endswith(".py"):
-                    self._add_asset(rel_res)
+                for cand in (rel, rel_res):
+                    if not cand or cand == ".":
+                        continue
+                    if cand.endswith(".py"):
+                        if not self._is_loader_or_harness_open():
+                            self._add_asset(cand)
+                    else:
+                        self._add_asset(cand)
         elif event in ("os.listdir", "os.scandir"):
-            if self._in_collection:
+            if self._in_collection and not self._caller_is_repo_code():
                 return
             path_arg = args[0] if args and args[0] is not None else "."
             if isinstance(path_arg, (str, bytes, os.PathLike)):
@@ -593,9 +891,12 @@ class PythonTracer:
             rel = self._rel_code_filename(code.co_filename)
             if rel is not None:
                 if rel.endswith(".py"):
-                    self._add_func((rel, code.co_qualname))
+                    norm_qual = self._normalize_py_qualname(rel, code.co_qualname)
+                    self._add_func((rel, norm_qual))
                 elif rel != ".":
                     self._add_asset(rel)
+            else:
+                self._check_site_packages_shadow(code.co_filename)
         return sys.monitoring.DISABLE
 
     def _get_mutator_qualnames(self, rel: str) -> set[str]:
@@ -642,6 +943,11 @@ class PythonTracer:
             rel = self._rel_code_filename(mod_file)
             if rel is not None and rel.endswith(".py"):
                 self._add_func((rel, "<module>"))
+                cached = self._module_import_frames.get(rel)
+                if cached is not None:
+                    self.merge_dep_frame(cached)
+            else:
+                self._check_site_packages_shadow(mod_file, getattr(mod, "__name__", None))
 
     def install(self) -> None:
         global _ACTIVE_TRACER
@@ -653,6 +959,7 @@ class PythonTracer:
         tracer = self
         orig_import = builtins.__import__
         orig_import_module = importlib.import_module
+        orig_exec_module = importlib.machinery.SourceFileLoader.exec_module
         orig_getenv = os.getenv
         orig_getenvb = getattr(os, "getenvb", None)
         orig_env_getitem = os.environ.__class__.__getitem__
@@ -669,10 +976,12 @@ class PythonTracer:
         orig_sock_recv_into = socket.socket.recv_into
         orig_lru_cache = functools.lru_cache
         orig_cache = getattr(functools, "cache", None)
+        orig_cached_prop_get = functools.cached_property.__get__
 
         self._orig_hooks = {
             "import": orig_import,
             "import_module": orig_import_module,
+            "exec_module": orig_exec_module,
             "getenv": orig_getenv,
             "getenvb": orig_getenvb,
             "env_getitem": orig_env_getitem,
@@ -689,7 +998,42 @@ class PythonTracer:
             "sock_recv_into": orig_sock_recv_into,
             "lru_cache": orig_lru_cache,
             "cache": orig_cache,
+            "cached_prop_get": orig_cached_prop_get,
         }
+
+        def hooked_exec_module(loader_self, module):
+            __tracebackhide__ = True
+            mod_file = getattr(module, "__file__", None) or getattr(loader_self, "path", None)
+            rel = tracer._rel_code_filename(mod_file) if isinstance(mod_file, str) else None
+            if rel is None or not rel.endswith(".py"):
+                if tracer._active and isinstance(mod_file, str):
+                    tracer._check_site_packages_shadow(mod_file, getattr(module, "__name__", None))
+                return orig_exec_module(loader_self, module)
+
+            frame = tracer.push_dep_frame()
+            mkey = f"mod:{tracer._mod_strace_idx}"
+            tracer._mod_strace_idx += 1
+            tracer._mod_strace_markers[mkey] = rel
+            if Path(rel).name == "conftest.py":
+                tracer._conftest_strace_markers.append(mkey)
+            _emit_strace_scope("push", mkey)
+            if tracer._active:
+                sys.monitoring.restart_events()
+            try:
+                return orig_exec_module(loader_self, module)
+            finally:
+                _emit_strace_scope("pop", mkey)
+                tracer.pop_dep_frame()
+                existing = tracer._module_import_frames.get(rel)
+                if existing is None:
+                    tracer._module_import_frames[rel] = frame
+                else:
+                    existing["funcs"].update(frame["funcs"])
+                    existing["assets"].update(frame["assets"])
+                    existing["dirs"].update(frame["dirs"])
+                    existing["env"].update(frame["env"])
+                    if frame["unskippable"]:
+                        existing["unskippable"] = True
 
         def hooked_import(name, globals=None, locals=None, fromlist=(), level=0):
             __tracebackhide__ = True
@@ -698,6 +1042,12 @@ class PythonTracer:
                 tracer._in_hook = True
                 try:
                     tracer._record_imported_module(mod)
+                    if isinstance(name, str) and name and level == 0:
+                        parts = name.split(".")
+                        for i in range(1, len(parts) + 1):
+                            sub_mod = sys.modules.get(".".join(parts[:i]))
+                            if sub_mod is not None and sub_mod is not mod:
+                                tracer._record_imported_module(sub_mod)
                     if fromlist and hasattr(mod, "__name__"):
                         base_name = mod.__name__
                         for item in fromlist:
@@ -751,22 +1101,30 @@ class PythonTracer:
             return orig_env_copy(env_self)
 
         def _record_stat_path(path_arg: Any, missing: bool) -> None:
-            if not tracer._active or tracer._in_collection or not isinstance(path_arg, (str, bytes, os.PathLike)):
+            if not tracer._active or tracer._in_hook or not isinstance(path_arg, (str, bytes, os.PathLike)):
                 return
-            p_str = path_arg.decode("utf-8", "ignore") if isinstance(path_arg, bytes) else path_arg
-            if isinstance(p_str, str) and p_str.startswith("/__sfci_test_"):
-                return
-            p = Path(p_str)
-            rel = tracer._rel(p, resolve_symlinks=False)
-            if not rel or rel == "." or rel.endswith(".py"):
-                return
-            if missing:
-                parent = str(Path(rel).parent).replace("\\", "/")
-                if parent != ".":
-                    tracer._add_dir(parent)
-                tracer._add_asset(rel)
-            else:
-                tracer._add_asset(rel)
+            tracer._in_hook = True
+            try:
+                if tracer._in_collection and not tracer._caller_is_repo_code():
+                    return
+                p_str = path_arg.decode("utf-8", "ignore") if isinstance(path_arg, bytes) else path_arg
+                if isinstance(p_str, str) and (
+                    p_str.startswith("/__sfci_test_") or p_str.startswith("/__sfci_scope_")
+                ):
+                    return
+                p = Path(p_str)
+                rel = tracer._rel(p, resolve_symlinks=False)
+                if not rel or rel == "." or rel.endswith(".py"):
+                    return
+                if missing:
+                    parent = str(Path(rel).parent).replace("\\", "/")
+                    if parent != ".":
+                        tracer._add_dir(parent)
+                    tracer._add_asset(rel)
+                else:
+                    tracer._add_asset(rel)
+            finally:
+                tracer._in_hook = False
 
         def hooked_stat(path, *args, **kwargs):
             try:
@@ -861,8 +1219,47 @@ class PythonTracer:
             tracked.__wrapped__ = user_fn
             return tracked
 
+        def hooked_cached_prop_get(cp_self, instance, owner=None):
+            if not tracer._active or instance is None:
+                return orig_cached_prop_get(cp_self, instance, owner)
+            fn = getattr(cp_self, "func", None)
+            code = getattr(fn, "__code__", None)
+            if code is not None:
+                rel = tracer._rel_code_filename(code.co_filename)
+                if rel is not None and rel.endswith(".py"):
+                    tracer._add_func((rel, tracer._normalize_py_qualname(rel, code.co_qualname)))
+            attrname = getattr(cp_self, "attrname", None)
+            inst_dict = getattr(instance, "__dict__", None)
+            ckey = (id(cp_self), id(instance))
+            if attrname is not None and isinstance(inst_dict, dict) and attrname in inst_dict:
+                recorded = tracer._cached_prop_dep_cache.get(ckey)
+                if recorded is not None:
+                    tracer.merge_dep_frame(recorded)
+                return inst_dict[attrname]
+            frame = tracer.push_dep_frame()
+            sys.monitoring.restart_events()
+            try:
+                res = orig_cached_prop_get(cp_self, instance, owner)
+            finally:
+                tracer.pop_dep_frame()
+            tracer._cached_prop_dep_cache[ckey] = frame
+            return res
+
+        def hooked_cached_prop_set(cp_self, instance, value):
+            attrname = getattr(cp_self, "attrname", None)
+            if attrname is not None:
+                instance.__dict__[attrname] = value
+            tracer._cached_prop_dep_cache.pop((id(cp_self), id(instance)), None)
+
+        def hooked_cached_prop_delete(cp_self, instance):
+            attrname = getattr(cp_self, "attrname", None)
+            if attrname is not None:
+                instance.__dict__.pop(attrname, None)
+            tracer._cached_prop_dep_cache.pop((id(cp_self), id(instance)), None)
+
         builtins.__import__ = hooked_import
         importlib.import_module = hooked_import_module
+        importlib.machinery.SourceFileLoader.exec_module = hooked_exec_module  # type: ignore[method-assign]
         os.getenv = hooked_getenv
         if orig_getenvb is not None:
             os.getenvb = hooked_getenvb
@@ -882,6 +1279,9 @@ class PythonTracer:
         functools.lru_cache = hooked_lru_cache
         if orig_cache is not None:
             functools.cache = lambda user_fn: hooked_lru_cache(maxsize=None)(user_fn)
+        functools.cached_property.__get__ = hooked_cached_prop_get  # type: ignore[method-assign]
+        functools.cached_property.__set__ = hooked_cached_prop_set  # type: ignore[attr-defined]
+        functools.cached_property.__delete__ = hooked_cached_prop_delete  # type: ignore[attr-defined]
 
         self._tool_id = _acquire_monitoring_tool_id()
         events = sys.monitoring.events.PY_START | sys.monitoring.events.PY_RESUME
@@ -907,6 +1307,7 @@ class PythonTracer:
         h = self._orig_hooks
         builtins.__import__ = h["import"]
         importlib.import_module = h["import_module"]
+        importlib.machinery.SourceFileLoader.exec_module = h["exec_module"]  # type: ignore[method-assign]
         os.getenv = h["getenv"]
         if h["getenvb"] is not None:
             os.getenvb = h["getenvb"]
@@ -925,6 +1326,11 @@ class PythonTracer:
         functools.lru_cache = h["lru_cache"]
         if h["cache"] is not None:
             functools.cache = h["cache"]
+        functools.cached_property.__get__ = h["cached_prop_get"]  # type: ignore[method-assign]
+        if hasattr(functools.cached_property, "__set__"):
+            delattr(functools.cached_property, "__set__")
+        if hasattr(functools.cached_property, "__delete__"):
+            delattr(functools.cached_property, "__delete__")
         self._hooks_installed = False
 
     def reset_current(self) -> None:
@@ -979,7 +1385,16 @@ class PythonTracer:
         }
         search_dirs = [self.repo_root] if self.repo_root == self.scope_root else [self.repo_root, self.scope_root]
         for base_dir in search_dirs:
-            for lock_name in ("pyproject.toml", "requirements.txt", "uv.lock", "poetry.lock", "setup.py", "setup.cfg"):
+            for lock_name in (
+                "pyproject.toml",
+                "pytest.ini",
+                "tox.ini",
+                "requirements.txt",
+                "uv.lock",
+                "poetry.lock",
+                "setup.py",
+                "setup.cfg",
+            ):
                 lp = base_dir / lock_name
                 if lp.is_file():
                     try:
@@ -1016,124 +1431,6 @@ class PythonTracer:
             "tests": recorded_tests,
         }
         return scrub_secret_values_in_graph(graph)
-
-    def record_module(self, module_name: str, test_file: str) -> dict:
-        return self._record_impl(module_name=module_name, test_file=test_file, tests=None)
-
-    def record_tests(self, tests: list[tuple[str, str, Callable[[], Any]]]) -> dict:
-        return self._record_impl(module_name=None, test_file=None, tests=tests)
-
-    def _record_impl(
-        self,
-        module_name: str | None,
-        test_file: str | None,
-        tests: list[tuple[str, str, Callable[[], Any]]] | None,
-    ) -> dict:
-        recorded_tests = []
-        referenced_sources: set[str] = set()
-        referenced_assets: set[str] = set()
-        referenced_dirs: set[str] = set()
-        referenced_env: set[str] = set()
-        referenced_test_files: set[str] = set()
-
-        import_funcs: set[tuple[str, str]] = set()
-        import_assets: set[str] = set()
-        import_dirs: set[str] = set()
-        import_env: set[str] = set()
-        import_unskippable = False
-
-        self.install()
-        try:
-            if module_name is not None and test_file is not None:
-                self.reset_current()
-                self.start_capture()
-                try:
-                    mod = importlib.import_module(module_name)
-                finally:
-                    self.stop_capture()
-                import_funcs = set(self._current_funcs)
-                import_assets = set(self._current_assets)
-                import_dirs = set(self._current_dirs)
-                import_env = set(self._current_env)
-                import_unskippable = self._current_unskippable
-                tests = [
-                    (test_file, name, getattr(mod, name))
-                    for name in sorted(dir(mod))
-                    if name.startswith("test_") and callable(getattr(mod, name))
-                ]
-
-            transitive_cache: dict[str, set[str]] = {}
-            for tfile, test_name, test_fn in tests or []:
-                if tfile not in transitive_cache:
-                    transitive_cache[tfile] = compute_transitive_imports(self.repo_root, tfile)
-
-                self.reset_current()
-                self._current_funcs.update(import_funcs)
-                self._current_assets.update(import_assets)
-                self._current_dirs.update(import_dirs)
-                self._current_env.update(import_env)
-                self._current_unskippable = import_unskippable
-
-                self.start_capture()
-                t0 = time.perf_counter()
-                try:
-                    if inspect.iscoroutinefunction(test_fn):
-                        asyncio.run(test_fn())
-                    else:
-                        res = test_fn()
-                        if inspect.iscoroutine(res):
-                            asyncio.run(res)
-                finally:
-                    self.stop_capture()
-                dur_ms = round((time.perf_counter() - t0) * 1000, 2)
-
-                edges = {
-                    "funcs": set(self._current_funcs),
-                    "assets": set(self._current_assets),
-                    "dirs": set(self._current_dirs),
-                    "env": set(self._current_env),
-                    "unskippable": self._current_unskippable,
-                }
-                touched_mods = set(transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
-                touched_mods.discard(tfile)
-                self.apply_prior_mutator_state(touched_mods, edges)
-                self.record_test_mutator_state(edges)
-
-                test_mods = set(transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
-                test_mods.discard(tfile)
-                prod_funcs = sorted(f"{f}::{q}" for f, q in edges["funcs"] if f != tfile)
-
-                referenced_test_files.add(tfile)
-                referenced_sources.update(test_mods)
-                referenced_assets.update(edges["assets"])
-                referenced_dirs.update(edges["dirs"])
-                referenced_env.update(edges["env"])
-
-                recorded_tests.append(
-                    {
-                        "id": f"{tfile}::{test_name}",
-                        "file": tfile,
-                        "name": test_name,
-                        "durationMs": dur_ms,
-                        "modules": sorted(test_mods),
-                        "functions": prod_funcs,
-                        "assets": sorted(edges["assets"]),
-                        "envKeys": sorted(edges["env"]),
-                        "dirReads": sorted(edges["dirs"]),
-                        "unskippable": edges["unskippable"],
-                    }
-                )
-        finally:
-            self.uninstall()
-
-        return self.build_graph(
-            recorded_tests=recorded_tests,
-            referenced_sources=referenced_sources,
-            referenced_assets=referenced_assets,
-            referenced_dirs=referenced_dirs,
-            referenced_env=referenced_env,
-            referenced_test_files=referenced_test_files,
-        )
 
 
 def select_via_cli(

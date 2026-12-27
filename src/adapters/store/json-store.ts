@@ -148,42 +148,115 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
     throw new Error("Invalid sfci graph: missing hmacKeyFingerprint");
   }
 
+  const meta = parseMetadata(raw["meta"]);
+  const globalHashes = parseStringRecord(raw["globalHashes"], "globalHashes");
+  const envSnapshot = parseEnvSnapshot(raw["envSnapshot"]);
+  const dirHashes = parseStringRecord(raw["dirHashes"], "dirHashes");
+  const fileHashes = parseFileHashesRecord(raw["fileHashes"]);
+  const assetHashes = parseStringRecord(raw["assetHashes"], "assetHashes");
+  const testFileHashes = parseStringRecord(raw["testFileHashes"], "testFileHashes");
+  const tests = parseTestRecords(raw["tests"]);
+
+  // Enforce cross-reference integrity so stripped or tampered graphs fail open
+  for (const t of tests) {
+    if (t.unskippable) continue;
+    if (!Object.hasOwn(testFileHashes, t.file)) {
+      throw new Error(`Graph integrity error: test file "${t.file}" missing from testFileHashes`);
+    }
+    for (const k of t.envKeys) {
+      if (!Object.hasOwn(envSnapshot, k)) {
+        throw new Error(`Graph integrity error: envKey "${k}" on ${t.id} missing from envSnapshot`);
+      }
+    }
+    for (const a of t.assets) {
+      if (!Object.hasOwn(assetHashes, a)) {
+        throw new Error(`Graph integrity error: asset "${a}" on ${t.id} missing from assetHashes`);
+      }
+    }
+    for (const d of t.dirReads) {
+      if (!Object.hasOwn(dirHashes, d)) {
+        throw new Error(`Graph integrity error: dirRead "${d}" on ${t.id} missing from dirHashes`);
+      }
+    }
+    for (const m of t.modules) {
+      if (!Object.hasOwn(fileHashes, m) && !Object.hasOwn(assetHashes, m)) {
+        throw new Error(`Graph integrity error: module "${m}" on ${t.id} missing from fileHashes`);
+      }
+    }
+  }
+
   return {
     version: 2,
     language,
     baseCommit,
     hmacKeyFingerprint,
-    meta: parseMetadata(raw["meta"]),
-    globalHashes: parseStringRecord(raw["globalHashes"], "globalHashes"),
-    envSnapshot: parseEnvSnapshot(raw["envSnapshot"]),
-    dirHashes: parseStringRecord(raw["dirHashes"], "dirHashes"),
-    fileHashes: parseFileHashesRecord(raw["fileHashes"]),
-    assetHashes: parseStringRecord(raw["assetHashes"], "assetHashes"),
-    testFileHashes: parseStringRecord(raw["testFileHashes"], "testFileHashes"),
-    tests: parseTestRecords(raw["tests"]),
+    meta,
+    globalHashes,
+    envSnapshot,
+    dirHashes,
+    fileHashes,
+    assetHashes,
+    testFileHashes,
+    tests,
   };
 }
 
-function scrubSecretValues(graph: DependencyGraph): DependencyGraph {
-  const secretVals: string[] = [];
+const URL_CRED_RE = /:\/\/[^/\s@"'\\]+:[^/\s@"'\\]+@/g;
+
+function collectSecretNeedles(): Array<{ needle: string; envKey: string }> {
+  const map = new Map<string, string>();
   for (const [k, v] of Object.entries(process.env)) {
-    if (!v || v.length < 6) continue;
-    if (k === "SFCI_HMAC_KEY" || isSecretEnvKey(k)) {
-      secretVals.push(v);
+    if (!v) continue;
+    const isHmac = k === "SFCI_HMAC_KEY";
+    if (!isHmac && !isSecretEnvKey(k)) continue;
+    const minLen = isHmac ? 4 : 6;
+    if (v.length < minLen) continue;
+
+    const addVariants = (raw: string) => {
+      const jsonEsc = JSON.stringify(raw).slice(1, -1);
+      for (const cand of [raw, jsonEsc]) {
+        if (cand.length >= minLen && !map.has(cand)) {
+          map.set(cand, k);
+        }
+      }
+    };
+
+    addVariants(v);
+    if (v.includes("\n") || v.includes("\r")) {
+      for (const line of v.split(/\r?\n/)) {
+        const stripped = line.trim();
+        if (stripped.length >= 8) {
+          addVariants(stripped);
+        }
+      }
     }
   }
-  if (secretVals.length === 0) return graph;
-  const uniqueSecrets = [...new Set(secretVals)].sort((a, b) => b.length - a.length);
+  return [...map.entries()]
+    .map(([needle, envKey]) => ({ needle, envKey }))
+    .sort((a, b) => b.needle.length - a.needle.length);
+}
+
+function scrubSecretValues(graph: DependencyGraph): {
+  graph: DependencyGraph;
+  needles: Array<{ needle: string; envKey: string }>;
+} {
+  const needles = collectSecretNeedles();
 
   const redact = (text: string): { value: string; changed: boolean } => {
     let out = text;
     let changed = false;
-    for (const sv of uniqueSecrets) {
-      if (out.includes(sv)) {
-        out = out.replaceAll(sv, `<redacted:${sha16(sv).slice(0, 8)}>`);
+    for (const { needle } of needles) {
+      if (out.includes(needle)) {
+        out = out.replaceAll(needle, `<redacted:${sha16(needle).slice(0, 8)}>`);
         changed = true;
       }
     }
+    if (URL_CRED_RE.test(out)) {
+      URL_CRED_RE.lastIndex = 0;
+      out = out.replace(URL_CRED_RE, "://<redacted>@");
+      changed = true;
+    }
+    URL_CRED_RE.lastIndex = 0;
     return { value: out, changed };
   };
 
@@ -194,14 +267,43 @@ function scrubSecretValues(graph: DependencyGraph): DependencyGraph {
     return { ...t, id: rId.value, name: rName.value, unskippable: true };
   });
 
-  const result: DependencyGraph = { ...graph, tests: scrubbedTests };
-  const serialized = JSON.stringify(result);
-  for (const sv of uniqueSecrets) {
-    if (serialized.includes(sv)) {
-      throw new Error("Refusing to persist sfci graph containing plaintext secret env value");
-    }
+  const scrubbedGlobalHashes: Record<string, string> = {};
+  for (const [gk, gv] of Object.entries(graph.globalHashes)) {
+    scrubbedGlobalHashes[gk] = redact(gv).value;
   }
-  return result;
+
+  const scrubbedMeta: GraphMetadata = {
+    os: redact(graph.meta.os).value,
+    runtimeVersion: redact(graph.meta.runtimeVersion).value,
+    adapterVersion: redact(graph.meta.adapterVersion).value,
+    ...(graph.meta.scope !== undefined ? { scope: redact(graph.meta.scope).value } : {}),
+    ...(graph.meta.arch !== undefined ? { arch: redact(graph.meta.arch).value } : {}),
+  };
+
+  return {
+    graph: {
+      ...graph,
+      meta: scrubbedMeta,
+      globalHashes: scrubbedGlobalHashes,
+      tests: scrubbedTests,
+    },
+    needles,
+  };
+}
+
+function findLeakedSecretInJson(
+  serialized: string,
+  needles: Array<{ needle: string; envKey: string }>,
+): string | undefined {
+  URL_CRED_RE.lastIndex = 0;
+  if (URL_CRED_RE.test(serialized)) {
+    URL_CRED_RE.lastIndex = 0;
+    return "URL_CREDENTIALS";
+  }
+  for (const { needle, envKey } of needles) {
+    if (serialized.includes(needle)) return envKey;
+  }
+  return undefined;
 }
 
 export class JsonGraphStore implements GraphStorePort {
@@ -213,8 +315,18 @@ export class JsonGraphStore implements GraphStorePort {
   }
 
   save(path: string, graph: DependencyGraph): void {
-    const safeGraph = scrubSecretValues(validateDependencyGraph(graph));
+    const validated = validateDependencyGraph(graph);
+    const { graph: safeGraph, needles } = scrubSecretValues(validated);
+    const payload = `${JSON.stringify(safeGraph, null, 2)}\n`;
+    const leakedKey = findLeakedSecretInJson(payload, needles);
+    if (leakedKey !== undefined) {
+      process.stderr.write(
+        `sfci: warning: serialized graph matched secret-like env value (${leakedKey}); skipping cache save to prevent secret leakage.\n`,
+      );
+      NodeFS.rmSync(path, { force: true });
+      return;
+    }
     NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true });
-    NodeFS.writeFileSync(path, `${JSON.stringify(safeGraph, null, 2)}\n`, "utf-8");
+    NodeFS.writeFileSync(path, payload, "utf-8");
   }
 }

@@ -61,6 +61,80 @@ export interface VitestRunResult {
   failedCount: number;
 }
 
+export class VitestTestFailureError extends Error {
+  readonly exitCode: number;
+  readonly totalCount: number;
+  readonly failedCount: number;
+
+  constructor(message: string, exitCode: number, totalCount: number, failedCount: number) {
+    super(message);
+    this.name = "VitestTestFailureError";
+    this.exitCode = exitCode;
+    this.totalCount = totalCount;
+    this.failedCount = failedCount;
+  }
+}
+
+const JS_TS_EXTS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+const IMPORT_RE =
+  /(?:import|export)\s+(?:[^"'()]*?\s+from\s+)?["']([^"']+)["']|require\s*\(\s*["']([^"']+)["']\s*\)/g;
+
+function computeStaticTransitiveJsClosure(gitRoot: string, startRel: string): Set<string> {
+  const visited = new Set<string>();
+  const queue = [startRel];
+
+  const resolveRel = (fromRel: string, spec: string): string | undefined => {
+    if (!spec.startsWith(".")) return undefined;
+    const baseDir = NodePath.dirname(NodePath.join(gitRoot, fromRel));
+    const rawTarget = NodePath.resolve(baseDir, spec);
+    const candidates: string[] = [rawTarget];
+    if (/\.[cm]?js$/i.test(rawTarget)) {
+      candidates.push(rawTarget.replace(/\.js$/i, ".ts"), rawTarget.replace(/\.js$/i, ".tsx"));
+      candidates.push(rawTarget.replace(/\.mjs$/i, ".mts"), rawTarget.replace(/\.cjs$/i, ".cts"));
+    }
+    for (const ext of JS_TS_EXTS) {
+      candidates.push(`${rawTarget}${ext}`);
+      candidates.push(NodePath.join(rawTarget, `index${ext}`));
+    }
+    for (const c of candidates) {
+      if (NodeFS.existsSync(c) && NodeFS.statSync(c).isFile()) {
+        const rel = NodePath.relative(gitRoot, c).replaceAll("\\", "/");
+        if (
+          !rel.startsWith("..") &&
+          !rel.startsWith("node_modules/") &&
+          !rel.includes("/node_modules/")
+        ) {
+          return rel;
+        }
+      }
+    }
+    return undefined;
+  };
+
+  while (queue.length > 0) {
+    const rel = queue.pop();
+    if (!rel || visited.has(rel)) continue;
+    visited.add(rel);
+    if (!/\.[cm]?[jt]sx?$/i.test(rel)) continue;
+    const full = NodePath.join(gitRoot, rel);
+    if (!NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) continue;
+    let src = "";
+    try {
+      src = NodeFS.readFileSync(full, "utf-8");
+    } catch {
+      continue;
+    }
+    for (const m of src.matchAll(IMPORT_RE)) {
+      const spec = m[1] ?? m[2];
+      if (!spec) continue;
+      const target = resolveRel(rel, spec);
+      if (target && !visited.has(target)) queue.push(target);
+    }
+  }
+
+  return visited;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -165,7 +239,9 @@ function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?:
   const configDir = existing ? NodePath.dirname(existing) : absScope;
 
   const wrapperPath = NodePath.join(shardDir, "sfci.vitest.config.mjs");
+  const metaPath = NodePath.join(shardDir, "config-meta.json");
   const lines = [
+    `import NodeFS from "node:fs";`,
     `import NodePath from "node:path";`,
     `import NodeURL from "node:url";`,
     `import { createRequire } from "node:module";`,
@@ -173,6 +249,7 @@ function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?:
     `const absScope = ${JSON.stringify(absScope)};`,
     `const existingConfig = ${JSON.stringify(existing ?? null)};`,
     `const sfciRoot = ${JSON.stringify(SFCI_ROOT)};`,
+    `const metaPath = ${JSON.stringify(metaPath)};`,
     `async function loadUserConfig(env) {`,
     `  if (!existingConfig) return {};`,
     `  for (const base of [configDir, absScope, sfciRoot]) {`,
@@ -198,7 +275,15 @@ function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?:
     `  const rawList = Array.isArray(prevSetup) ? [...prevSetup] : prevSetup ? [prevSetup] : [];`,
     `  const setupList = rawList.map((f) => (typeof f === "string" && !NodePath.isAbsolute(f) ? NodePath.resolve(configDir, f) : f));`,
     `  setupList.unshift(${JSON.stringify(VITEST_SETUP)});`,
+    `  const rawGlobalSetup = testObj.globalSetup;`,
+    `  const globalSetupList = (Array.isArray(rawGlobalSetup) ? rawGlobalSetup : rawGlobalSetup ? [rawGlobalSetup] : [])`,
+    `    .filter((f) => typeof f === "string")`,
+    `    .map((f) => (NodePath.isAbsolute(f) ? f : NodePath.resolve(configDir, f)));`,
     `  const resolvedTestDir = typeof testObj.dir === "string" ? NodePath.resolve(configDir, testObj.dir) : absScope;`,
+    `  const sequenceHooks = testObj.sequence && typeof testObj.sequence.hooks === "string" ? testObj.sequence.hooks : null;`,
+    `  try {`,
+    `    NodeFS.writeFileSync(metaPath, JSON.stringify({ globalSetup: globalSetupList, existingConfig, sequenceHooks, resolvedTestDir }), "utf-8");`,
+    `  } catch {}`,
     `  return { ...resolved, root: resolved?.root ?? absScope, test: { ...testObj, isolate: true, dir: resolvedTestDir, setupFiles: setupList } };`,
     `}`,
   ];
@@ -330,29 +415,93 @@ export async function recordVitestGraph(
   const shardDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-vitest-shards-"));
   const vitestCmd = resolveVitestCommand(absScope);
   const wrapperConfig = writeWrapperConfig(shardDir, absScope, explicitConfig);
+  const jsonReportPath = NodePath.join(shardDir, "vitest-report.json");
 
   try {
-    const proc = spawnSync(vitestCmd.bin, [...vitestCmd.prefix, "run", "--config", wrapperConfig], {
-      cwd: absScope,
-      stdio: "inherit",
-      env: {
-        ...process.env,
-        SFCI_VITEST_SHARD_DIR: shardDir,
-        SFCI_REPO_ROOT: absScope,
-        SFCI_GIT_ROOT: gitRoot,
+    const proc = spawnSync(
+      vitestCmd.bin,
+      [
+        ...vitestCmd.prefix,
+        "run",
+        "--config",
+        wrapperConfig,
+        "--reporter=default",
+        "--reporter=json",
+        `--outputFile=${jsonReportPath}`,
+      ],
+      {
+        cwd: absScope,
+        stdio: "inherit",
+        env: {
+          ...process.env,
+          SFCI_VITEST_SHARD_DIR: shardDir,
+          SFCI_REPO_ROOT: absScope,
+          SFCI_GIT_ROOT: gitRoot,
+        },
       },
-    });
+    );
     if (proc.status !== 0) {
+      if (NodeFS.existsSync(jsonReportPath)) {
+        try {
+          const rep: unknown = JSON.parse(NodeFS.readFileSync(jsonReportPath, "utf-8"));
+          if (isRecord(rep)) {
+            const total = typeof rep["numTotalTests"] === "number" ? rep["numTotalTests"] : 0;
+            const failed = typeof rep["numFailedTests"] === "number" ? rep["numFailedTests"] : 0;
+            const failedSuites =
+              typeof rep["numFailedTestSuites"] === "number" ? rep["numFailedTestSuites"] : 0;
+            if (failed > 0 || failedSuites > 0) {
+              throw new VitestTestFailureError(
+                `Vitest tests failed (${failed} failed tests, ${failedSuites} failed suites)`,
+                proc.status ?? 1,
+                total,
+                failed,
+              );
+            }
+          }
+        } catch (err) {
+          if (err instanceof VitestTestFailureError) throw err;
+        }
+      }
       throw new Error(`Vitest recording run exited with code ${proc.status ?? 1}`);
+    }
+
+    let configMetaGlobalSetup: string[] = [];
+    let configMetaExisting: string | undefined;
+    let sequenceHooksList = false;
+    const metaPath = NodePath.join(shardDir, "config-meta.json");
+    if (NodeFS.existsSync(metaPath)) {
+      try {
+        const metaRaw: unknown = JSON.parse(NodeFS.readFileSync(metaPath, "utf-8"));
+        if (isRecord(metaRaw)) {
+          if (Array.isArray(metaRaw["globalSetup"])) {
+            configMetaGlobalSetup = metaRaw["globalSetup"].filter(
+              (v): v is string => typeof v === "string",
+            );
+          }
+          if (typeof metaRaw["existingConfig"] === "string") {
+            configMetaExisting = metaRaw["existingConfig"];
+          }
+          if (metaRaw["sequenceHooks"] === "list") {
+            sequenceHooksList = true;
+          }
+        }
+      } catch {
+        // ignore malformed config meta
+      }
     }
 
     const tests: TestRecord[] = [];
     for (const entry of NodeFS.readdirSync(shardDir)) {
-      if (!entry.endsWith(".json")) continue;
+      if (!entry.startsWith("shard-") || !entry.endsWith(".json")) continue;
       const parsed: unknown = JSON.parse(
         NodeFS.readFileSync(NodePath.join(shardDir, entry), "utf-8"),
       );
       tests.push(...parseShardTests(parsed));
+    }
+    if (sequenceHooksList) {
+      for (const t of tests) {
+        t.unskippable = true;
+      }
     }
     tests.sort((a, b) => a.id.localeCompare(b.id));
 
@@ -412,6 +561,17 @@ export async function recordVitestGraph(
       "runtime:os": process.platform,
       "runtime:arch": process.arch,
     };
+
+    // Hash transitive import closures of test.globalSetup and resolved Vitest config into globalHashes
+    const globalClosureSeeds: string[] = [...configMetaGlobalSetup];
+    if (configMetaExisting) globalClosureSeeds.push(configMetaExisting);
+    for (const absEntry of globalClosureSeeds) {
+      const relEntry = NodePath.relative(gitRoot, absEntry).replaceAll("\\", "/");
+      if (!relEntry || relEntry.startsWith("..")) continue;
+      for (const depRel of computeStaticTransitiveJsClosure(gitRoot, relEntry)) {
+        globalHashes[depRel] = hashRawFile(NodePath.join(gitRoot, depRel));
+      }
+    }
 
     const graph: DependencyGraph = {
       version: 2,
@@ -475,6 +635,13 @@ export function runVitestFiles(
         NodePath.relative(absScope, NodePath.join(absGit, f)).replaceAll("\\", "/"),
       );
       args.push(...scopeFiles);
+    } else {
+      // On full runs in a monorepo subpackage whose config lives in a parent directory,
+      // pass --dir matching scopeRoot so sibling packages are not accidentally run.
+      const existing = findVitestConfig(absScope, explicitConfig);
+      if (existing && NodePath.dirname(existing) !== absScope) {
+        args.push("--dir", absScope);
+      }
     }
 
     const proc = spawnSync(vitestCmd.bin, args, {

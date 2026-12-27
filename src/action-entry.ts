@@ -12,10 +12,15 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import { buildWorkspaceSnapshot, CompositeAstHasher } from "./adapters/shared/runtime.ts";
+import {
+  buildWorkspaceSnapshot,
+  CompositeAstHasher,
+  validateGraphProvenance,
+} from "./adapters/shared/runtime.ts";
 import { JsonGraphStore } from "./adapters/store/json-store.ts";
 import {
   discoverNodeTestFiles,
+  NodeTestFailureError,
   recordNodeTestGraph,
   runSelectedNodeTests,
 } from "./adapters/ts/node-test-runner.ts";
@@ -23,6 +28,7 @@ import {
   reconcileVitestTests,
   recordVitestGraph,
   runVitestFiles,
+  VitestTestFailureError,
 } from "./adapters/ts/vitest-runner.ts";
 import { GitVcsAdapter } from "./adapters/vcs/git-vcs.ts";
 import { selectAffectedTests } from "./domain/selector.ts";
@@ -38,36 +44,77 @@ const PY_ADAPTER_DIR = NodePath.join(THIS_DIR, "adapters/python");
 
 type Lang = "python" | "vitest" | "node-test";
 
-const CURRENT_ADAPTER_VERSION = "0.4.0";
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function validateGraphPath(scopeRoot: string, gitRoot: string, graphRel: string): string {
+  const realScope = NodeFS.realpathSync(scopeRoot);
+  const realGit = NodeFS.realpathSync(gitRoot);
   const graphAbs = NodePath.resolve(scopeRoot, graphRel);
-  const relToScope = NodePath.relative(scopeRoot, graphAbs);
-  const relToGit = NodePath.relative(gitRoot, graphAbs);
-  const firstGitSegment = relToGit.split(NodePath.sep)[0];
-  if (
-    !relToScope ||
-    relToScope === "." ||
-    relToScope.startsWith("..") ||
-    NodePath.isAbsolute(relToScope) ||
-    !relToGit ||
-    relToGit === "." ||
-    relToGit.startsWith("..") ||
-    NodePath.isAbsolute(relToGit) ||
-    NodePath.dirname(graphAbs) === scopeRoot ||
-    NodePath.dirname(graphAbs) === gitRoot ||
-    firstGitSegment === ".git"
-  ) {
-    throw new Error(
-      `Invalid graph-path "${graphRel}": must resolve to a file inside a dedicated subdirectory of scope (not '.', repo root, outside workspace, or .git)`,
-    );
+
+  const checkBounds = (targetAbs: string, baseScope: string, baseGit: string): void => {
+    const relToScope = NodePath.relative(baseScope, targetAbs);
+    const relToGit = NodePath.relative(baseGit, targetAbs);
+    const firstGitSegment = relToGit.split(NodePath.sep)[0];
+    if (
+      !relToScope ||
+      relToScope === "." ||
+      relToScope.startsWith("..") ||
+      NodePath.isAbsolute(relToScope) ||
+      !relToGit ||
+      relToGit === "." ||
+      relToGit.startsWith("..") ||
+      NodePath.isAbsolute(relToGit) ||
+      NodePath.dirname(targetAbs) === baseScope ||
+      NodePath.dirname(targetAbs) === baseGit ||
+      firstGitSegment === ".git"
+    ) {
+      throw new Error(
+        `Invalid graph-path "${graphRel}": must resolve to a file inside a dedicated subdirectory of scope (not '.', repo root, outside workspace, or .git)`,
+      );
+    }
+  };
+
+  checkBounds(graphAbs, scopeRoot, gitRoot);
+
+  // Walk every segment from scopeRoot down to graphAbs and reject symlinks
+  const relSegments = NodePath.relative(scopeRoot, graphAbs).split(NodePath.sep).filter(Boolean);
+  let cur = scopeRoot;
+  let deepestExisting = scopeRoot;
+  let remainingIdx = 0;
+  for (let i = 0; i < relSegments.length; i++) {
+    const seg = relSegments[i] ?? "";
+    cur = NodePath.join(cur, seg);
+    let lst: NodeFS.Stats | undefined;
+    try {
+      lst = NodeFS.lstatSync(cur);
+    } catch {
+      lst = undefined;
+    }
+    if (lst) {
+      if (lst.isSymbolicLink()) {
+        throw new Error(
+          `Invalid graph-path "${graphRel}": symlink segment "${seg}" is not allowed`,
+        );
+      }
+      deepestExisting = cur;
+      remainingIdx = i + 1;
+    } else {
+      break;
+    }
   }
-  if (NodeFS.existsSync(graphAbs) && NodeFS.statSync(graphAbs).isDirectory()) {
-    throw new Error(`Invalid graph-path "${graphRel}": resolves to a directory`);
+
+  const realDeepest = NodeFS.realpathSync(deepestExisting);
+  const realGraphAbs = NodePath.join(realDeepest, ...relSegments.slice(remainingIdx));
+  checkBounds(realGraphAbs, realScope, realGit);
+
+  try {
+    if (NodeFS.lstatSync(graphAbs).isDirectory()) {
+      throw new Error(`Invalid graph-path "${graphRel}": resolves to a directory`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("resolves to a directory")) throw err;
   }
   return graphAbs;
 }
@@ -380,7 +427,7 @@ function isStraceUsable(): boolean {
 }
 
 const STRACE_SYSCALL_SPEC =
-  "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,getdents,getdents64,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3";
+  "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,getdents,getdents64,chdir,fchdir,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3";
 
 function runPythonRecord(
   pythonBin: string,
@@ -393,6 +440,7 @@ function runPythonRecord(
     ...process.env,
     PYTHONDONTWRITEBYTECODE: "1",
     SFCI_GIT_ROOT: gitRoot,
+    SFCI_SCOPE_ROOT: scopeRoot,
     SFCI_INPUT_PYTHON_BIN: pythonBin,
     PYTHONPATH: [PY_ADAPTER_DIR, scopeRoot, process.env["PYTHONPATH"]].filter(Boolean).join(":"),
   };
@@ -455,6 +503,7 @@ function runPythonRecord(
       "strace",
       [
         "-f",
+        "-y",
         "-e",
         `trace=${STRACE_SYSCALL_SPEC}`,
         "-s",
@@ -520,6 +569,7 @@ function runPythonSelect(
       ...process.env,
       PYTHONDONTWRITEBYTECODE: "1",
       SFCI_GIT_ROOT: gitRoot,
+      SFCI_SCOPE_ROOT: scopeRoot,
       SFCI_INPUT_PYTHON_BIN: pythonBin,
       PYTHONPATH: [PY_ADAPTER_DIR, scopeRoot, process.env["PYTHONPATH"]].filter(Boolean).join(":"),
     };
@@ -546,7 +596,17 @@ function runPythonSelect(
     // Treat pytest exit code 5 (no tests collected/run) as 0 ONLY when sfci intentionally
     // deselected every collected test (totalTests > 0 and selectedTests === 0).
     let exitCode = rawRc;
-    if (rawRc === 5 && stats && stats.totalTests > 0 && stats.selectedTests === 0) {
+    if (hasValidGraph && (rawRc === 3 || rawRc === 4)) {
+      process.stderr.write(
+        `sfci: instrumented pytest select exited with code ${rawRc}; failing open to plain pytest run.\n`,
+      );
+      const fallback = spawnSync(pythonBin, ["-m", "pytest", ...extraPytestArgs], {
+        cwd: scopeRoot,
+        env,
+        stdio: "inherit",
+      });
+      exitCode = fallback.status ?? 1;
+    } else if (rawRc === 5 && stats && stats.totalTests > 0 && stats.selectedTests === 0) {
       exitCode = 0;
     } else if (
       rawRc === 0 &&
@@ -573,31 +633,6 @@ function runPythonSelect(
   }
 }
 
-function validateGraphProvenance(
-  graph: DependencyGraph,
-  lang: Lang,
-  scopeRel: string,
-): string | undefined {
-  const expectedLang = lang === "vitest" ? "ts" : lang;
-  if (graph.language !== expectedLang) {
-    return `graph language mismatch: cached ${graph.language}, expected ${expectedLang}`;
-  }
-  const graphScope = graph.meta.scope ?? ".";
-  if (graphScope !== scopeRel) {
-    return `graph scope mismatch: cached ${graphScope}, expected ${scopeRel}`;
-  }
-  if (graph.meta.adapterVersion !== CURRENT_ADAPTER_VERSION) {
-    return `graph adapterVersion mismatch: cached ${graph.meta.adapterVersion}, expected ${CURRENT_ADAPTER_VERSION}`;
-  }
-  if (graph.meta.os !== process.platform) {
-    return `graph OS mismatch: cached ${graph.meta.os}, expected ${process.platform}`;
-  }
-  if (graph.meta.arch && graph.meta.arch !== process.arch) {
-    return `graph arch mismatch: cached ${graph.meta.arch}, expected ${process.arch}`;
-  }
-  return undefined;
-}
-
 async function main(): Promise<void> {
   const t0 = performance.now();
   const requestedMode = process.env["SFCI_INPUT_MODE"] || "auto";
@@ -606,6 +641,7 @@ async function main(): Promise<void> {
   const graphRel = process.env["SFCI_INPUT_GRAPH_PATH"] || ".sfci/graph.json";
   const vitestConfig = process.env["SFCI_INPUT_VITEST_CONFIG"] || undefined;
   const extraPytestArgs = parseExtraArgs(process.env["SFCI_INPUT_PYTEST_ARGS"]);
+  const extraNodeTestArgs = parseExtraArgs(process.env["SFCI_INPUT_NODE_TEST_ARGS"]);
   const canaryRate = Math.max(
     0,
     Math.min(1, Number(process.env["SFCI_INPUT_CANARY_RATE"] || "0") || 0),
@@ -642,19 +678,42 @@ async function main(): Promise<void> {
           totalTests = g.tests.length;
           graphSaved = NodeFS.existsSync(graphPath);
         } catch (recErr) {
-          process.stderr.write(
-            `sfci: Vitest recording failed (${recErr instanceof Error ? recErr.message : String(recErr)}); failing open to plain Vitest run (no cache save).\n`,
-          );
           NodeFS.rmSync(graphPath, { force: true });
-          const plain = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
-          rc = plain.exitCode;
-          totalTests = plain.totalCount;
-          graphSaved = false;
+          if (recErr instanceof VitestTestFailureError) {
+            rc = recErr.exitCode;
+            totalTests = recErr.totalCount;
+            graphSaved = false;
+          } else {
+            process.stderr.write(
+              `sfci: Vitest recording failed (${recErr instanceof Error ? recErr.message : String(recErr)}); failing open to plain Vitest run (no cache save).\n`,
+            );
+            const plain = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
+            rc = plain.exitCode;
+            totalTests = plain.totalCount;
+            graphSaved = false;
+          }
         }
       } else {
-        const g = await recordNodeTestGraph(scopeRoot, graphPath);
-        totalTests = g.tests.length;
-        graphSaved = NodeFS.existsSync(graphPath);
+        try {
+          const g = await recordNodeTestGraph(scopeRoot, graphPath, extraNodeTestArgs);
+          totalTests = g.tests.length;
+          graphSaved = NodeFS.existsSync(graphPath);
+        } catch (recErr) {
+          NodeFS.rmSync(graphPath, { force: true });
+          if (recErr instanceof NodeTestFailureError) {
+            process.stderr.write(`${recErr.message}\n`);
+            rc = recErr.exitCode;
+            graphSaved = false;
+          } else {
+            process.stderr.write(
+              `sfci: node-test recording failed (${recErr instanceof Error ? recErr.message : String(recErr)}); failing open to plain node --test run (no cache save).\n`,
+            );
+            const plain = runSelectedNodeTests(scopeRoot, gitRoot, undefined, extraNodeTestArgs);
+            rc = plain.exitCode;
+            totalTests = plain.executedCount + plain.skippedCount;
+            graphSaved = false;
+          }
+        }
       }
     } catch (err) {
       process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
@@ -662,8 +721,18 @@ async function main(): Promise<void> {
     }
 
     const wallS = ((performance.now() - t0) / 1000).toFixed(2);
+    const dirtyTracked = vcs.hasDirtyTrackedFiles(gitRoot);
+    if (dirtyTracked && rc === 0 && graphSaved) {
+      process.stderr.write(
+        "sfci: tracked files have uncommitted edits relative to HEAD; skipping cache save (should-save-cache=false).\n",
+      );
+    }
     const shouldSave =
-      rc === 0 && graphSaved && NodeFS.existsSync(graphPath) && isDefaultBranchPush();
+      rc === 0 &&
+      graphSaved &&
+      !dirtyTracked &&
+      NodeFS.existsSync(graphPath) &&
+      isDefaultBranchPush();
     setOutput("run-all", "true");
     setOutput("total-tests", String(totalTests));
     setOutput("selected-tests", String(totalTests));
@@ -691,7 +760,8 @@ async function main(): Promise<void> {
     if (!graph) {
       loadFailureReason = `cache miss: ${graphRel} not found`;
     } else {
-      const provErr = validateGraphProvenance(graph, lang, scopeRel);
+      const expectedLang = lang === "vitest" ? "ts" : lang;
+      const provErr = validateGraphProvenance(graph, expectedLang, scopeRel);
       if (provErr) {
         loadFailureReason = provErr;
         graph = undefined;
@@ -828,14 +898,14 @@ async function main(): Promise<void> {
       }
     }
   } else {
-    // node-test: delegate every full-run fallback to unfiltered native `node --test`
+    // node-test: align full-run fallback discovery with recording
     if (plan.runAll || discovered.length === 0) {
       if (discovered.length === 0) {
         effectiveRunAll = true;
         effectiveReason =
           effectiveReason ?? "0 test files discovered; falling back to native node --test";
       }
-      const res = runSelectedNodeTests(scopeRoot, gitRoot);
+      const res = runSelectedNodeTests(scopeRoot, gitRoot, undefined, extraNodeTestArgs);
       rc = res.exitCode;
       if (rc === 0 && res.executedCount === 0 && res.skippedCount === 0) {
         process.stderr.write("sfci: native node --test executed 0 tests on full run; failing.\n");
@@ -843,14 +913,14 @@ async function main(): Promise<void> {
       }
     } else if (plan.selected.length > 0) {
       const selectedFiles = [...new Set(plan.selected.map((s) => s.file))].sort();
-      const res = runSelectedNodeTests(scopeRoot, gitRoot, selectedFiles);
+      const res = runSelectedNodeTests(scopeRoot, gitRoot, selectedFiles, extraNodeTestArgs);
       if (res.exitCode === 0 && res.executedCount === 0 && res.skippedCount === 0) {
         process.stderr.write(
           "sfci: executed-count invariant violated (node --test executed 0 tests); failing open.\n",
         );
         effectiveRunAll = true;
         effectiveReason = "executed-count invariant violated (0 tests executed)";
-        const fallback = runSelectedNodeTests(scopeRoot, gitRoot);
+        const fallback = runSelectedNodeTests(scopeRoot, gitRoot, undefined, extraNodeTestArgs);
         reportedSelected = reportedTotal;
         reportedSkipped = 0;
         rc =

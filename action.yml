@@ -1,5 +1,9 @@
-name: "sfci"
+name: "Stupid Fast CI (sfci)"
+author: "TheConnMan"
 description: "Stupid fast and simple CI. Test only what changed."
+branding:
+  icon: "zap"
+  color: "orange"
 inputs:
   mode:
     description: "auto (record on default branch, select on PR, audit on merge_group), record, select, or audit"

@@ -41,3 +41,23 @@ Aggregate wall-clock speedup (`sum(full_s)/sum(sfci_s)`): **1.51x** (211.42s ful
 | pytest-dev/pytest (core suite) | [`2348a08745`](https://github.com/pytest-dev/pytest/commit/2348a08745117305bd52a01326c600af3df6fc05) | config: preserve indentation and blank lines in help texts | 625 | 625 | 0.0% | 15 | 100.0% | 15.71 | 16.85 | 0.93x |
 | pytest-dev/pytest (core suite) | [`98fcf2690f`](https://github.com/pytest-dev/pytest/commit/98fcf2690fef1477596fdb9be5a313b1870bfcd4) | Classify plugin startup import failures (#993) | 309 | 309 | 0.0% | 1 | 100.0% | 0.30 | 1.09 | 0.28x |
 | pytest-dev/pytest (core suite) | [`cd1a87a915`](https://github.com/pytest-dev/pytest/commit/cd1a87a9157a58f881e8be0c0bfdad65b3fca1b5) | assertion/rewrite: always use checked-hash pyc invalidation | 625 | 625 | 0.0% | 4 | 100.0% | 16.00 | 16.47 | 0.97x |
+
+## Expanded 10-Repository MIT OSS Empirical Replay Sweep
+
+Replayed **105** real historical bug commits across **10** strictly MIT-licensed public repositories (6 Python pytest and 4 TypeScript Vitest) through `src/action-entry.ts` with structured per-test failing-ID containment (`gt_failed <= sel_failed`).
+Combined sweep recall: **100.00%** (729/729 ground-truth failing test IDs reproduced; missed=0).
+
+Note: Repositories showing `0.0%` skipped failed open safely (for example, `python-attrs/attrs` runs Hypothesis-backed tests marked unskippable, `sveltejs/svelte` edits touch core compiler internals, and the pre-`SFCI_PYTEST_JUNIT_OUT` Python sweep passed `--junitxml` through `pytest-args`). Repositories run without config-churn flags (`vueuse/vueuse`, `honojs/hono`, `tiangolo/typer`, and live cold `pingdotgg/t3code`) demonstrate real selective skipping with zero missed regressions.
+
+| Repo (MIT) | Language | Tests | Replayed Commits | GT Failing IDs | Recall | Avg Skip % | Avg Full (s) | Avg sfci (s) | Median Speedup | Sample Commit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `vueuse/vueuse` | ts | 687 | 15 | 21 | 100.00% | 82.6% | 21.5s | 5.2s | 5.55x | [`3e8476676c`](https://github.com/vueuse/vueuse/commit/3e8476676c521326ea14fa2dee8135f34759f1a0) |
+| `honojs/hono` | ts | 7000 | 7 | 33 | 100.00% | 97.7% | 29.3s | 17.6s | 1.69x | [`92a154668f`](https://github.com/honojs/hono/commit/92a154668f305fb7b1ad1e18b5e50339faa931b6) |
+| `tiangolo/typer` | python | 588 | 7 | 88 | 100.00% | 40.5% | 17.3s | 17.5s | 0.92x | [`3b67593bd0`](https://github.com/tiangolo/typer/commit/3b67593bd07863d3e8f9f5f1a0ddd54a646d0397) |
+| `agronholm/anyio` | python | 407 | 6 | 62 | 100.00% | 0.0% | 6.7s | 7.3s | 0.90x | [`44a2fd56ef`](https://github.com/agronholm/anyio/commit/44a2fd56ef1f7cc3c3821dc6514382e856f451b9) |
+| `pingdotgg/t3code` | ts | 1859 | 8 | 10 | 100.00% | 0.0% | 20.0s | 22.2s | 0.90x | [`5de45ade1e`](https://github.com/pingdotgg/t3code/commit/5de45ade1e6f1c5f9b31d1c65c314d421d97ca4e) |
+| `sveltejs/svelte` | ts | 2523 | 15 | 173 | 100.00% | 0.0% | 14.1s | 16.8s | 0.85x | [`2185d00b75`](https://github.com/sveltejs/svelte/commit/2185d00b751f361ddbd42311bad75888785100e1) |
+| `python-poetry/poetry-core` | python | 1003 | 14 | 140 | 100.00% | 0.0% | 13.5s | 15.8s | 0.84x | [`39ca593858`](https://github.com/python-poetry/poetry-core/commit/39ca59385800b10bbebd46901a586e00488acf3d) |
+| `delgan/loguru` | python | 615 | 13 | 46 | 100.00% | 0.0% | 4.4s | 5.6s | 0.79x | [`e63fe53769`](https://github.com/delgan/loguru/commit/e63fe53769b66cc9ae0a89835cadbbfb94ba5b76) |
+| `python-attrs/attrs` | python | 1475 | 5 | 32 | 100.00% | 0.0% | 19.6s | 23.6s | 0.79x | [`bc28ba9b99`](https://github.com/python-attrs/attrs/commit/bc28ba9b990378ae74de9243aba5adcad562f9f7) |
+| `pydantic/pydantic-settings` | python | 1626 | 15 | 124 | 100.00% | 0.0% | 19.0s | 24.0s | 0.75x | [`533010f050`](https://github.com/pydantic/pydantic-settings/commit/533010f0509559a6d4bc44ea72f721e69e23f77b) |

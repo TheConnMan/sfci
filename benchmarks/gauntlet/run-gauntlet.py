@@ -1102,6 +1102,216 @@ def run_standalone_python_council4_cases() -> int:
                 rand_misses += 1
         report(rc_rec == 0 and rand_misses == 0, "73. 10-trial randomized differential mutation test (0 misses)", f"rand_misses={rand_misses}\n{out_rec}")
 
+    # Case 74: Per-PID strace_tracer multi-PID interleaved scope stack & fork inheritance
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-74-") as td:
+        r = Path(td)
+        (r / "data").mkdir(parents=True)
+        for fname in ("a.json", "a_child.json", "b.json", "b2.json", "forked.json"):
+            (r / "data" / fname).write_text("{}\n")
+        py_adapter_dir = str(SFCI_ROOT / "src" / "adapters" / "python")
+        if py_adapter_dir not in sys.path:
+            sys.path.insert(0, py_adapter_dir)
+        from sfci_py.strace_tracer import parse_strace_per_scope
+
+        log_text = "\n".join(
+            [
+                '[pid 100] newfstatat(AT_FDCWD, "/__sfci_scope_push__/gw0:test:0", 0x0, AT_SYMLINK_NOFOLLOW) = -1 ENOENT',
+                '[pid 200] newfstatat(AT_FDCWD, "/__sfci_scope_push__/gw1:test:0", 0x0, AT_SYMLINK_NOFOLLOW) = -1 ENOENT',
+                '[pid 100] openat(AT_FDCWD, "data/a.json", O_RDONLY) = 3',
+                '[pid 100] clone(child_stack=0x7f, flags=CLONE_VM|CLONE_THREAD) = 101',
+                '[pid 200] openat(AT_FDCWD, "data/b.json", O_RDONLY) = 4',
+                '[pid 101] openat(AT_FDCWD, "data/a_child.json", O_RDONLY) = 5',
+                '[pid 100] newfstatat(AT_FDCWD, "/__sfci_scope_pop__/gw0:test:0", 0x0, AT_SYMLINK_NOFOLLOW) = -1 ENOENT',
+                '[pid 200] openat(AT_FDCWD, "data/b2.json", O_RDONLY) = 6',
+                '[pid 200] newfstatat(AT_FDCWD, "/__sfci_scope_pop__/gw1:test:0", 0x0, AT_SYMLINK_NOFOLLOW) = -1 ENOENT',
+                '[pid 100] newfstatat(AT_FDCWD, "/__sfci_scope_push__/gw0:test:1", 0x0, AT_SYMLINK_NOFOLLOW) = -1 ENOENT',
+                '[pid 100] fork() = 102',
+                '[pid 102] openat(AT_FDCWD, "data/forked.json", O_RDONLY) = 7',
+                '[pid 100] newfstatat(AT_FDCWD, "/__sfci_scope_pop__/gw0:test:1", 0x0, AT_SYMLINK_NOFOLLOW) = -1 ENOENT',
+            ]
+        )
+        scopes = parse_strace_per_scope(log_text, r, r)
+        s_a0 = scopes.get("gw0:test:0", {})
+        s_b0 = scopes.get("gw1:test:0", {})
+        s_a1 = scopes.get("gw0:test:1", {})
+        ok = (
+            s_a0.get("assets") == ["data/a.json", "data/a_child.json"]
+            and s_a0.get("unskippable") is False
+            and s_b0.get("assets") == ["data/b.json", "data/b2.json"]
+            and s_b0.get("unskippable") is False
+            and s_a1.get("assets") == ["data/forked.json"]
+            and s_a1.get("unskippable") is True
+        )
+        report(
+            ok,
+            "74. Per-PID strace_tracer multi-PID interleaved scope stack & fork inheritance",
+            f"scopes={scopes}",
+        )
+
+    # Case 75: Multi-threaded Python test doing C-level file IO under strace
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-75-") as td:
+        r = Path(td)
+        (r / "data").mkdir(parents=True)
+        db_p = r / "data" / "mt.db"
+        con = sqlite3.connect(db_p)
+        con.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+        con.execute("INSERT INTO kv VALUES ('state', 'v1')")
+        con.commit()
+        con.close()
+        (r / "test_mt_strace.py").write_text(
+            "import sqlite3, threading\n"
+            "from pathlib import Path\n"
+            "\n"
+            "def test_threaded_c_io():\n"
+            "    res = {}\n"
+            "    def worker():\n"
+            "        con = sqlite3.connect(Path(__file__).resolve().parent / 'data' / 'mt.db')\n"
+            "        res['v'] = con.execute(\"SELECT v FROM kv WHERE k='state'\").fetchone()[0]\n"
+            "        con.close()\n"
+            "    t = threading.Thread(target=worker)\n"
+            "    t.start()\n"
+            "    t.join()\n"
+            "    assert res['v'] == 'v1'\n"
+            "\n"
+            "def test_unrelated():\n"
+            "    assert 1 + 1 == 2\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        con = sqlite3.connect(db_p)
+        con.execute("UPDATE kv SET v = 'v2' WHERE k = 'state'")
+        con.commit()
+        con.close()
+        gt_rc, gt = run_pytest_ground_truth(r)
+        rc_sel, outputs, out_sel = run_action_entry(r, "select")
+        sel_f = set(parse_pytest_failed(out_sel))
+        ok = (
+            rc_rec == 0
+            and gt_rc != 0
+            and bool(gt)
+            and rc_sel != 0
+            and set(gt) <= sel_f
+            and outputs.get("selected-tests") == "1"
+        )
+        report(
+            ok,
+            "75. Multi-threaded Python test C-level sqlite3 IO under strace caught cleanly",
+            f"out={outputs} gt={gt} sel={sel_f}\n{out_rec}\n{out_sel}",
+        )
+
+    # Case 76: pytest-xdist sharded worker record + controller merge (+ live -n 2 if available)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-76-") as td:
+        r = Path(td)
+        (r / "calc.py").write_text(
+            "def fn_a():\n    return 10\n\ndef fn_b():\n    return 20\n"
+        )
+        (r / "test_a.py").write_text("import calc\ndef test_a(): assert calc.fn_a() == 10\n")
+        (r / "test_b.py").write_text("import calc\ndef test_b(): assert calc.fn_b() == 20\n")
+        _init_git(r)
+
+        py_adapter_dir = str(SFCI_ROOT / "src" / "adapters" / "python")
+        graph_p = r / ".sfci" / "graph.json"
+        shard_dir = Path(f"{graph_p}.shards")
+        mm_p = r / ".sfci" / "markers.json"
+
+        env_base = dict(os.environ)
+        env_base["PYTHONDONTWRITEBYTECODE"] = "1"
+        env_base["PYTHONPATH"] = f"{py_adapter_dir}{os.pathsep}{env_base.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+        env_base["SFCI_HMAC_KEY"] = GAUNTLET_HMAC_KEY
+        env_base["SFCI_STRACE_MARKERS"] = "1"
+        env_base["SFCI_INPUT_PYTEST_ARGS"] = "-q --tb=no"
+
+        env_w0 = dict(env_base, PYTEST_XDIST_WORKER="gw0")
+        env_w1 = dict(env_base, PYTEST_XDIST_WORKER="gw1")
+        p0 = subprocess.run(
+            [PY_BIN, "-m", "pytest", "-q", "-p", "sfci_py.pytest_sfci", f"--sfci-record={graph_p}", "test_a.py"],
+            cwd=str(r),
+            env=env_w0,
+            capture_output=True,
+            text=True,
+        )
+        p1 = subprocess.run(
+            [PY_BIN, "-m", "pytest", "-q", "-p", "sfci_py.pytest_sfci", f"--sfci-record={graph_p}", "test_b.py"],
+            cwd=str(r),
+            env=env_w1,
+            capture_output=True,
+            text=True,
+        )
+        shards_ok = (
+            p0.returncode == 0
+            and p1.returncode == 0
+            and not graph_p.exists()
+            and (shard_dir / "worker-gw0.json").is_file()
+            and (shard_dir / "worker-gw1.json").is_file()
+        )
+        pm = subprocess.run(
+            [
+                PY_BIN,
+                "-c",
+                (
+                    "import sys; from pathlib import Path; "
+                    "from sfci_py.pytest_sfci import merge_xdist_shards; "
+                    "merge_xdist_shards(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[3]), Path(sys.argv[4]))"
+                ),
+                str(shard_dir),
+                str(graph_p),
+                str(r),
+                str(mm_p),
+            ],
+            cwd=str(r),
+            env=env_base,
+            capture_output=True,
+            text=True,
+        ) if shards_ok else None
+        merged_graph = json.loads(graph_p.read_text(encoding="utf-8")) if graph_p.is_file() else {}
+        merged_mm = json.loads(mm_p.read_text(encoding="utf-8")) if mm_p.is_file() else {}
+        merge_ok = (
+            shards_ok
+            and pm is not None
+            and pm.returncode == 0
+            and graph_p.is_file()
+            and not shard_dir.exists()
+            and len(merged_graph.get("tests", [])) == 2
+            and any(k.startswith("gw0:") for k in merged_mm.get("tests", {}))
+            and any(k.startswith("gw1:") for k in merged_mm.get("tests", {}))
+        )
+
+        # Mutate fn_a, verify ground truth fails and real action-entry select catches it while skipping test_b
+        (r / "calc.py").write_text("def fn_a():\n    return 999\n\ndef fn_b():\n    return 20\n")
+        gt_rc, gt = run_pytest_ground_truth(r)
+        rc_sel, outputs, out_sel = run_action_entry(r, "select")
+        sel_f = set(parse_pytest_failed(out_sel))
+
+        # Optional live pytest -n 2 check if pytest-xdist is installed in PY_BIN
+        xdist_live_ok = True
+        has_xdist = subprocess.run([PY_BIN, "-c", "import xdist"], capture_output=True).returncode == 0
+        if has_xdist:
+            (r / "calc.py").write_text("def fn_a():\n    return 10\n\ndef fn_b():\n    return 20\n")
+            graph_p.unlink(missing_ok=True)
+            px = subprocess.run(
+                [PY_BIN, "-m", "pytest", "-q", "-n", "2", "-p", "sfci_py.pytest_sfci", f"--sfci-record={graph_p}"],
+                cwd=str(r),
+                env=env_base,
+                capture_output=True,
+                text=True,
+            )
+            xdist_live_ok = px.returncode == 0 and graph_p.is_file() and not shard_dir.exists()
+
+        ok = (
+            merge_ok
+            and xdist_live_ok
+            and gt_rc != 0
+            and bool(gt)
+            and rc_sel != 0
+            and set(gt) <= sel_f
+            and outputs.get("selected-tests") == "1"
+        )
+        report(
+            ok,
+            "76. pytest-xdist sharded worker record + controller merge + selective catch",
+            f"shards_ok={shards_ok} merge_ok={merge_ok} xdist_live_ok={xdist_live_ok} out={outputs} gt={gt} sel={sel_f}\n{p0.stdout}{p0.stderr}\n{p1.stdout}{p1.stderr}\n{out_sel}",
+        )
+
     return failures
 
 
@@ -1349,7 +1559,7 @@ def main() -> int:
             failed_cases += run_standalone_python_council3_cases()
             failed_cases += run_standalone_python_council4_cases()
 
-            total_py = len(cases) + 7 + 16
+            total_py = len(cases) + 7 + 19
             print(
                 f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "

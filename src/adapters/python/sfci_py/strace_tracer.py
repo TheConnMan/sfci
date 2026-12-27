@@ -275,16 +275,36 @@ def _apply_syscall_line(
 
 
 def parse_strace_per_scope(log_text: str, repo_root: Path, cwd: Path | None = None) -> dict[str, dict]:
-    """Parse a scope-marker-delimited strace log into per-scope IO summaries."""
+    """Parse a scope-marker-delimited strace log into per-scope IO summaries (per-PID stacks)."""
     repo_root = repo_root.resolve()
     base_cwd = (cwd or repo_root).resolve()
     per_scope: dict[str, dict] = {}
     pid_cwd: dict[str, Path] = {}
     fd_to_abs: dict[tuple[str, str], Path] = {}
-    scope_stack: list[str] = []
+    pid_scope_stacks: dict[str, list[str]] = {}
 
     for pid, syscall, args_str, ret_str in _reassemble_strace_lines(log_text):
         _update_cwd_and_fds(pid, syscall, args_str, ret_str, base_cwd, pid_cwd, fd_to_abs)
+
+        if syscall in ("fork", "vfork", "clone", "clone3"):
+            parent_stack = pid_scope_stacks.get(pid)
+            if parent_stack:
+                _apply_syscall_line(
+                    pid,
+                    syscall,
+                    args_str,
+                    ret_str,
+                    repo_root,
+                    base_cwd,
+                    pid_cwd,
+                    fd_to_abs,
+                    per_scope[parent_stack[-1]],
+                )
+            m_child = _RET_FD_RE.match(ret_str)
+            if m_child and m_child.group(1) != "0":
+                child_pid = m_child.group(1)
+                pid_scope_stacks[child_pid] = list(parent_stack) if parent_stack else []
+            continue
 
         if syscall in ("stat", "lstat", "newfstatat", "statx"):
             quoted = _QUOTED_RE.findall(args_str)
@@ -292,20 +312,23 @@ def parse_strace_per_scope(log_text: str, repo_root: Path, cwd: Path | None = No
                 raw_p = quoted[0]
                 if raw_p.startswith(_PUSH_MARKER_PREFIX):
                     key = raw_p[len(_PUSH_MARKER_PREFIX) :]
-                    scope_stack.append(key)
+                    pid_scope_stacks.setdefault(pid, []).append(key)
                     per_scope.setdefault(key, _empty_bucket())
                     continue
                 if raw_p.startswith(_POP_MARKER_PREFIX):
                     key = raw_p[len(_POP_MARKER_PREFIX) :]
-                    if scope_stack and scope_stack[-1] == key:
-                        scope_stack.pop()
-                    elif key in scope_stack:
-                        idx = len(scope_stack) - 1 - scope_stack[::-1].index(key)
-                        scope_stack.pop(idx)
+                    stack = pid_scope_stacks.get(pid)
+                    if stack:
+                        if stack[-1] == key:
+                            stack.pop()
+                        elif key in stack:
+                            idx = len(stack) - 1 - stack[::-1].index(key)
+                            stack.pop(idx)
                     continue
 
-        if scope_stack:
-            active_key = scope_stack[-1]
+        stack = pid_scope_stacks.get(pid)
+        if stack:
+            active_key = stack[-1]
             _apply_syscall_line(
                 pid,
                 syscall,

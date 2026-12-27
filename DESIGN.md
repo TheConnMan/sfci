@@ -4,7 +4,7 @@ Tagline: Stupid fast and simple CI. Test only what changed.
 
 ## Product posture
 
-`sfci` delivers fast, high-recall PR test selection for unit and component suites paired with a mandatory full run in the merge queue (`mode: audit` automatically verifies whether PR selection would have skipped any merge-queue failure, alongside optional 1 to 2% canary audits on PRs). Tests that touch external networks, databases, subprocesses, native Node addons, or secret env vars remain `unskippable` in v1 rather than risking silent escapes. Instead of promising theoretical perfection on dynamic languages, `sfci` backs its fail-open design with a 149-case adversarial gauntlet and a 6-repository, 3-language MIT OSS empirical corpus.
+`sfci` delivers fast, high-recall PR test selection for unit and component suites paired with a mandatory full run in the merge queue (`mode: audit` automatically verifies whether PR selection would have skipped any merge-queue failure, alongside optional 1 to 2% canary audits on PRs). Tests that touch external networks, databases, subprocesses, native Node addons, or secret env vars remain `unskippable` in v1 rather than risking silent escapes. Instead of promising theoretical perfection on dynamic languages, `sfci` backs its fail-open design with a 153-case adversarial gauntlet and a 6-repository, 3-language MIT OSS empirical corpus.
 
 Core drop-in constraints:
 

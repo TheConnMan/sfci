@@ -123,7 +123,7 @@ export function buildWorkspaceSnapshot(
         absScope,
         vitestConfig ?? (process.env["SFCI_INPUT_VITEST_CONFIG"] || undefined),
       );
-    } else if (key.startsWith("runtime:") || key.startsWith("config:")) {
+    } else if (key.startsWith("runtime:") || key.startsWith("config:") || key.startsWith("env:")) {
       globalHashes[key] = resolveCurrentRuntimeValue(key);
     } else {
       globalHashes[key] = hashRawFile(NodePath.join(gitRoot, key));

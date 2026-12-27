@@ -248,6 +248,30 @@ describe("selectAffectedTests soundness invariants", () => {
     }
   });
 
+  it("ignores sfci's own .sfci cache files", async () => {
+    const graph = baseGraph();
+    for (const file of [".sfci/graph.json", "packages/app/.sfci/graph.json"]) {
+      const plan = await selectAffectedTests(
+        graph,
+        baseSnapshot({ changedFiles: [file] }),
+        new FakeAstHasher({}),
+      );
+      assert.equal(plan.runAll, false, `Expected safe ignore for ${file}`);
+    }
+  });
+
+  it("fails open to run-all when a benign runtime env global changes", async () => {
+    const graph = baseGraph();
+    graph.globalHashes["env:HOME"] = "home_v1";
+    const plan = await selectAffectedTests(
+      graph,
+      baseSnapshot({ globalHashes: { "pnpm-lock.yaml": "lock_v1", "env:HOME": "home_v2" } }),
+      new FakeAstHasher({}),
+    );
+    assert.equal(plan.runAll, true);
+    assert.match(plan.runAllReason ?? "", /env:HOME/);
+  });
+
   it("never lets dirHashes['.'] disable fail-open across subdirectories", async () => {
     const graph = baseGraph();
     graph.dirHashes["."] = "root_dir_v1";

@@ -457,7 +457,7 @@ function isStraceSeccompUsable(): boolean {
 }
 
 const STRACE_SYSCALL_SPEC =
-  "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,getdents,getdents64,chdir,fchdir,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3";
+  "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,getdents,getdents64,chdir,fchdir,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3,bind,getsockname,accept,accept4";
 
 function runPythonRecord(
   pythonBin: string,

@@ -33,11 +33,18 @@ import secrets
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
 
 from .hasher import hash_python_source, sha16
+
+# Captured before any hooks are installed. The taint debug path must never
+# be read through hooked os.environ during recording, or the lookup itself
+# is recorded as a per-test env dependency (SFCI_DEBUG_TAINT).
+_DEBUG_TAINT_PATH = os.environ.get("SFCI_DEBUG_TAINT")
 
 SFCI_SRC_DIR = Path(__file__).resolve().parents[3]
 CLI_SCRIPT = SFCI_SRC_DIR / "cli.ts"
@@ -80,6 +87,40 @@ IGNORED_ENV_PREFIXES = (
     "SFCI_VITEST_",
     "SFCI_NODE_",
     "PYTEST_",
+)
+
+# Benign interpreter/process/library runtime keys. Reads of these never become
+# per-test envKeys and never taint a test. Their observed names are recorded in
+# build_graph as globalHashes["env:<KEY>"] = sha16(value or "<unset>"), so a
+# real change still fails open to run-all instead of being silently ignored.
+# Secret-like keys are checked first and never enter this set.
+RUNTIME_ENV_KEYS = {
+    "HOME",
+    "PATH",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+    "LANG",
+    "LANGUAGE",
+    "HOSTNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PSYCOPG_IMPL",
+}
+
+RUNTIME_ENV_PREFIXES = (
+    "PYTHON",
+    "_PYTHON_",
+    "LC_",
+    "XDG_",
+    "PSYCOPG_",
 )
 
 
@@ -625,6 +666,11 @@ class PythonTracer:
         self._class_qualnames_cache: dict[str, set[str]] = {}
         self._module_mutator_edges: dict[str, dict[str, Any]] = {}
         self._module_import_frames: dict[str, dict[str, Any]] = {}
+        # conftest.py import frames captured by delta around the import call.
+        # Pytest's assertion-rewrite loader execs conftest code directly and
+        # never passes through SourceFileLoader.exec_module, so the
+        # _module_import_frames mechanism above has no conftest entries.
+        self._conftest_import_frames: dict[str, dict[str, Any]] = {}
         self._lru_dep_cache: dict[tuple[int, Any], dict[str, Any]] = {}
         self._cached_prop_dep_cache: dict[tuple[int, int], dict[str, Any]] = {}
         self._dep_frame_stack: list[dict[str, Any]] = []
@@ -638,6 +684,15 @@ class PythonTracer:
         self._current_dirs: set[str] = set()
         self._current_env: set[str] = set()
         self._current_unskippable = False
+        # Non-secret runtime env keys observed during recording (names only).
+        # build_graph turns them into fail-open globalHashes; they never affect
+        # per-test envKeys or the HMAC env check.
+        self._runtime_env_keys: set[str] = set()
+        # Sockets bound by this process (normalized) and socket ids proven to
+        # talk only to such local endpoints. A loopback/unix peer that was
+        # never bound in-process stays unskippable (external daemon).
+        self._bound_sock_addrs: set[tuple] = set()
+        self._hermetic_socks: weakref.WeakSet = weakref.WeakSet()
 
         self._orig_hooks: dict[str, Any] = {}
         self._hooks_installed = False
@@ -715,6 +770,37 @@ class PythonTracer:
 
     def get_module_import_frame(self, rel: str) -> dict[str, Any] | None:
         return self._module_import_frames.get(rel)
+
+    def snapshot_current(self) -> tuple[set, set, set, set, bool]:
+        return (
+            set(self._current_funcs),
+            set(self._current_assets),
+            set(self._current_dirs),
+            set(self._current_env),
+            self._current_unskippable,
+        )
+
+    def capture_conftest_import(self, mod: Any, before: tuple[set, set, set, set, bool]) -> None:
+        """Record import-time activity delta as the conftest frame for mod.
+
+        Called around the import that loaded mod. Only repo conftest.py
+        modules are captured; each gets its own frame so one directory's
+        conftest taint never leaks into sibling directories.
+        """
+        mod_file = getattr(mod, "__file__", None)
+        if not isinstance(mod_file, str):
+            return
+        rel = self._rel_code_filename(mod_file)
+        if rel is None or Path(rel).name != "conftest.py":
+            return
+        b_funcs, b_assets, b_dirs, b_env, b_unskippable = before
+        frame = self._conftest_import_frames.setdefault(rel, _new_dep_frame())
+        frame["funcs"].update(self._current_funcs - b_funcs)
+        frame["assets"].update(self._current_assets - b_assets)
+        frame["dirs"].update(self._current_dirs - b_dirs)
+        frame["env"].update(self._current_env - b_env)
+        if self._current_unskippable and not b_unskippable:
+            frame["unskippable"] = True
 
     def _get_class_qualnames(self, rel: str) -> set[str]:
         cached = self._class_qualnames_cache.get(rel)
@@ -820,6 +906,14 @@ class PythonTracer:
             frame["env"].add(key)
 
     def _mark_unskippable(self) -> None:
+        if not self._current_unskippable and _DEBUG_TAINT_PATH:
+            import traceback
+
+            try:
+                with open(_DEBUG_TAINT_PATH, "a", encoding="utf-8") as fh:
+                    fh.write("sfci-taint:\n" + "".join(traceback.format_stack(limit=14)))
+            except OSError:
+                pass
         self._current_unskippable = True
         for frame in self._dep_frame_stack:
             frame["unskippable"] = True
@@ -838,6 +932,23 @@ class PythonTracer:
             parent["env"].update(frame["env"])
             if frame["unskippable"]:
                 parent["unskippable"] = True
+
+    def _path_is_in_tempdir(self, raw: str) -> bool:
+        try:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = Path.cwd() / p
+            norm = Path(os.path.normpath(str(p)))
+            for base in {tempfile.gettempdir(), "/tmp"}:
+                try:
+                    base_p = Path(os.path.normpath(str(Path(base).resolve())))
+                except OSError:
+                    continue
+                if str(norm).startswith(str(base_p) + os.sep):
+                    return True
+        except (OSError, ValueError):
+            return False
+        return False
 
     def _rel(self, p: Path, *, resolve_symlinks: bool = True) -> str | None:
         try:
@@ -876,6 +987,69 @@ class PythonTracer:
         self._filename_cache[co_filename] = rel
         return rel
 
+    def _direct_caller_is_repo_code(self) -> bool:
+        """True when the first non-runner frame above this tracer is repo code.
+
+        Env hooks can be reached as tracer hook -> repo code, or as tracer
+        hook -> library/stdlib internal code. A repo module doing
+        os.environ.get("X_SECRET") is a real test input; a library reading
+        its own credential internally is not, and the socket or subprocess
+        it then uses is tracked separately.
+        """
+        try:
+            f = sys._getframe(1)
+        except ValueError:
+            return False
+        this_file = __file__
+        depth = 0
+        while f is not None and depth < 40:
+            fn = f.f_code.co_filename
+            depth += 1
+            if fn != this_file:
+                return self._rel_code_filename(fn) is not None
+            f = f.f_back
+        return False
+
+    def _full_env_caller_is_repo_code(self) -> bool:
+        """True when a full-env read originates in repo code.
+
+        Walk past runner frames and os.py frames (the _Environ implementation
+        itself: keys/items/copy live there, so dict(os.environ) in repo code
+        shows an os.py frame between the hook and the repo caller). The first
+        remaining frame decides: repo code doing dict(os.environ) is an
+        untrackable input, while a library frame iterating the environment
+        for its own purposes (urllib proxy lookup, subprocess env copy,
+        pytest machinery) is not a test input. Specific keys such code
+        reads are still recorded by _record_env_key.
+        """
+        try:
+            f = sys._getframe(1)
+        except ValueError:
+            return False
+        this_file = __file__
+        try:
+            environ_impl = str((Path(sysconfig.get_path("stdlib")) / "os.py").resolve())
+        except Exception:
+            environ_impl = ""
+        depth = 0
+        while f is not None and depth < 40:
+            fn = f.f_code.co_filename
+            depth += 1
+            if fn == this_file:
+                f = f.f_back
+                continue
+            if fn.startswith("<frozen"):
+                return False
+            try:
+                resolved = str(Path(fn).resolve())
+            except OSError:
+                return False
+            if resolved == environ_impl:
+                f = f.f_back
+                continue
+            return self._rel_code_filename(fn) is not None
+        return False
+
     def _record_env_key(self, key: Any) -> None:
         if not self._active:
             return
@@ -886,7 +1060,15 @@ class PythonTracer:
         if key in IGNORED_ENV_KEYS or key.startswith(IGNORED_ENV_PREFIXES):
             return
         if is_secret_env_key(key):
-            self._mark_unskippable()
+            # Repo reads of a secret env value are untrackable inputs, so the
+            # test stays unskippable. Library-internal secret reads (for
+            # example a client library loading its own credential) do not
+            # taint the test; the external IO that follows still does.
+            if self._direct_caller_is_repo_code():
+                self._mark_unskippable()
+            return
+        if key in RUNTIME_ENV_KEYS or key.startswith(RUNTIME_ENV_PREFIXES):
+            self._runtime_env_keys.add(key)
         else:
             self._add_env(key)
 
@@ -898,6 +1080,65 @@ class PythonTracer:
             self._on_audit_inner(event, args)
         finally:
             self._in_hook = False
+
+    def _normalize_sock_addr(self, family: Any, addr: Any) -> tuple | None:
+        try:
+            if family == socket.AF_UNIX:
+                if isinstance(addr, bytes):
+                    addr = addr.decode("utf-8", "surrogateescape")
+                return (family, str(addr))
+            if family == socket.AF_INET:
+                return (family, str(addr[0]), int(addr[1]))
+            if family == socket.AF_INET6:
+                return (family, str(addr[0]).lower(), int(addr[1]))
+        except (TypeError, ValueError, IndexError):
+            return None
+        return None
+
+    def _record_bound_sock(self, sock: Any) -> None:
+        try:
+            norm = self._normalize_sock_addr(getattr(sock, "family", None), sock.getsockname())
+        except OSError:
+            return
+        if norm is not None:
+            self._bound_sock_addrs.add(norm)
+
+    def _sock_addr_is_local_bound(self, family: Any, addr: Any) -> bool:
+        norm = self._normalize_sock_addr(family, addr)
+        return norm is not None and norm in self._bound_sock_addrs
+
+    def _sock_is_hermetic(self, sock: Any) -> bool:
+        """True only for sockets proven to talk to an in-process endpoint.
+
+        Proven means one of: id seen accepting from a locally bound listener,
+        one end of socketpair(), a successful connect to an address this
+        process bound, or an unnamed AF_UNIX peer (socketpair).
+        A loopback peer never bound in this process is an external daemon
+        and returns False, so its tests stay unskippable.
+        """
+        try:
+            if sock in self._hermetic_socks:
+                return True
+        except TypeError:
+            pass
+        try:
+            family = getattr(sock, "family", None)
+            peer = sock.getpeername()
+        except (OSError, AttributeError):
+            return False
+        if family == socket.AF_UNIX and peer in ("", b""):
+            try:
+                self._hermetic_socks.add(sock)
+            except TypeError:
+                pass
+            return True
+        if self._sock_addr_is_local_bound(family, peer):
+            try:
+                self._hermetic_socks.add(sock)
+            except TypeError:
+                pass
+            return True
+        return False
 
     def _on_audit_inner(self, event: str, args: tuple) -> None:
         if event == "open":
@@ -928,14 +1169,32 @@ class PythonTracer:
             db_arg = args[0] if args else None
             if isinstance(db_arg, (str, bytes, os.PathLike)):
                 db_str = db_arg.decode("utf-8", "ignore") if isinstance(db_arg, bytes) else str(db_arg)
-                if db_str != ":memory:" and not db_str.startswith("file::memory:"):
-                    rel = self._rel(Path(db_str), resolve_symlinks=False)
+                uri_path = db_str[len("file:") :].split("?", 1)[0] if db_str.startswith("file:") else db_str
+                if uri_path not in (":memory:", "") and not uri_path.startswith(":memory:"):
+                    rel = self._rel(Path(uri_path), resolve_symlinks=False)
                     if rel and rel != ".":
                         self._add_asset(rel)
+                    elif self._path_is_in_tempdir(uri_path):
+                        # Test-created DB under the system temp dir (tmp_path
+                        # style). Its contents are produced during the test
+                        # itself, so there is no repo input to track.
+                        pass
                     else:
                         self._mark_unskippable()
+        elif event == "socket.connect":
+            sock_arg = args[0] if args else None
+            addr_arg = args[1] if len(args) > 1 else None
+            family = getattr(sock_arg, "family", None)
+            if sock_arg is not None and self._sock_addr_is_local_bound(family, addr_arg):
+                try:
+                    self._hermetic_socks.add(sock_arg)
+                except TypeError:
+                    pass
+            elif isinstance(addr_arg, (str, bytes)) and not addr_arg:
+                pass
+            else:
+                self._mark_unskippable()
         elif event in (
-            "socket.connect",
             "subprocess.Popen",
             "os.system",
             "os.posix_spawn",
@@ -1031,6 +1290,13 @@ class PythonTracer:
         orig_sock_sendall = socket.socket.sendall
         orig_sock_recv = socket.socket.recv
         orig_sock_recv_into = socket.socket.recv_into
+        orig_sock_sendto = socket.socket.sendto
+        orig_sock_recvfrom = socket.socket.recvfrom
+        orig_sock_bind = socket.socket.bind
+        orig_sock_listen = socket.socket.listen
+        orig_sock_accept = socket.socket.accept
+        orig_sock_accept4 = getattr(socket.socket, "accept4", None)
+        orig_socketpair = socket.socketpair
         orig_lru_cache = functools.lru_cache
         orig_cache = getattr(functools, "cache", None)
         orig_cached_prop_get = functools.cached_property.__get__
@@ -1053,6 +1319,13 @@ class PythonTracer:
             "sock_sendall": orig_sock_sendall,
             "sock_recv": orig_sock_recv,
             "sock_recv_into": orig_sock_recv_into,
+            "sock_sendto": orig_sock_sendto,
+            "sock_recvfrom": orig_sock_recvfrom,
+            "sock_bind": orig_sock_bind,
+            "sock_listen": orig_sock_listen,
+            "sock_accept": orig_sock_accept,
+            "sock_accept4": orig_sock_accept4,
+            "socketpair": orig_socketpair,
             "lru_cache": orig_lru_cache,
             "cache": orig_cache,
             "cached_prop_get": orig_cached_prop_get,
@@ -1061,6 +1334,12 @@ class PythonTracer:
         def hooked_exec_module(loader_self, module):
             __tracebackhide__ = True
             mod_file = getattr(module, "__file__", None) or getattr(loader_self, "path", None)
+            if _DEBUG_TAINT_PATH and mod_file and "conftest" in str(mod_file):
+                try:
+                    with open(_DEBUG_TAINT_PATH, "a", encoding="utf-8") as fh:
+                        fh.write(f"exec_module loader={type(loader_self).__name__} file={mod_file}\n")
+                except OSError:
+                    pass
             rel = tracer._rel_code_filename(mod_file) if isinstance(mod_file, str) else None
             if rel is None or not rel.endswith(".py"):
                 if tracer._active and isinstance(mod_file, str):
@@ -1094,7 +1373,20 @@ class PythonTracer:
 
         def hooked_import(name, globals=None, locals=None, fromlist=(), level=0):
             __tracebackhide__ = True
+            before = tracer.snapshot_current() if tracer._active else None
             mod = orig_import(name, globals, locals, fromlist, level)
+            if before is not None and not tracer._in_hook:
+                tracer._in_hook = True
+                try:
+                    tracer.capture_conftest_import(mod, before)
+                    if fromlist and hasattr(mod, "__name__"):
+                        for item in fromlist:
+                            if isinstance(item, str) and item != "*":
+                                sub = sys.modules.get(f"{mod.__name__}.{item}")
+                                if sub is not None:
+                                    tracer.capture_conftest_import(sub, before)
+                finally:
+                    tracer._in_hook = False
             if tracer._active and not tracer._in_hook:
                 tracer._in_hook = True
                 try:
@@ -1118,7 +1410,14 @@ class PythonTracer:
 
         def hooked_import_module(name, package=None):
             __tracebackhide__ = True
+            before = tracer.snapshot_current() if tracer._active else None
             mod = orig_import_module(name, package)
+            if before is not None and not tracer._in_hook:
+                tracer._in_hook = True
+                try:
+                    tracer.capture_conftest_import(mod, before)
+                finally:
+                    tracer._in_hook = False
             if tracer._active and not tracer._in_hook:
                 tracer._in_hook = True
                 try:
@@ -1148,12 +1447,16 @@ class PythonTracer:
             return orig_env_contains(env_self, key)
 
         def hooked_env_iter(env_self):
-            if tracer._active:
+            # Full-env iteration by repo code is an untrackable input. The
+            # same call inside library, subprocess, or pytest machinery is
+            # not a test input; specific keys that code then reads are still
+            # recorded by _record_env_key.
+            if tracer._active and tracer._full_env_caller_is_repo_code():
                 tracer._mark_unskippable()
             return orig_env_iter(env_self)
 
         def hooked_env_copy(env_self):
-            if tracer._active:
+            if tracer._active and tracer._full_env_caller_is_repo_code():
                 tracer._mark_unskippable()
             return orig_env_copy(env_self)
 
@@ -1206,24 +1509,89 @@ class PythonTracer:
             return orig_readlink(path, *args, **kwargs)
 
         def hooked_sock_send(sock_self, *args, **kwargs):
-            if tracer._active:
+            if tracer._active and not tracer._sock_is_hermetic(sock_self):
                 tracer._mark_unskippable()
             return orig_sock_send(sock_self, *args, **kwargs)
 
         def hooked_sock_sendall(sock_self, *args, **kwargs):
-            if tracer._active:
+            if tracer._active and not tracer._sock_is_hermetic(sock_self):
                 tracer._mark_unskippable()
             return orig_sock_sendall(sock_self, *args, **kwargs)
 
         def hooked_sock_recv(sock_self, *args, **kwargs):
-            if tracer._active:
+            if tracer._active and not tracer._sock_is_hermetic(sock_self):
                 tracer._mark_unskippable()
             return orig_sock_recv(sock_self, *args, **kwargs)
 
         def hooked_sock_recv_into(sock_self, *args, **kwargs):
-            if tracer._active:
+            if tracer._active and not tracer._sock_is_hermetic(sock_self):
                 tracer._mark_unskippable()
             return orig_sock_recv_into(sock_self, *args, **kwargs)
+
+        def hooked_sock_sendto(sock_self, *args, **kwargs):
+            if tracer._active and not tracer._sock_is_hermetic(sock_self):
+                addr = kwargs.get("address", args[2] if len(args) > 2 else None)
+                family = getattr(sock_self, "family", None)
+                if not tracer._sock_addr_is_local_bound(family, addr):
+                    tracer._mark_unskippable()
+            return orig_sock_sendto(sock_self, *args, **kwargs)
+
+        def hooked_sock_recvfrom(sock_self, *args, **kwargs):
+            res = orig_sock_recvfrom(sock_self, *args, **kwargs)
+            if tracer._active and not tracer._sock_is_hermetic(sock_self):
+                peer = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+                family = getattr(sock_self, "family", None)
+                if not tracer._sock_addr_is_local_bound(family, peer):
+                    tracer._mark_unskippable()
+            return res
+
+        def hooked_sock_bind(sock_self, *args, **kwargs):
+            res = orig_sock_bind(sock_self, *args, **kwargs)
+            tracer._record_bound_sock(sock_self)
+            return res
+
+        def hooked_sock_listen(sock_self, *args, **kwargs):
+            res = orig_sock_listen(sock_self, *args, **kwargs)
+            tracer._record_bound_sock(sock_self)
+            return res
+
+        def _mark_accepted_hermetic(listener, conn):
+            try:
+                if listener in tracer._hermetic_socks:
+                    tracer._hermetic_socks.add(conn)
+                    return
+            except TypeError:
+                pass
+            try:
+                lst_addr = listener.getsockname()
+            except (OSError, AttributeError):
+                return
+            if tracer._sock_addr_is_local_bound(getattr(listener, "family", None), lst_addr):
+                try:
+                    tracer._hermetic_socks.add(conn)
+                except TypeError:
+                    pass
+
+        def hooked_sock_accept(sock_self, *args, **kwargs):
+            res = orig_sock_accept(sock_self, *args, **kwargs)
+            if isinstance(res, tuple) and res and hasattr(res[0], "getsockname"):
+                _mark_accepted_hermetic(sock_self, res[0])
+            return res
+
+        def hooked_sock_accept4(sock_self, *args, **kwargs):
+            res = orig_sock_accept4(sock_self, *args, **kwargs)
+            if isinstance(res, tuple) and res and hasattr(res[0], "getsockname"):
+                _mark_accepted_hermetic(sock_self, res[0])
+            return res
+
+        def hooked_socketpair(*args, **kwargs):
+            res = orig_socketpair(*args, **kwargs)
+            for s in res:
+                try:
+                    tracer._hermetic_socks.add(s)
+                except TypeError:
+                    pass
+            return res
 
         def hooked_lru_cache(maxsize=128, typed=False):
             if callable(maxsize) and isinstance(typed, bool):
@@ -1333,6 +1701,14 @@ class PythonTracer:
         socket.socket.sendall = hooked_sock_sendall
         socket.socket.recv = hooked_sock_recv
         socket.socket.recv_into = hooked_sock_recv_into
+        socket.socket.sendto = hooked_sock_sendto
+        socket.socket.recvfrom = hooked_sock_recvfrom
+        socket.socket.bind = hooked_sock_bind
+        socket.socket.listen = hooked_sock_listen
+        socket.socket.accept = hooked_sock_accept
+        if orig_sock_accept4 is not None:
+            socket.socket.accept4 = hooked_sock_accept4  # type: ignore[method-assign]
+        socket.socketpair = hooked_socketpair  # type: ignore[method-assign]
         functools.lru_cache = hooked_lru_cache
         if orig_cache is not None:
             functools.cache = lambda user_fn: hooked_lru_cache(maxsize=None)(user_fn)
@@ -1380,6 +1756,14 @@ class PythonTracer:
         socket.socket.sendall = h["sock_sendall"]
         socket.socket.recv = h["sock_recv"]
         socket.socket.recv_into = h["sock_recv_into"]
+        socket.socket.sendto = h["sock_sendto"]
+        socket.socket.recvfrom = h["sock_recvfrom"]
+        socket.socket.bind = h["sock_bind"]
+        socket.socket.listen = h["sock_listen"]
+        socket.socket.accept = h["sock_accept"]
+        if h["sock_accept4"] is not None:
+            socket.socket.accept4 = h["sock_accept4"]
+        socket.socketpair = h["socketpair"]
         functools.lru_cache = h["lru_cache"]
         if h["cache"] is not None:
             functools.cache = h["cache"]
@@ -1440,6 +1824,15 @@ class PythonTracer:
             "runtime:arch": arch,
             "config:pytest": pytest_args_norm,
         }
+        # Benign runtime env keys become fail-open globals: a change to any
+        # of them reruns everything instead of silently skipping a test that
+        # once read it, and a missing SFCI_HMAC_KEY never blocks on them.
+        # Only non-secret names classified in _record_env_key reach this set,
+        # and only a truncated SHA-256 of the value is stored (never plaintext).
+        for rk in sorted(self._runtime_env_keys):
+            if is_secret_env_key(rk):
+                continue
+            global_hashes[f"env:{rk}"] = sha16(os.environ.get(rk) or "<unset>")
         search_dirs = [self.repo_root] if self.repo_root == self.scope_root else [self.repo_root, self.scope_root]
         for base_dir in search_dirs:
             for lock_name in (

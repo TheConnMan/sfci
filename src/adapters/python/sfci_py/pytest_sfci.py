@@ -155,6 +155,7 @@ def merge_xdist_shards(
     ref_assets: set[str] = set()
     ref_dirs: set[str] = set()
     ref_env: set[str] = set()
+    ref_runtime_env: set[str] = set()
     ref_test_files: set[str] = set()
 
     merged_tests_markers: dict[str, str] = {}
@@ -176,6 +177,7 @@ def merge_xdist_shards(
             ref_assets.update(shard.get("refAssets", []))
             ref_dirs.update(shard.get("refDirs", []))
             ref_env.update(shard.get("refEnv", []))
+            ref_runtime_env.update(shard.get("refRuntimeEnv", []))
             ref_test_files.update(shard.get("refTestFiles", []))
 
             sm = shard.get("straceMarkers")
@@ -195,6 +197,7 @@ def merge_xdist_shards(
 
     recorded_tests.sort(key=lambda t: str(t.get("id", "")))
     builder = PythonTracer(scope_root, git_root=git_root)
+    builder._runtime_env_keys.update(ref_runtime_env)
     graph = builder.build_graph(
         recorded_tests=recorded_tests,
         referenced_sources=ref_sources,
@@ -348,6 +351,38 @@ class SfciPytestPlugin:
         if self._orig_getfixturevalue is not None:
             pytest.FixtureRequest.getfixturevalue = self._orig_getfixturevalue  # type: ignore[method-assign]
             self._orig_getfixturevalue = None
+
+    def _ancestor_conftest_frames(self, tfile: str) -> list[dict[str, Any]]:
+        """Import frames of conftest.py files that actually govern tfile.
+
+        Collection-time activity (every test module import, plugin load) is
+        flushed into a global bucket during collection. Merging that bucket
+        into every test let one directory's conftest, or any module import,
+        taint the whole suite. A test only inherits the conftest.py files
+        in its own directory chain, whose import frames are recorded by
+        exec_module like any other module.
+        """
+        if self.tracer is None:
+            return []
+        frames: list[dict[str, Any]] = []
+        parts = tfile.split("/")[:-1]
+        chain = ["/".join(parts[: i + 1]) for i in range(len(parts))]
+        candidates = [f"{directory}/conftest.py" for directory in reversed(chain)]
+        candidates.append("conftest.py")
+        used_global_fallback = False
+        for candidate in candidates:
+            frame = self.tracer._conftest_import_frames.get(
+                candidate
+            ) or self.tracer.get_module_import_frame(candidate)
+            if frame is not None:
+                frames.append(frame)
+            elif not used_global_fallback and (self.git_root / candidate).is_file():
+                # A governing conftest was imported before the exec_module
+                # hook could record its frame. Fail open to the old global
+                # collection bucket for this test only.
+                frames.append(self._conftest_frame)
+                used_global_fallback = True
+        return frames
 
     def _flush_current_to_conftest(self) -> None:
         if self.tracer is None:
@@ -564,7 +599,10 @@ class SfciPytestPlugin:
                 "env": set(self.tracer._current_env),
                 "unskippable": self.tracer._current_unskippable,
             }
-            for src_frame in (self._conftest_frame, self._file_import_deps.get(tfile)):
+            for src_frame in (
+                *self._ancestor_conftest_frames(tfile),
+                self._file_import_deps.get(tfile),
+            ):
                 if src_frame is not None:
                     merged["funcs"].update(src_frame["funcs"])
                     merged["assets"].update(src_frame["assets"])
@@ -793,6 +831,7 @@ class SfciPytestPlugin:
                             "refAssets": sorted(self._ref_assets),
                             "refDirs": sorted(self._ref_dirs),
                             "refEnv": sorted(self._ref_env),
+                            "refRuntimeEnv": sorted(self.tracer._runtime_env_keys),
                             "refTestFiles": sorted(self._ref_test_files),
                             "straceMarkers": strace_markers,
                         },

@@ -236,6 +236,7 @@ function getCurrentPythonVersion(): string {
 }
 
 export function resolveCurrentRuntimeValue(key: string): string {
+  if (key.startsWith("env:")) return sha16(process.env[key.slice(4)] ?? "<unset>");
   if (key === "runtime:node") return process.version;
   if (key === "runtime:os") return process.platform;
   if (key === "runtime:arch") return process.arch;

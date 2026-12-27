@@ -573,6 +573,8 @@ function runPythonSelect(
       SFCI_INPUT_PYTHON_BIN: pythonBin,
       PYTHONPATH: [PY_ADAPTER_DIR, scopeRoot, process.env["PYTHONPATH"]].filter(Boolean).join(":"),
     };
+    const junitOut = process.env["SFCI_PYTEST_JUNIT_OUT"]?.trim();
+    const junitArgs = junitOut ? [`--junitxml=${junitOut}`] : [];
     const args = hasValidGraph
       ? [
           "-m",
@@ -582,9 +584,10 @@ function runPythonSelect(
           `--sfci-select=${graphPath}`,
           `--sfci-canary-rate=${canaryRate}`,
           `--sfci-stats-out=${statsPath}`,
+          ...junitArgs,
           ...extraPytestArgs,
         ]
-      : ["-m", "pytest", ...extraPytestArgs];
+      : ["-m", "pytest", ...junitArgs, ...extraPytestArgs];
     const proc = spawnSync(pythonBin, args, {
       cwd: scopeRoot,
       env,

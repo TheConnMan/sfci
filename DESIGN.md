@@ -4,13 +4,13 @@ Tagline: Stupid fast and simple CI. Test only what changed.
 
 ## Product posture
 
-`sfci` delivers fast, high-recall PR test selection for unit and component suites paired with a mandatory full run in the merge queue (`mode: audit` automatically verifies whether PR selection would have skipped any merge-queue failure, alongside optional 1 to 2% canary audits on PRs). Tests that touch external networks, databases, subprocesses, native Node addons, or secret env vars remain `unskippable` in v1 rather than risking silent escapes. Instead of promising theoretical perfection on dynamic languages, `sfci` backs its fail-open design with a 171-case adversarial gauntlet and a 6-repository, 3-language MIT OSS empirical corpus.
+`sfci` delivers fast, high-recall PR test selection for unit and component suites paired with a mandatory full run in the merge queue (`mode: audit` automatically verifies whether PR selection would have skipped any merge-queue failure, alongside optional 1 to 2% canary audits on PRs). Tests that touch external networks, databases, subprocesses, native Node addons, or secret env vars remain `unskippable` in v1 rather than risking silent escapes. Instead of promising theoretical perfection on dynamic languages, `sfci` backs its fail-open design with a 171-case adversarial gauntlet and an 8-repository, 3-language MIT OSS empirical corpus.
 
 Core drop-in constraints:
 
-1. No custom warm containers or special runner infrastructure. `sfci` works drop-in on stock cold GitHub Actions (`ubuntu-latest`) with standard `actions/cache`, blobless (`fetch-depth: 0`, `filter: blob:none`) clones, cached action dependencies, and private Node 22 provisioning for pure Python and Rust repos that leaves the job `PATH` and project Node version unchanged.
+1. No custom warm containers or special runner infrastructure. `sfci` works drop-in on stock GitHub Actions (`ubuntu-latest`) with standard `actions/cache`, blobless (`fetch-depth: 0`, `filter: blob:none`) clones, cached action dependencies, and private Node 22 provisioning for pure Python and Rust repos that leaves the job `PATH` and project Node version unchanged.
 2. Keep the UX stupid simple ("Stupid Fast CI. Test only what changed."): a repository drops in one workflow step (`uses: TheConnMan/sfci@v1`) without rewriting its build system, test suite, or CI runners.
-3. Measure all real-world benchmarks honestly, publishing both modular high-skip suites (`honojs/hono`, `pingdotgg/t3code`) and tightly coupled core-hub suites (`fastapi/fastapi`, `psf/black`, `pytest-dev/pytest`, `ratatui/ratatui`) with record overhead and zero asterisks.
+3. Measure all real-world benchmarks honestly, publishing both modular high-skip suites (`honojs/hono`, `pingdotgg/t3code`, `vueuse/vueuse`) and tightly coupled core-hub suites (`fastapi/fastapi`, `fastapi/typer`, `psf/black`, `pytest-dev/pytest`, `ratatui/ratatui`) with record overhead and zero asterisks.
 
 ## Hardened architecture (v0.4)
 

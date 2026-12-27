@@ -2,10 +2,13 @@
 """
 sfci Real Historical MIT OSS Commit Replay & Empirical Recall Benchmark.
 
-Replays 20+ genuine historical bug-fix commits across strictly MIT-licensed public
-repositories (`pingdotgg/t3code`, `colinhacks/zod`, `pytest-dev/pytest`, `fastapi/fastapi`)
-through the REAL `src/action-entry.ts` pipeline (including fast git+fs reconciliation,
-AST hashing, selection, and whole-file execution without `-t`).
+Replays genuine historical bug-fix commits across the 8 strictly MIT-licensed public
+repositories in `REPO_SPECS` (`pingdotgg/t3code`, `honojs/hono`, `vueuse/vueuse`,
+`fastapi/fastapi`, `fastapi/typer`, `psf/black`, `ratatui/ratatui`, and
+`pytest-dev/pytest`) through the REAL `src/action-entry.ts` pipeline (including fast
+git+fs reconciliation, AST hashing, selection, and whole-file execution without `-t`).
+Checkouts live under `WORK_BASE` (the `SFCI_OSS_WORK` environment variable, default
+`/tmp/sfci-oss-work`); clone and install each repository there before replaying.
 
 For every real historical commit C that touched production code:
   1. Records baseline sfci dependency graph at HEAD via `src/action-entry.ts` (`mode=record`)
@@ -16,12 +19,25 @@ For every real historical commit C that touched production code:
   6. Writes `REPORT.md` and `results.json` with aggregate + per-repo median speedups
 
 Selection filtering: commits whose reverse patch produces 0 ground-truth failures are
-skipped (non-vacuous filter). `fastapi/fastapi` excludes `tests/test_tutorial`,
-`tests/test_telemetry`, `tests/test_prepare_release.py`,
+skipped (non-vacuous filter). Commits whose ground-truth run collects fewer than 80%
+of the recorded tests are skipped as ground-truth collection collapses on runtime
+assertion failures; each skip is logged and counted in `REPORT.md`. `fastapi/fastapi`
+excludes `tests/test_tutorial`, `tests/test_telemetry`, `tests/test_prepare_release.py`,
 `tests/test_dependency_concurrency.py`,
-`tests/test_dependency_concurrency_annotations.py`, and `tests/test_fastapi_cli.py`.
+`tests/test_dependency_concurrency_annotations.py`, and `tests/test_fastapi_cli.py`. `vueuse/vueuse` runs only the `unit` and `server`
+Vitest projects; the `browser` (Playwright) and `exports` projects are excluded.
+`fastapi/typer` excludes `tests/test_tutorial` (subprocess-per-example tests
+that exceed the replay record timeout and fail under the sfci runner on clean
+HEAD). `fastapi/typer` is the canonical name for the repository formerly
+reachable as `tiangolo/typer` (GitHub redirects the old name to the new one).
 The `ratatui/ratatui` rows in this corpus are compile-error replays, not runtime
 test-assertion failures.
+
+Parallel runs: replay repositories separately to per-repo results files (for example
+`--repos honojs/hono --results /tmp/hono.json`), then merge them in `REPO_SPECS` order
+and regenerate the report with `--merge-results <path1> <path2> ...`, or regenerate
+`REPORT.md` from an existing results file with `--write-report-only`. Per-repo files
+may be a plain list of rows or an object with `rows` and `skippedCollapses` keys.
 """
 from __future__ import annotations
 
@@ -41,7 +57,7 @@ SFCI_ROOT = Path(__file__).resolve().parents[2]
 ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 DEFAULT_RESULTS = Path(__file__).resolve().parent / "results.json"
 DEFAULT_REPORT = Path(__file__).resolve().parent / "REPORT.md"
-WORK_BASE = Path("/tmp/sfci-oss-work")
+WORK_BASE = Path(os.environ.get("SFCI_OSS_WORK", "/tmp/sfci-oss-work"))
 BENCH_HMAC_KEY = "sfci-oss-replay-hmac-key"
 
 REPO_SPECS: list[dict[str, Any]] = [
@@ -73,6 +89,24 @@ REPO_SPECS: list[dict[str, Any]] = [
         "max_commits": 16,
     },
     {
+        "repo": "vueuse/vueuse",
+        "label": "vueuse/vueuse (packages suite)",
+        "checkout": WORK_BASE / "vueuse__vueuse",
+        "scope_rel": ".",
+        "lang": "vitest",
+        # Wrapper widens server.fs.allow so the sfci setup file can load
+        # under vueuse's jsdom unit project (see vueuse.vitest.config.mjs).
+        "vitest_config": str(Path(__file__).resolve().parent / "vueuse.vitest.config.mjs"),
+        # Only the unit and server projects run headlessly; the browser
+        # (Playwright chromium/webkit) and exports projects are excluded.
+        "vitest_args": "--project unit --project server",
+        "prod_prefix": "packages/",
+        "prod_ext": (".ts", ".tsx", ".mts", ".js", ".mjs"),
+        "exclude_re": r"(?:\.test\.|\.spec\.|__tests__|__snapshots__)",
+        "gt_cmd_fn": lambda scope: [str(scope / "node_modules/.bin/vitest"), "run", "--project", "unit", "--project", "server"],
+        "max_commits": 12,
+    },
+    {
         "repo": "fastapi/fastapi",
         "label": "fastapi/fastapi (core suite)",
         "checkout": WORK_BASE / "fastapi__fastapi",
@@ -86,6 +120,23 @@ REPO_SPECS: list[dict[str, Any]] = [
         "prod_ext": (".py",),
         "exclude_re": r"^tests/",
         "max_commits": 12,
+    },
+    {
+        "repo": "fastapi/typer",
+        "label": "fastapi/typer (core suite)",
+        "checkout": WORK_BASE / "fastapi__typer",
+        "scope_rel": ".",
+        "lang": "python",
+        "python_bin_rel": ".venv/bin/python",
+        # tests/test_tutorial spawns a subprocess per example (the full
+        # suite needs ~525s under the sfci Python runner, past the replay
+        # record timeout, and its email/index examples fail under that
+        # runner on clean HEAD), so it is excluded from the core suite.
+        "pytest_args": "tests --ignore=tests/test_tutorial -q --tb=no",
+        "prod_prefix": "typer/",
+        "prod_ext": (".py",),
+        "exclude_re": r"^tests/",
+        "max_commits": 10,
     },
     {
         "repo": "psf/black",
@@ -171,29 +222,48 @@ def parse_vitest_json_failed(json_path: Path, cwd: Path) -> tuple[int, list[str]
     return total, sorted(set(failed))
 
 
-def parse_junit_failed(junit_path: Path) -> list[str]:
+def parse_junit(junit_path: Path) -> tuple[int, list[str]]:
+    """Return (total collected tests, failing test IDs) from a pytest JUnit XML report."""
     if not junit_path.exists():
-        return []
+        return 0, []
     try:
         root = ET.parse(junit_path).getroot()
     except ET.ParseError:
-        return ["<junit-parse-error>"]
+        return 0, ["<junit-parse-error>"]
+    total = 0
+    for suite in root.iter("testsuite"):
+        try:
+            total += int(suite.attrib.get("tests", 0))
+        except ValueError:
+            continue
     failed: list[str] = []
+    testcase_count = 0
     for tc in root.iter("testcase"):
+        testcase_count += 1
         if tc.find("failure") is not None or tc.find("error") is not None:
             cls = tc.attrib.get("classname", "")
             name = tc.attrib.get("name", "")
             failed.append(f"{cls}::{name}" if cls else name)
-    return sorted(set(failed))
+    if total == 0:
+        total = testcase_count
+    return total, sorted(set(failed))
+
+
+def parse_cargo_output(output: str) -> tuple[int, list[str]]:
+    """Return (total executed tests, failing test names) from `cargo test` output."""
+    total = 0
+    failed: list[str] = []
+    for m in re.finditer(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED)$", output, re.MULTILINE):
+        total += 1
+        if m.group(2) == "FAILED":
+            failed.append(m.group(1).strip())
+    if not failed and ("error[E" in output or "could not compile" in output):
+        failed.append("<compile-error>")
+    return total, sorted(set(failed))
 
 
 def parse_cargo_failed(output: str) -> list[str]:
-    failed: list[str] = []
-    for m in re.finditer(r"^test\s+(.+?)\s+\.\.\.\s+FAILED$", output, re.MULTILINE):
-        failed.append(m.group(1).strip())
-    if not failed and ("error[E" in output or "could not compile" in output):
-        failed.append("<compile-error>")
-    return sorted(set(failed))
+    return parse_cargo_output(output)[1]
 
 
 def run_action_entry(
@@ -253,7 +323,7 @@ def run_action_entry(
                     k, v = line.split("=", 1)
                     outputs[k.strip()] = v.strip()
         if language == "python":
-            failed_ids = parse_junit_failed(junit_out)
+            _, failed_ids = parse_junit(junit_out)
         elif language == "rust":
             failed_ids = parse_cargo_failed(out + "\n" + err)
         else:
@@ -265,12 +335,13 @@ def run_action_entry(
         junit_out.unlink(missing_ok=True)
 
 
-def run_cargo_gt(cwd: Path) -> tuple[int, list[str], float]:
+def run_cargo_gt(cwd: Path) -> tuple[int, list[str], int, float]:
     rc, out, err, dur = run_cmd(["cargo", "test", "--no-fail-fast"], cwd, timeout=240)
-    return rc, parse_cargo_failed(out + "\n" + err), dur
+    total, failed = parse_cargo_output(out + "\n" + err)
+    return rc, failed, total, dur
 
 
-def run_pytest_gt(py_bin: str, pytest_args: str, cwd: Path) -> tuple[int, list[str], float]:
+def run_pytest_gt(py_bin: str, pytest_args: str, cwd: Path) -> tuple[int, list[str], int, float]:
     with tempfile.NamedTemporaryFile(prefix="sfci-gt-junit-", suffix=".xml", delete=False) as xf:
         junit_out = Path(xf.name)
     junit_out.unlink(missing_ok=True)
@@ -279,7 +350,8 @@ def run_pytest_gt(py_bin: str, pytest_args: str, cwd: Path) -> tuple[int, list[s
             [py_bin, "-m", "pytest", f"--junitxml={junit_out}", *pytest_args.split()],
             cwd,
         )
-        return rc, parse_junit_failed(junit_out), dur
+        total, failed = parse_junit(junit_out)
+        return rc, failed, total, dur
     finally:
         junit_out.unlink(missing_ok=True)
 
@@ -352,11 +424,13 @@ def find_candidate_commits(spec: dict[str, Any], limit: int = 120) -> list[tuple
     return candidates
 
 
-def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list[dict[str, Any]]:
+def replay_repo(
+    spec: dict[str, Any], skip_shas: set[str] | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     checkout: Path = spec["checkout"]
     if not (checkout / ".git").exists():
         print(f"Skipping {spec['repo']}: checkout not found at {checkout}")
-        return []
+        return [], []
 
     scope = (checkout / spec["scope_rel"]).resolve()
     subprocess.check_call(["git", "checkout", "--", "."], cwd=str(checkout))
@@ -383,7 +457,7 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
     )
     if rc_rec != 0 or not (scope / graph_path).exists():
         print(f"Record failed for {spec['repo']} (rc={rc_rec}): {rec_logs[-400:]}")
-        return []
+        return [], []
 
     total_recorded = int(rec_out.get("total-tests") or 0)
     print(f"Recorded {total_recorded} tests in {rec_s:.2f}s")
@@ -392,6 +466,7 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
     print(f"Scanning {len(candidates)} real historical commits for non-vacuous test failures...")
 
     rows: list[dict[str, Any]] = []
+    skipped_collapses: list[dict[str, Any]] = []
     max_commits = spec["max_commits"]
 
     for sha, subject, prod_files in candidates:
@@ -430,20 +505,53 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
 
         # Ground truth full suite run
         if spec["lang"] == "vitest":
-            gt_ok, _, gt_failed, full_s = run_vitest_gt(spec["gt_cmd_fn"](scope), scope)
+            gt_ok, gt_total_tests, gt_failed, full_s = run_vitest_gt(spec["gt_cmd_fn"](scope), scope)
             if gt_ok or not gt_failed or "<parse-error>" in gt_failed:
                 # Non-vacuous filter: skip commits whose reverse patch produces 0 failures.
                 continue
         elif spec["lang"] == "rust":
-            gt_rc, gt_failed, full_s = run_cargo_gt(scope)
+            gt_rc, gt_failed, gt_total_tests, full_s = run_cargo_gt(scope)
             if gt_rc == 0 or gt_rc == 124 or not gt_failed:
                 # Non-vacuous filter: skip commits whose reverse patch produces 0 failures.
                 continue
         else:
-            gt_rc, gt_failed, full_s = run_pytest_gt(py_bin, pytest_args, scope)
+            gt_rc, gt_failed, gt_total_tests, full_s = run_pytest_gt(py_bin, pytest_args, scope)
             if gt_rc == 0 or gt_rc == 124 or not gt_failed or "<junit-parse-error>" in gt_failed:
                 # Non-vacuous filter: skip commits whose reverse patch produces 0 failures.
                 continue
+
+        failure_kind = (
+            "compile-error"
+            if spec["lang"] == "rust" and "<compile-error>" in gt_failed
+            else "runtime"
+        )
+        # Ground-truth collection collapse guard (runtime assertion failures only):
+        # a reverse patch that breaks collection of most of the suite does not produce
+        # a trustworthy failing-ID set, so the commit is skipped, logged, and counted.
+        # Compile-error replays legitimately execute few or no tests and are exempt.
+        if (
+            failure_kind == "runtime"
+            and total_recorded > 0
+            and gt_total_tests < 0.8 * total_recorded
+        ):
+            reason = (
+                f"ground-truth collected {gt_total_tests} tests, below 80% of "
+                f"{total_recorded} recorded tests on a runtime assertion failure"
+            )
+            print(f"[SKIP-COLLAPSE] {spec['repo']} {sha[:8]} | {reason} | {subject[:50]}")
+            skipped_collapses.append(
+                {
+                    "repo": spec["label"],
+                    "githubRepo": spec["repo"],
+                    "commitSha": sha[:10],
+                    "commitUrl": f"https://github.com/{spec['repo']}/commit/{sha}",
+                    "subject": subject[:80],
+                    "gtTotalTests": gt_total_tests,
+                    "totalRecorded": total_recorded,
+                    "reason": reason,
+                }
+            )
+            continue
 
         # Run real action-entry.ts select + execution
         rc_sel, sel_out, sel_logs, sfci_s, sel_structured_failed = run_action_entry(
@@ -483,6 +591,8 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
             "subject": subject[:80],
             "prodFiles": prod_files,
             "totalTests": sel_total,
+            "gtTotalTests": gt_total_tests,
+            "failureKind": failure_kind,
             "selectedTests": sel_count,
             "skipPct": skip_pct,
             "gtFailingCount": len(gt_failed),
@@ -504,11 +614,30 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
 
     subprocess.check_call(["git", "checkout", "--", "."], cwd=str(checkout))
     subprocess.check_call(["git", "clean", "-fd", "-e", ".venv", "-e", "node_modules", "-e", "target"], cwd=str(checkout))
-    return rows
+    return rows, skipped_collapses
 
 
-def write_report(rows: list[dict[str, Any]], report_path: Path, results_path: Path) -> None:
-    results_path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+def failure_kind_of(row: dict[str, Any]) -> str:
+    kind = row.get("failureKind")
+    if kind in ("runtime", "compile-error"):
+        return kind
+    return "compile-error" if row.get("language") == "rust" else "runtime"
+
+
+LANGUAGE_LABELS = {"vitest": "TypeScript", "python": "Python", "rust": "Rust"}
+
+
+def write_report(
+    rows: list[dict[str, Any]],
+    report_path: Path,
+    results_path: Path,
+    skipped_collapses: list[dict[str, Any]] | None = None,
+) -> None:
+    # Persist skipped collapses alongside the rows (when the caller tracked
+    # them) so --write-report-only can regenerate this report byte-for-byte
+    # from the results file alone.
+    payload: Any = rows if skipped_collapses is None else {"rows": rows, "skippedCollapses": skipped_collapses}
+    results_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     total_gt = sum(r["gtFailingCount"] for r in rows)
     total_missed = sum(r["missedCount"] for r in rows)
@@ -518,47 +647,106 @@ def write_report(rows: list[dict[str, Any]], report_path: Path, results_path: Pa
     agg_speedup = round(total_full / max(total_sfci, 0.01), 2)
     avg_skip = round(sum(r["skipPct"] for r in rows) / max(len(rows), 1), 1)
 
+    runtime_rows = [r for r in rows if failure_kind_of(r) == "runtime"]
+    compile_rows = [r for r in rows if failure_kind_of(r) == "compile-error"]
+    runtime_gt = sum(r["gtFailingCount"] for r in runtime_rows)
+    runtime_missed = sum(r["missedCount"] for r in runtime_rows)
+    compile_gt = sum(r["gtFailingCount"] for r in compile_rows)
+    compile_missed = sum(r["missedCount"] for r in compile_rows)
+
     by_repo: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         by_repo.setdefault(r["repo"], []).append(r)
+    spec_order = {spec["repo"]: idx for idx, spec in enumerate(REPO_SPECS)}
+    ordered_repo_labels = sorted(
+        by_repo,
+        key=lambda label: spec_order.get(by_repo[label][0].get("githubRepo", ""), len(spec_order)),
+    )
 
     repo_summary_lines = [
-        "| Repo (MIT) | Replayed Commits | Recall | Avg Skip % | Record (s) | Median Speedup | Aggregate Speedup |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Repo (MIT) | Language | Tests | Replayed Commits | GT Failing IDs | Recall | Avg Skip % | Record (s) | Avg Full (s) | Avg sfci (s) | Median Speedup | Aggregate Speedup |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for repo, group in by_repo.items():
+    for repo in ordered_repo_labels:
+        group = by_repo[repo]
         r_gt = sum(x["gtFailingCount"] for x in group)
         r_miss = sum(x["missedCount"] for x in group)
         r_rec = 100.0 if r_gt == 0 else round((r_gt - r_miss) / r_gt * 100.0, 2)
         r_skip = round(sum(x["skipPct"] for x in group) / len(group), 1)
         r_rec_s = round(group[0].get("recordSeconds", 0.0), 2)
+        test_counts = [int(x.get("totalTests", 0)) for x in group]
+        min_tests, max_tests = min(test_counts), max(test_counts)
+        r_tests = str(min_tests) if min_tests == max_tests else f"{min_tests} to {max_tests}"
+        r_lang = LANGUAGE_LABELS.get(group[0].get("language", ""), group[0].get("language", ""))
+        r_avg_full = round(sum(x["fullSeconds"] for x in group) / len(group), 1)
+        r_avg_sfci = round(sum(x["sfciSeconds"] for x in group) / len(group), 1)
         r_med = round(statistics.median(x["speedup"] for x in group), 2)
         r_agg = round(sum(x["fullSeconds"] for x in group) / max(sum(x["sfciSeconds"] for x in group), 0.01), 2)
         repo_summary_lines.append(
-            f"| {repo} | {len(group)} | {r_rec:.2f}% | {r_skip:.1f}% | {r_rec_s:.2f}s | {r_med:.2f}x | {r_agg:.2f}x |"
+            f"| {repo} | {r_lang} | {r_tests} | {len(group)} | {r_gt} | {r_rec:.2f}% | {r_skip:.1f}% | "
+            f"{r_rec_s:.2f}s | {r_avg_full:.1f}s | {r_avg_sfci:.1f}s | {r_med:.2f}x | {r_agg:.2f}x |"
         )
 
-    skipped_notes: list[str] = []
+    skipped_lines: list[str] = []
+    if skipped_collapses is not None:
+        if len(skipped_collapses) == 0:
+            skipped_lines = [
+                "",
+                "## Skipped Ground-Truth Collection Collapses",
+                "",
+                "Skipped ground-truth collection collapses: **0** commits in this run. No runtime assertion failure replay collected fewer than 80% of the recorded tests.",
+            ]
+        else:
+            skipped_lines = [
+                "",
+                "## Skipped Ground-Truth Collection Collapses",
+                "",
+                f"Skipped ground-truth collection collapses: **{len(skipped_collapses)}** commits were skipped because the ground-truth run collected fewer than 80% of the recorded tests on a runtime assertion failure, so no trustworthy failing-ID set exists for them. Rust compile-error replays are exempt from this guard because a compile failure legitimately executes few or no tests.",
+                "",
+                "| Repo (MIT) | Commit | Subject | GT Total | Recorded Total | Reason |",
+                "| --- | --- | --- | ---: | ---: | --- |",
+            ]
+            for s in skipped_collapses:
+                subj = re.sub(r"[^\x20-\x7e]+", "", s.get("subject", "")).strip().replace("|", "\\|")
+                reason = str(s.get("reason", "")).replace("|", "\\|")
+                skipped_lines.append(
+                    f"| {s['repo']} | [`{s['commitSha']}`]({s['commitUrl']}) | {subj} | "
+                    f"{s['gtTotalTests']} | {s['totalRecorded']} | {reason} |"
+                )
+
+    compile_note = (
+        f"The {len(compile_rows)} `ratatui/ratatui` rows below are compile-error replays. All other rows are runtime test-assertion failures."
+        if compile_rows
+        else "All rows below are runtime test-assertion failures and this report contains no Rust compile-error replays."
+    )
+
+    collapse_note = (
+        "Commits whose ground-truth run collects fewer than 80% of the recorded tests are skipped as ground-truth collection collapses on runtime assertion failures and counted in the skipped-collapses section below."
+        if skipped_collapses is not None
+        else "Commits whose ground-truth run collects fewer than 80% of the recorded tests are skipped as ground-truth collection collapses on runtime assertion failures."
+    )
 
     lines = [
         "# sfci Historical Reverse-Patch MIT OSS Commit Replay Report",
         "",
         "Methodology: Each row replays a genuine historical production-code commit diff in reverse (`git diff C C~1 -- <prod_files>`) against the current passing HEAD of a strictly MIT-licensed public repository, using the real `src/action-entry.ts` pipeline (with Linux `strace --seccomp-bpf` enabled on Python and Rust, Vitest `loadConfigFromFile` and whole-file execution without `-t`, and structured per-test failing-ID containment `gt_failed <= sel_failed` from pytest JUnit XML, Vitest JSON, and Cargo test output). These are reverse-patch commit replays rather than historical CI workflow-run pairs (see `mine.py` for GitHub API CI-pair mining and `SYNTHETIC_MUTATIONS.md` for controlled synthetic mutations).",
         "",
-        "Selection filtering: commits whose reverse patch produces 0 ground-truth failures are skipped, so every reported row is a non-vacuous failure. `fastapi/fastapi` excludes `tests/test_tutorial`, `tests/test_telemetry`, `tests/test_prepare_release.py`, `tests/test_dependency_concurrency.py`, `tests/test_dependency_concurrency_annotations.py`, and `tests/test_fastapi_cli.py`.",
+        f"Selection filtering: commits whose reverse patch produces 0 ground-truth failures are skipped, so every reported row is a non-vacuous failure. {collapse_note} `fastapi/fastapi` excludes `tests/test_tutorial`, `tests/test_telemetry`, `tests/test_prepare_release.py`, `tests/test_dependency_concurrency.py`, `tests/test_dependency_concurrency_annotations.py`, and `tests/test_fastapi_cli.py`. `vueuse/vueuse` runs only the `unit` and `server` Vitest projects; the `browser` (Playwright) and `exports` projects are excluded. `fastapi/typer` excludes `tests/test_tutorial`.",
         "",
-        *skipped_notes,
-        "",
-        f"Replayed **{len(rows)}** historical reverse-patch commits across **{len(by_repo)}** MIT repositories.",
+        f"Replayed **{len(rows)}** historical reverse-patch commits across **{len(ordered_repo_labels)}** MIT repositories.",
         f"Empirical per-test failing-ID recall: **{recall_pct:.2f}%** ({total_gt - total_missed}/{total_gt} ground-truth failing test IDs reproduced; missed={total_missed}).",
-        "Runtime test-assertion failures and Rust compile-error replays are labeled separately: TypeScript and Python rows are runtime assertion failures, and `ratatui/ratatui` rows are compile-error replays.",
+        f"Runtime test-assertion failures (TypeScript and Python): **{len(runtime_rows)}** commits, **{runtime_gt - runtime_missed}/{runtime_gt}** ground-truth failing test IDs reproduced (missed={runtime_missed}).",
+        f"Rust compile-error replays (`ratatui/ratatui`): **{len(compile_rows)}** commits, **{compile_gt - compile_missed}/{compile_gt}** caught (missed={compile_missed}). These rows are compile-error replays, not runtime test-assertion failures.",
         f"Aggregate wall-clock speedup (`sum(full_s)/sum(sfci_s)`): **{agg_speedup:.2f}x** ({total_full:.2f}s full vs {total_sfci:.2f}s sfci) | Average test skip rate: **{avg_skip:.1f}%**.",
         "",
         "## Per-Repository Summary",
         "",
         *repo_summary_lines,
+        *skipped_lines,
         "",
         "## Replayed Historical Commits",
+        "",
+        compile_note,
         "",
         "| Repo (MIT) | Commit | Subject | Total | Selected | Skip % | GT Failing | Recall | Full (s) | sfci (s) | Speedup |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -574,27 +762,96 @@ def write_report(rows: list[dict[str, Any]], report_path: Path, results_path: Pa
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def load_results_file(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+    """Load rows (and skipped collapses, when recorded) from a results JSON file.
+
+    Accepts either a plain list of rows or an object with `rows` and
+    `skippedCollapses` keys. A plain list yields `None` for skipped collapses
+    because the file does not record them.
+    """
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        return list(data.get("rows", [])), list(data.get("skippedCollapses", []))
+    return list(data), None
+
+
+def replay_exit_code(all_rows: list[dict[str, Any]]) -> int:
+    total_missed = sum(r["missedCount"] for r in all_rows)
+    all_reproduced = all(r.get("reproduced") for r in all_rows)
+    return 0 if (len(all_rows) > 0 and total_missed == 0 and all_reproduced) else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Replay real historical MIT OSS commits through sfci.")
     parser.add_argument("--report", type=Path, default=DEFAULT_REPORT)
     parser.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
     parser.add_argument("--repos", nargs="*", help="Filter to specific owner/repo names.")
     parser.add_argument("--append", action="store_true", help="Append to existing results.json instead of overwriting.")
+    parser.add_argument(
+        "--merge-results",
+        nargs="*",
+        type=Path,
+        metavar="PATH",
+        help="Merge per-repo results files (in REPO_SPECS order) into --results and regenerate --report instead of replaying.",
+    )
+    parser.add_argument(
+        "--write-report-only",
+        action="store_true",
+        help="Regenerate --report deterministically from the existing --results file without replaying.",
+    )
     args = parser.parse_args()
+
+    if args.merge_results is not None and args.write_report_only:
+        parser.error("--merge-results and --write-report-only are mutually exclusive")
+
+    if args.merge_results is not None:
+        merged_rows: list[dict[str, Any]] = []
+        merged_skipped: list[dict[str, Any]] = []
+        for merge_path in args.merge_results:
+            file_rows, file_skipped = load_results_file(merge_path)
+            merged_rows.extend(file_rows)
+            if file_skipped:
+                merged_skipped.extend(file_skipped)
+        spec_order = {spec["repo"]: idx for idx, spec in enumerate(REPO_SPECS)}
+        # Stable sort keeps within-repo order while grouping rows in REPO_SPECS order.
+        merged_rows.sort(key=lambda r: spec_order.get(r.get("githubRepo", ""), len(spec_order)))
+        write_report(merged_rows, args.report, args.results, skipped_collapses=merged_skipped)
+        total_missed = sum(r["missedCount"] for r in merged_rows)
+        print(
+            f"\nMerged {len(merged_rows)} real historical commit replays into {args.results} "
+            f"and regenerated {args.report} (missed={total_missed}, skipped_collapses={len(merged_skipped)})."
+        )
+        return replay_exit_code(merged_rows)
+
+    if args.write_report_only:
+        if not args.results.exists():
+            print(f"No results file found at {args.results}; nothing to regenerate a report from.")
+            return 1
+        existing_rows, existing_skipped = load_results_file(args.results)
+        write_report(existing_rows, args.report, args.results, skipped_collapses=existing_skipped)
+        total_missed = sum(r["missedCount"] for r in existing_rows)
+        print(f"\nRegenerated {args.report} from {args.results} ({len(existing_rows)} rows, missed={total_missed}).")
+        return replay_exit_code(existing_rows)
 
     all_rows: list[dict[str, Any]] = []
     if args.append and args.results.exists():
-        all_rows = json.loads(args.results.read_text(encoding="utf-8"))
+        all_rows, _ = load_results_file(args.results)
 
     seen_shas = {r["commitSha"] for r in all_rows}
     specs = [s for s in REPO_SPECS if not args.repos or s["repo"] in args.repos]
+    all_skipped: list[dict[str, Any]] = []
     for spec in specs:
-        all_rows.extend(replay_repo(spec, skip_shas=seen_shas))
+        repo_rows, repo_skipped = replay_repo(spec, skip_shas=seen_shas)
+        all_rows.extend(repo_rows)
+        all_skipped.extend(repo_skipped)
 
-    write_report(all_rows, args.report, args.results)
+    write_report(all_rows, args.report, args.results, skipped_collapses=all_skipped)
     total_missed = sum(r["missedCount"] for r in all_rows)
-    print(f"\nWrote {len(all_rows)} real historical commit replays to {args.report} (missed={total_missed}).")
-    return 0 if (len(all_rows) > 0 and total_missed == 0) else 1
+    print(
+        f"\nWrote {len(all_rows)} real historical commit replays to {args.report} "
+        f"(missed={total_missed}, skipped_collapses={len(all_skipped)})."
+    )
+    return replay_exit_code(all_rows)
 
 
 if __name__ == "__main__":

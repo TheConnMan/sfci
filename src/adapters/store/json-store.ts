@@ -156,6 +156,17 @@ function parseTestRecords(
   return out;
 }
 
+/**
+ * True when `ref` is `<hashed file>::<symbol>`. Rust symbols contain `::` themselves
+ * (`src/lib.rs::Calc::add`), so any separator whose prefix is a hashed file is accepted.
+ */
+function isHashedFunctionRef(ref: string, fileHashes: Record<string, FileHashes>): boolean {
+  for (let sep = ref.lastIndexOf("::"); sep > 0; sep = ref.lastIndexOf("::", sep - 1)) {
+    if (sep + 2 < ref.length && Object.hasOwn(fileHashes, ref.slice(0, sep))) return true;
+  }
+  return false;
+}
+
 export function validateDependencyGraph(raw: unknown): DependencyGraph {
   if (!isRecord(raw)) throw new Error("Invalid sfci graph: expected JSON object");
   if (raw["version"] !== 2) {
@@ -218,6 +229,13 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
     for (const m of t.modules) {
       if (!Object.hasOwn(fileHashes, m) && !Object.hasOwn(assetHashes, m)) {
         throw new Error(`Graph integrity error: module "${m}" on ${t.id} missing from fileHashes`);
+      }
+    }
+    for (const fn of t.functions) {
+      if (!isHashedFunctionRef(fn, fileHashes)) {
+        throw new Error(
+          `Graph integrity error: function "${fn}" on ${t.id} does not resolve to a file in fileHashes`,
+        );
       }
     }
   }

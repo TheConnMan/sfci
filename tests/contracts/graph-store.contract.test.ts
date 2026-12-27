@@ -82,4 +82,47 @@ describe("GraphStorePort contract: JsonGraphStore", () => {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects function references that do not resolve to a hashed source file", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-store-fn-"));
+    try {
+      const store = new JsonGraphStore();
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      const base = validGraph();
+      const g: DependencyGraph = {
+        ...base,
+        assetHashes: { "data/rates.json": "asset1" },
+        tests: base.tests.map((t) => ({ ...t, assets: ["data/rates.json"] })),
+      };
+      store.save(graphPath, g);
+      assert.deepEqual(store.load(graphPath), g);
+
+      // An in-range interned index that points a function entry at an asset string
+      const raw = JSON.parse(NodeFS.readFileSync(graphPath, "utf-8"));
+      const assetIdx = raw.stringTable.indexOf("data/rates.json");
+      assert.ok(assetIdx >= 0);
+      raw.tests[0].functions = [assetIdx];
+      NodeFS.writeFileSync(graphPath, JSON.stringify(raw), "utf-8");
+      assert.throws(() => store.load(graphPath), /Graph integrity error: function/);
+
+      const withFunction = (fn: string): DependencyGraph => ({
+        ...g,
+        tests: g.tests.map((t) => ({ ...t, functions: [fn] })),
+      });
+      for (const bad of ["src/a.ts", "src/a.ts::", "::fn", "src/missing.ts::fn"]) {
+        assert.throws(
+          () => store.save(graphPath, withFunction(bad)),
+          /Graph integrity error: function/,
+          bad,
+        );
+      }
+
+      // Rust symbols carry their own `::` path segments and must stay loadable
+      const rust = withFunction("src/a.ts::Calc::add");
+      store.save(graphPath, rust);
+      assert.deepEqual(store.load(graphPath), rust);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

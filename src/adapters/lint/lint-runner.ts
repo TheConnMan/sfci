@@ -36,6 +36,7 @@ const SKIP_WALK_DIRS = new Set([
 
 const RESOLVE_EXTENSIONS = [
   "",
+  ".json",
   ".ts",
   ".tsx",
   ".mts",
@@ -245,6 +246,7 @@ interface PathMapping {
 interface TsconfigResolution {
   baseUrlDirAbs: string | undefined;
   paths: PathMapping[];
+  parseFailed?: boolean;
 }
 
 interface PackageImportMapping {
@@ -259,6 +261,7 @@ interface ImportResolutionContext {
   packageImports: PackageImportMapping[];
   workspacePackages: Map<string, string>;
   existing: Set<string>;
+  packageImportsByDir?: Map<string, PackageImportMapping[]>;
 }
 
 type SpecResolution =
@@ -270,15 +273,85 @@ function isRecordValue(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function stripJsoncComments(text: string): string {
+  let out = "";
+  let inStr = false;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    const next = text[i + 1];
+    if (inStr) {
+      out += ch;
+      if (ch === "\\" && next !== undefined) {
+        out += next;
+        i++;
+      } else if (ch === quote) {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = true;
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function stripTrailingCommas(text: string): string {
+  let out = "";
+  let inStr = false;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    const next = text[i + 1];
+    if (inStr) {
+      out += ch;
+      if (ch === "\\" && next !== undefined) {
+        out += next;
+        i++;
+      } else if (ch === quote) {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = true;
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j] ?? "")) j++;
+      const after = text[j];
+      if (after !== "}" && after !== "]") out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function parseJsonc(text: string): unknown {
   try {
     return JSON.parse(text);
   } catch {
-    const stripped = text
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/\/\/.*$/gm, "")
-      .replace(/,(\s*[}\]])/g, "$1");
-    return JSON.parse(stripped);
+    return JSON.parse(stripTrailingCommas(stripJsoncComments(text)));
   }
 }
 
@@ -290,6 +363,22 @@ function readJsonRecord(abs: string): Record<string, unknown> | undefined {
     return isRecordValue(parsed) ? parsed : undefined;
   } catch {
     return undefined;
+  }
+}
+
+function readJsonRecordChecked(abs: string): {
+  record: Record<string, unknown> | undefined;
+  exists: boolean;
+  parseFailed: boolean;
+} {
+  const text = readText(abs);
+  if (text === undefined) return { record: undefined, exists: false, parseFailed: false };
+  try {
+    const parsed: unknown = parseJsonc(text);
+    if (!isRecordValue(parsed)) return { record: undefined, exists: true, parseFailed: true };
+    return { record: parsed, exists: true, parseFailed: false };
+  } catch {
+    return { record: undefined, exists: true, parseFailed: true };
   }
 }
 
@@ -342,11 +431,14 @@ function resolveExtendsTarget(fromDir: string, spec: string): string | undefined
 function loadTsconfigResolution(configAbs: string): TsconfigResolution {
   const ordered: { dir: string; json: Record<string, unknown> }[] = [];
   const seen = new Set<string>();
+  let parseFailed = false;
   const visit = (abs: string): void => {
     const norm = NodePath.resolve(abs);
     if (seen.has(norm)) return;
     seen.add(norm);
-    const json = readJsonRecord(norm);
+    const checked = readJsonRecordChecked(norm);
+    if (checked.parseFailed) parseFailed = true;
+    const json = checked.record;
     if (!json) return;
     const dir = NodePath.dirname(norm);
     for (const parentSpec of stringArrayValue(json["extends"])) {
@@ -380,7 +472,7 @@ function loadTsconfigResolution(configAbs: string): TsconfigResolution {
       if (substitutions.length > 0) paths.push({ pattern, substitutions, baseDirAbs });
     }
   }
-  return { baseUrlDirAbs, paths };
+  return parseFailed ? { baseUrlDirAbs, paths, parseFailed } : { baseUrlDirAbs, paths };
 }
 
 function loadPackageImports(roots: string[]): PackageImportMapping[] {
@@ -672,6 +764,49 @@ function resolveWorkspaceSpecifier(
   };
 }
 
+function packageImportsForDir(
+  dirAbs: string,
+  cache: Map<string, PackageImportMapping[]>,
+): PackageImportMapping[] {
+  const norm = NodePath.resolve(dirAbs);
+  const cached = cache.get(norm);
+  if (cached) return cached;
+  const pkg = readJsonRecord(NodePath.join(norm, "package.json"));
+  const imports = pkg?.["imports"];
+  const mappings: PackageImportMapping[] = [];
+  if (isRecordValue(imports)) {
+    for (const [pattern, value] of Object.entries(imports)) {
+      const targets: string[] = [];
+      collectStringLeaves(value, targets);
+      if (targets.length > 0) mappings.push({ pattern, targets, baseDirAbs: norm });
+    }
+  }
+  cache.set(norm, mappings);
+  return mappings;
+}
+
+function nearestPackageImports(
+  fromRel: string,
+  ctx: ImportResolutionContext,
+): PackageImportMapping[] {
+  const cache = ctx.packageImportsByDir ?? new Map<string, PackageImportMapping[]>();
+  ctx.packageImportsByDir = cache;
+  const gitRootNorm = NodePath.resolve(ctx.gitRoot);
+  let dir = NodePath.dirname(NodePath.resolve(ctx.gitRoot, fromRel));
+  for (;;) {
+    const mappings = packageImportsForDir(dir, cache);
+    if (mappings.length > 0) return mappings;
+    if (NodePath.resolve(dir) === gitRootNorm) break;
+    const parent = NodePath.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+    if (!isInsideDir(gitRootNorm, NodePath.resolve(dir)) && NodePath.resolve(dir) !== gitRootNorm) {
+      break;
+    }
+  }
+  return ctx.packageImports;
+}
+
 function resolveSpecifier(
   fromRel: string,
   spec: string,
@@ -701,7 +836,7 @@ function resolveSpecifier(
   }
   if (spec.startsWith("#")) {
     let best: { mapping: PackageImportMapping; matched: string } | undefined;
-    for (const mapping of ctx.packageImports) {
+    for (const mapping of nearestPackageImports(fromRel, ctx)) {
       const matched = matchWildcardPattern(mapping.pattern, spec);
       if (matched === undefined) continue;
       if (!best || mapping.pattern.length > best.mapping.pattern.length) {
@@ -765,9 +900,151 @@ function resolveSpecifier(
   return { kind: "external" };
 }
 
+function jsonHasCrossFileKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some((item) => jsonHasCrossFileKey(item));
+  if (!isRecordValue(value)) return false;
+  for (const [key, item] of Object.entries(value)) {
+    if (key === "noImportCycles" || key === "domains" || key === "project") return true;
+    if (jsonHasCrossFileKey(item)) return true;
+  }
+  return false;
+}
+
+function resolveLocalConfigFile(fromDir: string, spec: string): string | undefined {
+  const base = NodePath.isAbsolute(spec) ? spec : NodePath.resolve(fromDir, spec);
+  const candidates = [
+    base,
+    `${base}.json`,
+    `${base}.jsonc`,
+    `${base}.js`,
+    `${base}.mjs`,
+    `${base}.cjs`,
+    `${base}.ts`,
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (NodeFS.existsSync(candidate) && NodeFS.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  return undefined;
+}
+
+function biomeHasCrossFileRules(scopeRoot: string, gitRoot: string): boolean {
+  const roots = scopeRoot === gitRoot ? [scopeRoot] : [scopeRoot, gitRoot];
+  const visited = new Set<string>();
+  let found = false;
+  const visit = (abs: string): void => {
+    if (found) return;
+    const norm = NodePath.resolve(abs);
+    if (visited.has(norm)) return;
+    visited.add(norm);
+    const text = readText(norm);
+    if (text !== undefined) {
+      if (
+        text.includes("noImportCycles") ||
+        /["']domains["']\s*:/.test(text) ||
+        /["']project["']\s*:/.test(text)
+      ) {
+        found = true;
+        return;
+      }
+    }
+    const checked = readJsonRecordChecked(norm);
+    const record = checked.record;
+    if (!record) {
+      if (checked.parseFailed) found = true;
+      return;
+    }
+    if (jsonHasCrossFileKey(record)) {
+      found = true;
+      return;
+    }
+    const dir = NodePath.dirname(norm);
+    for (const spec of stringArrayValue(record["extends"])) {
+      if (spec.startsWith(".") || NodePath.isAbsolute(spec)) {
+        const target = resolveLocalConfigFile(dir, spec);
+        if (!target) {
+          found = true;
+          return;
+        }
+        visit(target);
+        if (found) return;
+      } else {
+        found = true;
+        return;
+      }
+    }
+  };
+  for (const root of roots) {
+    for (const name of ["biome.json", "biome.jsonc"]) {
+      const abs = NodePath.join(root, name);
+      if (NodeFS.existsSync(abs)) visit(abs);
+    }
+  }
+  return found;
+}
+
+function eslintTextHasCrossFileRules(text: string): boolean {
+  const suspiciousTokens = [
+    "typescript-eslint",
+    "tseslint",
+    "eslint-config-",
+    "@typescript-eslint",
+    "eslint-plugin-import",
+    "import-x",
+    "import/no-cycle",
+    "import/named",
+    "plugin:import/",
+    "plugin:@typescript-eslint",
+    "projectService",
+  ];
+  for (const token of suspiciousTokens) {
+    if (text.includes(token)) return true;
+  }
+  if (/["']import["']\s*:/.test(text)) return true;
+  if (/parserOptions[\s\S]{0,400}?(?:["']?project["']?\s*:|projectService)/.test(text)) return true;
+  const extendsValues = extractEslintExtends(text);
+  for (const value of extendsValues) {
+    if (value.startsWith(".") || value.startsWith("/")) continue;
+    if (value.startsWith("eslint:")) continue;
+    return true;
+  }
+  return false;
+}
+
+function extractEslintExtends(text: string): string[] {
+  const out: string[] = [];
+  const re = /extends\s*:\s*(\[[^\]]*\]|["'][^"']+["'])/g;
+  let match = re.exec(text);
+  while (match !== null) {
+    const chunk = match[1] ?? "";
+    const strings = chunk.match(/["'][^"']+["']/g) ?? [];
+    for (const quoted of strings) out.push(quoted.slice(1, -1));
+    match = re.exec(text);
+  }
+  return out;
+}
+
+function extractLocalConfigRefs(text: string): string[] {
+  const out: string[] = [];
+  const fromRe = /(?:from\s+|import\s*\(?\s*|require\(\s*)["'](\.[^"']+)["']/g;
+  let match = fromRe.exec(text);
+  while (match !== null) {
+    if (match[1]) out.push(match[1]);
+    match = fromRe.exec(text);
+  }
+  for (const value of extractEslintExtends(text)) {
+    if (value.startsWith(".")) out.push(value);
+  }
+  return out;
+}
+
 function eslintHasCrossFileRules(scopeRoot: string, gitRoot: string): boolean {
   const roots = scopeRoot === gitRoot ? [scopeRoot] : [scopeRoot, gitRoot];
-  const texts: string[] = [];
+  const visited = new Set<string>();
+  const queue: string[] = [];
   for (const root of roots) {
     let names: string[] = [];
     try {
@@ -777,41 +1054,26 @@ function eslintHasCrossFileRules(scopeRoot: string, gitRoot: string): boolean {
     }
     for (const name of names) {
       if (name.startsWith("eslint.config.") || name.startsWith(".eslintrc")) {
-        const text = readText(NodePath.join(root, name));
-        if (text) texts.push(text);
+        queue.push(NodePath.join(root, name));
       }
     }
   }
-  const text = texts.join("\n");
-  if (!text) return false;
-  if (
-    text.includes("projectService") ||
-    text.includes("eslint-plugin-import") ||
-    text.includes("import-x") ||
-    text.includes("import/no-cycle") ||
-    text.includes("import/named")
-  ) {
-    return true;
-  }
-  return /parserOptions[\s\S]{0,400}?(?:["']?project["']?\s*:|projectService)/.test(text);
-}
-
-function biomeHasCrossFileRules(scopeRoot: string, gitRoot: string): boolean {
-  const roots = scopeRoot === gitRoot ? [scopeRoot] : [scopeRoot, gitRoot];
-  const texts: string[] = [];
-  for (const root of roots) {
-    for (const name of ["biome.json", "biome.jsonc"]) {
-      const text = readText(NodePath.join(root, name));
-      if (text) texts.push(text);
+  while (queue.length > 0) {
+    const abs = queue.pop();
+    if (abs === undefined) break;
+    const norm = NodePath.resolve(abs);
+    if (visited.has(norm)) continue;
+    visited.add(norm);
+    const text = readText(norm);
+    if (text === undefined) continue;
+    if (eslintTextHasCrossFileRules(text)) return true;
+    const dir = NodePath.dirname(norm);
+    for (const ref of extractLocalConfigRefs(text)) {
+      const target = resolveLocalConfigFile(dir, ref);
+      if (target && !visited.has(NodePath.resolve(target))) queue.push(target);
     }
   }
-  const text = texts.join("\n");
-  if (!text) return false;
-  return (
-    text.includes("noImportCycles") ||
-    /["']domains["']\s*:/.test(text) ||
-    /["']project["']\s*:/.test(text)
-  );
+  return false;
 }
 
 function effectiveLintMode(tool: LintTool, scopeRoot: string, gitRoot: string): LintMode {
@@ -1110,19 +1372,25 @@ async function buildImportGraph(
   const api = await import("../ts/signature-hasher.ts");
   const existing = new Set(lintableAbs.map((abs) => relFrom(gitRoot, abs)));
   const tsconfigAbs = findTsconfig(scopeRoot, gitRoot);
+  const tsconfigResolution = tsconfigAbs
+    ? loadTsconfigResolution(tsconfigAbs)
+    : { baseUrlDirAbs: undefined, paths: [] };
   const resolutionCtx: ImportResolutionContext = {
     gitRoot,
-    tsconfig: tsconfigAbs
-      ? loadTsconfigResolution(tsconfigAbs)
-      : { baseUrlDirAbs: undefined, paths: [] },
+    tsconfig: tsconfigResolution,
     packageImports: loadPackageImports(scopeRoot === gitRoot ? [gitRoot] : [scopeRoot, gitRoot]),
     workspacePackages: discoverWorkspacePackages(scopeRoot, gitRoot),
     existing,
+    packageImportsByDir: new Map(),
   };
   const importers: Record<string, string[]> = {};
   const barrelGraph = new Map<string, string[]>();
   let importGraphUnresolvable = false;
   let importGraphUnresolvableReason: string | undefined;
+  if (tsconfigAbs && tsconfigResolution.parseFailed) {
+    importGraphUnresolvable = true;
+    importGraphUnresolvableReason = `unparsable tsconfig: ${relFrom(gitRoot, tsconfigAbs)}`;
+  }
 
   const addImporter = (target: string, importer: string): void => {
     const list = importers[target];
@@ -1236,9 +1504,16 @@ async function runOneTool(
   try {
     if (mode === "type-aware" && baseCommit && !vcsDiffFailed) {
       signatures = await hashChangedSignatures(gitRoot, baseCommit, changedFiles, tool);
-      const needsGraph = changedFiles.some(
-        (file) => isLintableFile(file, tool) && snapshotChanged(signatures[file]),
-      );
+      const hasChangedJson =
+        tool === "tsc" &&
+        changedFiles.some(
+          (file) => file.toLowerCase().endsWith(".json") && !isLintConfigFile(file),
+        );
+      const needsGraph =
+        hasChangedJson ||
+        changedFiles.some(
+          (file) => isLintableFile(file, tool) && snapshotChanged(signatures[file]),
+        );
       if (needsGraph) {
         const built = await buildImportGraph(allAbs, gitRoot, scopeRoot);
         importers = built.importers;

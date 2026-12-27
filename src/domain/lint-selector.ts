@@ -277,5 +277,15 @@ export function selectAffectedLintFiles(input: LintSelectionInput): LintSelectio
     }
   }
 
+  for (const file of changed) {
+    if (!file.toLowerCase().endsWith(".json")) continue;
+    if (isLintConfigFile(file)) continue;
+    for (const importer of collectTransitiveImporters([file], input.importers)) {
+      if (existing.has(importer) && isLintableFile(importer, input.tool)) {
+        selected.add(importer);
+      }
+    }
+  }
+
   return selectivePlan([...selected], allLintableFiles);
 }

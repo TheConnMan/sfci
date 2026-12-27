@@ -624,4 +624,303 @@ describe("lint-runner contract", () => {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("parses JSONC tsconfig comments without stripping comment markers inside strings", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-jsonc-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "tsconfig.json",
+        `{\n  // path aliases below\n  "compilerOptions": {\n    "strict": true,\n    "baseUrl": ".",\n    "paths": { "@/*": ["src/*"] },\n  },\n  "include": ["src/**/*.ts"],\n}\n`,
+      );
+      write(dir, "src/a.ts", 'export function value(): string { return "ok"; }\n');
+      write(
+        dir,
+        "src/b.ts",
+        'import { value } from "@/a.ts";\nexport const v: string = value();\n',
+      );
+      commitAll(dir, "init");
+      write(dir, "src/a.ts", "export function value(): number { return 1; }\n");
+
+      const result = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(result.plan.runAll, false, JSON.stringify(result.plan));
+      assert.ok(result.plan.files.includes("src/a.ts"));
+      assert.ok(result.plan.files.includes("src/b.ts"));
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open when tsconfig.json exists but cannot be parsed", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-badts-"));
+    try {
+      initRepo(dir);
+      write(dir, "tsconfig.json", "{ this is not json\n");
+      write(dir, "src/a.ts", 'export function value(): string { return "ok"; }\n');
+      write(
+        dir,
+        "src/b.ts",
+        'import { value } from "./a.ts";\nexport const v: string = value();\n',
+      );
+      commitAll(dir, "init");
+      write(dir, "src/a.ts", "export function value(): number { return 1; }\n");
+
+      const result = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(result.plan.runAll, true, JSON.stringify(result.plan));
+      assert.match(result.plan.runAllReason ?? "", /unparsable tsconfig/);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves nested workspace package imports from the nearest package.json", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-nested-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "tsconfig.json",
+        `${JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts", "packages/**/*.ts"] }, null, 2)}\n`,
+      );
+      write(
+        dir,
+        "package.json",
+        `${JSON.stringify(
+          {
+            name: "root",
+            workspaces: ["packages/*"],
+            imports: { "#internal/*": "./src/root-internal/*.ts" },
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      write(
+        dir,
+        "src/root-internal/dep.ts",
+        'export function depValue(): string { return "ok"; }\n',
+      );
+      write(
+        dir,
+        "packages/app/package.json",
+        `${JSON.stringify(
+          { name: "@scope/app", imports: { "#internal/*": "./src/internal/*.ts" } },
+          null,
+          2,
+        )}\n`,
+      );
+      write(
+        dir,
+        "packages/app/src/internal/dep.ts",
+        'export function depValue(): string { return "ok"; }\n',
+      );
+      write(
+        dir,
+        "packages/app/src/b.ts",
+        'import { depValue } from "#internal/dep.ts";\nexport const b: string = depValue();\n',
+      );
+      write(dir, "src/other.ts", "export const untouched: number = 42;\n");
+      commitAll(dir, "init");
+      write(
+        dir,
+        "packages/app/src/internal/dep.ts",
+        "export function depValue(): number { return 1; }\n",
+      );
+
+      const result = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(result.plan.runAll, false, JSON.stringify(result.plan));
+      assert.ok(result.plan.files.includes("packages/app/src/b.ts"));
+      assert.ok(result.plan.files.includes("packages/app/src/internal/dep.ts"));
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates an imported json change to TS importers under tsc", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-jsonimp-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "tsconfig.json",
+        `${JSON.stringify(
+          {
+            compilerOptions: {
+              strict: true,
+              noEmit: true,
+              resolveJsonModule: true,
+              module: "NodeNext",
+              moduleResolution: "NodeNext",
+              target: "ES2023",
+            },
+            include: ["src/**/*.ts"],
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      write(dir, "src/data.json", `${JSON.stringify({ name: "ok" })}\n`);
+      write(
+        dir,
+        "src/app.ts",
+        'import data from "./data.json" with { type: "json" };\nexport const n: string = data.name;\n',
+      );
+      write(dir, "src/main.ts", 'import { n } from "./app.ts";\nexport const m: string = n;\n');
+      write(dir, "src/other.ts", "export const untouched: number = 42;\n");
+      commitAll(dir, "init");
+      write(dir, "src/data.json", `${JSON.stringify({ name: 1 })}\n`);
+
+      const recorder = new RecordingRunner();
+      const result = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: recorder,
+      });
+      assert.equal(result.plan.runAll, false, JSON.stringify(result.plan));
+      assert.ok(result.plan.files.includes("src/app.ts"));
+      assert.ok(result.plan.files.includes("src/main.ts"));
+      assert.equal(result.plan.files.includes("src/data.json"), false);
+      assert.ok(recorder.calls[0]?.files.includes("src/app.ts"));
+      assert.equal(recorder.calls[0]?.files.includes("src/data.json"), false);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("promotes biome to type-aware through extended configs", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-biomeext-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "biome.json",
+        `${JSON.stringify({ extends: ["./shared.json"], linter: { enabled: true } }, null, 2)}\n`,
+      );
+      write(
+        dir,
+        "shared.json",
+        `${JSON.stringify({ linter: { rules: { correctness: { noImportCycles: "error" } } } }, null, 2)}\n`,
+      );
+      write(dir, "src/a.ts", 'export function value(): string { return "ok"; }\n');
+      write(
+        dir,
+        "src/b.ts",
+        'import { value } from "./a.ts";\nexport const v: string = value();\n',
+      );
+      commitAll(dir, "init");
+      write(dir, "src/a.ts", "export function value(): number { return 1; }\n");
+
+      const localResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "biome",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(localResult.plan.runAll, false, JSON.stringify(localResult.plan));
+      assert.ok(localResult.plan.files.includes("src/b.ts"));
+
+      write(
+        dir,
+        "biome.json",
+        `${JSON.stringify({ extends: ["@org/biome-config"], linter: { enabled: true } }, null, 2)}\n`,
+      );
+      commitAll(dir, "external biome preset");
+      write(dir, "src/a.ts", 'export function value(): string { return "ok"; }\n');
+      const externalResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "biome",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(externalResult.plan.runAll, false, JSON.stringify(externalResult.plan));
+      assert.ok(externalResult.plan.files.includes("src/b.ts"));
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("promotes eslint to type-aware through external and local shared configs", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-esext-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "eslint.config.mjs",
+        'import tseslint from "typescript-eslint";\nexport default tseslint.config({});\n',
+      );
+      write(dir, "src/a.ts", 'export function value(): string { return "ok"; }\n');
+      write(
+        dir,
+        "src/b.ts",
+        'import { value } from "./a.ts";\nexport const v: string = value();\n',
+      );
+      commitAll(dir, "init");
+      write(dir, "src/a.ts", "export function value(): number { return 1; }\n");
+
+      const externalResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "eslint",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(externalResult.plan.runAll, false, JSON.stringify(externalResult.plan));
+      assert.ok(externalResult.plan.files.includes("src/b.ts"));
+
+      write(
+        dir,
+        "eslint.config.mjs",
+        'import shared from "./shared.mjs";\nexport default shared;\n',
+      );
+      write(
+        dir,
+        "shared.mjs",
+        "export default [{ languageOptions: { parserOptions: { project: true } } }];\n",
+      );
+      commitAll(dir, "local shared eslint config");
+      write(dir, "src/a.ts", 'export function value(): string { return "ok"; }\n');
+      const localResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "eslint",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(localResult.plan.runAll, false, JSON.stringify(localResult.plan));
+      assert.ok(localResult.plan.files.includes("src/b.ts"));
+
+      write(
+        dir,
+        "eslint.config.mjs",
+        'export default [{ rules: { semi: ["error", "always"] } }];\n',
+      );
+      commitAll(dir, "pure eslint config");
+      write(dir, "src/a.ts", "export function value(): number { return 1; }\n");
+      const pureResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "eslint",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(pureResult.plan.runAll, false, JSON.stringify(pureResult.plan));
+      assert.deepEqual(pureResult.plan.files, ["src/a.ts"]);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

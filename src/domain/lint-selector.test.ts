@@ -232,6 +232,24 @@ describe("selectAffectedLintFiles soundness invariants", () => {
     assert.equal(plan.runAllReason, "ambient declaration changed: src/a.ts");
   });
 
+  it("propagates a changed imported json file to transitive TS importers in type-aware mode", () => {
+    const plan = selectAffectedLintFiles(
+      baseInput({
+        tool: "tsc",
+        mode: "type-aware",
+        changedFiles: ["src/data.json"],
+        allLintableFiles: ["src/app.ts", "src/main.ts", "src/other.ts"],
+        signatures: {},
+        importers: {
+          "src/data.json": ["src/app.ts"],
+          "src/app.ts": ["src/main.ts"],
+        },
+      }),
+    );
+    assert.equal(plan.runAll, false);
+    assert.deepEqual(plan.files, ["src/app.ts", "src/main.ts"]);
+  });
+
   it("classifies tools, extensions, and config basenames", () => {
     assert.equal(lintModeForTool("tsc"), "type-aware");
     assert.equal(lintModeForTool("biome"), "single-file");

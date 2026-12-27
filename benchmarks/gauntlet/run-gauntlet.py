@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-sfci End-to-End Adversarial Battle-Test Gauntlet (Python + TypeScript/Node).
+sfci End-to-End Adversarial Battle-Test Gauntlet (Python + TypeScript/Node + Rust).
 
-Drives BOTH Python and TypeScript gauntlets through the REAL shipping path:
+Drives the Python, TypeScript, and Rust gauntlets through the REAL shipping path:
   - Python: `node src/action-entry.ts` -> `pytest -p sfci_py.pytest_sfci` -> `src/cli.ts`
   - TypeScript: `node src/action-entry.ts` -> Vitest V8 setupFile -> whole-file execution (no `-t`)
+  - Rust: `node src/action-entry.ts` -> Cargo workspace execution (`benchmarks/gauntlet/run-rust-gauntlet.ts`)
+
+Run everything (153 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
+Pass `--skip-rust` only for local Python/TypeScript-only iteration; CI never skips Rust.
 
 Every bug case:
   1. Asserts ground truth ACTUALLY fails in a fresh pytest process (no vacuous passes)
@@ -14,11 +18,13 @@ Every bug case:
 """
 from __future__ import annotations
 
+import argparse
 import copy
 import http.server
 import json
 import os
 import re
+import shutil
 import socketserver
 import sqlite3
 import subprocess
@@ -30,6 +36,10 @@ from pathlib import Path
 SFCI_ROOT = Path(__file__).resolve().parents[2]
 ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
+RUST_GAUNTLET = Path(__file__).resolve().parent / "run-rust-gauntlet.ts"
+EXPECTED_PY_CASES = 84
+EXPECTED_TS_CASES = 52
+EXPECTED_RUST_CASES = 17
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
 
 
@@ -1698,7 +1708,17 @@ def run_standalone_python_council4_cases() -> int:
     return failures
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run the full sfci adversarial gauntlet (Python 84 + TypeScript 52 + Rust 17 = 153 cases)."
+    )
+    parser.add_argument(
+        "--skip-rust",
+        action="store_true",
+        help="Skip the Rust gauntlet (local Python/TypeScript-only iteration). CI must never pass this flag.",
+    )
+    args = parser.parse_args(argv)
+
     service_state = {"http_body": b"ok-v1", "tcp_body": b"pong-v1\n"}
 
     class HttpHandler(http.server.BaseHTTPRequestHandler):
@@ -1950,8 +1970,85 @@ def main() -> int:
             )
 
             # Run the TypeScript / Vitest V8 end-to-end gauntlet
-            ts_proc = subprocess.run(["node", str(TS_GAUNTLET)], check=False)
-            return 0 if (failed_cases == 0 and ts_proc.returncode == 0) else 1
+            ts_proc = subprocess.run(["node", str(TS_GAUNTLET)], capture_output=True, text=True, check=False)
+            if ts_proc.stdout:
+                print(ts_proc.stdout, end="")
+            if ts_proc.stderr:
+                print(ts_proc.stderr, end="", file=sys.stderr)
+            ts_match = re.search(r"TS SUMMARY: (\d+)/(\d+) cases passed", ts_proc.stdout)
+            ts_passed = int(ts_match.group(1)) if ts_match else 0
+            ts_total = int(ts_match.group(2)) if ts_match else 0
+            ts_ok = ts_proc.returncode == 0 and ts_match is not None and ts_passed == ts_total == EXPECTED_TS_CASES
+            if not ts_ok:
+                print(
+                    f"\nTS gauntlet did not pass cleanly (exit={ts_proc.returncode}, "
+                    f"parsed={ts_passed}/{ts_total}, expected={EXPECTED_TS_CASES}/{EXPECTED_TS_CASES})."
+                )
+
+            # Run the Rust / Cargo end-to-end gauntlet (required unless --skip-rust was passed)
+            rust_passed = 0
+            rust_total = 0
+            rust_ok = True
+            if args.skip_rust:
+                print("\nRUST SUMMARY: skipped via --skip-rust (not counted in the combined total).")
+            elif shutil.which("cargo") is None:
+                rust_total = EXPECTED_RUST_CASES
+                rust_ok = False
+                print(
+                    f"\nRUST SUMMARY: 0/{EXPECTED_RUST_CASES} cases passed. "
+                    "cargo not found on PATH, so the Rust gauntlet cannot run. "
+                    "Install a Rust toolchain or pass --skip-rust for local Python/TypeScript-only iteration."
+                )
+            elif not RUST_GAUNTLET.exists():
+                rust_total = EXPECTED_RUST_CASES
+                rust_ok = False
+                print(f"\nRUST SUMMARY: 0/{EXPECTED_RUST_CASES} cases passed. Rust gauntlet not found at {RUST_GAUNTLET}.")
+            else:
+                try:
+                    rust_proc = subprocess.run(
+                        ["node", str(RUST_GAUNTLET)], capture_output=True, text=True, check=False
+                    )
+                except FileNotFoundError:
+                    rust_total = EXPECTED_RUST_CASES
+                    rust_ok = False
+                    print("\nRUST SUMMARY: node not found on PATH, so the Rust gauntlet cannot run.")
+                else:
+                    if rust_proc.stdout:
+                        print(rust_proc.stdout, end="")
+                    if rust_proc.stderr:
+                        print(rust_proc.stderr, end="", file=sys.stderr)
+                    rust_match = re.search(r"Rust Gauntlet Summary: (\d+)/(\d+) passed", rust_proc.stdout)
+                    rust_passed = int(rust_match.group(1)) if rust_match else 0
+                    rust_total = int(rust_match.group(2)) if rust_match else EXPECTED_RUST_CASES
+                    rust_ok = (
+                        rust_proc.returncode == 0
+                        and rust_match is not None
+                        and rust_passed == rust_total == EXPECTED_RUST_CASES
+                    )
+                    if not rust_ok:
+                        print(
+                            f"\nRust gauntlet did not pass cleanly (exit={rust_proc.returncode}, "
+                            f"parsed={rust_passed}/{rust_total}, expected={EXPECTED_RUST_CASES}/{EXPECTED_RUST_CASES})."
+                        )
+
+            py_passed = total_py - failed_cases
+            combined_passed = py_passed + ts_passed + rust_passed
+            combined_total = total_py + ts_total + rust_total
+            print(
+                f"\nCOMBINED SUMMARY: {combined_passed}/{combined_total} cases passed "
+                f"(Python {py_passed}/{total_py}, TypeScript {ts_passed}/{ts_total}, "
+                f"Rust {rust_passed}/{rust_total}"
+                f"{', skipped via --skip-rust' if args.skip_rust else ''})."
+            )
+            totals_ok = total_py == EXPECTED_PY_CASES and ts_total == EXPECTED_TS_CASES and (
+                args.skip_rust or rust_total == EXPECTED_RUST_CASES
+            )
+            if not totals_ok:
+                print(
+                    f"Case totals drifted from expectations (Python={total_py}/{EXPECTED_PY_CASES}, "
+                    f"TypeScript={ts_total}/{EXPECTED_TS_CASES}, Rust={rust_total}/{EXPECTED_RUST_CASES})."
+                )
+            return 0 if (failed_cases == 0 and ts_ok and rust_ok and totals_ok) else 1
     finally:
         http_server.shutdown()
         tcp_server.shutdown()

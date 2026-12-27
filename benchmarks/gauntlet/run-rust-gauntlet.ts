@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * sfci End-to-End Adversarial Battle-Test Gauntlet (Rust + Cargo Workspace) - 16 cases.
+ * sfci End-to-End Adversarial Battle-Test Gauntlet (Rust + Cargo Workspace) - 17 cases.
  *
  * Drives EVERY case through the REAL `src/action-entry.ts` pipeline on a multi-crate
  * Cargo workspace (`core_lib`, `app` depending on `core_lib`, independent `cli`, and
@@ -353,7 +353,10 @@ function resetRepo(root: string, graphBackup: string): void {
   NodeFS.writeFileSync(NodePath.join(root, ".sfci/graph.json"), graphBackup, "utf-8");
 }
 
-function runGroundTruthCargo(root: string, extraEnv: Record<string, string> = {}): number {
+function runGroundTruthCargo(
+  root: string,
+  extraEnv: Record<string, string> = {},
+): { exitCode: number; output: string } {
   const proc = spawnSync("cargo", ["test", "--workspace"], {
     cwd: root,
     encoding: "utf-8",
@@ -365,7 +368,18 @@ function runGroundTruthCargo(root: string, extraEnv: Record<string, string> = {}
     },
     maxBuffer: 128 * 1024 * 1024,
   });
-  return proc.status ?? 1;
+  return { exitCode: proc.status ?? 1, output: `${proc.stdout ?? ""}\n${proc.stderr ?? ""}` };
+}
+
+function parseCargoFailed(output: string): string[] {
+  const failed: string[] = [];
+  for (const m of output.matchAll(/^test\s+(.+?)\s+\.\.\.\s+FAILED$/gm)) {
+    failed.push(m[1].trim());
+  }
+  if (failed.length === 0 && (output.includes("error[E") || output.includes("could not compile"))) {
+    failed.push("<compile-error>");
+  }
+  return [...new Set(failed)].sort();
 }
 
 function main(): void {
@@ -592,11 +606,15 @@ function main(): void {
       c.mutate(tmpRoot);
 
       // Verify ground truth actually fails for every expectFail case (no vacuous passes!)
+      let gtFailed: string[] = [];
       if (c.expectFail) {
-        const gtRc = runGroundTruthCargo(tmpRoot, c.extraEnv);
-        if (gtRc === 0) {
+        const gt = runGroundTruthCargo(tmpRoot, c.extraEnv);
+        gtFailed = parseCargoFailed(gt.output);
+        if (gt.exitCode === 0 || gtFailed.length === 0) {
           vacuous++;
-          process.stderr.write(`FAIL [VACUOUS] ${c.name}: ground truth cargo test passed!\n`);
+          process.stderr.write(
+            `FAIL [VACUOUS] ${c.name}: ground truth cargo test passed or produced no FAILED test IDs (exit=${gt.exitCode})!\n`,
+          );
           continue;
         }
       }
@@ -610,6 +628,17 @@ function main(): void {
         misses++;
         process.stderr.write(`FAIL [MISS] ${c.name}: sfci exited 0 on a failing mutation!\n`);
         continue;
+      }
+      if (c.expectFail) {
+        const selFailed = parseCargoFailed(`${res.stdout}\n${res.stderr}`);
+        const missing = gtFailed.filter((id) => !selFailed.includes(id));
+        if (missing.length > 0) {
+          misses++;
+          process.stderr.write(
+            `FAIL [MISS] ${c.name}: sfci did not reproduce every ground-truth failing test ID (gt_failed=${JSON.stringify(gtFailed)}, sel_failed=${JSON.stringify(selFailed)}, missing=${JSON.stringify(missing)})\n`,
+          );
+          continue;
+        }
       }
       if (!c.expectFail && actualFail) {
         precisionFailures++;

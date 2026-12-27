@@ -923,4 +923,45 @@ describe("lint-runner contract", () => {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("scopes ambient .d.ts discovery to the package scope in monorepos", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-mono-ambient-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "packages/shared/tsconfig.json",
+        `${JSON.stringify({ compilerOptions: { strict: true, noEmit: true } }, null, 2)}\n`,
+      );
+      write(
+        dir,
+        "packages/shared/src/env.d.ts",
+        "declare global { const sharedBuildId: string; }\nexport {};\n",
+      );
+      write(
+        dir,
+        "packages/shared/src/a.ts",
+        "export function getBuildId(): string { return sharedBuildId; }\n",
+      );
+      write(
+        dir,
+        "apps/server/src/unrelated.d.ts",
+        'import { MissingType } from "uninstalled-server-pkg";\nexport declare const x: MissingType;\n',
+      );
+      commitAll(dir, "init");
+
+      write(
+        dir,
+        "packages/shared/src/a.ts",
+        'export function getBuildId(): string { return sharedBuildId + "!"; }\n',
+      );
+      const scopeDir = NodePath.join(dir, "packages/shared");
+      const ok = await runSelectiveLint({ cwd: scopeDir, tool: "tsc", base: "HEAD" });
+      assert.equal(ok.exitCode, 0, JSON.stringify(ok));
+      assert.equal(ok.plan.runAll, false);
+      assert.deepEqual(ok.plan.files, ["packages/shared/src/a.ts"]);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

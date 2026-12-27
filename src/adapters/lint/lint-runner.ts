@@ -1117,7 +1117,7 @@ function runTsc(cwd: string, gitRoot: string, files: string[], runAll: boolean):
   if (files.length === 0) return { exitCode: 0, stdout: "", stderr: "" };
 
   const absFiles = files.map((f) => NodePath.resolve(gitRoot, f));
-  const ambientAbs = walkFiles(gitRoot)
+  const ambientAbs = walkFiles(cwd)
     .filter((abs) => abs.toLowerCase().endsWith(".d.ts"))
     .filter((abs) => !absFiles.includes(abs));
   absFiles.push(...ambientAbs);

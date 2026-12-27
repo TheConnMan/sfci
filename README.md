@@ -42,9 +42,12 @@ All runs used stock `ubuntu-latest` runners or `src/action-entry.ts` with exact 
 | `pingdotgg/t3code` PR #66142 (verbatim) | Cold `sfci lint` (`tsc`, 374 files) | 13.4s `tsc` | **5.2s to 5.7s** (2/374 files, 99.5% skipped) | 2 / 2 green | [PR #5](https://github.com/TheConnMan/t3code/pull/5) |
 | `TheConnMan/t3code` PR #1 | Cold `ubuntu-latest` single-fn PR (1,846 tests) | 57s job (27.0s Vitest) | **30s** job (**3.3s** Vitest, 91.5% skipped; `tsc` **2.2s**) | Green (in video) | [Run 52036198246](https://github.com/TheConnMan/t3code/actions/runs/52036198246) |
 | `TheConnMan/t3code` bug PR | Planted regression in `changedFileKind.ts` | Fails full suite | **Caught red** in 43s (5.8s Vitest, 91.5% skipped) | 2 / 2 caught | [Run 52036357090](https://github.com/TheConnMan/t3code/actions/runs/52036357090) |
+| `vueuse/vueuse` | 15 historical bug commits (687 tests) | 21.5s avg | **5.2s avg** (**5.55x median**, 82.6% skipped) | **100.00%** (21/21) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
+| `honojs/hono` | 7 historical bug commits (7,000 tests) | 29.3s avg | **17.6s avg** (**1.69x median**, 97.7% skipped) | **100.00%** (33/33) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
+| `tiangolo/typer` | 7 historical bug commits (588 tests) | 17.3s avg | 17.5s avg (**40.5% skipped**, `strace` on) | **100.00%** (88/88) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
+| 10-repo MIT OSS sweep (total) | 105 bug commits (`t3code`, `vueuse`, `hono`, `svelte`, `typer`, `anyio`, `attrs`, `loguru`, `poetry-core`, `pydantic-settings`) | Full suite | Selective or fail-open | **100.00%** (729/729) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | `TheConnMan/sfci` | Dogfood + cold `--omit=dev` E2E | Full CI | **14s** dogfood / **22s** cold E2E | Green | [Run 52031947124](https://github.com/TheConnMan/sfci/actions/runs/52031947124) |
-| Adversarial gauntlet | 73 Python (`strace` on) + 41 TS/Node | 114 cases | **114 / 114** pass (0 missed) | **100.00%** | [gauntlet](benchmarks/gauntlet/run-gauntlet.py) |
-| `pytest-dev/pytest` (self-hosting) | 6 core reverse-patch commits | 15.9s avg | 16.6s avg (0.1% skipped, fails open) | **100.00%** (24/24) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
+| Adversarial gauntlet | 73 Python (`strace` on) + 41 TS/Node + 17 Rust | 131 cases | **131 / 131** pass (0 missed) | **100.00%** | [gauntlet](benchmarks/gauntlet/run-gauntlet.py) |
 
 ## How it works
 
@@ -61,6 +64,6 @@ SFCI_INPUT_MODE=record SFCI_INPUT_LANGUAGE=auto SFCI_INPUT_SCOPE=. node src/acti
 SFCI_INPUT_MODE=select SFCI_INPUT_LANGUAGE=auto SFCI_INPUT_SCOPE=. node src/action-entry.ts
 ```
 
-Supports Vitest 2/3/4 (and `vp test`), `node --test` (Node 22.18+), pytest (Python 3.12+ with Linux `strace`), Biome, ESLint, Ruff, Prettier, and `tsc`. Details in [DESIGN.md](DESIGN.md) and [REPORT.md](benchmarks/oss-miner/REPORT.md).
+Supports Vitest 2/3/4 (and `vp test`), `node --test` (Node 22.18+), pytest (Python 3.12+ with Linux `strace`), Rust (`cargo test` / `cargo nextest`, `rustfmt`, `clippy`), Biome, ESLint, Ruff, Prettier, and `tsc`. Details in [DESIGN.md](DESIGN.md) and [REPORT.md](benchmarks/oss-miner/REPORT.md).
 
 MIT. [Open `sfci.svg`](sfci.svg?raw=true) locally to roll the logo drum.

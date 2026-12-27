@@ -30,7 +30,7 @@ jobs:
           hmac-key: ${{ secrets.SFCI_HMAC_KEY }}
 ```
 
-Pushes to `main` record the dependency graph into `actions/cache`. PRs run only tests whose AST, file, directory, or env inputs changed. `merge_group` runs the full suite. Anything unrecognized, corrupt, or unparseable fails open to the full suite.
+Pushes to `main` record the dependency graph into `actions/cache`. PRs run only tests whose AST, file, directory, or env inputs changed. `merge_group` runs the full suite. Anything unrecognized, corrupt, or unparseable fails open to the full suite. `hmac-key` is optional (any random string in repo secrets); omit it to run zero-secret, or set it to let env-reading tests skip safely via keyed digests.
 
 ## Live results
 

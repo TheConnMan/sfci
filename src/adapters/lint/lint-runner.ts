@@ -5,6 +5,7 @@ import * as NodeURL from "node:url";
 import {
   isLintableFile,
   isLintConfigFile,
+  type LintMode,
   type LintSelectionPlan,
   type LintTool,
   lintModeForTool,
@@ -235,27 +236,590 @@ function findTsconfig(scopeRoot: string, gitRoot: string): string | undefined {
   return undefined;
 }
 
-function resolveImportPath(
-  fromRel: string,
-  spec: string,
-  existing: Set<string>,
-): string | undefined {
-  if (!spec.startsWith(".")) return undefined;
-  const fromDir = NodePath.posix.dirname(fromRel);
-  const joined = NodePath.posix.normalize(NodePath.posix.join(fromDir, spec));
+interface PathMapping {
+  pattern: string;
+  substitutions: string[];
+  baseDirAbs: string;
+}
+
+interface TsconfigResolution {
+  baseUrlDirAbs: string | undefined;
+  paths: PathMapping[];
+}
+
+interface PackageImportMapping {
+  pattern: string;
+  targets: string[];
+  baseDirAbs: string;
+}
+
+interface ImportResolutionContext {
+  gitRoot: string;
+  tsconfig: TsconfigResolution;
+  packageImports: PackageImportMapping[];
+  workspacePackages: Map<string, string>;
+  existing: Set<string>;
+}
+
+type SpecResolution =
+  | { kind: "resolved"; rel: string }
+  | { kind: "external" }
+  | { kind: "unresolvable"; reason: string };
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonc(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    const stripped = text
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "")
+      .replace(/,(\s*[}\]])/g, "$1");
+    return JSON.parse(stripped);
+  }
+}
+
+function readJsonRecord(abs: string): Record<string, unknown> | undefined {
+  const text = readText(abs);
+  if (text === undefined) return undefined;
+  try {
+    const parsed: unknown = parseJsonc(text);
+    return isRecordValue(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function stringArrayValue(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string") out.push(item);
+  }
+  return out;
+}
+
+function collectStringLeaves(value: unknown, out: string[]): void {
+  if (typeof value === "string") {
+    out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStringLeaves(item, out);
+    return;
+  }
+  if (isRecordValue(value)) {
+    for (const item of Object.values(value)) collectStringLeaves(item, out);
+  }
+}
+
+function resolveExtendsTarget(fromDir: string, spec: string): string | undefined {
+  if (spec.startsWith(".") || NodePath.isAbsolute(spec)) {
+    const base = NodePath.isAbsolute(spec) ? spec : NodePath.resolve(fromDir, spec);
+    if (NodeFS.existsSync(base) && NodeFS.statSync(base).isFile()) return base;
+    const withJson = `${base}.json`;
+    if (NodeFS.existsSync(withJson)) return withJson;
+    return undefined;
+  }
+  let dir = fromDir;
+  for (;;) {
+    const candidate = NodePath.join(dir, "node_modules", spec);
+    if (NodeFS.existsSync(candidate) && NodeFS.statSync(candidate).isDirectory()) {
+      const index = NodePath.join(candidate, "tsconfig.json");
+      return NodeFS.existsSync(index) ? index : undefined;
+    }
+    if (NodeFS.existsSync(`${candidate}.json`)) return `${candidate}.json`;
+    const parent = NodePath.dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+function loadTsconfigResolution(configAbs: string): TsconfigResolution {
+  const ordered: { dir: string; json: Record<string, unknown> }[] = [];
+  const seen = new Set<string>();
+  const visit = (abs: string): void => {
+    const norm = NodePath.resolve(abs);
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    const json = readJsonRecord(norm);
+    if (!json) return;
+    const dir = NodePath.dirname(norm);
+    for (const parentSpec of stringArrayValue(json["extends"])) {
+      const parentAbs = resolveExtendsTarget(dir, parentSpec);
+      if (parentAbs) visit(parentAbs);
+    }
+    ordered.push({ dir, json });
+  };
+  visit(configAbs);
+  let baseUrlDirAbs: string | undefined;
+  let pathsRecord: Record<string, unknown> | undefined;
+  let pathsOriginDir: string | undefined;
+  for (const entry of ordered) {
+    const options = entry.json["compilerOptions"];
+    if (!isRecordValue(options)) continue;
+    const baseUrl = options["baseUrl"];
+    if (typeof baseUrl === "string") {
+      baseUrlDirAbs = NodePath.resolve(entry.dir, baseUrl);
+    }
+    const paths = options["paths"];
+    if (isRecordValue(paths)) {
+      pathsRecord = paths;
+      pathsOriginDir = entry.dir;
+    }
+  }
+  const paths: PathMapping[] = [];
+  if (pathsRecord) {
+    const baseDirAbs = baseUrlDirAbs ?? pathsOriginDir ?? NodePath.dirname(configAbs);
+    for (const [pattern, value] of Object.entries(pathsRecord)) {
+      const substitutions = stringArrayValue(value);
+      if (substitutions.length > 0) paths.push({ pattern, substitutions, baseDirAbs });
+    }
+  }
+  return { baseUrlDirAbs, paths };
+}
+
+function loadPackageImports(roots: string[]): PackageImportMapping[] {
+  const out: PackageImportMapping[] = [];
+  const seenFiles = new Set<string>();
+  for (const root of roots) {
+    const pkgAbs = NodePath.join(root, "package.json");
+    const norm = NodePath.resolve(pkgAbs);
+    if (seenFiles.has(norm)) continue;
+    seenFiles.add(norm);
+    const pkg = readJsonRecord(pkgAbs);
+    if (!pkg) continue;
+    const imports = pkg["imports"];
+    if (!isRecordValue(imports)) continue;
+    for (const [pattern, value] of Object.entries(imports)) {
+      const targets: string[] = [];
+      collectStringLeaves(value, targets);
+      if (targets.length > 0) out.push({ pattern, targets, baseDirAbs: root });
+    }
+  }
+  return out;
+}
+
+function expandWorkspaceGlob(root: string, pattern: string): string[] {
+  const parts = pattern.split("/").filter((part) => part.length > 0 && part !== ".");
+  const out: string[] = [];
+  const walk = (dir: string, index: number): void => {
+    if (index === parts.length) {
+      try {
+        if (NodeFS.statSync(dir).isDirectory()) out.push(dir);
+      } catch {
+        return;
+      }
+      return;
+    }
+    const part = parts[index];
+    if (part === undefined) return;
+    if (part === "**") {
+      walk(dir, index + 1);
+      let entries: NodeFS.Dirent[] = [];
+      try {
+        entries = NodeFS.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory()) walk(NodePath.join(dir, entry.name), index);
+      }
+      return;
+    }
+    if (part.includes("*")) {
+      const regex = new RegExp(
+        `^${part
+          .split("*")
+          .map((chunk) => chunk.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+          .join(".*")}$`,
+      );
+      let entries: NodeFS.Dirent[] = [];
+      try {
+        entries = NodeFS.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory() && regex.test(entry.name)) {
+          walk(NodePath.join(dir, entry.name), index + 1);
+        }
+      }
+      return;
+    }
+    walk(NodePath.join(dir, part), index + 1);
+  };
+  walk(root, 0);
+  return out;
+}
+
+function workspacePatternsFromPnpm(root: string): string[] {
+  const text = readText(NodePath.join(root, "pnpm-workspace.yaml"));
+  if (text === undefined) return [];
+  const patterns: string[] = [];
+  let inPackages = false;
+  for (const line of text.split("\n")) {
+    if (/^packages\s*:/.test(line)) {
+      inPackages = true;
+      continue;
+    }
+    if (inPackages) {
+      const item = line.match(/^\s*-\s*['"]?([^'"\n#]+?)['"]?\s*$/);
+      if (item?.[1]) {
+        patterns.push(item[1].trim());
+        continue;
+      }
+      if (line.trim().length > 0 && !/^\s/.test(line)) break;
+    }
+  }
+  return patterns;
+}
+
+function isInsideDir(root: string, target: string): boolean {
+  const rel = NodePath.relative(root, target);
+  return rel === "" || (!rel.startsWith("..") && !NodePath.isAbsolute(rel));
+}
+
+function discoverWorkspacePackages(scopeRoot: string, gitRoot: string): Map<string, string> {
+  const packages = new Map<string, string>();
+  const roots = scopeRoot === gitRoot ? [gitRoot] : [scopeRoot, gitRoot];
+  const registerDir = (absDir: string): void => {
+    const pkg = readJsonRecord(NodePath.join(absDir, "package.json"));
+    const name = pkg?.["name"];
+    if (typeof name === "string" && name.length > 0 && !packages.has(name)) {
+      packages.set(name, absDir);
+    }
+  };
+  for (const root of roots) {
+    const patterns: string[] = [];
+    const pkg = readJsonRecord(NodePath.join(root, "package.json"));
+    const workspaces = pkg?.["workspaces"];
+    if (Array.isArray(workspaces)) {
+      for (const item of workspaces) {
+        if (typeof item === "string") patterns.push(item);
+      }
+    } else if (isRecordValue(workspaces)) {
+      patterns.push(...stringArrayValue(workspaces["packages"]));
+    }
+    patterns.push(...workspacePatternsFromPnpm(root));
+    for (const pattern of patterns) {
+      if (pattern.startsWith("!")) continue;
+      for (const dir of expandWorkspaceGlob(root, pattern)) registerDir(dir);
+    }
+  }
+  for (const root of roots) {
+    const modulesDir = NodePath.join(root, "node_modules");
+    let entries: NodeFS.Dirent[] = [];
+    try {
+      entries = NodeFS.readdirSync(modulesDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const scanEntry = (entryAbs: string, fallbackName: string): void => {
+      let stat: NodeFS.Stats;
+      try {
+        stat = NodeFS.lstatSync(entryAbs);
+      } catch {
+        return;
+      }
+      if (!stat.isSymbolicLink()) return;
+      let real: string;
+      try {
+        real = NodeFS.realpathSync(entryAbs);
+      } catch {
+        return;
+      }
+      const realNorm = NodePath.resolve(real);
+      if (!isInsideDir(NodePath.resolve(gitRoot), realNorm)) return;
+      const relToGit = toPosix(NodePath.relative(gitRoot, realNorm));
+      if (relToGit === "node_modules" || relToGit.startsWith("node_modules/")) return;
+      const pkg = readJsonRecord(NodePath.join(realNorm, "package.json"));
+      const name = pkg?.["name"];
+      const pkgName = typeof name === "string" && name.length > 0 ? name : fallbackName;
+      if (!packages.has(pkgName)) packages.set(pkgName, realNorm);
+    };
+    for (const entry of entries) {
+      const entryAbs = NodePath.join(modulesDir, entry.name);
+      if (entry.name.startsWith("@")) {
+        let scoped: NodeFS.Dirent[] = [];
+        try {
+          scoped = NodeFS.readdirSync(entryAbs, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const sub of scoped) {
+          scanEntry(NodePath.join(entryAbs, sub.name), `${entry.name}/${sub.name}`);
+        }
+      } else {
+        scanEntry(entryAbs, entry.name);
+      }
+    }
+  }
+  return packages;
+}
+
+function candidatePathsForBase(baseRel: string): string[] {
+  const joined = toPosix(baseRel);
   const stripped = joined.replace(/\.(?:[cm]?js)$/i, "");
+  const strippedTs = joined.replace(/\.(?:d\.ts|[cm]?[jt]sx?)$/i, "");
   const candidates = new Set<string>();
   for (const ext of RESOLVE_EXTENSIONS) {
     candidates.add(`${joined}${ext}`);
     candidates.add(`${stripped}${ext}`);
+    candidates.add(`${strippedTs}${ext}`);
     candidates.add(`${joined}/index${ext === "" ? ".ts" : ext}`);
     candidates.add(`${stripped}/index${ext === "" ? ".ts" : ext}`);
+    candidates.add(`${strippedTs}/index${ext === "" ? ".ts" : ext}`);
   }
-  for (const c of candidates) {
-    const norm = toPosix(c);
+  return [...candidates];
+}
+
+function findInExisting(baseRel: string, existing: Set<string>): string | undefined {
+  for (const candidate of candidatePathsForBase(baseRel)) {
+    const norm = toPosix(candidate);
     if (existing.has(norm)) return norm;
   }
   return undefined;
+}
+
+function findOnDisk(gitRoot: string, baseRel: string): string | undefined {
+  for (const candidate of candidatePathsForBase(baseRel)) {
+    const norm = toPosix(candidate);
+    try {
+      if (NodeFS.statSync(NodePath.join(gitRoot, norm)).isFile()) return norm;
+    } catch {
+      // try next candidate
+    }
+  }
+  return undefined;
+}
+
+function matchWildcardPattern(pattern: string, spec: string): string | undefined {
+  const star = pattern.indexOf("*");
+  if (star === -1) return spec === pattern ? "" : undefined;
+  const prefix = pattern.slice(0, star);
+  const suffix = pattern.slice(star + 1);
+  if (spec.length < prefix.length + suffix.length) return undefined;
+  if (!spec.startsWith(prefix) || !spec.endsWith(suffix)) return undefined;
+  return spec.slice(prefix.length, spec.length - suffix.length);
+}
+
+function resolveAbsBase(absBase: string, ctx: ImportResolutionContext): SpecResolution | undefined {
+  const rel = toPosix(NodePath.relative(ctx.gitRoot, absBase));
+  const inExisting = findInExisting(rel, ctx.existing);
+  if (inExisting) return { kind: "resolved", rel: inExisting };
+  const onDisk = findOnDisk(ctx.gitRoot, rel);
+  if (onDisk && !onDisk.startsWith("../")) return { kind: "resolved", rel: onDisk };
+  if (onDisk) return { kind: "external" };
+  return undefined;
+}
+
+function exportsTargetsFor(pkg: Record<string, unknown>, subpath: string): string[] {
+  const exportsField = pkg["exports"];
+  const targets: string[] = [];
+  if (subpath === "") {
+    collectStringLeaves(exportsField, targets);
+    return targets;
+  }
+  if (isRecordValue(exportsField)) {
+    const key = `./${subpath}`;
+    const exact = exportsField[key];
+    if (exact !== undefined) collectStringLeaves(exact, targets);
+    for (const [pattern, value] of Object.entries(exportsField)) {
+      const matched = matchWildcardPattern(pattern, key);
+      if (matched !== undefined) {
+        const leaves: string[] = [];
+        collectStringLeaves(value, leaves);
+        for (const leaf of leaves) targets.push(leaf.replace("*", matched));
+      }
+    }
+  }
+  return targets;
+}
+
+function resolveWorkspaceSpecifier(
+  spec: string,
+  pkgName: string,
+  pkgDirAbs: string,
+  ctx: ImportResolutionContext,
+): SpecResolution {
+  const subpath = spec === pkgName ? "" : spec.slice(pkgName.length + 1);
+  const bases: string[] = [];
+  const pkg = readJsonRecord(NodePath.join(pkgDirAbs, "package.json")) ?? {};
+  for (const target of exportsTargetsFor(pkg, subpath)) {
+    if (target.startsWith(".")) bases.push(NodePath.resolve(pkgDirAbs, target));
+  }
+  if (subpath) {
+    bases.push(NodePath.resolve(pkgDirAbs, subpath));
+  } else {
+    for (const field of ["types", "main", "module"]) {
+      const value = pkg[field];
+      if (typeof value === "string") bases.push(NodePath.resolve(pkgDirAbs, value));
+    }
+    bases.push(NodePath.join(pkgDirAbs, "index"));
+  }
+  for (const base of bases) {
+    const resolved = resolveAbsBase(base, ctx);
+    if (resolved) return resolved;
+  }
+  return {
+    kind: "unresolvable",
+    reason: `unresolved workspace import "${spec}"`,
+  };
+}
+
+function resolveSpecifier(
+  fromRel: string,
+  spec: string,
+  ctx: ImportResolutionContext,
+): SpecResolution {
+  if (
+    spec.startsWith("node:") ||
+    spec.startsWith("data:") ||
+    spec.startsWith("http://") ||
+    spec.startsWith("https://") ||
+    spec.startsWith("file:")
+  ) {
+    return { kind: "external" };
+  }
+  if (spec.startsWith(".")) {
+    const fromDir = NodePath.posix.dirname(fromRel);
+    const joined = NodePath.posix.normalize(NodePath.posix.join(fromDir, spec));
+    const inExisting = findInExisting(joined, ctx.existing);
+    if (inExisting) return { kind: "resolved", rel: inExisting };
+    const onDisk = findOnDisk(ctx.gitRoot, joined);
+    if (onDisk && !onDisk.startsWith("../")) return { kind: "resolved", rel: onDisk };
+    if (onDisk) return { kind: "external" };
+    return {
+      kind: "unresolvable",
+      reason: `unresolved relative import "${spec}" in ${fromRel}`,
+    };
+  }
+  if (spec.startsWith("#")) {
+    let best: { mapping: PackageImportMapping; matched: string } | undefined;
+    for (const mapping of ctx.packageImports) {
+      const matched = matchWildcardPattern(mapping.pattern, spec);
+      if (matched === undefined) continue;
+      if (!best || mapping.pattern.length > best.mapping.pattern.length) {
+        best = { mapping, matched };
+      }
+    }
+    if (best) {
+      for (const target of best.mapping.targets) {
+        const substituted = target.replace("*", best.matched);
+        if (!substituted.startsWith(".")) continue;
+        const resolved = resolveAbsBase(
+          NodePath.resolve(best.mapping.baseDirAbs, substituted),
+          ctx,
+        );
+        if (resolved) return resolved;
+      }
+    }
+    return {
+      kind: "unresolvable",
+      reason: `unresolved internal import "${spec}" in ${fromRel}`,
+    };
+  }
+  if (spec.startsWith("/")) {
+    const rel = spec.replace(/^\//, "");
+    const inExisting = findInExisting(rel, ctx.existing);
+    if (inExisting) return { kind: "resolved", rel: inExisting };
+    return {
+      kind: "unresolvable",
+      reason: `unresolved absolute import "${spec}" in ${fromRel}`,
+    };
+  }
+  const pathMappings = ctx.tsconfig.paths
+    .map((mapping) => ({ mapping, matched: matchWildcardPattern(mapping.pattern, spec) }))
+    .filter((entry) => entry.matched !== undefined)
+    .sort((a, b) => b.mapping.pattern.length - a.mapping.pattern.length);
+  for (const { mapping, matched } of pathMappings) {
+    for (const substitution of mapping.substitutions) {
+      const substituted = substitution.replace("*", matched ?? "");
+      const resolved = resolveAbsBase(NodePath.resolve(mapping.baseDirAbs, substituted), ctx);
+      if (resolved) return resolved;
+    }
+    return {
+      kind: "unresolvable",
+      reason: `unresolved path-alias import "${spec}" in ${fromRel}`,
+    };
+  }
+  let workspaceName: string | undefined;
+  for (const name of ctx.workspacePackages.keys()) {
+    if (spec === name || spec.startsWith(`${name}/`)) {
+      if (!workspaceName || name.length > workspaceName.length) workspaceName = name;
+    }
+  }
+  if (workspaceName) {
+    const pkgDir = ctx.workspacePackages.get(workspaceName);
+    if (pkgDir) return resolveWorkspaceSpecifier(spec, workspaceName, pkgDir, ctx);
+  }
+  if (ctx.tsconfig.baseUrlDirAbs) {
+    const resolved = resolveAbsBase(NodePath.resolve(ctx.tsconfig.baseUrlDirAbs, spec), ctx);
+    if (resolved) return resolved;
+  }
+  return { kind: "external" };
+}
+
+function eslintHasCrossFileRules(scopeRoot: string, gitRoot: string): boolean {
+  const roots = scopeRoot === gitRoot ? [scopeRoot] : [scopeRoot, gitRoot];
+  const texts: string[] = [];
+  for (const root of roots) {
+    let names: string[] = [];
+    try {
+      names = NodeFS.readdirSync(root);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (name.startsWith("eslint.config.") || name.startsWith(".eslintrc")) {
+        const text = readText(NodePath.join(root, name));
+        if (text) texts.push(text);
+      }
+    }
+  }
+  const text = texts.join("\n");
+  if (!text) return false;
+  if (
+    text.includes("projectService") ||
+    text.includes("eslint-plugin-import") ||
+    text.includes("import-x") ||
+    text.includes("import/no-cycle") ||
+    text.includes("import/named")
+  ) {
+    return true;
+  }
+  return /parserOptions[\s\S]{0,400}?(?:["']?project["']?\s*:|projectService)/.test(text);
+}
+
+function biomeHasCrossFileRules(scopeRoot: string, gitRoot: string): boolean {
+  const roots = scopeRoot === gitRoot ? [scopeRoot] : [scopeRoot, gitRoot];
+  const texts: string[] = [];
+  for (const root of roots) {
+    for (const name of ["biome.json", "biome.jsonc"]) {
+      const text = readText(NodePath.join(root, name));
+      if (text) texts.push(text);
+    }
+  }
+  const text = texts.join("\n");
+  if (!text) return false;
+  return (
+    text.includes("noImportCycles") ||
+    /["']domains["']\s*:/.test(text) ||
+    /["']project["']\s*:/.test(text)
+  );
+}
+
+function effectiveLintMode(tool: LintTool, scopeRoot: string, gitRoot: string): LintMode {
+  const base = lintModeForTool(tool);
+  if (base === "type-aware") return base;
+  if (tool === "eslint" && eslintHasCrossFileRules(scopeRoot, gitRoot)) return "type-aware";
+  if (tool === "biome" && biomeHasCrossFileRules(scopeRoot, gitRoot)) return "type-aware";
+  return base;
 }
 
 function hasCycle(graph: Map<string, string[]>): boolean {
@@ -291,6 +855,10 @@ function runTsc(cwd: string, gitRoot: string, files: string[], runAll: boolean):
   if (files.length === 0) return { exitCode: 0, stdout: "", stderr: "" };
 
   const absFiles = files.map((f) => NodePath.resolve(gitRoot, f));
+  const ambientAbs = walkFiles(gitRoot)
+    .filter((abs) => abs.toLowerCase().endsWith(".d.ts"))
+    .filter((abs) => !absFiles.includes(abs));
+  absFiles.push(...ambientAbs);
   const tmpName = `.sfci-tsconfig-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`;
   const tmpConfig = NodePath.join(cwd, tmpName);
   try {
@@ -520,6 +1088,10 @@ async function hashChangedSignatures(
         snap.parseError = true;
       }
     }
+    const ambientNow = currentCode !== undefined && api.hasAmbientDeclaration(file, currentCode);
+    const ambientBefore =
+      previousCode !== undefined && api.hasAmbientDeclaration(file, previousCode);
+    if (ambientNow || ambientBefore) snap.hasAmbientDeclaration = true;
     signatures[file] = snap;
   }
   return signatures;
@@ -528,6 +1100,7 @@ async function hashChangedSignatures(
 async function buildImportGraph(
   lintableAbs: string[],
   gitRoot: string,
+  scopeRoot: string,
 ): Promise<{
   importers: Record<string, string[]>;
   importGraphUnresolvable: boolean;
@@ -535,6 +1108,16 @@ async function buildImportGraph(
 }> {
   const api = await import("../ts/signature-hasher.ts");
   const existing = new Set(lintableAbs.map((abs) => relFrom(gitRoot, abs)));
+  const tsconfigAbs = findTsconfig(scopeRoot, gitRoot);
+  const resolutionCtx: ImportResolutionContext = {
+    gitRoot,
+    tsconfig: tsconfigAbs
+      ? loadTsconfigResolution(tsconfigAbs)
+      : { baseUrlDirAbs: undefined, paths: [] },
+    packageImports: loadPackageImports(scopeRoot === gitRoot ? [gitRoot] : [scopeRoot, gitRoot]),
+    workspacePackages: discoverWorkspacePackages(scopeRoot, gitRoot),
+    existing,
+  };
   const importers: Record<string, string[]> = {};
   const barrelGraph = new Map<string, string[]>();
   let importGraphUnresolvable = false;
@@ -566,11 +1149,16 @@ async function buildImportGraph(
     }
     const barrelTargets: string[] = [];
     for (const spec of info.specifiers) {
-      if (!spec.startsWith(".")) continue;
-      const resolved = resolveImportPath(rel, spec, existing);
-      if (!resolved) continue;
-      addImporter(resolved, rel);
-      if (info.reexportAll.includes(spec)) barrelTargets.push(resolved);
+      const resolution = resolveSpecifier(rel, spec, resolutionCtx);
+      if (resolution.kind === "resolved") {
+        addImporter(resolution.rel, rel);
+        if (info.reexportAll.includes(spec)) barrelTargets.push(resolution.rel);
+      } else if (resolution.kind === "unresolvable") {
+        if (!importGraphUnresolvable) {
+          importGraphUnresolvableReason = resolution.reason;
+        }
+        importGraphUnresolvable = true;
+      }
     }
     barrelGraph.set(rel, barrelTargets);
   }
@@ -594,7 +1182,7 @@ async function runOneTool(
   const scopeRoot = NodePath.resolve(cwd, options.scope ?? ".");
   const vcs = new GitVcsAdapter();
   const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
-  const mode = lintModeForTool(tool);
+  const mode = effectiveLintMode(tool, scopeRoot, gitRoot);
   const runner = options.runner ?? new DefaultLintCommandRunner();
 
   let vcsDiffFailed = false;
@@ -651,7 +1239,7 @@ async function runOneTool(
         (file) => isLintableFile(file, tool) && snapshotChanged(signatures[file]),
       );
       if (needsGraph) {
-        const built = await buildImportGraph(allAbs, gitRoot);
+        const built = await buildImportGraph(allAbs, gitRoot, scopeRoot);
         importers = built.importers;
         importGraphUnresolvable = built.importGraphUnresolvable;
         importGraphUnresolvableReason = built.importGraphUnresolvableReason;

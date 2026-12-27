@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   canHashSignature,
   collectModuleImports,
+  hasAmbientDeclaration,
   hashExportedSignature,
 } from "./signature-hasher.ts";
 
@@ -83,6 +84,84 @@ describe("hashExportedSignature surface hashing", () => {
     const a = `type Id = string; export function read(): Id { return "x"; }\n`;
     const b = `type Id = number; export function read(): Id { return 1; }\n`;
     assert.notEqual(hashExportedSignature("src/t.ts", a), hashExportedSignature("src/t.ts", b));
+  });
+
+  it("changes the hash when an inferred return type body changes", () => {
+    const a = `export function foo() { return 1; }\n`;
+    const b = `export function foo() { return "oops"; }\n`;
+    assert.notEqual(hashExportedSignature("src/t.ts", a), hashExportedSignature("src/t.ts", b));
+
+    const arrowA = `export const f = () => 1;\n`;
+    const arrowB = `export const f = () => "oops";\n`;
+    assert.notEqual(
+      hashExportedSignature("src/t.ts", arrowA),
+      hashExportedSignature("src/t.ts", arrowB),
+    );
+
+    const methodA = `export class C { m() { return 1; } }\n`;
+    const methodB = `export class C { m() { return "oops"; } }\n`;
+    assert.notEqual(
+      hashExportedSignature("src/t.ts", methodA),
+      hashExportedSignature("src/t.ts", methodB),
+    );
+  });
+
+  it("keeps the hash identical for explicit return types on arrows and declarators", () => {
+    const a = `export const f = (): number => 1;\n`;
+    const b = `export const f = (): number => 2;\n`;
+    assert.equal(hashExportedSignature("src/t.ts", a), hashExportedSignature("src/t.ts", b));
+
+    const typedA = `export const f: () => number = () => 1;\n`;
+    const typedB = `export const f: () => number = () => 2;\n`;
+    assert.equal(
+      hashExportedSignature("src/t.ts", typedA),
+      hashExportedSignature("src/t.ts", typedB),
+    );
+  });
+
+  it("changes the hash when an exported const calls an unannotated local helper whose body changes", () => {
+    const a = `function helper() { return 1; }\nexport const cfg = helper();\n`;
+    const b = `function helper() { return "oops"; }\nexport const cfg = helper();\n`;
+    assert.notEqual(hashExportedSignature("src/t.ts", a), hashExportedSignature("src/t.ts", b));
+
+    const typedA = `function helper(): number { return 1; }\nexport const cfg = helper();\n`;
+    const typedB = `function helper(): number { return 2; }\nexport const cfg = helper();\n`;
+    assert.equal(
+      hashExportedSignature("src/t.ts", typedA),
+      hashExportedSignature("src/t.ts", typedB),
+    );
+  });
+
+  it("keeps untyped class property initializers in the signature but strips typed ones", () => {
+    const a = `export class C { p = () => 1; }\n`;
+    const b = `export class C { p = () => 2; }\n`;
+    assert.notEqual(hashExportedSignature("src/t.ts", a), hashExportedSignature("src/t.ts", b));
+
+    const typedA = `export class C { p: () => number = () => 1; }\n`;
+    const typedB = `export class C { p: () => number = () => 2; }\n`;
+    assert.equal(
+      hashExportedSignature("src/t.ts", typedA),
+      hashExportedSignature("src/t.ts", typedB),
+    );
+  });
+
+  it("detects declare global and declare module augmentations", () => {
+    assert.equal(
+      hasAmbientDeclaration(
+        "src/g.d.ts",
+        `declare global { interface Window { x: string } }\nexport {};\n`,
+      ),
+      true,
+    );
+    assert.equal(
+      hasAmbientDeclaration("src/m.d.ts", `declare module "foo" { export function a(): void; }\n`),
+      true,
+    );
+    assert.equal(hasAmbientDeclaration("src/a.ts", `export const n = 1;\n`), false);
+    assert.equal(
+      hasAmbientDeclaration("src/a.ts", `declare namespace Foo { export const x: number; }\n`),
+      false,
+    );
   });
 
   it("throws on parse errors so callers fail open", () => {

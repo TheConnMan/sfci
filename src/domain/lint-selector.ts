@@ -11,6 +11,7 @@ export interface SignatureSnapshot {
   current?: string | undefined;
   previous?: string | undefined;
   parseError?: boolean | undefined;
+  hasAmbientDeclaration?: boolean | undefined;
 }
 
 export interface LintSelectionInput {
@@ -228,6 +229,23 @@ export function selectAffectedLintFiles(input: LintSelectionInput): LintSelectio
   for (const file of changed) {
     if (isLintConfigFile(file)) {
       return runAllPlan(allLintableFiles, `config changed: ${file}`);
+    }
+  }
+
+  if (input.mode === "type-aware" && input.tool === "tsc") {
+    for (const file of changed) {
+      if (file.toLowerCase().endsWith(".d.ts")) {
+        return runAllPlan(allLintableFiles, `ambient declaration changed: ${file}`);
+      }
+    }
+  }
+
+  if (input.mode === "type-aware") {
+    for (const file of changed) {
+      const snap = Object.hasOwn(input.signatures, file) ? input.signatures[file] : undefined;
+      if (snap?.hasAmbientDeclaration) {
+        return runAllPlan(allLintableFiles, `ambient declaration changed: ${file}`);
+      }
     }
   }
 

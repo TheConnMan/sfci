@@ -65,19 +65,136 @@ function isFunctionLike(node: unknown): boolean {
   );
 }
 
-function stripFunctionBodies(node: unknown): unknown {
+function hasField(node: unknown, key: string): boolean {
+  return isRecord(node) && node[key] !== undefined && node[key] !== null;
+}
+
+function stripFunctionBodies(node: unknown, allowStripThisBody = false): unknown {
   if (node === null || typeof node !== "object") return node;
-  if (Array.isArray(node)) return node.map((item) => stripFunctionBodies(item));
+  if (Array.isArray(node)) return node.map((item) => stripFunctionBodies(item, false));
   if (!isRecord(node)) return node;
+  const type = node["type"];
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(node)) {
     if (key === "body" && isFunctionLike(node)) {
-      out[key] = "<stripped-body>";
+      const shouldStrip = allowStripThisBody || hasField(node, "returnType");
+      out[key] = shouldStrip ? "<stripped-body>" : stripFunctionBodies(value, false);
       continue;
     }
-    out[key] = stripFunctionBodies(value);
+    if (type === "VariableDeclarator" && key === "init") {
+      const idNode = node["id"];
+      const declaratorTyped = isRecord(idNode) && hasField(idNode, "typeAnnotation");
+      out[key] = stripFunctionBodies(value, declaratorTyped);
+      continue;
+    }
+    if (type === "PropertyDefinition" && key === "value") {
+      out[key] = stripFunctionBodies(value, hasField(node, "typeAnnotation"));
+      continue;
+    }
+    if (type === "MethodDefinition" && key === "value") {
+      out[key] = stripFunctionBodies(value, node["kind"] === "constructor");
+      continue;
+    }
+    out[key] = stripFunctionBodies(value, false);
   }
   return out;
+}
+
+function declaratorIsInferred(decl: unknown): boolean {
+  if (!isRecord(decl)) return false;
+  const idNode = decl["id"];
+  if (isRecord(idNode) && hasField(idNode, "typeAnnotation")) return false;
+  const init = decl["init"];
+  if (init === undefined || init === null) return true;
+  if (isFunctionLike(init)) return !hasField(init, "returnType");
+  return true;
+}
+
+function classIsInferred(decl: Record<string, unknown>): boolean {
+  const body = decl["body"];
+  if (!isRecord(body) || !Array.isArray(body["body"])) return false;
+  for (const member of body["body"]) {
+    if (!isRecord(member)) continue;
+    if (member["type"] === "PropertyDefinition" && !hasField(member, "typeAnnotation")) {
+      return true;
+    }
+    if (member["type"] === "MethodDefinition" && member["kind"] !== "constructor") {
+      const value = member["value"];
+      if (isFunctionLike(value) && !hasField(value, "returnType")) return true;
+    }
+  }
+  return false;
+}
+
+function declarationIsInferred(decl: unknown): boolean {
+  if (!isRecord(decl)) return false;
+  const type = decl["type"];
+  if (type === "FunctionDeclaration" || type === "TSDeclareFunction") {
+    return !hasField(decl, "returnType");
+  }
+  if (type === "VariableDeclaration" && Array.isArray(decl["declarations"])) {
+    return decl["declarations"].some((item) => declaratorIsInferred(item));
+  }
+  if (type === "ClassDeclaration" || type === "ClassExpression") {
+    return classIsInferred(decl);
+  }
+  if (isTypeDeclaration(decl)) return false;
+  if (isFunctionLike(decl)) return !hasField(decl, "returnType");
+  return true;
+}
+
+function moduleHasInferredExport(body: unknown[], exportedNames: Set<string>): boolean {
+  const localByName = new Map<string, Record<string, unknown>>();
+  for (const stmt of body) {
+    if (!isRecord(stmt)) continue;
+    const name = declarationName(stmt);
+    if (name) localByName.set(name, stmt);
+    if (stmt["type"] === "VariableDeclaration" && Array.isArray(stmt["declarations"])) {
+      for (const item of stmt["declarations"]) {
+        if (!isRecord(item)) continue;
+        const idName = identifierName(item["id"]);
+        if (idName) localByName.set(idName, item);
+      }
+    }
+  }
+  for (const stmt of body) {
+    if (!isRecord(stmt)) continue;
+    const type = stmt["type"];
+    if (type === "ExportNamedDeclaration" || type === "ExportDefaultDeclaration") {
+      const decl = stmt["declaration"];
+      if (decl !== undefined && decl !== null && declarationIsInferred(decl)) return true;
+      const specifiers = stmt["specifiers"];
+      if (Array.isArray(specifiers)) {
+        for (const spec of specifiers) {
+          if (!isRecord(spec)) continue;
+          const localName = identifierName(spec["local"]);
+          if (!localName) continue;
+          const local = localByName.get(localName);
+          if (!local) return true;
+          if (local["type"] === "VariableDeclarator") {
+            if (declaratorIsInferred(local)) return true;
+          } else if (declarationIsInferred(local)) {
+            return true;
+          }
+        }
+      }
+      continue;
+    }
+    const name = declarationName(stmt);
+    if (name && exportedNames.has(name) && declarationIsInferred(stmt)) return true;
+    if (
+      type === "VariableDeclaration" &&
+      Array.isArray(stmt["declarations"]) &&
+      stmt["declarations"].some((item) => {
+        if (!isRecord(item)) return false;
+        const idName = identifierName(item["id"]);
+        return idName !== undefined && exportedNames.has(idName) && declaratorIsInferred(item);
+      })
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function identifierName(node: unknown): string | undefined {
@@ -145,7 +262,11 @@ function isTypeDeclaration(node: unknown): boolean {
   );
 }
 
-function signatureSurface(stmt: unknown, exportedNames: Set<string>): unknown {
+function signatureSurface(
+  stmt: unknown,
+  exportedNames: Set<string>,
+  hasInferredExport = false,
+): unknown {
   if (!isRecord(stmt)) return canonicalize(stmt);
   const type = stmt["type"];
 
@@ -161,7 +282,9 @@ function signatureSurface(stmt: unknown, exportedNames: Set<string>): unknown {
       source: canonicalize(stmt["source"]),
       specifiers: canonicalize(stmt["specifiers"]),
       declaration:
-        decl === undefined || decl === null ? undefined : signatureSurface(decl, exportedNames),
+        decl === undefined || decl === null
+          ? undefined
+          : signatureSurface(decl, exportedNames, hasInferredExport),
     };
   }
 
@@ -184,7 +307,7 @@ function signatureSurface(stmt: unknown, exportedNames: Set<string>): unknown {
     return canonicalize(stripFunctionBodies(stmt));
   }
 
-  if (!exported) {
+  if (!exported && !hasInferredExport) {
     if (type === "FunctionDeclaration" || type === "VariableDeclaration") {
       return undefined;
     }
@@ -218,14 +341,54 @@ export function hashExportedSignature(relPath: string, code: string): string {
   for (const stmt of body) {
     if (isRecord(stmt)) collectExportNames(stmt, exportedNames);
   }
+  const hasInferredExport = moduleHasInferredExport(body, exportedNames);
 
   const surface: unknown[] = [];
   for (const stmt of body) {
     if (!isRecord(stmt) || stmt["type"] === "EmptyStatement") continue;
-    const piece = signatureSurface(stmt, exportedNames);
+    const piece = signatureSurface(stmt, exportedNames, hasInferredExport);
     if (piece !== undefined) surface.push(piece);
   }
   return sha16(JSON.stringify(surface));
+}
+
+/**
+ * True when code contains a `declare global` block or a
+ * `declare module "..."` augmentation (TSModuleDeclaration).
+ */
+export function hasAmbientDeclaration(relPath: string, code: string): boolean {
+  try {
+    const parsed = parseSync(relPath, code);
+    let found = false;
+    const visit = (node: unknown): void => {
+      if (found || node === null || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) visit(item);
+        return;
+      }
+      if (!isRecord(node)) return;
+      if (node["type"] === "TSModuleDeclaration") {
+        const idNode = node["id"];
+        if (
+          node["global"] === true ||
+          node["kind"] === "global" ||
+          identifierName(idNode) === "global" ||
+          (isRecord(idNode) && idNode["type"] === "Literal")
+        ) {
+          found = true;
+          return;
+        }
+      }
+      for (const [key, value] of Object.entries(node)) {
+        if (SKIP_KEYS.has(key)) continue;
+        if (value && typeof value === "object") visit(value);
+      }
+    };
+    visit(parsed.program);
+    return found;
+  } catch {
+    return false;
+  }
 }
 
 function literalSpecifier(node: unknown): string | undefined {

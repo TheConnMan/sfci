@@ -324,4 +324,304 @@ describe("lint-runner contract", () => {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("propagates through tsconfig paths aliases loaded via extends and ignores third party imports", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-paths-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "tsconfig.base.json",
+        `${JSON.stringify(
+          {
+            compilerOptions: {
+              strict: true,
+              noEmit: true,
+              module: "NodeNext",
+              moduleResolution: "NodeNext",
+              target: "ES2023",
+              allowImportingTsExtensions: true,
+              baseUrl: ".",
+              paths: { "@/*": ["src/*"] },
+            },
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      write(
+        dir,
+        "tsconfig.json",
+        `${JSON.stringify({ extends: "./tsconfig.base.json", include: ["src/**/*.ts"] }, null, 2)}\n`,
+      );
+      write(dir, "src/a.ts", 'export function value(): string { return "ok"; }\n');
+      write(
+        dir,
+        "src/b.ts",
+        'import { value } from "@/a.ts";\nimport { readFileSync } from "node:fs";\nexport const v: string = value();\nexport const p = readFileSync;\n',
+      );
+      commitAll(dir, "init");
+      write(dir, "src/a.ts", "export function value(): number { return 1; }\n");
+
+      const result = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(result.plan.runAll, false, JSON.stringify(result.plan));
+      assert.ok(result.plan.files.includes("src/a.ts"));
+      assert.ok(result.plan.files.includes("src/b.ts"));
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open on unresolved path aliases and unresolved relative imports", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-unres-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "tsconfig.json",
+        `${JSON.stringify(
+          {
+            compilerOptions: {
+              strict: true,
+              baseUrl: ".",
+              paths: { "@/*": ["src/*"] },
+            },
+            include: ["src/**/*.ts"],
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      write(dir, "src/a.ts", 'export function value(): string { return "ok"; }\n');
+      write(
+        dir,
+        "src/b.ts",
+        'import { value } from "@/a.ts";\nexport const v: string = value();\n',
+      );
+      commitAll(dir, "init");
+      write(dir, "src/b.ts", 'import { x } from "@/missing.ts";\nexport const z = x;\n');
+      write(dir, "src/a.ts", "export function value(): number { return 1; }\n");
+
+      const aliasResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(aliasResult.plan.runAll, true);
+      assert.match(aliasResult.plan.runAllReason ?? "", /unresolved path-alias/);
+
+      write(dir, "src/b.ts", 'import { x } from "./missing.ts";\nexport const z = x;\n');
+      const relativeResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(relativeResult.plan.runAll, true);
+      assert.match(relativeResult.plan.runAllReason ?? "", /unresolved relative import/);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates through package imports and workspace packages", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-ws-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "tsconfig.json",
+        `${JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts", "packages/**/*.ts"] }, null, 2)}\n`,
+      );
+      write(
+        dir,
+        "package.json",
+        `${JSON.stringify(
+          {
+            name: "root",
+            workspaces: ["packages/*"],
+            imports: { "#internal/*": "./src/internal/*.ts" },
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      write(
+        dir,
+        "packages/shared/package.json",
+        `${JSON.stringify({ name: "@scope/shared", main: "src/a.ts" }, null, 2)}\n`,
+      );
+      write(
+        dir,
+        "packages/shared/src/a.ts",
+        'export function sharedValue(): string { return "ok"; }\n',
+      );
+      write(dir, "src/internal/dep.ts", 'export function depValue(): string { return "ok"; }\n');
+      write(
+        dir,
+        "src/b.ts",
+        'import { sharedValue } from "@scope/shared";\nimport { depValue } from "#internal/dep.ts";\nexport const a: string = sharedValue();\nexport const b: string = depValue();\n',
+      );
+      commitAll(dir, "init");
+
+      write(
+        dir,
+        "packages/shared/src/a.ts",
+        "export function sharedValue(): number { return 1; }\n",
+      );
+      const sharedResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(sharedResult.plan.runAll, false, JSON.stringify(sharedResult.plan));
+      assert.ok(sharedResult.plan.files.includes("src/b.ts"));
+      assert.ok(sharedResult.plan.files.includes("packages/shared/src/a.ts"));
+
+      write(
+        dir,
+        "packages/shared/src/a.ts",
+        'export function sharedValue(): string { return "ok"; }\n',
+      );
+      write(dir, "src/internal/dep.ts", "export function depValue(): number { return 1; }\n");
+      const depResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(depResult.plan.runAll, false, JSON.stringify(depResult.plan));
+      assert.ok(depResult.plan.files.includes("src/b.ts"));
+      assert.ok(depResult.plan.files.includes("src/internal/dep.ts"));
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open when an ambient declaration file changes", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-ambient-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "tsconfig.json",
+        `${JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts"] }, null, 2)}\n`,
+      );
+      write(dir, "src/a.ts", "export const n: number = 1;\n");
+      write(
+        dir,
+        "src/global.d.ts",
+        "declare global { interface Window { title: string } }\nexport {};\n",
+      );
+      commitAll(dir, "init");
+      write(
+        dir,
+        "src/global.d.ts",
+        "declare global { interface Window { title: number } }\nexport {};\n",
+      );
+
+      const result = await runSelectiveLint({
+        cwd: dir,
+        tool: "tsc",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(result.plan.runAll, true);
+      assert.equal(result.plan.runAllReason, "ambient declaration changed: src/global.d.ts");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps ambient globals visible during selective tsc runs", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-ambient-tsc-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "tsconfig.json",
+        `${JSON.stringify(
+          {
+            compilerOptions: {
+              strict: true,
+              noEmit: true,
+              module: "NodeNext",
+              moduleResolution: "NodeNext",
+              target: "ES2023",
+              allowImportingTsExtensions: true,
+            },
+            include: ["src/**/*.ts"],
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      write(dir, "src/global.d.ts", "declare global { const appName: string; }\nexport {};\n");
+      write(dir, "src/a.ts", "export function getName(): string { return appName; }\n");
+      write(dir, "src/b.ts", "export const broken: string = 1;\n");
+      commitAll(dir, "init");
+      write(dir, "src/a.ts", 'export function getName(): string { return appName + "!"; }\n');
+
+      const cli = runCli(dir, ["--tool", "tsc", "--base", "HEAD"]);
+      assert.equal(cli.status, 0, cli.stdout + cli.stderr);
+      assert.match(cli.stdout, /src\/a\.ts/);
+      assert.doesNotMatch(cli.stdout, /src\/b\.ts/);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses type-aware mode for eslint and biome when cross-file rules are configured", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-xfile-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "eslint.config.mjs",
+        'export default [{ rules: { "import/no-cycle": "error" } }];\n',
+      );
+      write(
+        dir,
+        "biome.json",
+        `${JSON.stringify({ linter: { rules: { correctness: { noImportCycles: "error" } } } }, null, 2)}\n`,
+      );
+      write(dir, "src/a.ts", 'export function value(): string { return "ok"; }\n');
+      write(
+        dir,
+        "src/b.ts",
+        'import { value } from "./a.ts";\nexport const v: string = value();\n',
+      );
+      commitAll(dir, "init");
+      write(dir, "src/a.ts", "export function value(): number { return 1; }\n");
+
+      const eslintResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "eslint",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(eslintResult.plan.runAll, false, JSON.stringify(eslintResult.plan));
+      assert.ok(eslintResult.plan.files.includes("src/a.ts"));
+      assert.ok(eslintResult.plan.files.includes("src/b.ts"));
+
+      const biomeResult = await runSelectiveLint({
+        cwd: dir,
+        tool: "biome",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(biomeResult.plan.runAll, false, JSON.stringify(biomeResult.plan));
+      assert.ok(biomeResult.plan.files.includes("src/a.ts"));
+      assert.ok(biomeResult.plan.files.includes("src/b.ts"));
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -173,11 +173,26 @@ describe("action-entry merge_group behavior", () => {
 });
 
 describe("Python adapter contracts shared with TypeScript", () => {
+  // Node copies NODE_V8_COVERAGE into children even when spawn is given a custom env.
+  // Keep that inherited value in the contract env so Python and TypeScript hash the same keys.
+  const adapterChildEnv = (env: Record<string, string>): NodeJS.ProcessEnv => {
+    const childEnv: NodeJS.ProcessEnv = {
+      PATH: process.env["PATH"],
+      PYTHONDONTWRITEBYTECODE: "1",
+      ...env,
+    };
+    const coverage = process.env["NODE_V8_COVERAGE"];
+    if (coverage !== undefined && childEnv["NODE_V8_COVERAGE"] === undefined) {
+      childEnv["NODE_V8_COVERAGE"] = coverage;
+    }
+    return childEnv;
+  };
+
   const runAdapter = (code: string, env: Record<string, string>): string =>
     execFileSync("python3", ["-c", code], {
       cwd: NodePath.join(REPO_ROOT, "src/adapters/python"),
       encoding: "utf-8",
-      env: { PATH: process.env["PATH"], PYTHONDONTWRITEBYTECODE: "1", ...env },
+      env: adapterChildEnv(env),
     });
 
   it("traces the syscalls the Python strace parser expects", () => {
@@ -206,11 +221,7 @@ describe("Python adapter contracts shared with TypeScript", () => {
       "import sys; from sfci_py.runner import ambient_env_material as m; sys.stdout.buffer.write(m()[0].encode())",
       env,
     );
-    const fromTs = ambientEnvMaterial({
-      PATH: process.env["PATH"],
-      PYTHONDONTWRITEBYTECODE: "1",
-      ...env,
-    });
+    const fromTs = ambientEnvMaterial(adapterChildEnv(env));
     assert.equal(fromPython, fromTs);
     assert.ok(fromTs.includes("MY_FLAG=caf\u00e9 = 1\0") && fromTs.includes("MY_API_TOKEN\0"));
     for (const hidden of ["s3cret-value", "rotates", "abc"]) assert.ok(!fromTs.includes(hidden));
@@ -252,13 +263,9 @@ describe("Python adapter contracts shared with TypeScript", () => {
     for (const [key, value] of Object.entries(tracked)) {
       assert.ok(got.material.includes(`${key}=${value}\0`), key);
     }
-    const fromTs = ambientEnvMaterial({
-      PATH: process.env["PATH"],
-      PYTHONDONTWRITEBYTECODE: "1",
-      LC_CTYPE: "C.UTF-8",
-      ...env,
-    });
-    const fromPython = classify({ ...env, LC_CTYPE: "C.UTF-8" }).material;
+    const comparedEnv = { ...env, LC_CTYPE: "C.UTF-8" };
+    const fromTs = ambientEnvMaterial(adapterChildEnv(comparedEnv));
+    const fromPython = classify(comparedEnv).material;
     assert.equal(fromPython, fromTs);
   });
 });

@@ -26,8 +26,12 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from unittest import mock
 
 SFCI_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(SFCI_ROOT / "src" / "adapters" / "python"))
+from sfci_py.runner import is_secret_env_key  # noqa: E402
+
 ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
@@ -1698,6 +1702,487 @@ def run_standalone_python_council4_cases() -> int:
     return failures
 
 
+def run_standalone_python_subprocess_cases() -> int:
+    """Run 6 end-to-end cases (85-90) for exec'd child process tracking; return count of failures."""
+    failures = 0
+
+    def report(ok: bool, label: str, detail: str = "") -> None:
+        nonlocal failures
+        if not ok:
+            failures += 1
+        print(f"{'PASS' if ok else 'FAIL':10s} | subprocess       | {label}")
+        if not ok and detail:
+            print(detail[:3000])
+
+    def records(r: Path) -> dict[str, dict]:
+        p = r / ".sfci" / "graph.json"
+        return {t["name"]: t for t in json.loads(p.read_text(encoding="utf-8"))["tests"]} if p.exists() else {}
+
+    def catches(r: Path, expect: set[str], env: dict[str, str] | None = None) -> tuple[bool, str]:
+        """Ground truth must fail exactly `expect`, and a selective (not run-all) run must reproduce it."""
+        gt_rc, gt = run_pytest_ground_truth(r, env_overrides=env)
+        rc, out, logs = run_action_entry(r, "select", env_overrides=env)
+        failed = set(parse_pytest_failed(logs))
+        ok = gt_rc != 0 and set(gt) == expect and rc != 0 and expect <= failed and out.get("run-all") == "false"
+        return ok, f"expect={expect} gt={gt} sel={failed} out={out}\n{logs}"
+
+    def skips(r: Path, selected: str) -> tuple[bool, str]:
+        rc, out, logs = run_action_entry(r, "select")
+        ok = rc == 0 and out.get("run-all") == "false" and out.get("selected-tests") == selected
+        return ok, f"want selected={selected} out={out}\n{logs}"
+
+    # Case 85: a worker script run as a child is skippable, and each kind of input it reads is tracked
+    with tempfile.TemporaryDirectory(prefix="sfci-py-sp-85-") as td:
+        r = Path(td)
+        (r / "factory").mkdir()
+        (r / "data").mkdir()
+        files = {
+            "pure.py": "def add(a, b):\n    return a + b\n",
+            "data/cfg.json": '{"v": 1}',
+            "factory/lib.py": "def tag():\n    return 'lib-v1'\n",
+            "factory/worker.py": (
+                "import json, os\n"
+                "from pathlib import Path\n"
+                "from lib import tag\n"
+                "cfg = json.loads((Path(__file__).parents[1] / 'data' / 'cfg.json').read_text())\n"
+                "print('worker-v1', tag(), cfg['v'], os.environ.get('MY_CHILD_FLAG'))\n"
+            ),
+            "test_sp.py": (
+                "import subprocess, sys\n"
+                "from pathlib import Path\n"
+                "from pure import add\n"
+                "WORKER = Path(__file__).resolve().parent / 'factory' / 'worker.py'\n"
+                "def test_pure():\n"
+                "    assert add(1, 2) == 3\n"
+                "def test_worker():\n"
+                "    out = subprocess.run([sys.executable, str(WORKER)], capture_output=True, text=True, check=True)\n"
+                "    assert out.stdout.split() == ['worker-v1', 'lib-v1', '1', 'ok']\n"
+            ),
+        }
+        for rel, body in files.items():
+            (r / rel).write_text(body)
+        _init_git(r)
+        ok_env = {"MY_CHILD_FLAG": "ok"}
+        os.environ.update(ok_env)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        rec = records(r).get("test_worker", {})
+        raw = (r / ".sfci" / "graph.json").read_text(encoding="utf-8")
+        steps = [
+            ("record", rc_rec == 0 and rec.get("unskippable") is False and "MY_CHILD_FLAG" not in raw, f"{rec}\n{out_rec}"),
+            ("unchanged", *skips(r, "0")),
+        ]
+        (r / "pure.py").write_text("def add(a, b):\n    return b + a\n")
+        steps.append(("unrelated edit", *skips(r, "1")))
+        (r / "pure.py").write_text(files["pure.py"])
+        for label, rel, old, new in (
+            ("worker edit", "factory/worker.py", "worker-v1", "worker-v2"),
+            ("worker import edit", "factory/lib.py", "lib-v1", "lib-v2"),
+            ("worker data edit", "data/cfg.json", "1", "2"),
+        ):
+            (r / rel).write_text(files[rel].replace(old, new))
+            steps.append((label, *catches(r, {"test_sp.py::test_worker"})))
+            (r / rel).write_text(files[rel])
+        steps.append(("inherited env", *catches(r, {"test_sp.py::test_worker"}, {"MY_CHILD_FLAG": "bad"})))
+        os.environ.pop("MY_CHILD_FLAG")
+        steps.append(("unset env", *catches(r, {"test_sp.py::test_worker"})))
+        bad = [(label, detail) for label, ok, detail in steps if not ok]
+        report(not bad, "85. Child worker script skippable; its code, imports, data, and inherited env are caught", str(bad))
+
+    # Case 86: files outside the repo that predate the run are untracked, so the reader stays unskippable
+    with (
+        tempfile.TemporaryDirectory(prefix="sfci-py-sp-86-") as td,
+        tempfile.TemporaryDirectory(prefix="sfci-py-sp-ext-") as ext_td,
+    ):
+        r = Path(td)
+        ext_cfg = Path(ext_td) / "external.cfg"
+        ext_flag = Path(ext_td) / "external.flag"
+        ext_cfg.write_text("v1")
+        (r / "test_ext.py").write_text(
+            "import os, subprocess\n"
+            f"CFG = {str(ext_cfg)!r}\n"
+            "def cat(path):\n"
+            "    return subprocess.run(['cat', path], capture_output=True, text=True, check=True).stdout\n"
+            "def test_read():\n"
+            "    assert cat(CFG) == 'v1'\n"
+            "def test_read_via_link(tmp_path):\n"
+            "    (tmp_path / 'link').symlink_to(CFG)\n"
+            "    assert cat(str(tmp_path / 'link')) == 'v1'\n"
+            "def test_absent():\n"
+            f"    assert os.system('test ! -f {ext_flag}') == 0\n"
+            "def test_scratch(tmp_path):\n"
+            "    (tmp_path / 'f').write_text('mine')\n"
+            "    assert cat(str(tmp_path / 'f')) == 'mine'\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        flags = {n: t["unskippable"] for n, t in records(r).items()}
+        want = {"test_read": True, "test_read_via_link": True, "test_absent": True, "test_scratch": False}
+        ext_cfg.write_text("v2")
+        ext_flag.write_text("x")
+        ok, detail = catches(
+            r, {"test_ext.py::test_read", "test_ext.py::test_read_via_link", "test_ext.py::test_absent"}
+        )
+        report(
+            rc_rec == 0 and flags == want and ok,
+            "86. Child reading a pre-existing outside file stays unskippable; tmp_path children do not",
+            f"flags={flags}\n{out_rec}\n{detail}",
+        )
+
+    # Case 87: a child left running by one test serves a later one over a pipe, with no new syscalls
+    # that reveal it. Its code must be a dependency of both tests.
+    with tempfile.TemporaryDirectory(prefix="sfci-py-sp-87-") as td:
+        r = Path(td)
+        echo = "import sys\nfor line in sys.stdin:\n    print('v1:' + line.strip(), flush=True)\n"
+        (r / "echo.py").write_text(echo)
+        (r / "test_daemon.py").write_text(
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            "STATE = {}\n"
+            "def ask(word):\n"
+            "    if 'p' not in STATE:\n"
+            "        STATE['p'] = subprocess.Popen(\n"
+            "            [sys.executable, str(Path(__file__).with_name('echo.py'))],\n"
+            "            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n"
+            "    STATE['p'].stdin.write(word + '\\n')\n"
+            "    STATE['p'].stdin.flush()\n"
+            "    return STATE['p'].stdout.readline().strip()\n"
+            "def test_first():\n    assert ask('a') == 'v1:a'\n"
+            "def test_second():\n    assert ask('b') == 'v1:b'\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        flags = {n: t["unskippable"] for n, t in records(r).items()}
+        skip_ok, skip_detail = skips(r, "0")
+        (r / "echo.py").write_text(echo.replace("v1", "v2"))
+        ok, detail = catches(r, {"test_daemon.py::test_first", "test_daemon.py::test_second"})
+        report(
+            rc_rec == 0 and flags == {"test_first": False, "test_second": False} and skip_ok and ok,
+            "87. Child process kept alive across tests is a dependency of every test it serves",
+            f"flags={flags}\n{out_rec}\n{skip_detail}\n{detail}",
+        )
+
+    # Case 88: a session-scoped server child is reached over loopback, and the repo file it serves is tracked
+    with tempfile.TemporaryDirectory(prefix="sfci-py-sp-88-") as td:
+        r = Path(td)
+        (r / "payload.txt").write_text("v1")
+        (r / "srv.py").write_text(
+            "import socketserver\n"
+            "from pathlib import Path\n"
+            "class H(socketserver.BaseRequestHandler):\n"
+            "    def handle(self):\n"
+            "        self.request.sendall(Path(__file__).with_name('payload.txt').read_bytes())\n"
+            "with socketserver.TCPServer(('0.0.0.0', 0), H) as s:\n"
+            "    print(s.server_address[1], flush=True)\n"
+            "    s.serve_forever()\n"
+        )
+        (r / "test_srv.py").write_text(
+            "import socket, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "import pytest\n"
+            "@pytest.fixture(scope='session')\n"
+            "def port():\n"
+            "    p = subprocess.Popen([sys.executable, str(Path(__file__).with_name('srv.py'))],\n"
+            "                         stdout=subprocess.PIPE, text=True)\n"
+            "    yield int(p.stdout.readline())\n"
+            "    p.kill()\n"
+            "    p.wait()\n"
+            "@pytest.mark.parametrize('n', [1, 2])\n"
+            "def test_fetch(port, n):\n"
+            "    with socket.create_connection(('127.0.0.1', port), timeout=5) as c:\n"
+            "        assert c.recv(64) == b'v1'\n"
+            "def test_other():\n    assert True\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        flags = {n: t["unskippable"] for n, t in records(r).items()}
+        skip_ok, skip_detail = skips(r, "0")
+        (r / "payload.txt").write_text("v2")
+        ok, detail = catches(r, {"test_srv.py::test_fetch[1]", "test_srv.py::test_fetch[2]"})
+        report(
+            rc_rec == 0 and len(flags) == 3 and not any(flags.values()) and skip_ok and ok,
+            "88. Server child of a session fixture is skippable over loopback; its repo file is caught",
+            f"flags={flags}\n{out_rec}\n{skip_detail}\n{detail}",
+        )
+
+    # Case 89: code that runs in a forked child without execve is invisible, so it stays unskippable:
+    # a repo preexec_fn, a bare os.fork, and a child started while a conftest is imported.
+    with tempfile.TemporaryDirectory(prefix="sfci-py-sp-89-") as td:
+        r = Path(td)
+        (r / "sub").mkdir()
+        hooks = "import os\ndef pre():\n    os.environ['X'] = '1'\ndef child():\n    os._exit(0)\n"
+        (r / "hooks.py").write_text(hooks)
+        (r / "sub" / "tool.sh").write_text("echo v1\n")
+        (r / "sub" / "conftest.py").write_text(
+            "import subprocess\n"
+            "from pathlib import Path\n"
+            "OUT = subprocess.run(['sh', str(Path(__file__).with_name('tool.sh'))], capture_output=True, text=True).stdout\n"
+            "import pytest\n"
+            "@pytest.fixture\ndef tool_out():\n    return OUT\n"
+        )
+        (r / "sub" / "test_conf.py").write_text("def test_conf(tool_out):\n    assert tool_out == 'v1\\n'\n")
+        (r / "test_fork.py").write_text(
+            "import os, subprocess\n"
+            "import hooks\n"
+            "def test_preexec():\n"
+            "    subprocess.run(['true'], preexec_fn=hooks.pre, check=True)\n"
+            "def test_fork():\n"
+            "    pid = os.fork()\n"
+            "    if pid == 0:\n"
+            "        hooks.child()\n"
+            "    assert os.waitpid(pid, 0)[1] == 0\n"
+            "def test_setsid():\n"
+            "    subprocess.run(['true'], preexec_fn=os.setsid, check=True)\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        flags = {n: t["unskippable"] for n, t in records(r).items()}
+        want = {"test_conf": True, "test_preexec": True, "test_fork": True, "test_setsid": False}
+        (r / "hooks.py").write_text(
+            "import os\ndef pre():\n    raise RuntimeError('x')\ndef child():\n    os._exit(3)\n"
+        )
+        (r / "sub" / "tool.sh").write_text("echo v2\n")
+        gt_rc, gt = run_pytest_ground_truth(r)
+        rc, _, logs = run_action_entry(r, "select")
+        failed = set(parse_pytest_failed(logs))
+        report(
+            rc_rec == 0 and flags == want and gt_rc != 0 and len(gt) == 3 and rc != 0 and set(gt) <= failed,
+            "89. preexec_fn, bare fork, and conftest-import children stay unskippable and are caught",
+            f"flags={flags} gt={gt} sel={failed}\n{out_rec}\n{logs}",
+        )
+
+    # Case 90: an inherited secret or a missing HMAC key makes the inherited env unverifiable
+    with tempfile.TemporaryDirectory(prefix="sfci-py-sp-90-") as td:
+        r = Path(td)
+        (r / "test_env.py").write_text(
+            "import subprocess, sys\n"
+            "CODE = \"import os; print(os.environ.get('MY_API_TOKEN'))\"\n"
+            "def test_child():\n"
+            "    out = subprocess.run([sys.executable, '-c', CODE], capture_output=True, text=True).stdout\n"
+            "    assert out.strip() in ('None', 'gauntlet-tok-aaaa')\n"
+            "def test_plain():\n    assert True\n"
+        )
+        _init_git(r)
+        good = {"MY_API_TOKEN": "gauntlet-tok-aaaa"}
+        bad_tok = {"MY_API_TOKEN": "gauntlet-tok-bbbb"}
+        rc_a, _, out_a = run_action_entry(r, "record")
+        clean = records(r).get("test_child", {}).get("unskippable")
+        # The secret did not exist at record time
+        ok_new, detail_new = catches(r, {"test_env.py::test_child"}, bad_tok)
+        (r / ".sfci" / "graph.json").unlink()
+        rc_b, _, out_b = run_action_entry(r, "record", env_overrides=good)
+        raw = (r / ".sfci" / "graph.json").read_text(encoding="utf-8")
+        secret_flag = records(r).get("test_child", {}).get("unskippable")
+        ok_rot, detail_rot = catches(r, {"test_env.py::test_child"}, bad_tok)
+        (r / ".sfci" / "graph.json").unlink()
+        rc_c, _, out_c = run_action_entry(r, "record", hmac_key=None)
+        nokey_flag = records(r).get("test_child", {}).get("unskippable")
+        report(
+            rc_a == rc_b == rc_c == 0
+            and (clean, secret_flag, nokey_flag) == (False, True, True)
+            and "gauntlet-tok" not in raw
+            and ok_new
+            and ok_rot,
+            "90. Child inheriting an ambient secret, or no HMAC key, fails open without leaking the value",
+            f"clean={clean} secret={secret_flag} nokey={nokey_flag}\n{detail_new}\n{detail_rot}\n{out_a}{out_b}{out_c}",
+        )
+
+    return failures
+
+
+def run_standalone_python_incremental_cases() -> int:
+    """Run 4 end-to-end incremental record cases (91-94) and return count of failures."""
+    failures = 0
+    push_main = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+
+    def report(ok: bool, label: str, detail: str = "") -> None:
+        nonlocal failures
+        if not ok:
+            failures += 1
+        print(f"{'PASS' if ok else 'FAIL':10s} | incremental      | {label}")
+        if not ok and detail:
+            print(detail[:3000])
+
+    def commit(r: Path) -> str:
+        subprocess.check_call(["git", "add", "-A", ":!.sfci"], cwd=str(r))
+        subprocess.check_call(["git", "commit", "-q", "--allow-empty", "-m", "change"], cwd=str(r))
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(r), text=True).strip()
+
+    def load(r: Path) -> tuple[dict, set[str]]:
+        g = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+        return g, {t["id"] for t in g["tests"]}
+
+    def scaffold(r: Path) -> None:
+        for mod in ("a", "b", "c"):
+            (r / f"{mod}.py").write_text(f"def fn():\n    return '{mod}1'\n")
+            (r / f"test_{mod}.py").write_text(f"import {mod}\ndef test_{mod}():\n    assert {mod}.fn()[0] == '{mod}'\n")
+        (r / "README.md").write_text("v1\n")
+        (r / "worker.py").write_text("import os\nprint(os.environ.get('INC_FLAG', 'unset'))\n")
+        (r / "test_env.py").write_text(
+            "import os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "def test_env():\n    assert os.environ.get('INC_DIRECT', 'x') == 'x'\n"
+            "def test_child():\n"
+            "    w = str(Path(__file__).with_name('worker.py'))\n"
+            "    assert subprocess.check_output([sys.executable, w], text=True).strip() == 'unset'\n"
+        )
+        _init_git(r)
+
+    def catches(r: Path, rel: str, body: str, expect: str) -> tuple[bool, str]:
+        orig = (r / rel).read_text()
+        (r / rel).write_text(body)
+        gt_rc, gt = run_pytest_ground_truth(r)
+        rc, out, logs = run_action_entry(r, "select")
+        (r / rel).write_text(orig)
+        failed = parse_pytest_failed(logs)
+        ok = gt_rc != 0 and gt == [expect] and rc != 0 and failed == [expect] and out.get("run-all") == "false"
+        return ok, f"gt={gt} sel={failed} out={out}\n{logs}"
+
+    def incremental_flow(r: Path, pytest_args: str) -> tuple[bool, str]:
+        def record() -> tuple[int, dict[str, str], str]:
+            return run_action_entry(r, "auto", env_overrides=push_main, pytest_args=pytest_args)
+
+        rc0, out0, log0 = record()
+        g0, ids0 = load(r)
+        # One module edited, one test deleted, one test added
+        (r / "a.py").write_text("def fn():\n    return 'a2'\n")
+        (r / "test_c.py").unlink()
+        (r / "c.py").unlink()
+        (r / "d.py").write_text("def fn():\n    return 'd1'\n")
+        (r / "test_d.py").write_text("import d\ndef test_d():\n    assert d.fn()[0] == 'd'\n")
+        return rc0 == 0 and out0.get("run-all") == "true" and len(ids0) == 5, f"{out0}\n{log0}"
+
+    # Case 91: a commit that edits, deletes, and adds re-records only what changed
+    for case, pytest_args in ((91, "-q --tb=no"), (92, "-q --tb=no -n 2")):
+        if case == 92 and subprocess.run([PY_BIN, "-c", "import xdist"], capture_output=True).returncode != 0:
+            print("SKIP       | incremental      | 92. pytest-xdist not installed; incremental -n 2 not exercised")
+            continue
+        with tempfile.TemporaryDirectory(prefix=f"sfci-py-inc-{case}-") as td:
+            r = Path(td)
+            scaffold(r)
+            base_ok, base_detail = incremental_flow(r, pytest_args)
+            # d.py is an unknown source, which selection must refuse to reason about
+            commit(r)
+            rc1, out1, log1 = run_action_entry(r, "auto", env_overrides=push_main, pytest_args=pytest_args)
+            unknown_ok = rc1 == 0 and out1.get("run-all") == "true"
+            # Now edit b, drop test_d.py, and add a test in a new file for known code. test_child
+            # is selected too: its interpreter lists the repo root to import, and that changed.
+            (r / "b.py").write_text("def fn():\n    return 'b2'\n")
+            (r / "test_d.py").unlink()
+            (r / "test_e.py").write_text("import a\ndef test_e():\n    assert a.fn() == 'a2'\n")
+            head = commit(r)
+            rc2, out2, log2 = run_action_entry(r, "auto", env_overrides=push_main, pytest_args=pytest_args)
+            graph, ids = load(r)
+            inc_ok = (
+                rc2 == 0
+                and out2.get("run-all") == "false"
+                and (out2.get("total-tests"), out2.get("selected-tests"), out2.get("skipped-tests")) == ("5", "3", "2")
+                and out2.get("should-save-cache") == "true"
+                and "record (incremental)" in log2
+                and graph["baseCommit"] == head
+                and ids
+                == {"test_a.py::test_a", "test_b.py::test_b", "test_e.py::test_e", "test_env.py::test_env", "test_env.py::test_child"}
+                and "test_d.py" not in graph["testFileHashes"]
+                and GAUNTLET_HMAC_KEY not in json.dumps(graph)
+            )
+            if case == 92:
+                run_args = {"pytest_args": pytest_args}
+                rc3, out3, log3 = run_action_entry(r, "select", **run_args)
+            else:
+                rc3, out3, log3 = run_action_entry(r, "select")
+            idle_ok = rc3 == 0 and out3.get("selected-tests") == "0"
+            details = [base_detail, f"{out1}\n{log1}", f"{out2}\n{sorted(ids)}\n{log2}", f"{out3}\n{log3}"]
+            oks = [base_ok, unknown_ok, inc_ok, idle_ok]
+            if case == 91:
+                # Regressions in a kept test, a re-recorded test, a new test, and a kept child's env
+                for rel, body, expect in (
+                    ("worker.py", "print('broken')\n", "test_env.py::test_child"),
+                    ("b.py", "def fn():\n    return 'x'\n", "test_b.py::test_b"),
+                ):
+                    ok, detail = catches(r, rel, body, expect)
+                    oks.append(ok)
+                    details.append(detail)
+                (r / "a.py").write_text("def fn():\n    return 'zz'\n")
+                gt_rc, gt = run_pytest_ground_truth(r)
+                rc, out, logs = run_action_entry(r, "select")
+                oks.append(
+                    gt == ["test_a.py::test_a", "test_e.py::test_e"] and parse_pytest_failed(logs) == gt and out.get("run-all") == "false"
+                )
+                details.append(f"gt={gt} out={out}\n{logs}")
+                (r / "a.py").write_text("def fn():\n    return 'a2'\n")
+                for key, expect in (("INC_FLAG", "test_env.py::test_child"), ("INC_DIRECT", "test_env.py::test_env")):
+                    gt_rc, gt = run_pytest_ground_truth(r, {key: "bad"})
+                    rc, out, logs = run_action_entry(r, "select", env_overrides={key: "bad"})
+                    oks.append(gt == [expect] and expect in parse_pytest_failed(logs) and out.get("run-all") == "false")
+                    details.append(f"gt={gt} out={out}\n{logs}")
+            report(
+                all(oks),
+                f"{case}. Incremental record merges, prunes, and adds tests, and later selects still catch regressions"
+                + (" (xdist -n 2)" if case == 92 else ""),
+                f"oks={oks}\n" + "\n".join(d for ok, d in zip(oks, details) if not ok),
+            )
+
+    # Case 93: nothing affected runs no test bodies yet advances baseCommit
+    with tempfile.TemporaryDirectory(prefix="sfci-py-inc-93-") as td:
+        r = Path(td)
+        scaffold(r)
+        run_action_entry(r, "auto", env_overrides=push_main)
+        (r / "README.md").write_text("v2\n")
+        (r / "a.py").write_text("# benign comment\ndef fn():\n    return 'a1'\n")
+        head = commit(r)
+        rc1, out1, log1 = run_action_entry(r, "auto", env_overrides=push_main)
+        graph, ids = load(r)
+        zero_ok = (
+            rc1 == 0
+            and (out1.get("run-all"), out1.get("selected-tests"), out1.get("skipped-tests")) == ("false", "0", "5")
+            and out1.get("skip-pct") == "100.0"
+            and out1.get("should-save-cache") == "true"
+            and graph["baseCommit"] == head
+            and len(ids) == 5
+            and " passed" not in log1
+        )
+        ok_a, d_a = catches(r, "a.py", "def fn():\n    return 'x'\n", "test_a.py::test_a")
+        ok_c, d_c = catches(r, "worker.py", "print('broken')\n", "test_env.py::test_child")
+        report(
+            zero_ok and ok_a and ok_c,
+            "93. Incremental record with 0 affected tests refreshes baseCommit and still catches regressions",
+            f"zero_ok={zero_ok} {out1}\n{log1}\n{d_a}\n{d_c}",
+        )
+
+    # Case 94: a failing affected test keeps the old graph; a conftest change records everything
+    with tempfile.TemporaryDirectory(prefix="sfci-py-inc-94-") as td:
+        r = Path(td)
+        scaffold(r)
+        run_action_entry(r, "auto", env_overrides=push_main)
+        before = (r / ".sfci" / "graph.json").read_text(encoding="utf-8")
+        (r / "a.py").write_text("def fn():\n    return 'x'\n")
+        commit(r)
+        gt_rc, gt = run_pytest_ground_truth(r)
+        rc1, out1, log1 = run_action_entry(r, "auto", env_overrides=push_main)
+        fail_ok = (
+            gt == ["test_a.py::test_a"]
+            and rc1 != 0
+            and parse_pytest_failed(log1) == gt
+            and out1.get("should-save-cache") == "false"
+            and (r / ".sfci" / "graph.json").read_text(encoding="utf-8") == before
+        )
+        (r / "a.py").write_text("def fn():\n    return 'a1'\n")
+        (r / "conftest.py").write_text("X = 1\n")
+        head = commit(r)
+        rc2, out2, log2 = run_action_entry(r, "auto", env_overrides=push_main)
+        graph, ids = load(r)
+        full_ok = rc2 == 0 and out2.get("run-all") == "true" and len(ids) == 5 and graph["baseCommit"] == head
+        (r / ".sfci" / "graph.json").write_text('{"version": 2}', encoding="utf-8")
+        rc3, out3, log3 = run_action_entry(r, "auto", env_overrides=push_main)
+        corrupt_ok = rc3 == 0 and out3.get("run-all") == "true" and len(load(r)[1]) == 5
+        report(
+            fail_ok and full_ok and corrupt_ok,
+            "94. Incremental record reports failures without saving and falls back to full on conftest or corrupt cache",
+            f"fail_ok={fail_ok} {out1}\nfull_ok={full_ok} {out2}\ncorrupt_ok={corrupt_ok} {out3}\n{log1}\n{log2}\n{log3}",
+        )
+
+    return failures
+
+
 def main() -> int:
     service_state = {"http_body": b"ok-v1", "tcp_body": b"pong-v1\n"}
 
@@ -1755,7 +2240,11 @@ def main() -> int:
             assert '"envHmacKey"' not in raw_graph_text, "Legacy envHmacKey field found in graph.json!"
             baseline_graph = json.loads(raw_graph_text)
             assert baseline_graph["envSnapshot"].get("SFCI_OPT_FLAG") is None and "SFCI_OPT_FLAG" in baseline_graph["envSnapshot"]
-            assert "." not in baseline_graph["dirHashes"], "dirHashes['.'] should not be recorded from pytest collection!"
+            # Collection would leak "." into every test, so check one that runs before any child
+            # process: a Python 3.14 pool worker legitimately lists the repo root to import.
+            table = baseline_graph["stringTable"]
+            first = next(t for t in baseline_graph["tests"] if t["name"] == "test_util_0")
+            assert "." not in [table[i] for i in first["dirReads"]], "pytest collection leaked dirReads '.'"
 
             orig_files: dict[Path, bytes | str] = {}
             for p in root.rglob("*"):
@@ -1941,8 +2430,15 @@ def main() -> int:
             reset_repo()
             failed_cases += run_standalone_python_council3_cases()
             failed_cases += run_standalone_python_council4_cases()
+            # Children inherit the ambient env, and a secret-like variable there correctly makes
+            # them unskippable. Drop those so results do not depend on the developer's shell.
+            with mock.patch.dict(os.environ):
+                for key in [k for k in os.environ if is_secret_env_key(k)]:
+                    del os.environ[key]
+                failed_cases += run_standalone_python_subprocess_cases()
+                failed_cases += run_standalone_python_incremental_cases()
 
-            total_py = len(cases) + 7 + 27
+            total_py = len(cases) + 7 + 27 + 6 + 4
             print(
                 f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "

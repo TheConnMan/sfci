@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, it } from "node:test";
 import * as NodeURL from "node:url";
+import { ambientEnvMaterial } from "./adapters/shared/crypto.ts";
 
 const REPO_ROOT = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
 const ACTION_ENTRY = NodePath.join(REPO_ROOT, "src/action-entry.ts");
@@ -168,5 +169,50 @@ describe("action-entry merge_group behavior", () => {
       yml,
       /github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \|\| github\.sha/,
     );
+  });
+});
+
+describe("Python adapter contracts shared with TypeScript", () => {
+  const runAdapter = (code: string, env: Record<string, string>): string =>
+    execFileSync("python3", ["-c", code], {
+      cwd: NodePath.join(REPO_ROOT, "src/adapters/python"),
+      encoding: "utf-8",
+      env: { PATH: process.env["PATH"], PYTHONDONTWRITEBYTECODE: "1", ...env },
+    });
+
+  it("traces the syscalls the Python strace parser expects", () => {
+    const spec = runAdapter(
+      "from sfci_py.strace_tracer import SYSCALL_SPEC; print(SYSCALL_SPEC, end='')",
+      {},
+    );
+    assert.ok(
+      NodeFS.readFileSync(ACTION_ENTRY, "utf-8").includes(`"${spec}"`),
+      "STRACE_SYSCALL_SPEC in action-entry.ts differs from SYSCALL_SPEC in strace_tracer.py",
+    );
+  });
+
+  it("digests the ambient env identically and never includes a secret value", () => {
+    const env = {
+      MY_FLAG: "caf\u00e9 = 1",
+      EMPTY: "",
+      GITHUB_SHA: "abc",
+      SFCI_HMAC_KEY: "k",
+      ACTIONS_RUNTIME_TOKEN: "rotates",
+      MY_API_TOKEN: "s3cret-value",
+      LC_CTYPE: "C.UTF-8",
+      PYTHONCOERCECLOCALE: "0",
+    };
+    const fromPython = runAdapter(
+      "import sys; from sfci_py.runner import ambient_env_material as m; sys.stdout.buffer.write(m()[0].encode())",
+      env,
+    );
+    const fromTs = ambientEnvMaterial({
+      PATH: process.env["PATH"],
+      PYTHONDONTWRITEBYTECODE: "1",
+      ...env,
+    });
+    assert.equal(fromPython, fromTs);
+    assert.ok(fromTs.includes("MY_FLAG=caf\u00e9 = 1\0") && fromTs.includes("MY_API_TOKEN\0"));
+    for (const hidden of ["s3cret-value", "rotates", "abc"]) assert.ok(!fromTs.includes(hidden));
   });
 });

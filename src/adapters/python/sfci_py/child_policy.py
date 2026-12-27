@@ -1,0 +1,125 @@
+"""
+Path policy for exec'd child processes traced by strace.
+
+A test that spawns `git`, a worker script, or a local server is only skippable when every
+file the child touched is either tracked in the graph, produced inside the traced run, or part
+of the read-only OS / interpreter install. Everything else fails open to `unskippable`.
+"""
+from __future__ import annotations
+
+import os
+import re
+import site
+import sys
+from pathlib import Path
+
+_OS_ROOTS = (
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/bin",
+    "/sbin",
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run/systemd",
+    "/var/run/nscd",
+    "/var/cache/fontconfig",
+)
+_HOME_CACHE_ROOTS = (
+    ".cache/ms-playwright",
+    ".cache/fontconfig",
+    ".cache/pip",
+    ".local/share/fonts",
+)
+# Repository discovery walks every parent directory probing for these names.
+_GIT_DISCOVERY_NAMES = {".git", "HEAD"}
+# CPython startup probes `lib/python312.zip` next to every ancestor of the interpreter.
+_PYTHON_ZIP_RE = re.compile(r"python\d+\.zip")
+
+
+def path_and_ancestors(path: str) -> list[str]:
+    """Return an absolute normalized path followed by each of its ancestors up to '/'."""
+    out = [path]
+    while path not in ("/", ""):
+        path = os.path.dirname(path)
+        out.append(path)
+    return out
+
+
+def _prefix_aliases() -> list[str]:
+    """Other spellings of the interpreter prefix along the `python` symlink chain.
+
+    uv points a venv at `cpython-3.12-linux/bin/python`, itself a link to `cpython-3.12.4-linux`.
+    """
+    real_prefixes = {os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)}
+    aliases: list[str] = []
+    hop = sys.executable
+    for _ in range(8):
+        prefix = os.path.dirname(os.path.dirname(hop))
+        if os.path.realpath(prefix) in real_prefixes:
+            aliases.append(prefix)
+        if not os.path.islink(hop):
+            break
+        hop = os.path.normpath(os.path.join(os.path.dirname(hop), os.readlink(hop)))
+    return aliases
+
+
+class ChildPathPolicy:
+    """Decide whether a path outside the repo is safe, hash-tracked, or an unknown input."""
+
+    def __init__(self, repo_root: Path, repo_packages: set[str] | None = None):
+        self.repo_root = str(repo_root)
+        self.repo_packages = repo_packages or set()
+        self.home = os.path.normpath(os.environ.get("HOME") or os.path.expanduser("~"))
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(self.home, ".config")
+        self._git_config_paths = {os.path.join(self.home, ".gitconfig")} | {
+            os.path.join(xdg, "git", name) for name in ("config", "attributes", "ignore")
+        }
+        self.path_dirs = {
+            os.path.normpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p)
+        }
+        roots = set(_OS_ROOTS)
+        roots.update(os.path.join(self.home, rel) for rel in _HOME_CACHE_ROOTS)
+        roots.update((sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix))
+        roots.update(_prefix_aliases())
+        # The adapter directory reaches children through the PYTHONPATH that sfci itself sets.
+        roots.add(str(Path(__file__).resolve().parents[1]))
+        if site.ENABLE_USER_SITE:
+            roots.add(site.getusersitepackages())
+        roots.update([os.path.realpath(r) for r in roots])
+        self._safe_roots = {os.path.normpath(r) for r in roots} - {"/", self.home}
+        self.known_dirs: set[str] = set()
+        for base in (self.repo_root, self.home, *self._safe_roots, *self.path_dirs):
+            self.known_dirs.update(path_and_ancestors(base))
+
+    def is_safe(self, path: str) -> bool:
+        return any(p in self._safe_roots for p in path_and_ancestors(path))
+
+    def shadows_repo_package(self, path: str) -> bool:
+        """True for an installed (non-editable) copy of a package this repo owns."""
+        for marker in ("/site-packages/", "/dist-packages/"):
+            if marker in path:
+                first = path.split(marker, 1)[1].split("/", 1)[0]
+                return first.removesuffix(".py") in self.repo_packages
+        return False
+
+    def is_hash_tracked(self, path: str, missing: bool) -> bool:
+        """Outside inputs recorded as `../` assets, so creating or editing them reruns the test.
+
+        Covers user git config plus negative lookups that nearly every tool performs: PATH
+        probes, dotfiles under HOME, git's upward repository discovery, Python startup, and
+        paths below a directory that does not exist at all (such as a stale library RPATH).
+        """
+        if path in self._git_config_paths:
+            return True
+        if not missing:
+            return False
+        return (
+            path.startswith(self.home + "/")
+            or os.path.dirname(path) in self.path_dirs
+            or os.path.basename(path) in _GIT_DISCOVERY_NAMES
+            or _PYTHON_ZIP_RE.fullmatch(os.path.basename(path)) is not None
+            or not os.path.lexists(os.path.dirname(path))
+        )

@@ -13,6 +13,7 @@ import { OxcAstHasher } from "../ts/oxc-hasher.ts";
 import { computeVitestConfigFingerprint } from "../ts/vitest-runner.ts";
 import { GitVcsAdapter } from "../vcs/git-vcs.ts";
 import {
+  AMBIENT_ENV_SENTINEL,
   hashDirListing,
   hashRawFile,
   hmacEnvValue,
@@ -141,7 +142,10 @@ export function buildWorkspaceSnapshot(
       envHmacValid = false;
     } else {
       for (const key of envKeys) {
-        currentEnv[key] = hmacEnvValue(activeHmacKey, resolveEnvValueForHmac(key));
+        // pytest hands over the digest of its startup env, before conftest edited os.environ
+        const handedOver =
+          key === AMBIENT_ENV_SENTINEL ? process.env["SFCI_AMBIENT_ENV_DIGEST"] : undefined;
+        currentEnv[key] = handedOver || hmacEnvValue(activeHmacKey, resolveEnvValueForHmac(key));
       }
     }
   }

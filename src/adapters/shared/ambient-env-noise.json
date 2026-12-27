@@ -1,0 +1,23 @@
+{
+  "exact": [
+    "_",
+    "SHLVL",
+    "PWD",
+    "OLDPWD",
+    "TERM",
+    "COLUMNS",
+    "LINES",
+    "HOSTNAME",
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "ImageOS",
+    "ImageVersion",
+    "PYTHONPATH",
+    "PYTHONDONTWRITEBYTECODE",
+    "SSH_AUTH_SOCK",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DESKTOP_SESSION"
+  ],
+  "harnessPrefixes": ["SFCI_", "PYTEST_", "ACTIONS_", "XDG_SESSION_"],
+  "volatilePrefixes": ["GITHUB_", "RUNNER_", "SYSTEMD_", "MEMORY_PRESSURE_"]
+}

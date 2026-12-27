@@ -2,7 +2,7 @@ name: "sfci"
 description: "Stupid fast and simple CI. Test only what changed."
 inputs:
   mode:
-    description: "auto (record on default branch, select on PR, audit on merge_group), record, select, or audit"
+    description: "auto (record on default branch, incrementally for pytest when a graph is cached, select on PR, audit on merge_group), record, select, or audit"
     required: false
     default: "auto"
   language:
@@ -26,7 +26,7 @@ inputs:
     required: false
     default: "0"
   hmac-key:
-    description: "Optional HMAC key for digesting non-secret env vars (never written to cache)"
+    description: "Optional HMAC key for digesting non-secret env vars (never written to cache). Without it, tests that read env vars or spawn subprocesses always run"
     required: false
     default: ""
   python-bin:
@@ -62,7 +62,7 @@ outputs:
     description: "Effective execution mode (record, select, or audit)"
     value: ${{ steps.sfci.outputs.mode }}
   run-all:
-    description: "true when sfci ran the full suite (record mode or fail-open)"
+    description: "true when sfci ran the full suite (full recording or fail-open); false for select and incremental record"
     value: ${{ steps.sfci.outputs.run-all }}
   total-tests:
     description: "Total discovered tests"

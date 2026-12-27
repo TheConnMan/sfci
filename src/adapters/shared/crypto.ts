@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import { isSecretEnvKey } from "../../domain/selector.ts";
+import ambientNoise from "./ambient-env-noise.json" with { type: "json" };
 
 export function sha16(data: string | Buffer): string {
   return NodeCrypto.createHash("sha256").update(data).digest("hex").slice(0, 16);
@@ -125,7 +127,34 @@ function isEnvKeysChurnName(name: string): boolean {
   return ENV_KEYS_CHURN_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
 
+/**
+ * Synthetic env key carried by Python tests that ran an exec'd child process, which inherits
+ * the whole environment without any observable read.
+ */
+export const AMBIENT_ENV_SENTINEL = "__SFCI_AMBIENT_ENV__";
+
+const AMBIENT_NOISE_EXACT = new Set(ambientNoise.exact);
+
+/**
+ * Canonical non-secret ambient environment. Mirrors `ambient_env_material` in runner.py byte
+ * for byte. Secret-like variables contribute only their names, never their values.
+ */
+export function ambientEnvMaterial(env: NodeJS.ProcessEnv): string {
+  const parts: string[] = [];
+  for (const key of Object.keys(env).sort()) {
+    if (AMBIENT_NOISE_EXACT.has(key)) continue;
+    if (ambientNoise.harnessPrefixes.some((prefix) => key.startsWith(prefix))) continue;
+    if (isSecretEnvKey(key)) {
+      parts.push(`${key}\0`);
+    } else if (!ambientNoise.volatilePrefixes.some((prefix) => key.startsWith(prefix))) {
+      parts.push(`${key}=${env[key] ?? ""}\0`);
+    }
+  }
+  return parts.join("");
+}
+
 export function resolveEnvValueForHmac(key: string): string | undefined {
+  if (key === AMBIENT_ENV_SENTINEL) return ambientEnvMaterial(process.env);
   if (key === ENV_KEYS_SENTINEL) {
     return Object.keys(process.env)
       .filter((k) => !isEnvKeysChurnName(k))

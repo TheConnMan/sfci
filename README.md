@@ -2,8 +2,6 @@
 
 # Stupid fast and simple CI. Test only what changed.
 
-[Save the logo](sfci.svg?raw=true) and open it locally in a browser to roll the drum one click at a time.
-
 Most teams spend weeks tuning path filters, matrix shards, and custom caching rules just to keep pull request CI bearable. Every time a shared utility or monorepo package changes, the filters either run too much or quietly miss a broken test.
 
 `sfci` replaces hand-maintained CI filters with deterministic dependency-graph test and lint selection on stock GitHub Actions runners (`ubuntu-latest`, standard `actions/cache`, zero custom containers). On `main`, `sfci` records which functions, modules, files, directories, and environment variables every test actually touched. On every pull request, `sfci` hashes each changed file's normalized runtime AST and runs only the tests and lint targets whose real inputs changed, failing open to the full suite whenever anything is unknown, corrupt, or ambiguous.
@@ -66,9 +64,9 @@ SFCI_INPUT_MODE=record SFCI_INPUT_LANGUAGE=auto SFCI_INPUT_SCOPE=. node src/acti
 SFCI_INPUT_MODE=select SFCI_INPUT_LANGUAGE=auto SFCI_INPUT_SCOPE=. node src/action-entry.ts
 ```
 
-## How we guarantee affected tests run
+## When sfci runs the full suite
 
-The first question any senior engineer asks is simple: how do you know a real regression will not slip through? `sfci` is engineered fail-open across five explicit layers rather than relying on static import heuristics.
+The first question any senior engineer asks is simple: how do you know a real regression will not slip through? Rather than promising impossible static guarantees, `sfci` measures dependency recall empirically and fails open to the full suite across five explicit layers whenever inputs are unknown, ambiguous, or untraceable.
 
 1. **Normalized runtime AST hashing.** TypeScript and JavaScript files are transformed with `oxc-transform` (honoring `tsconfig.json` `extends` chains) and parsed with `oxc-parser`; Python files are parsed with `ast`. Comments and erased type annotations produce identical hashes, while runtime semantics (`a?.b?.c` vs `a.b.c`, `let` vs `const`, `export default` vs named export, `declare` fields, decorators, `String.raw`, docstrings, metaclasses, and duplicate definitions) always invalidate. A full-hash backstop automatically invalidates `<module>` if a file's runtime AST changes without any named symbol moving.
 2. **Runtime code and OS-boundary IO tracing.** Vitest and `node --test` capture V8 precise function coverage plus hooked `node:fs`, `node:fs/promises`, `process.env`, `child_process`, `worker_threads`, and `net` reads across the full file lifecycle (including `setupFiles`, `beforeAll`, `afterAll`, and `globalSetup` closures). Python 3.12+ uses `sys.monitoring` (`PY_START` and `PY_RESUME`), per-module import frames, `FixtureDef`-keyed shared fixture tracking, `lru_cache`/`cached_property` hooks, and Linux `strace` (`openat`, `stat`, `readlink`, `chdir`, `connect`, `execve`, `clone3`) to catch C extensions and subprocesses.
@@ -112,4 +110,4 @@ See [DESIGN.md](DESIGN.md) for the full architecture and Phase 2 cross-process E
 
 ## License
 
-MIT
+MIT. [Save the rolling Dusk logo](sfci.svg?raw=true) and open it locally in a browser to roll the drum one click at a time.

@@ -522,6 +522,7 @@ export async function recordVitestGraph(
 
     const hasher = new OxcAstHasher(absScope);
     const fileHashes: DependencyGraph["fileHashes"] = {};
+    const movedToAssets = new Set<string>();
     for (const rel of [...refSources].sort()) {
       const full = NodePath.join(gitRoot, rel);
       if (NodeFS.existsSync(full) && NodeFS.statSync(full).isFile()) {
@@ -529,8 +530,30 @@ export async function recordVitestGraph(
           fileHashes[rel] = await hasher.hashSource(rel, NodeFS.readFileSync(full, "utf-8"));
         } else {
           refAssets.add(rel);
+          movedToAssets.add(rel);
         }
       }
+    }
+
+    // Reconcile per-test module/function references against real on-disk hashed files so
+    // Vite/OXC virtual runtime modules (e.g. ^@@oxc-project+runtime@...) never break integrity.
+    for (const t of tests) {
+      const cleanModules: string[] = [];
+      const extraAssets = new Set(t.assets);
+      for (const m of t.modules) {
+        if (Object.hasOwn(fileHashes, m)) {
+          cleanModules.push(m);
+        } else if (movedToAssets.has(m)) {
+          extraAssets.add(m);
+        }
+      }
+      t.modules = cleanModules;
+      t.assets = [...extraAssets].sort();
+      t.functions = t.functions.filter((fnKey) => {
+        const sep = fnKey.indexOf("::");
+        const fileRel = sep === -1 ? fnKey : fnKey.slice(0, sep);
+        return Object.hasOwn(fileHashes, fileRel);
+      });
     }
 
     const assetHashes: Record<string, string> = {};

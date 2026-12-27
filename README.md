@@ -35,7 +35,7 @@ Pushes to `main` record a compact string-interned dependency graph into `actions
 
 ## Live results
 
-All runs used stock `ubuntu-latest` runners or `src/action-entry.ts` with exact per-test failing-ID verification (`gt_failed <= sel_failed`). Across 64 historical MIT OSS commits, `sfci` reproduced 301/301 runtime test-assertion failures on 60 TypeScript and Python commits and 4/4 compile-error replays on `ratatui/ratatui`, plus 138 adversarial gauntlet cases, with 0 escapes. Modular suites see large skip rates and speedups; tightly coupled core-hub edits safely run near-full without missing failures.
+All runs used stock `ubuntu-latest` runners or `src/action-entry.ts` with exact per-test failing-ID verification (`gt_failed <= sel_failed`). Across 64 historical MIT OSS commits, `sfci` reproduced 301/301 runtime test-assertion failures on 60 TypeScript and Python commits and 4/4 compile-error replays on `ratatui/ratatui`, plus 149 adversarial gauntlet cases, with 0 escapes. Modular suites see large skip rates and speedups; tightly coupled core-hub edits safely run near-full without missing failures.
 
 | Repo / Suite | What ran | Before | With `sfci` | Escapes / Status | Proof |
 | --- | --- | ---: | ---: | --- | --- |
@@ -49,7 +49,7 @@ All runs used stock `ubuntu-latest` runners or `src/action-entry.ts` with exact 
 | `fastapi/fastapi` (Python pytest) | 12 core-hub commits (3,309 tests) | 26.2s avg full | **0.94x** agg (0.1% skip; core routing/OpenAPI hubs run full safely) | 0 escapes (186 / 186 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | `ratatui/ratatui` (Rust workspace) | 4 compile-error replays (89 workspace targets) | 2.75s avg full | **0.75x** agg (up to **1.81x** on macro crate; 5.9% avg skip) | 0 escapes (4 / 4 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | `pytest-dev/pytest` (self-hosting) | 6 core commits (625 tests) | 18.6s avg full | **0.99x** agg (5.5% avg skip, up to 32.3% / 1.16x) | 0 escapes (24 / 24 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
-| Adversarial gauntlet | 76 Python (`strace`) + 45 TS/Node + 17 Rust | 138 cases | **138 / 138** pass | 0 escapes | [gauntlet](benchmarks/gauntlet/run-gauntlet.py) |
+| Adversarial gauntlet | 80 Python (`strace`) + 52 TS/Node + 17 Rust | 149 cases | **149 / 149** pass | 0 escapes | [gauntlet](benchmarks/gauntlet/run-gauntlet.py) |
 
 ## How it works
 

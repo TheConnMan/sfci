@@ -2,6 +2,8 @@
 
 # Stupid fast and simple CI. Test only what changed.
 
+![sfci 15-second launch demo](docs/sfci_launch.gif)
+
 Most teams spend weeks tuning path filters, matrix shards, and custom caching rules just to keep pull request CI bearable. Every time a shared utility or monorepo package changes, the filters either run too much or quietly miss a broken test.
 
 `sfci` replaces hand-maintained CI filters with deterministic dependency-graph test and lint selection on stock GitHub Actions runners (`ubuntu-latest`, standard `actions/cache`, zero custom containers). On `main`, `sfci` records which functions, modules, files, directories, and environment variables every test actually touched. On every pull request, `sfci` hashes each changed file's normalized runtime AST and runs only the tests and lint targets whose real inputs changed, failing open to the full suite whenever anything is unknown, corrupt, or ambiguous.
@@ -74,12 +76,16 @@ The first question any senior engineer asks is simple: how do you know a real re
 4. **Zero plaintext secrets in cache.** `SFCI_HMAC_KEY` is never persisted (only a non-reversible fingerprint is stored). Non-secret environment variables are stored as keyed HMAC digests with explicit `null` sentinels for unset keys, secret-pattern env vars mark tests unskippable, and serialized graphs (including parametrized test IDs) are scrubbed and verified against secret and URL-credential values before caching.
 5. **Adversarial gauntlet and mandatory merge-queue backstop.** Every release must pass a 114-case end-to-end adversarial gauntlet (73 Python with Linux `strace` enabled and 41 TypeScript/Vitest/Node cases) plus structured per-test failing-ID replay benchmarks on strictly MIT-licensed public repositories, paired with a full `merge_group` run before merge.
 
-## Verified numbers (commit `7668bb7`)
+## Verified numbers
 
-All measurements below ran through the real `src/action-entry.ts` shipping path with structured per-test failing-ID verification (`gt_failed <= sel_failed`), zero warm containers, and zero custom runners.
+All measurements below ran through the real `src/action-entry.ts` and `src/lint-entry.ts` shipping paths with structured per-test failing-ID verification (`gt_failed <= sel_failed`), zero warm containers, and zero custom runners.
 
 | Benchmark | Scope | Verified Result | Recall / Pass Rate | Notes |
 | --- | --- | --- | --- | --- |
+| Live cold GitHub Actions (`pingdotgg/t3code` PR #66142 verbatim) | `packages/shared` tests (1,845 tests, `ubuntu-latest`) | **20s to 33s** cold job wall vs 57s baseline (Vitest **1.43s to 2.81s** vs 27.0s, **91.3% skipped**) | 2 / 2 deterministic runs green | [PR #5](https://github.com/TheConnMan/t3code/pull/5) · [Attempt 1](https://github.com/TheConnMan/t3code/actions/runs/52037599693/attempts/1) · [Attempt 2](https://github.com/TheConnMan/t3code/actions/runs/52037599693/attempts/2) |
+| Live cold GitHub Actions (`pingdotgg/t3code` PR #66142 verbatim) | `packages/shared` typecheck (`sfci lint`, 374 TS files) | **5.16s to 5.67s** vs 13.4s full `tsc` (**99.5% skipped**, 2/374 files; 31s to 32s job wall) | 2 / 2 deterministic runs green | [PR #5](https://github.com/TheConnMan/t3code/pull/5) |
+| Live cold GitHub Actions (`TheConnMan/t3code` single-fn PR #1) | `packages/shared` tests + typecheck (1,846 tests, `ubuntu-latest`) | **30s** cold test job vs 57s baseline (Vitest **3.28s** vs 27.0s = **8.2x**, **91.5% skipped**; `sfci lint` **2.21s**, **99.7% skipped**) | Green (matches launch video) | [Run 52036198246](https://github.com/TheConnMan/t3code/actions/runs/52036198246) |
+| Live cold GitHub Actions (`TheConnMan/t3code` bug catch) | Planted regression in `changedFileKind.ts` (`ubuntu-latest`) | Caught RED in **43s** (Vitest 5.78s, **91.5% skipped**) | Caught 2 / 2 broken assertions | [Run 52036357090](https://github.com/TheConnMan/t3code/actions/runs/52036357090) |
 | Live cold GitHub Actions (`TheConnMan/sfci`) | Dogfood job (`ubuntu-latest`) | **14s** wall clock | 100% green | [Run 52031947124](https://github.com/TheConnMan/sfci/actions/runs/52031947124) |
 | Live cold GitHub Actions (`TheConnMan/sfci`) | Cold `--omit=dev` action E2E | **22s** wall clock | 100% green | Executes `action-entry.ts` from clean `--omit=dev` install |
 | Adversarial soundness gauntlet | 73 Python (`strace` on) + 41 TS/Node | **114 / 114** pass | **100.00%** (0 missed) | Includes randomized differential mutation tests |
@@ -87,7 +93,7 @@ All measurements below ran through the real `src/action-entry.ts` shipping path 
 | Historical MIT reverse-patch replays | `pytest-dev/pytest` (self-hosting core suite) | **0.1% avg skip** (0.94x, fails open) | **100.00%** (24 / 24 IDs) | Self-hosting core edits touch pytest itself ([REPORT.md](benchmarks/oss-miner/REPORT.md)) |
 | Synthetic mutation suite | `t3code` + `pytest` (10 cases) | **69.6% avg skip** (1.86x aggregate) | **100.00%** (103 / 103 IDs) | Controlled single-bug mutations ([SYNTHETIC_MUTATIONS.md](benchmarks/oss-miner/SYNTHETIC_MUTATIONS.md)) |
 
-Expanded multi-repo MIT replay results (10 non-self-hosting Python and TypeScript repositories) and live cold `ubuntu-latest` fork numbers on `pingdotgg/t3code` are in progress and will be added directly to this table once verified.
+Expanded 10-repository MIT empirical replay results across non-self-hosting Python and TypeScript repositories are being finalized against our 365-pair curated MIT corpus and will be appended to [REPORT.md](benchmarks/oss-miner/REPORT.md) once complete.
 
 ## Supported runtimes
 

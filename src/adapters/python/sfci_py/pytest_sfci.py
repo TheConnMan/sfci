@@ -18,6 +18,7 @@ import math
 import os
 import random
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -28,8 +29,10 @@ from .runner import (
     PythonTracer,
     _emit_strace_scope,
     compute_transitive_imports,
+    find_leaked_secret_in_json,
     get_git_root,
     safe_write_graph_json,
+    scrub_secret_values_in_graph,
     select_via_cli,
 )
 
@@ -82,6 +85,44 @@ def _validate_graph_shape(raw: Any) -> bool:
 
 def _xdist_shard_dir(base_path: Path) -> Path:
     return Path(f"{base_path}.shards")
+
+
+def _scrub_marker_test_ids(markers: dict[str, Any]) -> dict[str, Any]:
+    """Redact secrets from test IDs in a strace marker map, matching the IDs scrubbed in the graph."""
+    nids = sorted(set(markers["tests"].values()) | set(markers["testFixtures"]))
+    probes = [{"id": nid, "name": "", "unskippable": False} for nid in nids]
+    scrub_secret_values_in_graph({"tests": probes})
+    safe_ids = {nid: probe["id"] for nid, probe in zip(nids, probes)}
+    fixtures: dict[str, set[str]] = {}
+    for nid, fkeys in markers["testFixtures"].items():
+        fixtures.setdefault(safe_ids[nid], set()).update(fkeys)
+    return {
+        **markers,
+        "tests": {mkey: safe_ids[nid] for mkey, nid in markers["tests"].items()},
+        "testFixtures": {nid: sorted(fkeys) for nid, fkeys in fixtures.items()},
+    }
+
+
+def _write_worker_shard(shard_dir: Path, worker_id: str, shard: dict[str, Any]) -> bool:
+    """Scrub and write a worker shard; on a residual leak write nothing so its tests rerun."""
+    scrub_secret_values_in_graph({"tests": shard["recordedTests"]})
+    shard["straceMarkers"] = _scrub_marker_test_ids(shard["straceMarkers"])
+    payload = json.dumps(shard, indent=2) + "\n"
+    final_shard = shard_dir / f"worker-{worker_id}.json"
+    tmp_shard = shard_dir / f"worker-{worker_id}.json.tmp"
+    leaked_key = find_leaked_secret_in_json(payload)
+    if leaked_key is not None:
+        sys.stderr.write(
+            f"sfci: warning: xdist worker shard matched secret-like env value ({leaked_key}); "
+            "skipping shard write to prevent secret leakage.\n"
+        )
+        final_shard.unlink(missing_ok=True)
+        tmp_shard.unlink(missing_ok=True)
+        return False
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    tmp_shard.write_text(payload, encoding="utf-8")
+    tmp_shard.replace(final_shard)
+    return True
 
 
 def _detect_xdist_role(config: Any) -> tuple[bool, bool, str | None]:
@@ -732,33 +773,30 @@ class SfciPytestPlugin:
             return
         try:
             if self.record_path and exitstatus == 0:
+                strace_markers = {
+                    "tests": self._test_strace_markers,
+                    "files": self._file_strace_markers,
+                    "modules": self.tracer._mod_strace_markers,
+                    "conftestMarkers": self.tracer._conftest_strace_markers,
+                    "testFixtures": {
+                        nid: sorted(fkeys) for nid, fkeys in self._item_strace_fixtures.items() if fkeys
+                    },
+                }
                 if self._is_xdist_worker:
-                    shard_dir = _xdist_shard_dir(self.record_path)
-                    shard_dir.mkdir(parents=True, exist_ok=True)
-                    shard_payload = {
-                        "workerId": self._xdist_worker_id,
-                        "recordedTests": self._recorded_tests,
-                        "refSources": sorted(self._ref_sources),
-                        "refAssets": sorted(self._ref_assets),
-                        "refDirs": sorted(self._ref_dirs),
-                        "refEnv": sorted(self._ref_env),
-                        "refTestFiles": sorted(self._ref_test_files),
-                        "straceMarkers": {
-                            "tests": self._test_strace_markers,
-                            "files": self._file_strace_markers,
-                            "modules": self.tracer._mod_strace_markers,
-                            "conftestMarkers": self.tracer._conftest_strace_markers,
-                            "testFixtures": {
-                                nid: sorted(fkeys)
-                                for nid, fkeys in self._item_strace_fixtures.items()
-                                if fkeys
-                            },
+                    _write_worker_shard(
+                        _xdist_shard_dir(self.record_path),
+                        str(self._xdist_worker_id),
+                        {
+                            "workerId": self._xdist_worker_id,
+                            "recordedTests": self._recorded_tests,
+                            "refSources": sorted(self._ref_sources),
+                            "refAssets": sorted(self._ref_assets),
+                            "refDirs": sorted(self._ref_dirs),
+                            "refEnv": sorted(self._ref_env),
+                            "refTestFiles": sorted(self._ref_test_files),
+                            "straceMarkers": strace_markers,
                         },
-                    }
-                    tmp_shard = shard_dir / f"worker-{self._xdist_worker_id}.json.tmp"
-                    final_shard = shard_dir / f"worker-{self._xdist_worker_id}.json"
-                    tmp_shard.write_text(json.dumps(shard_payload, indent=2) + "\n", encoding="utf-8")
-                    tmp_shard.replace(final_shard)
+                    )
                     return
 
                 graph = self.tracer.build_graph(
@@ -772,20 +810,7 @@ class SfciPytestPlugin:
                 marker_map_path = os.environ.get("SFCI_STRACE_MARKER_MAP")
                 if marker_map_path:
                     Path(marker_map_path).write_text(
-                        json.dumps(
-                            {
-                                "tests": self._test_strace_markers,
-                                "files": self._file_strace_markers,
-                                "modules": self.tracer._mod_strace_markers,
-                                "conftestMarkers": self.tracer._conftest_strace_markers,
-                                "testFixtures": {
-                                    nid: sorted(fkeys)
-                                    for nid, fkeys in self._item_strace_fixtures.items()
-                                    if fkeys
-                                },
-                            }
-                        ),
-                        encoding="utf-8",
+                        json.dumps(_scrub_marker_test_ids(strace_markers)), encoding="utf-8"
                     )
                 safe_write_graph_json(self.record_path, graph)
         finally:

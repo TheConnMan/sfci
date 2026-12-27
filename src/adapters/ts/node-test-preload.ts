@@ -21,15 +21,10 @@ const SFCI_ROOT = NodePath.resolve(
   "../../..",
 );
 const SFCI_NODE_MODULES = NodePath.join(SFCI_ROOT, "node_modules").replaceAll("\\", "/");
-const IGNORED_NATIVE_ADDON_FRAGMENTS = [
-  "oxc-parser",
-  "oxc-transform",
-  "@oxc-",
-  "fsevents",
-  "esbuild",
-  "rollup",
-  "lightningcss",
-];
+// Toolchain addons, matched as exact package directories inside node_modules (including pnpm's
+// node_modules/.pnpm/<id>/node_modules/<pkg>/ layout), never as substrings of a repo path.
+const IGNORED_NATIVE_ADDON_RE =
+  /\/node_modules\/(?:@oxc-[^/]+|oxc-parser|oxc-transform|fsevents|esbuild|@esbuild\/[^/]+|rollup|@rollup\/[^/]+|lightningcss|@lightningcss\/[^/]+)\//;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -97,49 +92,42 @@ if (ioOutPath) {
   const envKeys = new Set<string>();
   let unskippable = false;
 
-  const isIgnoredNativeAddon = (rawPath: string): boolean => {
-    const norm = rawPath.replaceAll("\\", "/");
-    if (norm.startsWith(`${SFCI_NODE_MODULES}/`)) return true;
-    for (const frag of IGNORED_NATIVE_ADDON_FRAGMENTS) {
-      if (norm.includes(frag)) return true;
-    }
+  const realpathOrSelf = (p: string): string => {
     try {
-      if (origExistsSync(rawPath)) {
-        const realNorm = origRealpathSync(rawPath).replaceAll("\\", "/");
-        if (realNorm.startsWith(`${SFCI_NODE_MODULES}/`)) return true;
-        for (const frag of IGNORED_NATIVE_ADDON_FRAGMENTS) {
-          if (realNorm.includes(frag)) return true;
-        }
-      }
+      if (origExistsSync(p)) return origRealpathSync(p);
     } catch {
-      // ignore realpath errors
+      // keep lexical path
     }
-    return false;
+    return p;
+  };
+  const realSfciNodeModules = realpathOrSelf(SFCI_NODE_MODULES).replaceAll("\\", "/");
+
+  const isIgnoredNativeAddon = (rawPath: string): boolean => {
+    // Judge the real file, so a workspace package linked into node_modules is never exempt
+    const norm = realpathOrSelf(NodePath.resolve(rawPath)).replaceAll("\\", "/");
+    return (
+      norm.startsWith(`${SFCI_NODE_MODULES}/`) ||
+      norm.startsWith(`${realSfciNodeModules}/`) ||
+      IGNORED_NATIVE_ADDON_RE.test(norm)
+    );
   };
 
-  const toRepoRel = (rawPath: string): string | undefined => {
-    let p = rawPath;
-    if (p.startsWith("file://")) {
-      try {
-        p = NodeURL.fileURLToPath(p);
-      } catch {
-        return undefined;
-      }
-    }
-    let resolved = NodePath.resolve(p);
+  const toAbsolutePath = (rawPath: string): string | undefined => {
+    if (!rawPath.startsWith("file://")) return NodePath.resolve(rawPath);
     try {
-      if (origExistsSync(resolved)) {
-        resolved = origRealpathSync(resolved);
-      }
+      return NodePath.resolve(NodeURL.fileURLToPath(rawPath));
     } catch {
-      // keep lexical resolved path
+      return undefined;
     }
-    if (resolved === realGitRoot || resolved === gitRoot) return ".";
+  };
+
+  const relInsideRepo = (abs: string): string | undefined => {
+    if (abs === realGitRoot || abs === gitRoot) return ".";
     let rel: string | undefined;
-    if (resolved.startsWith(realGitRoot + NodePath.sep)) {
-      rel = resolved.slice(realGitRoot.length + 1).replaceAll("\\", "/");
-    } else if (resolved.startsWith(gitRoot + NodePath.sep)) {
-      rel = resolved.slice(gitRoot.length + 1).replaceAll("\\", "/");
+    if (abs.startsWith(realGitRoot + NodePath.sep)) {
+      rel = abs.slice(realGitRoot.length + 1).replaceAll("\\", "/");
+    } else if (abs.startsWith(gitRoot + NodePath.sep)) {
+      rel = abs.slice(gitRoot.length + 1).replaceAll("\\", "/");
     }
     if (!rel) return undefined;
     if (
@@ -151,6 +139,28 @@ if (ioOutPath) {
       return undefined;
     }
     return rel;
+  };
+
+  /** Repo path with symlinks resolved, so linked workspace packages map to their sources. */
+  const toRepoRel = (rawPath: string): string | undefined => {
+    const abs = toAbsolutePath(rawPath);
+    return abs === undefined ? undefined : relInsideRepo(realpathOrSelf(abs));
+  };
+
+  /** Repo path exactly as the test named it, so replacing a symlink itself is seen. */
+  const toLogicalRepoRel = (rawPath: string): string | undefined => {
+    const abs = toAbsolutePath(rawPath);
+    const rel = abs === undefined ? undefined : relInsideRepo(abs);
+    // A linked install directory is not a repo asset
+    return rel === "node_modules" || rel?.endsWith("/node_modules") ? undefined : rel;
+  };
+
+  const toRecordedRels = (rawPath: string): Set<string> => {
+    const rels = new Set<string>();
+    for (const rel of [toLogicalRepoRel(rawPath), toRepoRel(rawPath)]) {
+      if (rel) rels.add(rel);
+    }
+    return rels;
   };
 
   const pathToString = (p: unknown): string | undefined => {
@@ -182,21 +192,18 @@ if (ioOutPath) {
   const recordAsset = (p: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
-    const rel = toRepoRel(s);
-    if (!rel || rel === ".") return;
-    if (/\.[cm]?[jt]sx?$/i.test(rel)) {
-      if (callerIsRepoCode()) assets.add(rel);
-    } else {
-      assets.add(rel);
+    for (const rel of toRecordedRels(s)) {
+      if (rel === ".") continue;
+      if (!/\.[cm]?[jt]sx?$/i.test(rel) || callerIsRepoCode()) assets.add(rel);
     }
   };
 
   const recordDirRecursive = (p: unknown, opts: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
-    const rel = toRepoRel(s);
-    if (!rel) return;
-    dirs.add(rel);
+    const rels = toRecordedRels(s);
+    if (rels.size === 0) return;
+    for (const rel of rels) dirs.add(rel);
     const recursive = isRecord(opts) && opts["recursive"] === true;
     if (recursive) {
       try {
@@ -208,11 +215,9 @@ if (ioOutPath) {
           for (const ent of origReaddirSync(d, { withFileTypes: true })) {
             if (ent.isDirectory() && ent.name !== "node_modules" && ent.name !== ".git") {
               const sub = NodePath.join(d, ent.name);
-              const subRel = toRepoRel(sub);
-              if (subRel) {
-                dirs.add(subRel);
-                stack.push(sub);
-              }
+              const subRels = toRecordedRels(sub);
+              for (const subRel of subRels) dirs.add(subRel);
+              if (subRels.size > 0) stack.push(sub);
             }
           }
         }
@@ -245,8 +250,8 @@ if (ioOutPath) {
   const recordStat = (p: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
-    const rel = toRepoRel(s);
-    if (rel && rel !== "." && !/\.[cm]?[jt]sx?$/i.test(rel)) {
+    for (const rel of toRecordedRels(s)) {
+      if (rel === "." || /\.[cm]?[jt]sx?$/i.test(rel)) continue;
       assets.add(rel);
       const parent = NodePath.dirname(rel).replaceAll("\\", "/");
       if (parent !== ".") dirs.add(parent);

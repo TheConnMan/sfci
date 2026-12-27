@@ -24,15 +24,10 @@ const SFCI_ROOT = NodePath.resolve(
   "../../..",
 );
 const SFCI_NODE_MODULES = NodePath.join(SFCI_ROOT, "node_modules").replaceAll("\\", "/");
-const IGNORED_NATIVE_ADDON_FRAGMENTS = [
-  "oxc-parser",
-  "oxc-transform",
-  "@oxc-",
-  "fsevents",
-  "esbuild",
-  "rollup",
-  "lightningcss",
-];
+// Toolchain addons, matched as exact package directories inside node_modules (including pnpm's
+// node_modules/.pnpm/<id>/node_modules/<pkg>/ layout), never as substrings of a repo path.
+const IGNORED_NATIVE_ADDON_RE =
+  /\/node_modules\/(?:@oxc-[^/]+|oxc-parser|oxc-transform|fsevents|esbuild|@esbuild\/[^/]+|rollup|@rollup\/[^/]+|lightningcss|@lightningcss\/[^/]+)\//;
 
 interface RawFsOps {
   existsSync: typeof NodeFS.existsSync;
@@ -53,56 +48,6 @@ interface ActiveTestState {
   unskippable: boolean;
 }
 
-interface WorkerAccumulator {
-  modules: Set<string>;
-  funcs: Set<string>;
-  assets: Set<string>;
-  dirs: Set<string>;
-  env: Set<string>;
-  unskippable: boolean;
-}
-
-const WORKER_ACCUM_SYMBOL = Symbol.for("sfci.vitest.workerAccum");
-
-function getWorkerAccumulator(): WorkerAccumulator {
-  const existing: unknown = Reflect.get(globalThis, WORKER_ACCUM_SYMBOL);
-  if (
-    isRecord(existing) &&
-    existing["modules"] instanceof Set &&
-    existing["funcs"] instanceof Set &&
-    existing["assets"] instanceof Set &&
-    existing["dirs"] instanceof Set &&
-    existing["env"] instanceof Set &&
-    typeof existing["unskippable"] === "boolean"
-  ) {
-    return {
-      modules: existing["modules"],
-      funcs: existing["funcs"],
-      assets: existing["assets"],
-      dirs: existing["dirs"],
-      env: existing["env"],
-      unskippable: existing["unskippable"],
-    };
-  }
-  const fresh: WorkerAccumulator = {
-    modules: new Set<string>(),
-    funcs: new Set<string>(),
-    assets: new Set<string>(),
-    dirs: new Set<string>(),
-    env: new Set<string>(),
-    unskippable: false,
-  };
-  Reflect.set(globalThis, WORKER_ACCUM_SYMBOL, fresh);
-  return fresh;
-}
-
-function setWorkerAccumulatorUnskippable(): void {
-  const existing: unknown = Reflect.get(globalThis, WORKER_ACCUM_SYMBOL);
-  if (isRecord(existing)) {
-    Reflect.set(existing, "unskippable", true);
-  }
-}
-
 interface RecordedShardTest {
   id: string;
   file: string;
@@ -121,8 +66,39 @@ interface SuiteLike {
   suite?: SuiteLike | undefined;
 }
 
+interface HookContext {
+  task: {
+    id?: string | undefined;
+    name: string;
+    suite?: SuiteLike | undefined;
+    file?: { filepath: string; name: string } | undefined;
+    result?: { state?: string | undefined } | undefined;
+  };
+}
+
+/**
+ * Process-wide recorder, installed once per worker. With `isolate: false` Vitest re-executes this
+ * setup file for every test file in the same worker, and each execution binds hooks to it.
+ */
+interface VitestRuntime {
+  enterFile: () => Promise<void>;
+  beginTest: (ctx: HookContext) => Promise<void>;
+  endTest: (ctx: HookContext) => Promise<void>;
+  finishFile: () => Promise<void>;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function isVitestRuntime(value: unknown): value is VitestRuntime {
+  return (
+    isRecord(value) &&
+    typeof value["enterFile"] === "function" &&
+    typeof value["beginTest"] === "function" &&
+    typeof value["endTest"] === "function" &&
+    typeof value["finishFile"] === "function"
+  );
 }
 
 function buildFullTestName(task: { name: string; suite?: SuiteLike | undefined }): string {
@@ -613,14 +589,13 @@ function isIgnoredEnvProp(prop: string): boolean {
   );
 }
 
-const SFCI_VITEST_SETUP_INSTALLED = Symbol.for("sfci.vitest.setup.installed");
+const SFCI_VITEST_RUNTIME_KEY = Symbol.for("sfci.vitest.runtime");
 const shardDir = process.env["SFCI_VITEST_SHARD_DIR"];
 const gitRoot = NodePath.resolve(
   process.env["SFCI_GIT_ROOT"] || process.env["SFCI_REPO_ROOT"] || process.cwd(),
 );
 
-if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
-  Reflect.set(globalThis, SFCI_VITEST_SETUP_INSTALLED, true);
+function installVitestRuntime(shardDir: string): VitestRuntime {
   const origExistsSync = NodeFS.existsSync;
   const origStatSync = NodeFS.statSync;
   const origReadFileSync = NodeFS.readFileSync;
@@ -657,7 +632,8 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
   }
 
   const session = new NodeInspector.Session();
-  const recorded: RecordedShardTest[] = [];
+  // Records of the current test file (one shard file per batch)
+  let recorded: RecordedShardTest[] = [];
   const transitiveCache = new Map<string, { modules: Set<string>; assets: Set<string> }>();
 
   // Track file-lifecycle (import-time, user setupFiles, beforeAll, afterAll) vs active tests
@@ -671,6 +647,17 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
   const fileLifecycleEnv = new Set<string>();
   let fileLifecycleUnskippable = false;
   let lastTestFileRel = "";
+
+  // Everything finished tests touched in this worker. A non-isolated worker shares its module
+  // cache and globals across files, so later files inherit it.
+  const accum = {
+    modules: new Set<string>(),
+    funcs: new Set<string>(),
+    assets: new Set<string>(),
+    dirs: new Set<string>(),
+    env: new Set<string>(),
+    unskippable: false,
+  };
 
   const getTargetStates = (): ActiveTestState[] => {
     if (activeTests.size === 0) return [];
@@ -719,49 +706,42 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
     }
   };
 
-  const isIgnoredNativeAddon = (rawPath: string): boolean => {
-    const norm = rawPath.replaceAll("\\", "/");
-    if (norm.startsWith(`${SFCI_NODE_MODULES}/`)) return true;
-    for (const frag of IGNORED_NATIVE_ADDON_FRAGMENTS) {
-      if (norm.includes(frag)) return true;
-    }
+  const realpathOrSelf = (p: string): string => {
     try {
-      if (origExistsSync(rawPath)) {
-        const realNorm = origRealpathSync(rawPath).replaceAll("\\", "/");
-        if (realNorm.startsWith(`${SFCI_NODE_MODULES}/`)) return true;
-        for (const frag of IGNORED_NATIVE_ADDON_FRAGMENTS) {
-          if (realNorm.includes(frag)) return true;
-        }
-      }
+      if (origExistsSync(p)) return origRealpathSync(p);
     } catch {
-      // ignore realpath errors
+      // keep lexical path
     }
-    return false;
+    return p;
+  };
+  const realSfciNodeModules = realpathOrSelf(SFCI_NODE_MODULES).replaceAll("\\", "/");
+
+  const isIgnoredNativeAddon = (rawPath: string): boolean => {
+    // Judge the real file, so a workspace package linked into node_modules is never exempt
+    const norm = realpathOrSelf(NodePath.resolve(rawPath)).replaceAll("\\", "/");
+    return (
+      norm.startsWith(`${SFCI_NODE_MODULES}/`) ||
+      norm.startsWith(`${realSfciNodeModules}/`) ||
+      IGNORED_NATIVE_ADDON_RE.test(norm)
+    );
   };
 
-  const toRepoRel = (rawPath: string): string | undefined => {
-    let p = rawPath;
-    if (p.startsWith("file://")) {
-      try {
-        p = NodeURL.fileURLToPath(p);
-      } catch {
-        return undefined;
-      }
-    }
-    let resolved = NodePath.resolve(p);
+  const toAbsolutePath = (rawPath: string): string | undefined => {
+    if (!rawPath.startsWith("file://")) return NodePath.resolve(rawPath);
     try {
-      if (origExistsSync(resolved)) {
-        resolved = origRealpathSync(resolved);
-      }
+      return NodePath.resolve(NodeURL.fileURLToPath(rawPath));
     } catch {
-      // keep lexical resolved path
+      return undefined;
     }
-    if (resolved === realGitRoot || resolved === gitRoot) return ".";
+  };
+
+  const relInsideRepo = (abs: string): string | undefined => {
+    if (abs === realGitRoot || abs === gitRoot) return ".";
     let rel: string | undefined;
-    if (resolved.startsWith(realGitRoot + NodePath.sep)) {
-      rel = resolved.slice(realGitRoot.length + 1).replaceAll("\\", "/");
-    } else if (resolved.startsWith(gitRoot + NodePath.sep)) {
-      rel = resolved.slice(gitRoot.length + 1).replaceAll("\\", "/");
+    if (abs.startsWith(realGitRoot + NodePath.sep)) {
+      rel = abs.slice(realGitRoot.length + 1).replaceAll("\\", "/");
+    } else if (abs.startsWith(gitRoot + NodePath.sep)) {
+      rel = abs.slice(gitRoot.length + 1).replaceAll("\\", "/");
     }
     if (!rel) return undefined;
     if (
@@ -773,6 +753,28 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
       return undefined;
     }
     return rel;
+  };
+
+  /** Repo path with symlinks resolved, so linked workspace packages map to their sources. */
+  const toRepoRel = (rawPath: string): string | undefined => {
+    const abs = toAbsolutePath(rawPath);
+    return abs === undefined ? undefined : relInsideRepo(realpathOrSelf(abs));
+  };
+
+  /** Repo path exactly as the test named it, so replacing a symlink itself is seen. */
+  const toLogicalRepoRel = (rawPath: string): string | undefined => {
+    const abs = toAbsolutePath(rawPath);
+    const rel = abs === undefined ? undefined : relInsideRepo(abs);
+    // A linked install directory is not a repo asset
+    return rel === "node_modules" || rel?.endsWith("/node_modules") ? undefined : rel;
+  };
+
+  const toRecordedRels = (rawPath: string): Set<string> => {
+    const rels = new Set<string>();
+    for (const rel of [toLogicalRepoRel(rawPath), toRepoRel(rawPath)]) {
+      if (rel) rels.add(rel);
+    }
+    return rels;
   };
 
   const pathToString = (p: unknown): string | undefined => {
@@ -804,21 +806,18 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
   const recordAsset = (p: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
-    const rel = toRepoRel(s);
-    if (!rel || rel === ".") return;
-    if (/\.[cm]?[jt]sx?$/i.test(rel)) {
-      if (callerIsRepoCode()) addAsset(rel);
-    } else {
-      addAsset(rel);
+    for (const rel of toRecordedRels(s)) {
+      if (rel === ".") continue;
+      if (!/\.[cm]?[jt]sx?$/i.test(rel) || callerIsRepoCode()) addAsset(rel);
     }
   };
 
   const recordDirRecursive = (p: unknown, opts: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
-    const rel = toRepoRel(s);
-    if (!rel) return;
-    addDir(rel);
+    const rels = toRecordedRels(s);
+    if (rels.size === 0) return;
+    for (const rel of rels) addDir(rel);
     const recursive = isRecord(opts) && opts["recursive"] === true;
     if (recursive) {
       try {
@@ -830,11 +829,9 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
           for (const ent of origReaddirSync(d, { withFileTypes: true })) {
             if (ent.isDirectory() && ent.name !== "node_modules" && ent.name !== ".git") {
               const sub = NodePath.join(d, ent.name);
-              const subRel = toRepoRel(sub);
-              if (subRel) {
-                addDir(subRel);
-                stack.push(sub);
-              }
+              const subRels = toRecordedRels(sub);
+              for (const subRel of subRels) addDir(subRel);
+              if (subRels.size > 0) stack.push(sub);
             }
           }
         }
@@ -867,8 +864,8 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
   const recordStatOrExists = (p: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
-    const rel = toRepoRel(s);
-    if (rel && rel !== "." && !/\.[cm]?[jt]sx?$/i.test(rel)) {
+    for (const rel of toRecordedRels(s)) {
+      if (rel === "." || /\.[cm]?[jt]sx?$/i.test(rel)) continue;
       addAsset(rel);
       const parent = NodePath.dirname(rel).replaceAll("\\", "/");
       if (parent !== ".") addDir(parent);
@@ -1034,13 +1031,15 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
     value: envProxy,
   });
 
-  // Start V8 precise coverage immediately at setup load (before test module evaluation)
-  session.connect();
-  await session.post("Profiler.enable");
-  await session.post("Profiler.startPreciseCoverage", {
-    callCount: true,
-    detailed: true,
-  });
+  let profilerReady: Promise<void> | undefined;
+  const startProfiler = (): Promise<void> => {
+    profilerReady ??= (async () => {
+      session.connect();
+      await session.post("Profiler.enable");
+      await session.post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+    })();
+    return profilerReady;
+  };
 
   const extractCoverage = async (
     testFileRel: string,
@@ -1104,12 +1103,14 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
     return `${testFileRel}::${buildFullTestName(task)}`;
   };
 
-  beforeEach(async (ctx) => {
+  const beginTest = async (ctx: HookContext): Promise<void> => {
     const testFileRel = ctx.task.file?.filepath
       ? (toRepoRel(ctx.task.file.filepath) ?? ctx.task.file.name)
       : "";
     if (testFileRel) lastTestFileRel = testFileRel;
     const taskKey = getTaskKey(ctx.task, testFileRel);
+    // Setup can be registered twice for one file (e.g. a project with `extends: true`)
+    if (activeTests.has(taskKey)) return;
 
     const cov = await extractCoverage(testFileRel);
     const state: ActiveTestState = {
@@ -1140,15 +1141,18 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
 
     activeTests.set(taskKey, state);
     testContextStorage.enterWith(state);
-  });
+  };
 
-  afterEach(async (ctx) => {
+  const endTest = async (ctx: HookContext): Promise<void> => {
     const testFileRel = ctx.task.file?.filepath
       ? (toRepoRel(ctx.task.file.filepath) ?? ctx.task.file.name)
       : "";
     if (testFileRel) lastTestFileRel = testFileRel;
     const taskKey = getTaskKey(ctx.task, testFileRel);
     const activeState = activeTests.get(taskKey);
+    // Already finished by a duplicate hook. Keyed on activity, not on recorded IDs, so every
+    // `repeats` iteration still contributes its own dependencies.
+    if (!activeState) return;
     const cov = await extractCoverage(testFileRel);
 
     if (activeTests.size > 1) {
@@ -1157,15 +1161,13 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
         for (const m of cov.modules) active.modules.add(m);
         for (const f of cov.funcs) active.funcs.add(f);
       }
-    } else if (activeState) {
+    } else {
       for (const m of cov.modules) activeState.modules.add(m);
       for (const f of cov.funcs) activeState.funcs.add(f);
     }
 
     activeTests.delete(taskKey);
-    const durationMs = activeState
-      ? Math.round((performance.now() - activeState.startMs) * 100) / 100
-      : 0;
+    const durationMs = Math.round((performance.now() - activeState.startMs) * 100) / 100;
 
     // Record passed and explicitly skipped tests; never record failed tests
     const state = ctx.task.result?.state;
@@ -1180,36 +1182,16 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
       transitiveCache.set(testFileRel, staticDeps);
     }
 
-    const modules = new Set([
-      ...staticDeps.modules,
-      ...(activeState ? activeState.modules : cov.modules),
-    ]);
+    const modules = new Set([...staticDeps.modules, ...activeState.modules]);
     modules.delete(testFileRel);
-    const funcs = new Set([...(activeState ? activeState.funcs : cov.funcs)]);
-    const assets = new Set([...staticDeps.assets, ...(activeState ? activeState.assets : [])]);
-    const envKeys = new Set([...(activeState ? activeState.env : [])]);
-    const dirReads = new Set([...(activeState ? activeState.dirs : [])]);
-    let unskippable = activeState ? activeState.unskippable : false;
+    const assets = new Set([...staticDeps.assets, ...activeState.assets]);
 
-    if (nonIsolatedMode) {
-      const accum = getWorkerAccumulator();
-      for (const m of modules) accum.modules.add(m);
-      for (const f of funcs) accum.funcs.add(f);
-      for (const a of assets) accum.assets.add(a);
-      for (const d of dirReads) accum.dirs.add(d);
-      for (const e of envKeys) accum.env.add(e);
-      if (unskippable) {
-        accum.unskippable = true;
-        setWorkerAccumulatorUnskippable();
-      }
-      for (const m of accum.modules) modules.add(m);
-      for (const f of accum.funcs) funcs.add(f);
-      for (const a of accum.assets) assets.add(a);
-      for (const d of accum.dirs) dirReads.add(d);
-      for (const e of accum.env) envKeys.add(e);
-      if (accum.unskippable) unskippable = true;
-      modules.delete(testFileRel);
-    }
+    for (const m of modules) accum.modules.add(m);
+    for (const f of activeState.funcs) accum.funcs.add(f);
+    for (const a of assets) accum.assets.add(a);
+    for (const d of activeState.dirs) accum.dirs.add(d);
+    for (const e of activeState.env) accum.env.add(e);
+    if (activeState.unskippable) accum.unskippable = true;
 
     recorded.push({
       id,
@@ -1217,52 +1199,41 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
       name: fullName,
       durationMs,
       modules: [...modules].sort(),
-      functions: [...funcs].sort(),
+      functions: [...activeState.funcs].sort(),
       assets: [...assets].sort(),
-      envKeys: [...envKeys].sort(),
-      dirReads: [...dirReads].sort(),
-      unskippable,
+      envKeys: [...activeState.env].sort(),
+      dirReads: [...activeState.dirs].sort(),
+      unskippable: activeState.unskippable,
     });
-  });
+  };
 
   let shardFilePath: string | undefined;
 
   const flushShard = (): void => {
     if (recorded.length === 0) return;
-    const accum = nonIsolatedMode ? getWorkerAccumulator() : undefined;
-    if (accum) {
-      for (const m of fileLifecycleModules) accum.modules.add(m);
-      for (const f of fileLifecycleFuncs) accum.funcs.add(f);
-      for (const a of fileLifecycleAssets) accum.assets.add(a);
-      for (const d of fileLifecycleDirs) accum.dirs.add(d);
-      for (const e of fileLifecycleEnv) accum.env.add(e);
-      if (fileLifecycleUnskippable) {
-        accum.unskippable = true;
-        setWorkerAccumulatorUnskippable();
-      }
-    }
+    const shared = nonIsolatedMode ? accum : undefined;
     for (const rec of recorded) {
       const modSet = new Set([
         ...rec.modules,
         ...fileLifecycleModules,
-        ...(accum ? accum.modules : []),
+        ...(shared ? shared.modules : []),
       ]);
       modSet.delete(rec.file);
       rec.modules = [...modSet].sort();
       rec.functions = [
-        ...new Set([...rec.functions, ...fileLifecycleFuncs, ...(accum ? accum.funcs : [])]),
+        ...new Set([...rec.functions, ...fileLifecycleFuncs, ...(shared ? shared.funcs : [])]),
       ].sort();
       rec.assets = [
-        ...new Set([...rec.assets, ...fileLifecycleAssets, ...(accum ? accum.assets : [])]),
+        ...new Set([...rec.assets, ...fileLifecycleAssets, ...(shared ? shared.assets : [])]),
       ].sort();
       rec.envKeys = [
-        ...new Set([...rec.envKeys, ...fileLifecycleEnv, ...(accum ? accum.env : [])]),
+        ...new Set([...rec.envKeys, ...fileLifecycleEnv, ...(shared ? shared.env : [])]),
       ].sort();
       rec.dirReads = [
-        ...new Set([...rec.dirReads, ...fileLifecycleDirs, ...(accum ? accum.dirs : [])]),
+        ...new Set([...rec.dirReads, ...fileLifecycleDirs, ...(shared ? shared.dirs : [])]),
       ].sort();
       rec.unskippable =
-        rec.unskippable || fileLifecycleUnskippable || (accum ? accum.unskippable : false);
+        rec.unskippable || fileLifecycleUnskippable || (shared ? shared.unskippable : false);
     }
     NodeFS.mkdirSync(shardDir, { recursive: true });
     if (!shardFilePath) {
@@ -1274,13 +1245,36 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
     NodeFS.writeFileSync(shardFilePath, JSON.stringify(recorded, null, 2), "utf-8");
   };
 
-  afterAll(async () => {
+  let profilerStopped = false;
+  let fileFinished = false;
+
+  const enterFile = async (): Promise<void> => {
+    if (fileFinished) {
+      // A second test file in the same worker proves the worker is not isolated, even when only a
+      // pool-level option said so. Close the previous file's batch, late IO included.
+      nonIsolatedMode = true;
+      flushShard();
+      recorded = [];
+      shardFilePath = undefined;
+      fileFinished = false;
+    }
+    if (profilerStopped) {
+      profilerStopped = false;
+      profilerReady = undefined;
+    }
+    await startProfiler();
+  };
+
+  const finishFile = async (): Promise<void> => {
+    if (fileFinished) return;
+    fileFinished = true;
     activeTests.clear();
     try {
       const tailCov = await extractCoverage(lastTestFileRel);
       for (const m of tailCov.modules) fileLifecycleModules.add(m);
       for (const f of tailCov.funcs) fileLifecycleFuncs.add(f);
       if (!nonIsolatedMode) {
+        profilerStopped = true;
         await session.post("Profiler.stopPreciseCoverage");
         await session.post("Profiler.disable");
         session.disconnect();
@@ -1289,7 +1283,7 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
       // ignore disconnect errors
     }
     flushShard();
-  });
+  };
 
   process.on("exit", () => {
     try {
@@ -1298,4 +1292,20 @@ if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
       // ignore late flush errors on worker exit
     }
   });
+
+  return { enterFile, beginTest, endTest, finishFile };
+}
+
+if (shardDir) {
+  const installed: unknown = Reflect.get(globalThis, SFCI_VITEST_RUNTIME_KEY);
+  const runtime = isVitestRuntime(installed) ? installed : installVitestRuntime(shardDir);
+  Reflect.set(globalThis, SFCI_VITEST_RUNTIME_KEY, runtime);
+
+  // Start V8 precise coverage before the test module is evaluated
+  await runtime.enterFile();
+
+  // Vitest collects hooks per test file, so register them on every execution of this setup file
+  beforeEach((ctx) => runtime.beginTest(ctx));
+  afterEach((ctx) => runtime.endTest(ctx));
+  afterAll(() => runtime.finishFile());
 }

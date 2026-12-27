@@ -16,6 +16,20 @@ const ioOutPath = process.env["SFCI_NODE_IO_OUT"];
 const gitRoot = NodePath.resolve(
   process.env["SFCI_GIT_ROOT"] || process.env["SFCI_REPO_ROOT"] || process.cwd(),
 );
+const SFCI_ROOT = NodePath.resolve(
+  NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+  "../../..",
+);
+const SFCI_NODE_MODULES = NodePath.join(SFCI_ROOT, "node_modules").replaceAll("\\", "/");
+const IGNORED_NATIVE_ADDON_FRAGMENTS = [
+  "oxc-parser",
+  "oxc-transform",
+  "@oxc-",
+  "fsevents",
+  "esbuild",
+  "rollup",
+  "lightningcss",
+];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -67,10 +81,41 @@ function isIgnoredNodeEnvKey(prop: string): boolean {
 
 if (ioOutPath) {
   const cjsRequire = NodeModule.createRequire(import.meta.url);
+  const origExistsSync = NodeFS.existsSync;
+  const origRealpathSync = NodeFS.realpathSync;
+  const origReaddirSync = NodeFS.readdirSync;
+  const origStatSync = NodeFS.statSync;
+  let realGitRoot = gitRoot;
+  try {
+    if (origExistsSync(gitRoot)) realGitRoot = origRealpathSync(gitRoot);
+  } catch {
+    // keep lexical gitRoot
+  }
+
   const assets = new Set<string>();
   const dirs = new Set<string>();
   const envKeys = new Set<string>();
   let unskippable = false;
+
+  const isIgnoredNativeAddon = (rawPath: string): boolean => {
+    const norm = rawPath.replaceAll("\\", "/");
+    if (norm.startsWith(`${SFCI_NODE_MODULES}/`)) return true;
+    for (const frag of IGNORED_NATIVE_ADDON_FRAGMENTS) {
+      if (norm.includes(frag)) return true;
+    }
+    try {
+      if (origExistsSync(rawPath)) {
+        const realNorm = origRealpathSync(rawPath).replaceAll("\\", "/");
+        if (realNorm.startsWith(`${SFCI_NODE_MODULES}/`)) return true;
+        for (const frag of IGNORED_NATIVE_ADDON_FRAGMENTS) {
+          if (realNorm.includes(frag)) return true;
+        }
+      }
+    } catch {
+      // ignore realpath errors
+    }
+    return false;
+  };
 
   const toRepoRel = (rawPath: string): string | undefined => {
     let p = rawPath;
@@ -81,10 +126,22 @@ if (ioOutPath) {
         return undefined;
       }
     }
-    const resolved = NodePath.resolve(p);
-    if (resolved === gitRoot) return ".";
-    if (!resolved.startsWith(gitRoot + NodePath.sep)) return undefined;
-    const rel = resolved.slice(gitRoot.length + 1).replaceAll("\\", "/");
+    let resolved = NodePath.resolve(p);
+    try {
+      if (origExistsSync(resolved)) {
+        resolved = origRealpathSync(resolved);
+      }
+    } catch {
+      // keep lexical resolved path
+    }
+    if (resolved === realGitRoot || resolved === gitRoot) return ".";
+    let rel: string | undefined;
+    if (resolved.startsWith(realGitRoot + NodePath.sep)) {
+      rel = resolved.slice(realGitRoot.length + 1).replaceAll("\\", "/");
+    } else if (resolved.startsWith(gitRoot + NodePath.sep)) {
+      rel = resolved.slice(gitRoot.length + 1).replaceAll("\\", "/");
+    }
+    if (!rel) return undefined;
     if (
       rel.startsWith("node_modules/") ||
       rel.includes("/node_modules/") ||
@@ -103,8 +160,7 @@ if (ioOutPath) {
     return undefined;
   };
 
-  const gitRootUrl = NodeURL.pathToFileURL(gitRoot).href;
-  const origReaddirSync = NodeFS.readdirSync;
+  const gitRootUrl = NodeURL.pathToFileURL(realGitRoot).href;
 
   const callerIsRepoCode = (): boolean => {
     const stack = new Error().stack ?? "";
@@ -179,7 +235,7 @@ if (ioOutPath) {
       const prefix = wildcardIdx === -1 ? s : s.slice(0, wildcardIdx);
       const dirCandidate = prefix ? NodePath.resolve(baseCwd, prefix) : NodePath.resolve(baseCwd);
       const targetDir =
-        NodeFS.existsSync(dirCandidate) && NodeFS.statSync(dirCandidate).isDirectory()
+        origExistsSync(dirCandidate) && origStatSync(dirCandidate).isDirectory()
           ? dirCandidate
           : NodePath.dirname(dirCandidate);
       recordDirRecursive(targetDir, { recursive: true });
@@ -305,6 +361,14 @@ if (ioOutPath) {
         return orig.apply(this, args);
       },
   );
+
+  patchMethod(process, "dlopen", (orig) => (mod, filename, ...rest) => {
+    const s = pathToString(filename);
+    if (!s || !isIgnoredNativeAddon(s)) {
+      unskippable = true;
+    }
+    return orig(mod, filename, ...rest);
+  });
 
   NodeModule.syncBuiltinESMExports();
 

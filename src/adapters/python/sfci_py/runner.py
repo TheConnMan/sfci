@@ -555,10 +555,11 @@ def _emit_strace_scope(action: str, key: str) -> None:
 class PythonTracer:
     """Drop-in per-test dependency recorder for Python 3.12+."""
 
-    def __init__(self, scope_root: Path, git_root: Path | None = None):
+    def __init__(self, scope_root: Path, git_root: Path | None = None, marker_prefix: str = ""):
         self.scope_root = scope_root.resolve()
         self.repo_root = (git_root or get_git_root(self.scope_root)).resolve()
         self.root_str = str(self.repo_root)
+        self._marker_prefix = marker_prefix
         self._active = False
         self._in_collection = False
         self._in_hook = False
@@ -1011,7 +1012,7 @@ class PythonTracer:
                 return orig_exec_module(loader_self, module)
 
             frame = tracer.push_dep_frame()
-            mkey = f"mod:{tracer._mod_strace_idx}"
+            mkey = f"{tracer._marker_prefix}mod:{tracer._mod_strace_idx}"
             tracer._mod_strace_idx += 1
             tracer._mod_strace_markers[mkey] = rel
             if Path(rel).name == "conftest.py":

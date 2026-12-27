@@ -95,7 +95,9 @@ Expanded multi-repo MIT replay results (10 non-self-hosting Python and TypeScrip
 2. **Python:** pytest on Python 3.12+ (`sys.monitoring`, plus automatic Linux `strace` OS-boundary tracing when installed).
 3. **Linters and typecheckers:** Biome, ESLint, Ruff, Prettier, and TypeScript (`tsc`).
 
-## Architecture and local verification
+## Architecture
+
+![sfci architecture](docs/architecture.png)
 
 `sfci` follows a strict hexagonal layout enforced by AST checks (`scripts/check-arch.mjs`): `src/domain/` has zero framework, filesystem, process, or network imports, and every driven port (`AstHasherPort`, `GraphStorePort`, `VcsPort`, `LintRunner`) has per-port contract tests under `tests/contracts/`.
 

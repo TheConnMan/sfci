@@ -37,6 +37,10 @@ inputs:
     description: "Optional path to vitest/vite config relative to scope"
     required: false
     default: ""
+  vitest-args:
+    description: "Optional extra space-separated arguments forwarded to vitest (e.g. --project main)"
+    required: false
+    default: ""
   pytest-args:
     description: "Optional extra space-separated arguments forwarded to pytest"
     required: false
@@ -114,6 +118,7 @@ runs:
         SFCI_GRAPH_PATH: ${{ inputs.graph-path }}
         SFCI_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_VITEST_CONFIG: ${{ inputs.vitest-config }}
+        SFCI_VITEST_ARGS: ${{ inputs.vitest-args }}
         SFCI_PYTEST_ARGS: ${{ inputs.pytest-args }}
         SFCI_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
       run: |
@@ -205,10 +210,11 @@ runs:
               ? crypto.createHash("sha256").update(fs.readFileSync(cfgAbs)).digest("hex").slice(0, 12)
               : "missing";
           }
+          const vitestArgs = (process.env.SFCI_VITEST_ARGS || "").trim();
           const pytestArgs = (process.env.SFCI_PYTEST_ARGS || "").trim();
           const nodeTestArgs = (process.env.SFCI_NODE_TEST_ARGS || "").trim();
           const scopeHash = crypto.createHash("sha256").update(process.env.SFCI_SCOPE || ".").digest("hex").slice(0, 12);
-          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${pytestArgs}:${nodeTestArgs}`).digest("hex").slice(0, 12);
+          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${vitestArgs}:${pytestArgs}:${nodeTestArgs}`).digest("hex").slice(0, 12);
           const cachePath = path.relative(cwd, graphAbs) || graphAbs;
           console.log(JSON.stringify({ pyVer, scopeHash, configHash, cachePath }));
         ')"
@@ -260,6 +266,7 @@ runs:
         SFCI_INPUT_CANARY_RATE: ${{ inputs.canary-rate }}
         SFCI_INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_INPUT_VITEST_CONFIG: ${{ inputs.vitest-config }}
+        SFCI_INPUT_VITEST_ARGS: ${{ inputs.vitest-args }}
         SFCI_INPUT_PYTEST_ARGS: ${{ inputs.pytest-args }}
         SFCI_INPUT_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
         SFCI_INPUT_CARGO_ARGS: ${{ inputs.cargo-args }}

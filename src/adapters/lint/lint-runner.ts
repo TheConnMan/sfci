@@ -998,7 +998,8 @@ function runClippy(
     }
     const pkgFlags: string[] = [];
     for (const crate of [...affectedCrates].sort()) {
-      pkgFlags.push("-p", crate);
+      const spec = ws.packageByName.get(crate)?.pkgSpec ?? crate;
+      pkgFlags.push("-p", spec);
     }
     return spawnTool(
       cargoBin,

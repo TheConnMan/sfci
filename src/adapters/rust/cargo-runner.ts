@@ -37,7 +37,7 @@ const RUST_ROOT_GLOBAL_FILES = [
 const SKIP_WALK_DIRS = new Set(["target", ".git", ".sfci", "node_modules", ".venv", "venv"]);
 
 const STRACE_SYSCALL_SPEC =
-  "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,getdents,getdents64,chdir,fchdir,connect,execve,clone3";
+  "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,getdents,getdents64,chdir,fchdir,connect,execve";
 
 export type RustTargetKind = "lib" | "bin" | "test" | "doc";
 
@@ -58,6 +58,8 @@ export interface RustTestTarget {
 export interface RustWorkspacePackage {
   id: string;
   name: string;
+  version: string;
+  pkgSpec: string;
   edition: string;
   manifestAbs: string;
   manifestRel: string;
@@ -183,6 +185,8 @@ export function loadCargoWorkspace(scopeRoot: string, gitRoot: string): RustWork
   for (const item of workspacePkgRaw) {
     const id = String(item["id"]);
     const name = String(item["name"]);
+    const version = typeof item["version"] === "string" ? item["version"] : "";
+    const pkgSpec = version ? `${name}@${version}` : name;
     const edition = typeof item["edition"] === "string" ? item["edition"] : "2021";
     const manifestAbs = NodePath.resolve(String(item["manifest_path"]));
     const manifestRel = relInside(absGit, manifestAbs) ?? toPosix(NodePath.basename(manifestAbs));
@@ -323,6 +327,8 @@ export function loadCargoWorkspace(scopeRoot: string, gitRoot: string): RustWork
     const pkg: RustWorkspacePackage = {
       id,
       name,
+      version,
+      pkgSpec,
       edition,
       manifestAbs,
       manifestRel,
@@ -392,6 +398,15 @@ export function discoverRustTests(scopeRoot: string, gitRoot?: string): Discover
 function isStraceUsable(): boolean {
   if (process.platform !== "linux" || process.env["SFCI_DISABLE_STRACE"] === "1") return false;
   const probe = spawnSync("strace", ["-e", "trace=none", "--", "true"], {
+    stdio: "ignore",
+    timeout: 5000,
+  });
+  return probe.status === 0;
+}
+
+function isStraceSeccompUsable(): boolean {
+  if (process.platform !== "linux" || process.env["SFCI_DISABLE_STRACE"] === "1") return false;
+  const probe = spawnSync("strace", ["-f", "--seccomp-bpf", "-e", "trace=none", "--", "true"], {
     stdio: "ignore",
     timeout: 5000,
   });
@@ -773,7 +788,7 @@ export async function recordRustGraph(
 
         const t0 = performance.now();
         if (target.kind === "doc") {
-          const proc = spawnSync("cargo", ["test", "--doc", "-p", pkg.name, ...extraCargoArgs], {
+          const proc = spawnSync("cargo", ["test", "--doc", "-p", pkg.pkgSpec, ...extraCargoArgs], {
             cwd: absScope,
             encoding: "utf-8",
             maxBuffer: 64 * 1024 * 1024,
@@ -801,27 +816,25 @@ export async function recordRustGraph(
           );
 
           if (straceEnabled) {
-            proc = spawnSync(
-              "strace",
-              [
-                "-f",
-                "-e",
-                `trace=${STRACE_SYSCALL_SPEC}`,
-                "-s",
-                "256",
-                "-o",
-                traceLog,
-                "--",
-                bin,
-                "--nocapture",
-              ],
-              {
-                cwd: pkg.dirAbs,
-                env: testEnv,
-                encoding: "utf-8",
-                maxBuffer: 64 * 1024 * 1024,
-              },
+            const straceArgs = ["-f"];
+            if (isStraceSeccompUsable()) straceArgs.push("--seccomp-bpf");
+            straceArgs.push(
+              "-e",
+              `trace=${STRACE_SYSCALL_SPEC}`,
+              "-s",
+              "256",
+              "-o",
+              traceLog,
+              "--",
+              bin,
+              "--nocapture",
             );
+            proc = spawnSync("strace", straceArgs, {
+              cwd: pkg.dirAbs,
+              env: testEnv,
+              encoding: "utf-8",
+              maxBuffer: 64 * 1024 * 1024,
+            });
           } else {
             proc = spawnSync(bin, ["--nocapture"], {
               cwd: pkg.dirAbs,
@@ -987,7 +1000,8 @@ export function runSelectedRustTargets(
     return { exitCode: 0, executedCount: 0, ignoredCount: 0, output: "" };
   }
 
-  // Group selected targets by package: non-doc targets vs doc target
+  // Group selected targets by package and batch full-package / doc-only runs into single
+  // parallel `cargo test -p ...` invocations instead of N sequential cargo startups.
   const byPkg = new Map<string, { lib: boolean; doc: boolean; bins: string[]; tests: string[] }>();
   for (const id of selectedTargetIds) {
     const parts = id.split("::");
@@ -1006,12 +1020,66 @@ export function runSelectedRustTargets(
     else if (kind === "test" && name) entry.tests.push(name);
   }
 
+  let totalTargetsByPkg: Map<string, Set<string>> | undefined;
+  const pkgSpecByName = new Map<string, string>();
+  try {
+    const ws = loadCargoWorkspace(absScope, absScope);
+    totalTargetsByPkg = new Map();
+    for (const p of ws.packages) {
+      totalTargetsByPkg.set(p.name, new Set(p.targets.map((t) => t.id)));
+      pkgSpecByName.set(p.name, p.pkgSpec);
+    }
+  } catch {
+    totalTargetsByPkg = undefined;
+  }
+  const specOf = (pkg: string): string => pkgSpecByName.get(pkg) ?? pkg;
+
+  const selectedSet = new Set(selectedTargetIds);
+  const fullPkgs: string[] = [];
+  const docOnlyPkgs: string[] = [];
+  const partialPkgs: Array<
+    [string, { lib: boolean; doc: boolean; bins: string[]; tests: string[] }]
+  > = [];
+
+  for (const [pkg, sel] of [...byPkg.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const pkgAll = totalTargetsByPkg?.get(pkg);
+    if (pkgAll && pkgAll.size > 0 && [...pkgAll].every((tid) => selectedSet.has(tid))) {
+      fullPkgs.push(pkg);
+    } else {
+      partialPkgs.push([pkg, sel]);
+      if (sel.doc) docOnlyPkgs.push(pkg);
+    }
+  }
+
   let exitCode = 0;
   let executedCount = 0;
   let ignoredCount = 0;
   const outputs: string[] = [];
 
-  for (const [pkg, sel] of [...byPkg.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+  const absorb = (res: {
+    exitCode: number;
+    output: string;
+    passed: number;
+    failed: number;
+    ignored: number;
+  }) => {
+    outputs.push(res.output);
+    executedCount += res.passed + res.failed;
+    ignoredCount += res.ignored;
+    if (res.exitCode !== 0 && exitCode === 0) exitCode = res.exitCode;
+  };
+
+  if (fullPkgs.length > 0) {
+    const pkgFlags = fullPkgs.flatMap((p) => ["-p", specOf(p)]);
+    if (nextest) {
+      absorb(runCargoCommand(absScope, ["nextest", "run", ...pkgFlags, ...extraCargoArgs]));
+      absorb(runCargoCommand(absScope, ["test", "--doc", ...pkgFlags, ...extraCargoArgs]));
+    } else {
+      absorb(runCargoCommand(absScope, ["test", ...pkgFlags, ...extraCargoArgs]));
+    }
+  }
+
+  for (const [pkg, sel] of partialPkgs) {
     const nonDocFlags: string[] = [];
     if (sel.lib) nonDocFlags.push("--lib");
     for (const b of sel.bins.sort()) nonDocFlags.push("--bin", b);
@@ -1019,22 +1087,15 @@ export function runSelectedRustTargets(
 
     if (nonDocFlags.length > 0) {
       const cmdArgs = nextest
-        ? ["nextest", "run", "-p", pkg, ...nonDocFlags, ...extraCargoArgs]
-        : ["test", "-p", pkg, ...nonDocFlags, ...extraCargoArgs];
-      const res = runCargoCommand(absScope, cmdArgs);
-      outputs.push(res.output);
-      executedCount += res.passed + res.failed;
-      ignoredCount += res.ignored;
-      if (res.exitCode !== 0 && exitCode === 0) exitCode = res.exitCode;
+        ? ["nextest", "run", "-p", specOf(pkg), ...nonDocFlags, ...extraCargoArgs]
+        : ["test", "-p", specOf(pkg), ...nonDocFlags, ...extraCargoArgs];
+      absorb(runCargoCommand(absScope, cmdArgs));
     }
+  }
 
-    if (sel.doc) {
-      const res = runCargoCommand(absScope, ["test", "-p", pkg, "--doc", ...extraCargoArgs]);
-      outputs.push(res.output);
-      executedCount += res.passed + res.failed;
-      ignoredCount += res.ignored;
-      if (res.exitCode !== 0 && exitCode === 0) exitCode = res.exitCode;
-    }
+  if (docOnlyPkgs.length > 0) {
+    const docFlags = docOnlyPkgs.flatMap((p) => ["-p", specOf(p)]);
+    absorb(runCargoCommand(absScope, ["test", "--doc", ...docFlags, ...extraCargoArgs]));
   }
 
   return {

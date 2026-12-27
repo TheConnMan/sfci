@@ -51,17 +51,55 @@ REPO_SPECS: list[dict[str, Any]] = [
         "max_commits": 16,
     },
     {
-        "repo": "colinhacks/zod",
-        "label": "colinhacks/zod (packages/zod)",
-        "checkout": WORK_BASE / "colinhacks__zod",
-        "scope_rel": "packages/zod",
+        "repo": "honojs/hono",
+        "label": "honojs/hono (main src suite)",
+        "checkout": WORK_BASE / "honojs__hono",
+        "scope_rel": ".",
         "lang": "vitest",
         "vitest_config": "",
-        "prod_prefix": "packages/zod/src/",
+        "vitest_args": "--project main --coverage.enabled=false src/",
+        "prod_prefix": "src/",
         "prod_ext": (".ts", ".tsx", ".mts", ".js", ".mjs"),
-        "exclude_re": r"(?:\.test\.|\.spec\.|/tests/|__tests__)",
-        "gt_cmd_fn": lambda scope: [str(scope.parent.parent / "node_modules/.bin/vitest"), "run"],
+        "exclude_re": r"(?:\.test\.|\.spec\.|__tests__|__snapshots__)",
+        "gt_cmd_fn": lambda scope: [str(scope / "node_modules/.bin/vp"), "test", "run", "--project", "main", "--coverage.enabled=false", "src/"],
         "max_commits": 16,
+    },
+    {
+        "repo": "fastapi/fastapi",
+        "label": "fastapi/fastapi (core suite)",
+        "checkout": WORK_BASE / "fastapi__fastapi",
+        "scope_rel": ".",
+        "lang": "python",
+        "python_bin_rel": ".venv/bin/python",
+        "pytest_args": "-o addopts= -W default tests --ignore=tests/test_tutorial --ignore=tests/test_telemetry --ignore=tests/test_prepare_release.py --ignore=tests/test_dependency_concurrency.py --ignore=tests/test_dependency_concurrency_annotations.py --ignore=tests/test_fastapi_cli.py -q --tb=no",
+        "prod_prefix": "fastapi/",
+        "prod_ext": (".py",),
+        "exclude_re": r"^tests/",
+        "max_commits": 12,
+    },
+    {
+        "repo": "psf/black",
+        "label": "psf/black (format + cli suite)",
+        "checkout": WORK_BASE / "psf__black",
+        "scope_rel": ".",
+        "lang": "python",
+        "python_bin_rel": ".venv/bin/python",
+        "pytest_args": "tests/test_format.py tests/test_black.py -q --tb=no",
+        "prod_prefix": "src/black/",
+        "prod_ext": (".py",),
+        "exclude_re": r"^tests/",
+        "max_commits": 10,
+    },
+    {
+        "repo": "ratatui/ratatui",
+        "label": "ratatui/ratatui (Rust workspace)",
+        "checkout": WORK_BASE / "ratatui__ratatui",
+        "scope_rel": ".",
+        "lang": "rust",
+        "prod_prefix": ".",
+        "prod_ext": (".rs",),
+        "exclude_re": r"^(?!ratatui(?:-[^/]+)?/src/)|/tests/|/benches/",
+        "max_commits": 8,
     },
     {
         "repo": "pytest-dev/pytest",
@@ -75,19 +113,6 @@ REPO_SPECS: list[dict[str, Any]] = [
         "prod_ext": (".py",),
         "exclude_re": r"^testing/",
         "max_commits": 6,
-    },
-    {
-        "repo": "fastapi/fastapi",
-        "label": "fastapi/fastapi (core suite)",
-        "checkout": WORK_BASE / "fastapi__fastapi",
-        "scope_rel": ".",
-        "lang": "python",
-        "python_bin_rel": ".venv/bin/python",
-        "pytest_args": "-o addopts= -W default tests/test_dependency_overrides.py tests/test_router_events.py tests/test_query.py tests/test_path.py tests/test_dependencies_utils.py tests/test_datastructures.py tests/test_compat.py -q --tb=no",
-        "prod_prefix": "fastapi/",
-        "prod_ext": (".py",),
-        "exclude_re": r"^tests/",
-        "max_commits": 16,
     },
 ]
 
@@ -152,6 +177,15 @@ def parse_junit_failed(junit_path: Path) -> list[str]:
     return sorted(set(failed))
 
 
+def parse_cargo_failed(output: str) -> list[str]:
+    failed: list[str] = []
+    for m in re.finditer(r"^test\s+(.+?)\s+\.\.\.\s+FAILED$", output, re.MULTILINE):
+        failed.append(m.group(1).strip())
+    if not failed and ("error[E" in output or "could not compile" in output):
+        failed.append("<compile-error>")
+    return sorted(set(failed))
+
+
 def run_action_entry(
     *,
     mode: str,
@@ -159,6 +193,7 @@ def run_action_entry(
     scope: Path,
     graph_path: str,
     vitest_config: str = "",
+    vitest_args: str = "",
     python_bin: str = "",
     pytest_args: str = "",
     disable_strace: bool = False,
@@ -189,11 +224,18 @@ def run_action_entry(
             env.pop("SFCI_DISABLE_STRACE", None)
         if vitest_config:
             env["SFCI_INPUT_VITEST_CONFIG"] = vitest_config
+        if vitest_args:
+            env["SFCI_INPUT_VITEST_ARGS"] = vitest_args
         if python_bin:
             env["SFCI_INPUT_PYTHON_BIN"] = python_bin
         if pytest_args:
             env["SFCI_INPUT_PYTEST_ARGS"] = pytest_args
-        rc, out, err, dur = run_cmd(["node", str(ACTION_ENTRY)], SFCI_ROOT, env=env)
+        rc, out, err, dur = run_cmd(
+            ["node", str(ACTION_ENTRY)],
+            SFCI_ROOT,
+            env=env,
+            timeout=360 if mode == "record" else 180,
+        )
         outputs: dict[str, str] = {}
         if gh_out.exists():
             for line in gh_out.read_text(encoding="utf-8").splitlines():
@@ -202,6 +244,8 @@ def run_action_entry(
                     outputs[k.strip()] = v.strip()
         if language == "python":
             failed_ids = parse_junit_failed(junit_out)
+        elif language == "rust":
+            failed_ids = parse_cargo_failed(out + "\n" + err)
         else:
             _, failed_ids = parse_vitest_json_failed(vjson_out, scope)
         return rc, outputs, out + "\n" + err, dur, failed_ids
@@ -209,6 +253,11 @@ def run_action_entry(
         gh_out.unlink(missing_ok=True)
         vjson_out.unlink(missing_ok=True)
         junit_out.unlink(missing_ok=True)
+
+
+def run_cargo_gt(cwd: Path) -> tuple[int, list[str], float]:
+    rc, out, err, dur = run_cmd(["cargo", "test", "--no-fail-fast"], cwd, timeout=240)
+    return rc, parse_cargo_failed(out + "\n" + err), dur
 
 
 def run_pytest_gt(py_bin: str, pytest_args: str, cwd: Path) -> tuple[int, list[str], float]:
@@ -226,10 +275,14 @@ def run_pytest_gt(py_bin: str, pytest_args: str, cwd: Path) -> tuple[int, list[s
 
 
 def run_vitest_gt(cmd: list[str], cwd: Path) -> tuple[bool, int, list[str], float]:
-    out_file = Path("/tmp/sfci-replay-vitest-gt.json")
+    with tempfile.NamedTemporaryFile(prefix="sfci-replay-vgt-", suffix=".json", delete=False) as tf:
+        out_file = Path(tf.name)
     out_file.unlink(missing_ok=True)
-    rc, stdout, _, dur_s = run_cmd([*cmd, "--reporter=json", f"--outputFile={out_file}"], cwd)
-    raw_json = out_file.read_text(encoding="utf-8") if out_file.exists() else stdout
+    try:
+        rc, stdout, _, dur_s = run_cmd([*cmd, "--reporter=json", f"--outputFile={out_file}"], cwd)
+        raw_json = out_file.read_text(encoding="utf-8") if out_file.exists() else stdout
+    finally:
+        out_file.unlink(missing_ok=True)
     idx = raw_json.find("{")
     if idx == -1:
         return rc == 0, 0, [], dur_s
@@ -297,13 +350,14 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
 
     scope = (checkout / spec["scope_rel"]).resolve()
     subprocess.check_call(["git", "checkout", "--", "."], cwd=str(checkout))
-    subprocess.check_call(["git", "clean", "-fd", "-e", ".venv", "-e", "node_modules"], cwd=str(checkout))
+    subprocess.check_call(["git", "clean", "-fd", "-e", ".venv", "-e", "node_modules", "-e", "target"], cwd=str(checkout))
 
     graph_path = ".sfci/graph.json"
     (scope / graph_path).unlink(missing_ok=True)
 
     py_bin = os.path.abspath(str(checkout / spec["python_bin_rel"])) if spec["lang"] == "python" else ""
     vitest_cfg = spec.get("vitest_config", "")
+    vitest_args = spec.get("vitest_args", "")
     pytest_args = spec.get("pytest_args", "")
 
     print(f"\n=== Recording baseline for {spec['label']} via action-entry.ts ===")
@@ -313,6 +367,7 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
         scope=scope,
         graph_path=graph_path,
         vitest_config=vitest_cfg,
+        vitest_args=vitest_args,
         python_bin=py_bin,
         pytest_args=pytest_args,
     )
@@ -335,7 +390,7 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
         if skip_shas and sha[:10] in skip_shas:
             continue
         subprocess.check_call(["git", "checkout", "--", "."], cwd=str(checkout))
-        subprocess.check_call(["git", "clean", "-fd", "-e", ".venv", "-e", "node_modules", "-e", ".sfci"], cwd=str(checkout))
+        subprocess.check_call(["git", "clean", "-fd", "-e", ".venv", "-e", "node_modules", "-e", "target", "-e", ".sfci"], cwd=str(checkout))
 
         # Produce exact historical reverse diff for production files of commit `sha`
         rc_d, patch_text, _, _ = run_cmd(
@@ -368,6 +423,10 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
             gt_ok, _, gt_failed, full_s = run_vitest_gt(spec["gt_cmd_fn"](scope), scope)
             if gt_ok or not gt_failed or "<parse-error>" in gt_failed:
                 continue
+        elif spec["lang"] == "rust":
+            gt_rc, gt_failed, full_s = run_cargo_gt(scope)
+            if gt_rc == 0 or gt_rc == 124 or not gt_failed:
+                continue
         else:
             gt_rc, gt_failed, full_s = run_pytest_gt(py_bin, pytest_args, scope)
             if gt_rc == 0 or gt_rc == 124 or not gt_failed or "<junit-parse-error>" in gt_failed:
@@ -380,6 +439,7 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
             scope=scope,
             graph_path=graph_path,
             vitest_config=vitest_cfg,
+            vitest_args=vitest_args,
             python_bin=py_bin,
             pytest_args=pytest_args,
         )
@@ -430,7 +490,7 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
         )
 
     subprocess.check_call(["git", "checkout", "--", "."], cwd=str(checkout))
-    subprocess.check_call(["git", "clean", "-fd", "-e", ".venv", "-e", "node_modules"], cwd=str(checkout))
+    subprocess.check_call(["git", "clean", "-fd", "-e", ".venv", "-e", "node_modules", "-e", "target"], cwd=str(checkout))
     return rows
 
 
@@ -466,16 +526,11 @@ def write_report(rows: list[dict[str, Any]], report_path: Path, results_path: Pa
         )
 
     skipped_notes: list[str] = []
-    recorded_github_repos = {r["githubRepo"] for r in rows}
-    if "colinhacks/zod" not in recorded_github_repos:
-        skipped_notes.append(
-            "Skipped repo note: `colinhacks/zod` uses Vitest 4 multi-project workspaces (`test.projects` referencing `./vitest.compile.config.ts` and `typecheck.enabled: true` at the repository root), so standalone `packages/zod` Vitest invocation fails on startup even without sfci."
-        )
 
     lines = [
         "# sfci Historical Reverse-Patch MIT OSS Commit Replay Report",
         "",
-        "Methodology: Each row replays a genuine historical production-code commit diff in reverse (`git diff C C~1 -- <prod_files>`) against the current passing HEAD of a strictly MIT-licensed public repository, using the real `src/action-entry.ts` pipeline (with Linux `strace` enabled on Python, Vitest `loadConfigFromFile` + whole-file execution without `-t`, and structured per-test failing-ID containment `gt_failed <= sel_failed` from both pytest and Vitest JSON reports). These are reverse-patch commit replays rather than historical CI workflow-run pairs (see `mine.py` for GitHub API CI-pair mining and `SYNTHETIC_MUTATIONS.md` for controlled synthetic mutations).",
+        "Methodology: Each row replays a genuine historical production-code commit diff in reverse (`git diff C C~1 -- <prod_files>`) against the current passing HEAD of a strictly MIT-licensed public repository, using the real `src/action-entry.ts` pipeline (with Linux `strace --seccomp-bpf` enabled on Python and Rust, Vitest `loadConfigFromFile` and whole-file execution without `-t`, and structured per-test failing-ID containment `gt_failed <= sel_failed` from pytest JUnit XML, Vitest JSON, and Cargo test output). These are reverse-patch commit replays rather than historical CI workflow-run pairs (see `mine.py` for GitHub API CI-pair mining and `SYNTHETIC_MUTATIONS.md` for controlled synthetic mutations).",
         "",
         *skipped_notes,
         "",
@@ -493,7 +548,7 @@ def write_report(rows: list[dict[str, Any]], report_path: Path, results_path: Pa
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in rows:
-        subj = r["subject"].replace("|", "\\|")
+        subj = re.sub(r"[^\x20-\x7e]+", "", r["subject"]).strip().replace("|", "\\|")
         lines.append(
             f"| {r['repo']} | [`{r['commitSha']}`]({r['commitUrl']}) | {subj} | {r['totalTests']} | "
             f"{r['selectedTests']} | {r['skipPct']:.1f}% | {r['gtFailingCount']} | {r['recall'] * 100:.1f}% | "

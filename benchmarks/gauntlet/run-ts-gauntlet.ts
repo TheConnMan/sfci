@@ -11,6 +11,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { JsonGraphStore } from "../../src/adapters/store/json-store.ts";
 
 const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const SFCI_ROOT = NodePath.resolve(THIS_DIR, "../..");
@@ -1073,10 +1074,8 @@ function runStandaloneTsCouncil4Cases(): number {
       );
       initGit(dir);
       const rec = runActionEntry(dir, "record");
-      const graphObj = JSON.parse(
-        NodeFS.readFileSync(NodePath.join(dir, ".sfci/graph.json"), "utf-8"),
-      ) as { tests: Array<{ file: string; modules: string[] }> };
-      const aliasRec = graphObj.tests.find((t) => t.file === "src/alias.test.ts");
+      const graphObj = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      const aliasRec = graphObj?.tests.find((t) => t.file === "src/alias.test.ts");
       const trackedAliasMod = Boolean(aliasRec?.modules.includes("src/aliased.ts"));
 
       NodeFS.writeFileSync(

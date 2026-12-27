@@ -967,6 +967,7 @@ function runFullSuiteForAudit(
   scopeRoot: string,
   gitRoot: string,
   vitestConfig: string | undefined,
+  extraVitestArgs: string[],
   extraPytestArgs: string[],
   extraNodeTestArgs: string[],
   extraCargoArgs: string[],
@@ -1010,7 +1011,7 @@ function runFullSuiteForAudit(
     const prev = process.env["SFCI_VITEST_JSON_OUT"];
     process.env["SFCI_VITEST_JSON_OUT"] = jsonOut;
     try {
-      const res = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
+      const res = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig, extraVitestArgs);
       return {
         exitCode: res.exitCode,
         failures: parseVitestFailures(jsonOut, gitRoot, scopeRoot),
@@ -1062,6 +1063,7 @@ async function computeAuditSelection(
   graph: DependencyGraph,
   graphPath: string,
   vitestConfig: string | undefined,
+  extraVitestArgs: string[],
   extraPytestArgs: string[],
   canaryRate: number,
 ): Promise<AuditSelection> {
@@ -1084,7 +1086,7 @@ async function computeAuditSelection(
 
   const discovered =
     lang === "vitest"
-      ? reconcileVitestTests(scopeRoot, gitRoot, graph, vitestConfig)
+      ? reconcileVitestTests(scopeRoot, gitRoot, graph, vitestConfig, extraVitestArgs)
       : lang === "rust"
         ? discoverRustTests(scopeRoot, gitRoot)
         : discoverNodeTestFiles(scopeRoot, gitRoot);
@@ -1182,6 +1184,7 @@ async function main(): Promise<void> {
   const scope = process.env["SFCI_INPUT_SCOPE"] || ".";
   const graphRel = process.env["SFCI_INPUT_GRAPH_PATH"] || ".sfci/graph.json";
   const vitestConfig = process.env["SFCI_INPUT_VITEST_CONFIG"] || undefined;
+  const extraVitestArgs = parseExtraArgs(process.env["SFCI_INPUT_VITEST_ARGS"]);
   const extraPytestArgs = parseExtraArgs(process.env["SFCI_INPUT_PYTEST_ARGS"]);
   const extraNodeTestArgs = parseExtraArgs(process.env["SFCI_INPUT_NODE_TEST_ARGS"]);
   const extraCargoArgs = parseExtraArgs(process.env["SFCI_INPUT_CARGO_ARGS"]);
@@ -1217,7 +1220,7 @@ async function main(): Promise<void> {
         }
       } else if (lang === "vitest") {
         try {
-          const g = await recordVitestGraph(scopeRoot, graphPath, vitestConfig);
+          const g = await recordVitestGraph(scopeRoot, graphPath, vitestConfig, extraVitestArgs);
           totalTests = g.tests.length;
           graphSaved = NodeFS.existsSync(graphPath);
         } catch (recErr) {
@@ -1230,7 +1233,13 @@ async function main(): Promise<void> {
             process.stderr.write(
               `sfci: Vitest recording failed (${recErr instanceof Error ? recErr.message : String(recErr)}); failing open to plain Vitest run (no cache save).\n`,
             );
-            const plain = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
+            const plain = runVitestFiles(
+              scopeRoot,
+              gitRoot,
+              undefined,
+              vitestConfig,
+              extraVitestArgs,
+            );
             rc = plain.exitCode;
             totalTests = plain.totalCount;
             graphSaved = false;
@@ -1329,6 +1338,7 @@ async function main(): Promise<void> {
           loaded.graph,
           graphPath,
           vitestConfig,
+          extraVitestArgs,
           extraPytestArgs,
           canaryRate,
         );
@@ -1350,6 +1360,7 @@ async function main(): Promise<void> {
       scopeRoot,
       gitRoot,
       vitestConfig,
+      extraVitestArgs,
       extraPytestArgs,
       extraNodeTestArgs,
       extraCargoArgs,
@@ -1431,7 +1442,7 @@ async function main(): Promise<void> {
   // Vitest, node-test, or Rust selection
   const discovered =
     lang === "vitest"
-      ? reconcileVitestTests(scopeRoot, gitRoot, graph, vitestConfig)
+      ? reconcileVitestTests(scopeRoot, gitRoot, graph, vitestConfig, extraVitestArgs)
       : lang === "rust"
         ? discoverRustTests(scopeRoot, gitRoot)
         : discoverNodeTestFiles(scopeRoot, gitRoot);
@@ -1475,7 +1486,7 @@ async function main(): Promise<void> {
 
   if (lang === "vitest") {
     if (plan.runAll) {
-      const res = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
+      const res = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig, extraVitestArgs);
       rc = res.exitCode;
       if (res.totalCount > 0) {
         reportedTotal = res.totalCount;
@@ -1494,14 +1505,20 @@ async function main(): Promise<void> {
       reportedSelected = Math.max(plan.selected.length, fileExpandedSelected);
       reportedSkipped = Math.max(0, reportedTotal - reportedSelected);
 
-      const res = runVitestFiles(scopeRoot, gitRoot, selectedFiles, vitestConfig);
+      const res = runVitestFiles(scopeRoot, gitRoot, selectedFiles, vitestConfig, extraVitestArgs);
       if (res.exitCode === 0 && res.executedCount === 0 && res.skippedCount === 0) {
         process.stderr.write(
           "sfci: executed-count invariant violated (Vitest executed 0 tests for selected files); failing open to full suite.\n",
         );
         effectiveRunAll = true;
         effectiveReason = "executed-count invariant violated (0 tests executed)";
-        const fallback = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
+        const fallback = runVitestFiles(
+          scopeRoot,
+          gitRoot,
+          undefined,
+          vitestConfig,
+          extraVitestArgs,
+        );
         reportedSelected = reportedTotal;
         reportedSkipped = 0;
         rc =

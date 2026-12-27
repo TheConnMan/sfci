@@ -370,14 +370,19 @@ def merge_strace_into_graph(
     scope_root: Path,
 ) -> None:
     """Merge per-test, per-fixture, per-file, and per-module OS-boundary strace IO into graph.json."""
-    from .runner import hash_dir_listing, hash_raw_file, safe_write_graph_json
+    from .runner import (
+        decode_graph_string_table,
+        hash_dir_listing,
+        hash_raw_file,
+        safe_write_graph_json,
+    )
 
     if not log_path.exists() or not marker_map_path.exists() or not graph_path.exists():
         return
     log_text = log_path.read_text(encoding="utf-8", errors="ignore")
     marker_meta: dict = json.loads(marker_map_path.read_text(encoding="utf-8"))
     per_scope = parse_strace_per_scope(log_text, git_root, scope_root)
-    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    graph = decode_graph_string_table(json.loads(graph_path.read_text(encoding="utf-8")))
 
     test_markers: dict[str, str] = marker_meta.get("tests", {})
     file_markers: dict[str, str] = marker_meta.get("files", {})

@@ -70,6 +70,14 @@ describe("GraphStorePort contract: JsonGraphStore", () => {
       // Reject invalid JSON
       NodeFS.writeFileSync(graphPath, "{broken", "utf-8");
       assert.throws(() => store.load(graphPath));
+
+      // Reject out-of-bounds stringTable index
+      store.save(graphPath, g);
+      const rawSaved = JSON.parse(NodeFS.readFileSync(graphPath, "utf-8"));
+      assert.ok(Array.isArray(rawSaved.stringTable));
+      rawSaved.tests[0].functions = [999999];
+      NodeFS.writeFileSync(graphPath, JSON.stringify(rawSaved), "utf-8");
+      assert.throws(() => store.load(graphPath));
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }

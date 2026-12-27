@@ -592,9 +592,31 @@ export function computeVitestConfigFingerprint(scopeRoot: string, explicitConfig
   return `${rel}:${hashRawFile(resolved)}`;
 }
 
-function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?: string): string {
+function extractRequestedVitestProjects(extraArgs: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < extraArgs.length; i++) {
+    const arg = extraArgs[i] ?? "";
+    if (arg === "--project" && i + 1 < extraArgs.length) {
+      const val = extraArgs[i + 1];
+      if (val) out.push(val);
+      i++;
+    } else if (arg.startsWith("--project=")) {
+      const val = arg.slice("--project=".length);
+      if (val) out.push(val);
+    }
+  }
+  return out;
+}
+
+function writeWrapperConfig(
+  shardDir: string,
+  absScope: string,
+  explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
+): string {
   const existing = findVitestConfig(absScope, explicitConfig);
   const configDir = existing ? NodePath.dirname(existing) : absScope;
+  const requestedProjects = extractRequestedVitestProjects(extraVitestArgs);
 
   const wrapperPath = NodePath.join(shardDir, "sfci.vitest.config.mjs");
   const metaPath = NodePath.join(shardDir, "config-meta.json");
@@ -608,6 +630,7 @@ function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?:
     `const existingConfig = ${JSON.stringify(existing ?? null)};`,
     `const sfciRoot = ${JSON.stringify(SFCI_ROOT)};`,
     `const metaPath = ${JSON.stringify(metaPath)};`,
+    `const requestedProjects = ${JSON.stringify(requestedProjects)};`,
     `async function loadUserConfig(env) {`,
     `  if (!existingConfig) return {};`,
     `  for (const base of [configDir, absScope, sfciRoot]) {`,
@@ -639,29 +662,40 @@ function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?:
     `  const effectiveIsolate = testObj.isolate ?? true;`,
     `  let hasNonIsolatedProject = effectiveIsolate === false;`,
     `  let hasExternalProjects = false;`,
+    `  const inlineProjectNames = new Set();`,
     `  const patchProjectList = (rawProjects) => {`,
     `    if (!Array.isArray(rawProjects)) return rawProjects;`,
-    `    return rawProjects.map((proj) => {`,
+    `    const patched = [];`,
+    `    for (const proj of rawProjects) {`,
     `      if (typeof proj === "string") {`,
-    `        hasExternalProjects = true;`,
-    `        return proj;`,
+    `        if (requestedProjects.length === 0) hasExternalProjects = true;`,
+    `        patched.push(proj);`,
+    `        continue;`,
     `      }`,
     `      if (proj && typeof proj === "object" && !Array.isArray(proj)) {`,
     `        const projDir = typeof proj.root === "string" ? NodePath.resolve(configDir, proj.root) : configDir;`,
     `        const projTest = proj.test && typeof proj.test === "object" ? proj.test : {};`,
+    `        if (typeof projTest.name === "string" && projTest.name) inlineProjectNames.add(projTest.name);`,
     `        const projIsolate = projTest.isolate ?? effectiveIsolate;`,
     `        if (projIsolate === false) hasNonIsolatedProject = true;`,
-    `        return {`,
+    `        const projSetupFiles = proj.extends === true ? (Array.isArray(projTest.setupFiles) ? [...projTest.setupFiles] : projTest.setupFiles ? [projTest.setupFiles] : []).map((f) => (typeof f === "string" && !NodePath.isAbsolute(f) ? NodePath.resolve(projDir, f) : f)) : normalizeSetupFiles(projTest.setupFiles, projDir);`,
+    `        patched.push({`,
     `          ...proj,`,
     `          test: {`,
     `            ...projTest,`,
     `            isolate: projIsolate,`,
-    `            setupFiles: normalizeSetupFiles(projTest.setupFiles, projDir),`,
+    `            setupFiles: projSetupFiles,`,
     `          },`,
-    `        };`,
+    `        });`,
+    `        continue;`,
     `      }`,
-    `      return proj;`,
-    `    });`,
+    `      patched.push(proj);`,
+    `    }`,
+    `    if (requestedProjects.length > 0 && rawProjects.some((p) => typeof p === "string")) {`,
+    `      const allRequestedInline = requestedProjects.every((name) => inlineProjectNames.has(name));`,
+    `      if (!allRequestedInline) hasExternalProjects = true;`,
+    `    }`,
+    `    return patched;`,
     `  };`,
     `  const setupList = normalizeSetupFiles(testObj.setupFiles, configDir);`,
     `  const patchedProjects = patchProjectList(testObj.projects);`,
@@ -675,7 +709,7 @@ function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?:
     `  try {`,
     `    NodeFS.writeFileSync(metaPath, JSON.stringify({ globalSetup: globalSetupList, existingConfig, sequenceHooks, resolvedTestDir, isolate: effectiveIsolate, hasNonIsolatedProject, hasExternalProjects }), "utf-8");`,
     `  } catch {}`,
-    `  const nextTest = { ...testObj, isolate: effectiveIsolate, dir: resolvedTestDir, setupFiles: setupList };`,
+    `  const nextTest = { ...testObj, isolate: effectiveIsolate, dir: resolvedTestDir, setupFiles: setupList, coverage: { ...(testObj.coverage && typeof testObj.coverage === "object" ? testObj.coverage : {}), enabled: false } };`,
     `  if (patchedProjects !== undefined) nextTest.projects = patchedProjects;`,
     `  if (patchedWorkspace !== undefined) nextTest.workspace = patchedWorkspace;`,
     `  return { ...resolved, root: resolved?.root ?? absScope, test: nextTest };`,
@@ -689,11 +723,15 @@ function listVitestFilesViaCli(
   absScope: string,
   absGit: string,
   explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
 ): string[] | undefined {
   const vitestCmd = resolveVitestCommand(absScope);
   const args = [...vitestCmd.prefix, "list", "--filesOnly", "--json"];
   if (explicitConfig) {
     args.push("--config", NodePath.resolve(absScope, explicitConfig));
+  }
+  if (extraVitestArgs.length > 0) {
+    args.push(...extraVitestArgs);
   }
   const proc = spawnSync(vitestCmd.bin, args, {
     cwd: absScope,
@@ -733,10 +771,11 @@ export function discoverVitestTestFiles(
   scopeRoot: string,
   gitRoot: string,
   explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
 ): string[] {
   const absScope = NodePath.resolve(scopeRoot);
   const absGit = NodePath.resolve(gitRoot);
-  const fromCli = listVitestFilesViaCli(absScope, absGit, explicitConfig);
+  const fromCli = listVitestFilesViaCli(absScope, absGit, explicitConfig, extraVitestArgs);
   if (fromCli !== undefined) return fromCli;
 
   const out: string[] = [];
@@ -767,9 +806,10 @@ export function reconcileVitestTests(
   gitRoot: string,
   graph: DependencyGraph | undefined,
   explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
 ): DiscoveredTest[] {
   const absGit = NodePath.resolve(gitRoot);
-  const diskFiles = discoverVitestTestFiles(scopeRoot, gitRoot, explicitConfig);
+  const diskFiles = discoverVitestTestFiles(scopeRoot, gitRoot, explicitConfig, extraVitestArgs);
   if (!graph) {
     return diskFiles.map((f) => ({ id: `${f}::<file>`, file: f, name: f }));
   }
@@ -800,6 +840,7 @@ export async function recordVitestGraph(
   scopeRoot: string,
   graphPath: string,
   explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
 ): Promise<DependencyGraph> {
   const absScope = NodePath.resolve(scopeRoot);
   const vcs = new GitVcsAdapter();
@@ -808,7 +849,7 @@ export async function recordVitestGraph(
 
   const shardDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-vitest-shards-"));
   const vitestCmd = resolveVitestCommand(absScope);
-  const wrapperConfig = writeWrapperConfig(shardDir, absScope, explicitConfig);
+  const wrapperConfig = writeWrapperConfig(shardDir, absScope, explicitConfig, extraVitestArgs);
   const jsonReportPath = NodePath.join(shardDir, "vitest-report.json");
 
   try {
@@ -822,6 +863,7 @@ export async function recordVitestGraph(
         "--reporter=default",
         "--reporter=json",
         `--outputFile=${jsonReportPath}`,
+        ...extraVitestArgs,
       ],
       {
         cwd: absScope,
@@ -978,6 +1020,9 @@ export async function recordVitestGraph(
     const globalHashes: Record<string, string> = {
       ...collectGlobalFileHashes(gitRoot, absScope, JS_GLOBAL_FILES),
       "config:vitest": computeVitestConfigFingerprint(absScope, explicitConfig),
+      ...(extraVitestArgs.length > 0
+        ? { "config:vitest-args": extraVitestArgs.join(" ").trim() }
+        : {}),
       "runtime:node": process.version,
       "runtime:os": process.platform,
       "runtime:arch": process.arch,
@@ -1032,6 +1077,7 @@ export function runVitestFiles(
   gitRoot: string,
   files?: string[],
   explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
 ): VitestRunResult {
   const absScope = NodePath.resolve(scopeRoot);
   const absGit = NodePath.resolve(gitRoot);
@@ -1051,12 +1097,30 @@ export function runVitestFiles(
       args.push("--config", NodePath.resolve(absScope, explicitConfig));
     }
     if (files && files.length > 0) {
+      // Forward only flag arguments (e.g. --project main, --coverage.enabled=false) alongside explicit files
+      for (let i = 0; i < extraVitestArgs.length; i++) {
+        const a = extraVitestArgs[i] ?? "";
+        if (a.startsWith("-")) {
+          args.push(a);
+          if (
+            !a.includes("=") &&
+            i + 1 < extraVitestArgs.length &&
+            !(extraVitestArgs[i + 1] ?? "").startsWith("-")
+          ) {
+            args.push(extraVitestArgs[i + 1] ?? "");
+            i++;
+          }
+        }
+      }
       // Convert gitRoot-relative paths to scopeRoot-relative paths for Vitest CLI
       const scopeFiles = files.map((f) =>
         NodePath.relative(absScope, NodePath.join(absGit, f)).replaceAll("\\", "/"),
       );
       args.push(...scopeFiles);
     } else {
+      if (extraVitestArgs.length > 0) {
+        args.push(...extraVitestArgs);
+      }
       // On full runs in a monorepo subpackage whose config lives in a parent directory,
       // pass --dir matching scopeRoot so sibling packages are not accidentally run.
       const existing = findVitestConfig(absScope, explicitConfig);

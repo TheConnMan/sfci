@@ -613,12 +613,14 @@ function isIgnoredEnvProp(prop: string): boolean {
   );
 }
 
+const SFCI_VITEST_SETUP_INSTALLED = Symbol.for("sfci.vitest.setup.installed");
 const shardDir = process.env["SFCI_VITEST_SHARD_DIR"];
 const gitRoot = NodePath.resolve(
   process.env["SFCI_GIT_ROOT"] || process.env["SFCI_REPO_ROOT"] || process.cwd(),
 );
 
-if (shardDir) {
+if (shardDir && !Reflect.get(globalThis, SFCI_VITEST_SETUP_INSTALLED)) {
+  Reflect.set(globalThis, SFCI_VITEST_SETUP_INSTALLED, true);
   const origExistsSync = NodeFS.existsSync;
   const origStatSync = NodeFS.statSync;
   const origReadFileSync = NodeFS.readFileSync;

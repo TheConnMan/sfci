@@ -464,12 +464,29 @@ function validateTokenStructure(relPath: string, tokens: readonly Token[]): void
     const cur = tokens[i];
     const next = tokens[i + 1];
     if (!cur) continue;
+    // Skip macro_rules! definition token trees (which legitimately contain metavariables like `fn $name`).
+    if (
+      cur.kind === "ident" &&
+      cur.value === "macro_rules" &&
+      next?.kind === "punct" &&
+      next.value === "!" &&
+      tokens[i + 2]?.kind === "ident" &&
+      tokens[i + 3]?.kind === "delim" &&
+      (tokens[i + 3]?.value === "{" || tokens[i + 3]?.value === "(" || tokens[i + 3]?.value === "[")
+    ) {
+      const close = findMatchingDelim(tokens, i + 3);
+      if (close !== -1) {
+        i = close;
+        continue;
+      }
+    }
     if (cur.kind === "punct" && cur.value === "=" && next?.kind === "punct" && next.value === ";") {
       throw new Error(`Rust parse error in ${relPath}:${cur.line}: missing expression after "="`);
     }
     if (cur.kind === "ident" && cur.value === "fn") {
-      // Allow function pointer types: `fn(...)` or `fn<...>(...)`
+      // Allow function pointer types: `fn(...)` or `fn<...>(...)`, and macro metavariables: `fn $name(...)`
       if (next?.kind === "delim" && next.value === "(") continue;
+      if (next?.kind === "punct" && next.value === "$") continue;
       if (next?.kind === "ident") {
         // Must have `(` after optional generics `<...>`
         let j = i + 2;

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .child_policy import ChildPathPolicy, path_and_ancestors
+from .path_resolver import PathResolver
 from .runner import (
     _DEBUG_TAINT_PATH,
     AMBIENT_ENV_SENTINEL,
@@ -62,7 +63,9 @@ _INET_ADDR_RE = re.compile(r'inet_addr\("([^"]+)"\)')
 _ISSIX_ADDR_RE = re.compile(r'inet_pton\(AF_INET6,\s*"([^"]+)"\)')
 _HTONS_RE = re.compile(r"htons\((\d+)\)")
 _SUN_PATH_RE = re.compile(r'sun_path="((?:[^"\\]|\\.)*)"')
-_SOCKADDR_FAMILY_RE = re.compile(r"sa_family=AF_(?:INET6?|UNIX)\b")
+# One decoded sockaddr struct. Quoted strings are consumed whole so a `}` in a socket path is safe.
+_SOCKADDR_RE = re.compile(r'\{sa_family=AF_(?:INET6?|UNIX)\b(?:"(?:[^"\\]|\\.)*"|[^"}])*\}')
+_PAYLOAD_RE = re.compile(r'(^\s*\d+(?:<[^>]*>)?,\s*|\biov_base=)"(?:[^"\\]|\\.)*"')
 _FD_RE = re.compile(r"^\s*(\d+)")
 _FD_PATH_RE = re.compile(r"^\s*(\d+|AT_FDCWD)<([^>]+)>")
 _RET_PATH_RE = re.compile(r"^\s*\d+<(/[^>]*)>")
@@ -158,24 +161,25 @@ def _reassemble_strace_lines(log_text: str) -> list[tuple[str, str, str, str]]:
     return parsed
 
 
-def _rel_if_in_repo(raw_path: str, repo_root: Path, cwd: Path) -> str | None:
+def _join(base: Path, raw: str) -> str:
+    """Absolute form of raw with `..` intact, for PathResolver to interpret."""
+    return os.path.join(str(base), raw)
+
+
+def _rels_in_repo(raw_path: str, repo_root: Path, cwd: Path, resolver: PathResolver) -> list[str]:
+    """Repo-relative forms of raw_path: its own name, each symlink it crosses, and its real path."""
     if not raw_path or raw_path.startswith("/proc/") or raw_path.startswith("/sys/"):
-        return None
-    try:
-        p = Path(raw_path)
-        if not p.is_absolute():
-            p = cwd / p
-        norm = Path(os.path.normpath(str(p)))
-        root_str = str(repo_root)
-        norm_str = str(norm)
-        if norm_str == root_str:
-            return "."
-        if norm_str.startswith(root_str + os.sep):
-            rel = norm_str[len(root_str) + 1 :].replace("\\", "/")
-            return None if _is_excluded_rel(rel) else rel
-    except OSError:
-        pass
-    return None
+        return []
+    root_str = str(repo_root)
+    rels: list[str] = []
+    for path in resolver.spellings(_join(cwd, raw_path)):
+        if path == root_str:
+            rels.append(".")
+        elif path.startswith(root_str + os.sep):
+            rel = path[len(root_str) + 1 :]
+            if not _is_excluded_rel(rel):
+                rels.append(rel)
+    return rels
 
 
 def _empty_bucket() -> dict:
@@ -202,8 +206,20 @@ def _parse_sockaddr(args_str: str) -> tuple | None:
     return None
 
 
+def _peer_addrs(args_str: str) -> list[tuple | None]:
+    """Every explicit INET or UNIX endpoint a socket call names, or None for one that is unreadable.
+
+    Payload bytes are dropped first, so data that merely looks like a sockaddr is never parsed. A
+    netlink dump that mentions AF_INET in its body carries no `sa_family` struct and is ignored.
+    """
+    return [_parse_sockaddr(m.group(0)) for m in _SOCKADDR_RE.finditer(_PAYLOAD_RE.sub(r'\1""', args_str))]
+
+
 def _taint(bucket: dict, reason: str) -> None:
-    """Mark a scope unskippable, logging why when SFCI_DEBUG_TAINT names a file."""
+    """Mark a scope unskippable, logging why when SFCI_DEBUG_TAINT names a file.
+
+    `reason` must never carry raw syscall arguments, which can hold network payloads or argv.
+    """
     if _DEBUG_TAINT_PATH and not bucket["unskippable"]:
         try:
             with open(_DEBUG_TAINT_PATH, "a", encoding="utf-8", errors="replace") as fh:
@@ -246,14 +262,13 @@ def _update_cwd_and_fds(
     base_cwd: Path,
     pid_cwd: dict[str, Path],
     fd_to_abs: dict[tuple[str, str], Path],
+    resolver: PathResolver,
 ) -> None:
     cur_cwd = pid_cwd.get(pid, base_cwd)
     if syscall == "chdir" and ret_str.startswith("0"):
         quoted = _quoted_paths(args_str)
         if quoted:
-            p = Path(quoted[0])
-            new_cwd = p if p.is_absolute() else (cur_cwd / p)
-            pid_cwd[pid] = Path(os.path.normpath(str(new_cwd)))
+            pid_cwd[pid] = Path(resolver.resolve(_join(cur_cwd, quoted[0]))[0])
     elif syscall == "fchdir" and ret_str.startswith("0"):
         m = _FD_PATH_RE.match(args_str)
         if m:
@@ -277,9 +292,7 @@ def _update_cwd_and_fds(
                         if syscall == "openat"
                         else cur_cwd
                     )
-                    p = Path(quoted[0])
-                    abs_p = p if p.is_absolute() else (eff_cwd / p)
-                    fd_to_abs[(pid, fd)] = Path(os.path.normpath(str(abs_p)))
+                    fd_to_abs[(pid, fd)] = Path(resolver.resolve(_join(eff_cwd, quoted[0]))[0])
 
 
 def _apply_syscall_line(
@@ -292,10 +305,11 @@ def _apply_syscall_line(
     pid_cwd: dict[str, Path],
     fd_to_abs: dict[tuple[str, str], Path],
     bucket: dict,
-    sock_state: dict | None = None,
+    sock_state: dict,
+    resolver: PathResolver,
 ) -> None:
     if syscall in ("bind", "getsockname"):
-        if sock_state is not None and not ret_str.startswith("-1"):
+        if not ret_str.startswith("-1"):
             fd = _first_fd(args_str)
             addr = _parse_sockaddr(args_str)
             if fd is not None and addr is not None:
@@ -305,16 +319,11 @@ def _apply_syscall_line(
         return
 
     if syscall in ("accept", "accept4"):
-        if sock_state is not None:
-            listener_fd = _first_fd(args_str)
-            m_ret = _RET_FD_RE.match(ret_str)
-            new_fd = m_ret.group(1) if m_ret else None
-            if (
-                listener_fd is not None
-                and new_fd is not None
-                and (pid, listener_fd) in sock_state["fd_bound"]
-            ):
-                sock_state["fd_hermetic"].add((pid, new_fd))
+        listener_fd = _first_fd(args_str)
+        m_ret = _RET_FD_RE.match(ret_str)
+        new_fd = m_ret.group(1) if m_ret else None
+        if listener_fd is not None and new_fd is not None and (pid, listener_fd) in sock_state["fd_bound"]:
+            sock_state["fd_hermetic"].add((pid, new_fd))
         return
 
     if syscall == "connect":
@@ -324,8 +333,7 @@ def _apply_syscall_line(
             fd = _first_fd(args_str)
             addr = _parse_sockaddr(args_str)
             if (
-                sock_state is not None
-                and fd is not None
+                fd is not None
                 and addr is not None
                 and _bound_match(addr, sock_state["bound_addrs"]) is not None
             ):
@@ -335,29 +343,28 @@ def _apply_syscall_line(
                 sock_state["fd_hermetic"].add((pid, fd))
                 sock_state["fd_external"].discard((pid, fd))
             else:
-                _taint(bucket, f"{syscall}({args_str})")
-                if sock_state is not None and fd is not None:
+                _taint(bucket, f"{syscall} peer {addr}")
+                if fd is not None:
                     sock_state["fd_external"].add((pid, fd))
                     sock_state["fd_hermetic"].discard((pid, fd))
         return
 
     if syscall in ("sendto", "recvfrom", "sendmsg", "sendmmsg"):
-        if sock_state is not None:
-            fd = _first_fd(args_str)
-            if fd is not None and (pid, fd) in sock_state["fd_hermetic"]:
-                return
-            if fd is not None and (pid, fd) in sock_state["fd_external"]:
-                _taint(bucket, f"{syscall}({args_str})")
-                return
-        # Match the peer address only: a netlink dump also mentions AF_INET in its payload
-        if _SOCKADDR_FAMILY_RE.search(args_str):
-            addr = _parse_sockaddr(args_str)
-            if sock_state is not None and addr is not None and _bound_match(addr, sock_state["bound_addrs"]) is not None:
-                fd = _first_fd(args_str)
-                if fd is not None:
-                    sock_state["fd_hermetic"].add((pid, fd))
-                return
-            _taint(bucket, f"{syscall}({args_str})")
+        fd = _first_fd(args_str)
+        peers = _peer_addrs(args_str)
+        external = [p for p in peers if p is None or _bound_match(p, sock_state["bound_addrs"]) is None]
+        if external:
+            # A datagram socket can address any endpoint per call, so an explicit peer is always
+            # checked, whatever this fd talked to before.
+            _taint(bucket, f"{syscall} peer {external[0]}")
+            if fd is not None:
+                sock_state["fd_external"].add((pid, fd))
+                sock_state["fd_hermetic"].discard((pid, fd))
+        elif fd is not None and (pid, fd) in sock_state["fd_external"]:
+            if not peers:
+                _taint(bucket, f"{syscall} on external fd {fd}")
+        elif fd is not None and peers:
+            sock_state["fd_hermetic"].add((pid, fd))
         return
 
     cur_cwd = pid_cwd.get(pid, base_cwd)
@@ -371,19 +378,17 @@ def _apply_syscall_line(
             if syscall == "openat"
             else cur_cwd
         )
-        rel = _rel_if_in_repo(quoted[0], repo_root, eff_cwd)
-        if rel is None:
-            return
-        if "O_DIRECTORY" in args_str:
-            if rel != ".":
-                bucket["dirReads"].add(rel)
-        elif "ENOENT" in ret_str:
-            parent = str(Path(rel).parent).replace("\\", "/")
-            if parent != ".":
-                bucket["dirReads"].add(parent)
-            if not rel.endswith(".py"):
-                bucket["assets"].add(rel)
-        else:
+        for rel in _rels_in_repo(quoted[0], repo_root, eff_cwd, resolver):
+            if "O_DIRECTORY" in args_str:
+                if rel != ".":
+                    bucket["dirReads"].add(rel)
+                if (repo_root / rel).is_symlink():
+                    bucket["assets"].add(rel)
+                continue
+            if "ENOENT" in ret_str:
+                parent = str(Path(rel).parent)
+                if parent != ".":
+                    bucket["dirReads"].add(parent)
             if not rel.endswith(".py") and rel != ".":
                 bucket["assets"].add(rel)
         return
@@ -397,9 +402,9 @@ def _apply_syscall_line(
             fd = args_str.split(",", 1)[0].strip()
             abs_dir = fd_to_abs.get((pid, fd))
         if abs_dir is not None:
-            rel_dir = _rel_if_in_repo(str(abs_dir), repo_root, cur_cwd)
-            if rel_dir is not None and rel_dir != ".":
-                bucket["dirReads"].add(rel_dir)
+            for rel_dir in _rels_in_repo(str(abs_dir), repo_root, cur_cwd, resolver):
+                if rel_dir != ".":
+                    bucket["dirReads"].add(rel_dir)
         return
 
     if syscall in ("stat", "lstat", "newfstatat", "statx"):
@@ -411,17 +416,15 @@ def _apply_syscall_line(
             if syscall in ("newfstatat", "statx")
             else cur_cwd
         )
-        rel = _rel_if_in_repo(quoted[0], repo_root, eff_cwd)
-        if rel is None or rel == ".":
-            return
-        if "ENOENT" in ret_str:
-            parent = str(Path(rel).parent).replace("\\", "/")
-            if parent != ".":
-                bucket["dirReads"].add(parent)
-            if not rel.endswith(".py"):
-                bucket["assets"].add(rel)
-        elif not rel.endswith(".py"):
-            if not (repo_root / rel).is_dir():
+        for rel in _rels_in_repo(quoted[0], repo_root, eff_cwd, resolver):
+            if rel == ".":
+                continue
+            if "ENOENT" in ret_str:
+                parent = str(Path(rel).parent)
+                if parent != ".":
+                    bucket["dirReads"].add(parent)
+            full = repo_root / rel
+            if not rel.endswith(".py") and ("ENOENT" in ret_str or full.is_symlink() or not full.is_dir()):
                 bucket["assets"].add(rel)
         return
 
@@ -434,9 +437,9 @@ def _apply_syscall_line(
             if syscall == "readlinkat"
             else cur_cwd
         )
-        rel = _rel_if_in_repo(quoted[0], repo_root, eff_cwd)
-        if rel and rel != "." and not rel.endswith(".py"):
-            bucket["assets"].add(rel)
+        for rel in _rels_in_repo(quoted[0], repo_root, eff_cwd, resolver):
+            if rel != "." and not rel.endswith(".py"):
+                bucket["assets"].add(rel)
 
 
 def _spawned_child_pid(syscall: str, ret_str: str) -> str | None:
@@ -538,18 +541,18 @@ class _ProcessTree:
 class _TracedFiles:
     """Filesystem state produced inside the trace, plus input recording for exec'd children."""
 
-    def __init__(self, repo_root: Path, base_cwd: Path, policy: ChildPathPolicy):
+    def __init__(self, repo_root: Path, base_cwd: Path, policy: ChildPathPolicy, resolver: PathResolver):
+        self._resolver = resolver
         self._root = str(repo_root)
         self._base_cwd = base_cwd
         self._policy = policy
         self._created: set[str] = set()
         self._known_dirs = set(policy.known_dirs)
-        self._links: dict[str, str] = {}
 
     def _paths(
         self, syscall: str, args_str: str, tgid: str, tgid_cwd: dict[str, Path], fds: dict[tuple[str, str], Path]
     ) -> list[str]:
-        """Absolute normalized paths named by a syscall, honoring each `*at` directory fd."""
+        """Absolute paths named by a syscall, honoring each `*at` directory fd and keeping `..` intact."""
         out: list[str] = []
         rest = args_str
         for _ in range(2 if syscall in _TWO_PATH_SYSCALLS else 1):
@@ -563,16 +566,22 @@ class _TracedFiles:
                     if syscall in _DIRFD_SYSCALLS
                     else tgid_cwd.get(tgid, self._base_cwd)
                 )
-                out.append(os.path.normpath(os.path.join(str(base), raw)))
+                out.append(_join(base, raw))
             rest = rest[m.end() :].lstrip(", ")
         return out
 
     def _is_created(self, path: str) -> bool:
         return bool(self._created) and any(p in self._created for p in path_and_ancestors(path))
 
+    def _entry(self, path: str) -> str:
+        """Location of the directory entry path names, without following a final symlink."""
+        named = self._resolver.spellings(path)[0]
+        return os.path.join(self._resolver.resolve(os.path.dirname(named))[0], os.path.basename(named))
+
     def _mark_created(self, path: str) -> None:
-        self._created.add(path)
-        self._known_dirs.update(path_and_ancestors(path)[1:])
+        for p in (self._resolver.spellings(path)[0], self._entry(path)):
+            self._created.add(p)
+            self._known_dirs.update(path_and_ancestors(p)[1:])
 
     def track(self, syscall: str, args_str: str, ret_str: str, *ctx: Any) -> None:
         """Remember paths the traced tree itself brought into existence.
@@ -589,7 +598,7 @@ class _TracedFiles:
             link = self._paths(syscall, link_args, *ctx)
             if target and link:
                 self._mark_created(link[0])
-                self._links[link[0]] = os.path.normpath(os.path.join(os.path.dirname(link[0]), target[0]))
+                self._resolver.add_link(self._entry(link[0]), target[0])
             return
         creates = (
             syscall in _MKDIR_SYSCALLS
@@ -603,19 +612,15 @@ class _TracedFiles:
         if creates:
             for path in self._paths(syscall, args_str, *ctx):
                 self._mark_created(path)
+                if syscall in _OPEN_SYSCALLS:
+                    # Truncating through a symlink also replaces the content of its target
+                    self._mark_created(self._resolver.resolve(path)[0])
         elif syscall in _RENAME_SYSCALLS or syscall in _LINK_SYSCALLS:
             paths = self._paths(syscall, args_str, *ctx)
-            if len(paths) == 2 and self._is_created(paths[0]):
-                self._mark_created(paths[1])
-
-    def _follow(self, path: str) -> str:
-        """Resolve symlinks created during the trace, which may be gone by merge time."""
-        for _ in range(8 if self._links else 0):
-            hit = next((p for p in path_and_ancestors(path) if p in self._links), None)
-            if hit is None:
-                break
-            path = os.path.normpath(self._links[hit] + path[len(hit) :])
-        return path
+            if len(paths) == 2:
+                if self._is_created(self._entry(paths[0])):
+                    self._mark_created(paths[1])
+                self._resolver.move_link(self._entry(paths[0]), self._entry(paths[1]))
 
     def record_child(self, syscall: str, args_str: str, ret_str: str, bucket: dict, *ctx: Any) -> None:
         """Record one filesystem syscall of an exec'd child as an input of its scope."""
@@ -624,12 +629,12 @@ class _TracedFiles:
             if m:
                 self._access(os.path.normpath(_unescape(m.group(2))), bucket, listing=True)
             else:
-                _taint(bucket, f"{syscall}({args_str})")
+                _taint(bucket, f"{syscall} on unresolved fd")
             return
         if syscall == "io_uring_setup":
             # Reads submitted through a ring never appear as syscalls
             if not ret_str.startswith("-1"):
-                _taint(bucket, f"{syscall}({args_str})")
+                _taint(bucket, syscall)
             return
         if syscall in _MKDIR_SYSCALLS and "EEXIST" not in ret_str:
             return
@@ -644,7 +649,7 @@ class _TracedFiles:
         if not paths:
             # execve from a non-leader thread loses its path in the strace log
             if _is_exec_success(syscall, ret_str):
-                _taint(bucket, f"{syscall}({args_str})")
+                _taint(bucket, f"{syscall} without a logged path")
             return
         opened = not ret_str.startswith("-1")
         write_only = (
@@ -657,9 +662,7 @@ class _TracedFiles:
         if m_ret and not m_ret.group(1).startswith(("/memfd:", "/proc/")):
             paths.append(os.path.normpath(_unescape(m_ret.group(1))))
         for path in dict.fromkeys(paths):
-            if self._access(path, bucket, missing=missing, dir_open=is_dir_open, write_only=write_only):
-                # The digest of the named path already follows symlinks to the file it resolved to
-                break
+            self._access(path, bucket, missing=missing, dir_open=is_dir_open, write_only=write_only)
 
     def _access(
         self,
@@ -670,10 +673,9 @@ class _TracedFiles:
         listing: bool = False,
         dir_open: bool = False,
         write_only: bool = False,
-    ) -> bool:
-        """Record or taint one path. Returns True when it became a content-hashed asset."""
-        hashed = False
-        for p in dict.fromkeys((path, self._follow(path))):
+    ) -> None:
+        """Record or taint one path, along with every symlink it crosses and the file it reaches."""
+        for p in self._resolver.spellings(path):
             if p == self._root:
                 if listing:
                     bucket["dirReads"].add(".")
@@ -683,30 +685,31 @@ class _TracedFiles:
             if in_repo and not _is_excluded_rel(rel):
                 if listing or dir_open:
                     bucket["dirReads"].add(rel)
+                    if os.path.islink(p):
+                        bucket["assets"].add(rel)
                     continue
                 if missing and "/" in rel:
                     bucket["dirReads"].add(rel.rsplit("/", 1)[0])
                 bucket["assets"].add(rel)
-                hashed = True
             elif in_repo and {"__pycache__", ".pytest_cache"}.intersection(rel.split("/")):
                 continue
             elif not write_only:
-                hashed |= self._access_untracked(p, bucket, in_repo, missing, listing)
-        return hashed
+                self._access_untracked(p, bucket, in_repo, missing, listing)
 
-    def _access_untracked(self, p: str, bucket: dict, in_repo: bool, missing: bool, listing: bool) -> bool:
+    def _access_untracked(self, p: str, bucket: dict, in_repo: bool, missing: bool, listing: bool) -> None:
         if self._is_created(p) or (p in self._known_dirs and not listing):
-            return False
+            return
         if self._policy.shadows_repo_package(p):
             _taint(bucket, f"installed copy of repo package: {p}")
         elif self._policy.is_safe(p):
-            return False
-        elif (in_repo and missing) or self._policy.is_hash_tracked(p, missing):
-            bucket["assets"].add(os.path.relpath(p, self._root))
-            return True
+            return
+        elif in_repo and missing:
+            bucket["assets"].add(p[len(self._root) + 1 :])
+        elif self._policy.is_hash_tracked(p, missing):
+            # Absolute, so the digest does not depend on how deep the repo is checked out
+            bucket["assets"].add(p)
         else:
             _taint(bucket, f"outside input: {p}")
-        return False
 
 
 class _LongLivedChildren:
@@ -823,7 +826,8 @@ def parse_strace_per_scope(
     lines = _reassemble_strace_lines(log_text)
     tree = _ProcessTree(lines)
     children = _LongLivedChildren(tree)
-    files = _TracedFiles(repo_root, base_cwd, policy or ChildPathPolicy(repo_root))
+    resolver = PathResolver()
+    files = _TracedFiles(repo_root, base_cwd, policy or ChildPathPolicy(repo_root), resolver)
 
     # Pre-build bound endpoints from the whole trace before attribution.
     # A server bound by a session fixture, or by a child the test spawned,
@@ -892,7 +896,7 @@ def parse_strace_per_scope(
             if scopes:
                 files.record_child(syscall, args_str, ret_str, child_io, tgid, tgid_cwd, fd_to_abs)
             child_io["execs"] = _is_exec_success(syscall, ret_str)
-        _update_cwd_and_fds(tgid, syscall, args_str, ret_str, base_cwd, tgid_cwd, fd_to_abs)
+        _update_cwd_and_fds(tgid, syscall, args_str, ret_str, base_cwd, tgid_cwd, fd_to_abs, resolver)
 
         child_pid = _spawned_child_pid(syscall, ret_str)
         if child_pid is not None:
@@ -941,16 +945,19 @@ def parse_strace_per_scope(
             # connection would look like it never left the process.
             sock_io = child_io if exec_traced else _empty_bucket()
             _apply_syscall_line(
-                tgid, syscall, args_str, ret_str, repo_root, base_cwd, tgid_cwd, fd_to_abs, sock_io, sock_state
-            )
+                tgid, syscall, args_str, ret_str, repo_root, base_cwd, tgid_cwd, fd_to_abs, sock_io, sock_state,
+                resolver,
+            )  # fmt: skip
             if not exec_traced and sock_io["unskippable"]:
                 for key in scopes:
                     per_scope[key]["unskippable"] = True
-            addr = _parse_sockaddr(args_str)
-            bound = _bound_match(addr, sock_state["bound_addrs"]) if addr is not None else None
-            if bound is not None and syscall in ("bind", "getsockname"):
-                addr_scopes.setdefault(bound, set()).update(scopes)
-            elif bound is not None:
+            for addr in _peer_addrs(args_str):
+                bound = _bound_match(addr, sock_state["bound_addrs"]) if addr is not None else None
+                if bound is None:
+                    continue
+                if syscall in ("bind", "getsockname"):
+                    addr_scopes.setdefault(bound, set()).update(scopes)
+                    continue
                 for key in scopes:
                     links.setdefault(key, set()).update(addr_scopes.get(bound, ()))
         elif not exec_traced:
@@ -966,6 +973,7 @@ def parse_strace_per_scope(
                     fd_to_abs,
                     per_scope[key],
                     sock_state,
+                    resolver,
                 )
 
         if exec_traced:
@@ -1016,8 +1024,10 @@ def _seal_ambient_env(graph: dict) -> None:
     material, secret_keys = ambient_env_material()
     if not hmac_key or secret_keys:
         for t in spawning:
-            t["envKeys"] = [k for k in t["envKeys"] if k != AMBIENT_ENV_SENTINEL]
-            t["unskippable"] = True
+            for record in (t, t.get("mutates")):
+                if record is not None and AMBIENT_ENV_SENTINEL in record["envKeys"]:
+                    record["envKeys"] = [k for k in record["envKeys"] if k != AMBIENT_ENV_SENTINEL]
+                    record["unskippable"] = True
         return
     graph["envSnapshot"][AMBIENT_ENV_SENTINEL] = hmac_env_value(hmac_key, material)
     graph["hmacKeyFingerprint"] = hmac_key_fingerprint(hmac_key)
@@ -1105,6 +1115,10 @@ def merge_strace_into_graph(
         for fix_mkey in test_fixtures.get(nid, ()):
             if fix_mkey in per_scope:
                 _merge_io_into_test(t, per_scope[fix_mkey], new_assets, new_dirs)
+        if "mutates" in t:
+            for mkey in t["mutates"].pop("scopes"):
+                if mkey in per_scope:
+                    _merge_io_into_test(t["mutates"], per_scope[mkey], new_assets, new_dirs)
 
     _seal_ambient_env(graph)
 

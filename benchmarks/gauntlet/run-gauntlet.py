@@ -19,6 +19,8 @@ import http.server
 import json
 import os
 import re
+import shutil
+import socket
 import socketserver
 import sqlite3
 import subprocess
@@ -415,13 +417,15 @@ def parse_pytest_failed(output: str) -> list[str]:
     return sorted(set(failed))
 
 
-def run_pytest_ground_truth(root: Path, env_overrides: dict[str, str] | None = None) -> tuple[int, list[str]]:
+def run_pytest_ground_truth(
+    root: Path, env_overrides: dict[str, str] | None = None, cmd_prefix: tuple[str, ...] = ()
+) -> tuple[int, list[str]]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if env_overrides:
         env.update(env_overrides)
     proc = subprocess.run(
-        [PY_BIN, "-m", "pytest", "-q", "--tb=no"],
+        [*cmd_prefix, PY_BIN, "-m", "pytest", "-q", "--tb=no"],
         cwd=str(root),
         env=env,
         capture_output=True,
@@ -437,6 +441,7 @@ def run_action_entry(
     hmac_key: str | None = GAUNTLET_HMAC_KEY,
     disable_strace: bool = False,
     pytest_args: str = "-q --tb=no",
+    cmd_prefix: tuple[str, ...] = (),
 ) -> tuple[int, dict[str, str], str]:
     with tempfile.NamedTemporaryFile(prefix="sfci-ghout-", suffix=".txt", delete=False) as tf:
         gh_out = Path(tf.name)
@@ -460,7 +465,7 @@ def run_action_entry(
         if env_overrides:
             env.update(env_overrides)
         proc = subprocess.run(
-            ["node", str(ACTION_ENTRY)],
+            [*cmd_prefix, "node", str(ACTION_ENTRY)],
             cwd=str(SFCI_ROOT),
             env=env,
             capture_output=True,
@@ -1990,7 +1995,7 @@ def run_standalone_python_subprocess_cases() -> int:
 
 
 def run_standalone_python_incremental_cases() -> int:
-    """Run 4 end-to-end incremental record cases (91-94) and return count of failures."""
+    """Run 5 end-to-end incremental record cases (91-95) and return count of failures."""
     failures = 0
     push_main = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
 
@@ -2027,11 +2032,11 @@ def run_standalone_python_incremental_cases() -> int:
         )
         _init_git(r)
 
-    def catches(r: Path, rel: str, body: str, expect: str) -> tuple[bool, str]:
+    def catches(r: Path, rel: str, body: str, expect: str, pytest_args: str = "-q --tb=no") -> tuple[bool, str]:
         orig = (r / rel).read_text()
         (r / rel).write_text(body)
         gt_rc, gt = run_pytest_ground_truth(r)
-        rc, out, logs = run_action_entry(r, "select")
+        rc, out, logs = run_action_entry(r, "select", pytest_args=pytest_args)
         (r / rel).write_text(orig)
         failed = parse_pytest_failed(logs)
         ok = gt_rc != 0 and gt == [expect] and rc != 0 and failed == [expect] and out.get("run-all") == "false"
@@ -2084,36 +2089,36 @@ def run_standalone_python_incremental_cases() -> int:
                 and "test_d.py" not in graph["testFileHashes"]
                 and GAUNTLET_HMAC_KEY not in json.dumps(graph)
             )
-            if case == 92:
-                run_args = {"pytest_args": pytest_args}
-                rc3, out3, log3 = run_action_entry(r, "select", **run_args)
-            else:
-                rc3, out3, log3 = run_action_entry(r, "select")
+            rc3, out3, log3 = run_action_entry(r, "select", pytest_args=pytest_args)
             idle_ok = rc3 == 0 and out3.get("selected-tests") == "0"
             details = [base_detail, f"{out1}\n{log1}", f"{out2}\n{sorted(ids)}\n{log2}", f"{out3}\n{log3}"]
             oks = [base_ok, unknown_ok, inc_ok, idle_ok]
-            if case == 91:
-                # Regressions in a kept test, a re-recorded test, a new test, and a kept child's env
-                for rel, body, expect in (
-                    ("worker.py", "print('broken')\n", "test_env.py::test_child"),
-                    ("b.py", "def fn():\n    return 'x'\n", "test_b.py::test_b"),
-                ):
-                    ok, detail = catches(r, rel, body, expect)
-                    oks.append(ok)
-                    details.append(detail)
-                (r / "a.py").write_text("def fn():\n    return 'zz'\n")
-                gt_rc, gt = run_pytest_ground_truth(r)
-                rc, out, logs = run_action_entry(r, "select")
+            # Regressions in a kept test, a re-recorded test, a new test, and a kept child's env
+            for rel, body, expect in (
+                ("worker.py", "print('broken')\n", "test_env.py::test_child"),
+                ("b.py", "def fn():\n    return 'x'\n", "test_b.py::test_b"),
+            ):
+                ok, detail = catches(r, rel, body, expect, pytest_args)
+                oks.append(ok)
+                details.append(detail)
+            (r / "a.py").write_text("def fn():\n    return 'zz'\n")
+            gt_rc, gt = run_pytest_ground_truth(r)
+            rc, out, logs = run_action_entry(r, "select", pytest_args=pytest_args)
+            oks.append(
+                gt == ["test_a.py::test_a", "test_e.py::test_e"]
+                and rc != 0
+                and parse_pytest_failed(logs) == gt
+                and out.get("run-all") == "false"
+            )
+            details.append(f"gt={gt} out={out}\n{logs}")
+            (r / "a.py").write_text("def fn():\n    return 'a2'\n")
+            for key, expect in (("INC_FLAG", "test_env.py::test_child"), ("INC_DIRECT", "test_env.py::test_env")):
+                gt_rc, gt = run_pytest_ground_truth(r, {key: "bad"})
+                rc, out, logs = run_action_entry(r, "select", env_overrides={key: "bad"}, pytest_args=pytest_args)
                 oks.append(
-                    gt == ["test_a.py::test_a", "test_e.py::test_e"] and parse_pytest_failed(logs) == gt and out.get("run-all") == "false"
+                    gt == [expect] and rc != 0 and expect in parse_pytest_failed(logs) and out.get("run-all") == "false"
                 )
                 details.append(f"gt={gt} out={out}\n{logs}")
-                (r / "a.py").write_text("def fn():\n    return 'a2'\n")
-                for key, expect in (("INC_FLAG", "test_env.py::test_child"), ("INC_DIRECT", "test_env.py::test_env")):
-                    gt_rc, gt = run_pytest_ground_truth(r, {key: "bad"})
-                    rc, out, logs = run_action_entry(r, "select", env_overrides={key: "bad"})
-                    oks.append(gt == [expect] and expect in parse_pytest_failed(logs) and out.get("run-all") == "false")
-                    details.append(f"gt={gt} out={out}\n{logs}")
             report(
                 all(oks),
                 f"{case}. Incremental record merges, prunes, and adds tests, and later selects still catch regressions"
@@ -2178,6 +2183,403 @@ def run_standalone_python_incremental_cases() -> int:
             fail_ok and full_ok and corrupt_ok,
             "94. Incremental record reports failures without saving and falls back to full on conftest or corrupt cache",
             f"fail_ok={fail_ok} {out1}\nfull_ok={full_ok} {out2}\ncorrupt_ok={corrupt_ok} {out3}\n{log1}\n{log2}\n{log3}",
+        )
+
+    # Case 95: a test reads module state that an earlier test left behind. Re-recording only one of
+    # the two must keep the link, whichever side is re-recorded.
+    with tempfile.TemporaryDirectory(prefix="sfci-py-inc-95-") as td:
+        r = Path(td)
+        state = (
+            "import subprocess\n"
+            "_CFG = None\n"
+            "_VAL = None\n"
+            "def warm():\n"
+            "    global _CFG\n"
+            "    _CFG = 'cfg-v1'\n"
+            "    return _CFG\n"
+            "def load():\n"
+            "    global _VAL\n"
+            "    _VAL = subprocess.check_output(['cat', 'val.txt'], text=True)\n"
+            "    return _VAL\n"
+            "def late():\n"
+            "    global _CFG\n"
+            "    _CFG = _CFG or 'cfg-v1'\n"
+            "    return 'late'\n"
+            "def read():\n"
+            "    return _CFG, _VAL\n"
+        )
+        (r / "state.py").write_text(state)
+        (r / "val.txt").write_text("val-v1")
+        (r / "fmt.py").write_text("def ok(got):\n    return got[0] in (None, 'cfg-v1') and got[1] in (None, 'val-v1')\n")
+        (r / "test_b_warm.py").write_text(
+            "import state\ndef test_warm():\n    assert state.warm()\ndef test_load():\n    assert state.load()\n"
+        )
+        (r / "test_c_read.py").write_text("import fmt, state\ndef test_read():\n    assert fmt.ok(state.read())\n")
+        _init_git(r)
+        rc0, _, log0 = run_action_entry(r, "auto", env_overrides=push_main)
+        # Only the reader is affected, so it is recorded in a process where nothing warmed the state
+        (r / "fmt.py").write_text(
+            "def ok(got):\n    cfg, val = got\n    return cfg in (None, 'cfg-v1') and val in (None, 'val-v1')\n"
+        )
+        commit(r)
+        rc1, out1, log1 = run_action_entry(r, "auto", env_overrides=push_main)
+        reader_ok = rc0 == rc1 == 0 and (out1.get("run-all"), out1.get("selected-tests")) == ("false", "1")
+        reader = "test_c_read.py::test_read"
+        ok_fn, d_fn = catches(r, "state.py", state.replace("_CFG = 'cfg-v1'\n", "_CFG = 'cfg-v2'\n", 1), reader)
+        ok_child, d_child = catches(r, "val.txt", "val-v2", reader)
+        # Now only a new mutating test is recorded, and the reader is kept
+        (r / "test_a_late.py").write_text("import state\ndef test_late():\n    assert state.late()\n")
+        commit(r)
+        rc2, out2, log2 = run_action_entry(r, "auto", env_overrides=push_main)
+        mutator_ok = rc2 == 0 and (out2.get("run-all"), out2.get("selected-tests")) == ("false", "1")
+        (r / "test_b_warm.py").unlink()
+        commit(r)
+        rc3, out3, log3 = run_action_entry(r, "auto", env_overrides=push_main)
+        mutator_ok = mutator_ok and rc3 == 0 and out3.get("run-all") == "false"
+        ok_new, d_new = catches(r, "state.py", state.replace("_CFG or 'cfg-v1'", "_CFG or 'cfg-v2'"), reader)
+        report(
+            reader_ok and ok_fn and ok_child and mutator_ok and ok_new,
+            "95. Incremental record keeps the link from a test that mutates module state to a later reader",
+            f"reader_ok={reader_ok} {out1} fn={ok_fn} child={ok_child} mutator_ok={mutator_ok} {out2} {out3} new={ok_new}\n"
+            f"{d_fn}\n{d_child}\n{d_new}\n{log0}\n{log1}\n{log2}\n{log3}",
+        )
+
+    return failures
+
+
+def run_standalone_python_review2_cases() -> int:
+    """Run 7 end-to-end child-process, path, socket, and env cases (96-102); return count of failures."""
+    failures = 0
+
+    def report(ok: bool, label: str, detail: str = "") -> None:
+        nonlocal failures
+        if not ok:
+            failures += 1
+        print(f"{'PASS' if ok else 'FAIL':10s} | review2          | {label}")
+        if not ok and detail:
+            print(detail[:6000])
+
+    def records(r: Path) -> dict[str, dict]:
+        p = r / ".sfci" / "graph.json"
+        if not p.exists():
+            return {}
+        g = json.loads(p.read_text(encoding="utf-8"))
+        table = g["stringTable"]
+        return {t["name"]: {**t, "assets": {table[i] for i in t["assets"]}} for t in g["tests"]}
+
+    def flags(r: Path) -> dict[str, bool]:
+        return {n: t["unskippable"] for n, t in records(r).items()}
+
+    def catches(
+        r: Path, expect: set[str], env: dict[str, str] | None = None, cmd_prefix: tuple[str, ...] = ()
+    ) -> tuple[bool, str]:
+        """Ground truth must fail exactly `expect`, and a selective (not run-all) run must reproduce it."""
+        gt_rc, gt = run_pytest_ground_truth(r, env, cmd_prefix)
+        rc, out, logs = run_action_entry(r, "select", env_overrides=env, cmd_prefix=cmd_prefix)
+        failed = set(parse_pytest_failed(logs))
+        ok = gt_rc != 0 and set(gt) == expect and rc != 0 and expect <= failed and out.get("run-all") == "false"
+        return ok, f"expect={expect} gt={gt} sel={failed} out={out}\n{logs}"
+
+    def selects(r: Path, count: str, env: dict[str, str] | None = None) -> tuple[bool, str]:
+        rc, out, logs = run_action_entry(r, "select", env_overrides=env)
+        ok = rc == 0 and out.get("run-all") == "false" and out.get("selected-tests") == count
+        return ok, f"want selected={count} out={out}\n{logs}"
+
+    def finish(label: str, steps: list[tuple]) -> None:
+        bad = [(name, detail) for name, ok, detail in steps if not ok]
+        report(not bad, label, "\n".join(f"[{name}] {detail}" for name, detail in bad))
+
+    # Case 96: repo code between fork and execvp runs unseen, even though the child later execs
+    with tempfile.TemporaryDirectory(prefix="sfci-py-r2-96-") as td:
+        r = Path(td)
+        (r / "hooks.py").write_text("def before_exec():\n    return 0\n")
+        (r / "test_fork.py").write_text(
+            "import os, subprocess\n"
+            "import hooks\n"
+            "def run(pid):\n"
+            "    if pid == 0:\n"
+            "        try:\n"
+            "            hooks.before_exec()\n"
+            "            os.execvp('true', ['true'])\n"
+            "        finally:\n"
+            "            os._exit(3)\n"
+            "    return os.waitpid(pid, 0)[1]\n"
+            "def test_fork():\n    assert run(os.fork()) == 0\n"
+            "def test_forkpty():\n    assert run(os.forkpty()[0]) == 0\n"
+            "def test_popen():\n    subprocess.run(['true'], check=True)\n"
+        )
+        _init_git(r)
+        rc, _, log = run_action_entry(r, "record")
+        got = flags(r)
+        (r / "hooks.py").write_text("def before_exec():\n    raise RuntimeError('broken')\n")
+        finish(
+            "96. Repo code between os.fork or os.forkpty and execvp keeps the test unskippable",
+            [
+                ("record", rc == 0 and got == {"test_fork": True, "test_forkpty": True, "test_popen": False}, f"{got}\n{log}"),
+                ("helper", *catches(r, {"test_fork.py::test_fork", "test_fork.py::test_forkpty"})),
+            ],
+        )
+
+    # Case 97: `link/../x` names the sibling of the link's target, not the sibling of the link
+    with (
+        tempfile.TemporaryDirectory(prefix="sfci-py-r2-97-") as td,
+        tempfile.TemporaryDirectory(prefix="sfci-py-r2-ext-") as ext_td,
+    ):
+        r = Path(td)
+        for d in ("actual/sub", "other/sub"):
+            (r / d).mkdir(parents=True)
+        (r / "data.txt").write_text("decoy")
+        (r / "out.txt").write_text("decoy")
+        (r / "actual" / "data.txt").write_text("v1")
+        (r / "actual" / "sub" / "keep").write_text("")
+        (r / "other" / "data.txt").write_text("v2")
+        (r / "other" / "sub" / "keep").write_text("")
+        (Path(ext_td) / "sub").mkdir()
+        (Path(ext_td) / "out.txt").write_text("v1")
+        (r / "link").symlink_to("actual/sub")
+        (r / "esc").symlink_to(Path(ext_td) / "sub")
+        (r / "test_link.py").write_text(
+            "import subprocess\n"
+            "def cat(p, cwd='.'):\n    return subprocess.check_output(['cat', p], cwd=cwd, text=True)\n"
+            "def test_child():\n    assert cat('link/../data.txt') == 'v1'\n"
+            "def test_child_cwd():\n    assert cat('../data.txt', cwd='link') == 'v1'\n"
+            "def test_escape():\n    assert cat('esc/../out.txt') == 'v1'\n"
+            "def test_other():\n    assert True\n"
+        )
+        _init_git(r)
+        rc, _, log = run_action_entry(r, "record")
+        recs = records(r)
+        want = {"test_child": False, "test_child_cwd": False, "test_escape": True, "test_other": False}
+        assets = {n: recs[n]["assets"] for n in ("test_child", "test_child_cwd")}
+        tracked = all({"link", "actual/data.txt"} <= a and "data.txt" not in a for a in assets.values())
+        both = {"test_link.py::test_child", "test_link.py::test_child_cwd"}
+        steps = [
+            ("record", rc == 0 and flags(r) == want and tracked, f"{flags(r)} {assets}\n{log}"),
+            ("unchanged", *selects(r, "1")),
+        ]
+        (r / "actual" / "data.txt").write_text("v2")
+        steps.append(("target edit", *catches(r, both)))
+        (r / "actual" / "data.txt").write_text("v1")
+        (r / "link").unlink()
+        (r / "link").symlink_to("other/sub")
+        steps.append(("retarget", *catches(r, both)))
+        (r / "link").unlink()
+        (r / "link").symlink_to("actual/sub")
+        (Path(ext_td) / "out.txt").write_text("v2")
+        steps.append(("outside edit", *catches(r, {"test_link.py::test_escape"})))
+        finish("97. Path through a symlink and `..` is tracked at the file the kernel opens", steps)
+
+    # Case 98: a datagram socket that first talked to a traced peer is not trusted for the next one
+    with tempfile.TemporaryDirectory(prefix="sfci-py-r2-98-") as td:
+        r = Path(td)
+        reply = {"body": b"ext-v1"}
+        ext = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ext.bind(("127.0.0.1", 0))
+
+        def serve() -> None:
+            while True:
+                try:
+                    _, peer = ext.recvfrom(64)
+                except OSError:
+                    return
+                if peer[1] == 0:
+                    return
+                ext.sendto(reply["body"], peer)
+
+        threading.Thread(target=serve, daemon=True).start()
+        (r / "udp.py").write_text(
+            "import socket, sys\n"
+            "def sock():\n"
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "    s.bind(('127.0.0.1', 0))\n"
+            "    s.settimeout(5)\n"
+            "    return s\n"
+            "client, server = sock(), sock()\n"
+            "client.sendto(b'ping', server.getsockname())\n"
+            "data, peer = server.recvfrom(64)\n"
+            "server.sendto(data, peer)\n"
+            "out = client.recvfrom(64)[0]\n"
+            "if len(sys.argv) > 1:\n"
+            "    client.sendto(b'payload-must-not-be-logged', ('127.0.0.1', int(sys.argv[1])))\n"
+            "    out = client.recvfrom(64)[0]\n"
+            "print(out.decode())\n"
+        )
+        (r / "test_udp.py").write_text(
+            "import subprocess, sys\n"
+            "def run(*args):\n"
+            "    return subprocess.check_output([sys.executable, 'udp.py', *args], text=True).strip()\n"
+            "def test_local():\n    assert run() == 'ping'\n"
+            f"def test_external():\n    assert run('{ext.getsockname()[1]}') == 'ext-v1'\n"
+        )
+        _init_git(r)
+        try:
+            with tempfile.NamedTemporaryFile(prefix="sfci-taint-") as taint:
+                rc, _, log = run_action_entry(r, "record", env_overrides={"SFCI_DEBUG_TAINT": taint.name})
+                reasons = Path(taint.name).read_text(encoding="utf-8")
+            got = flags(r)
+            log_ok = "sendto peer" in reasons and "payload-must-not-be-logged" not in reasons
+            reply["body"] = b"ext-v2"
+            finish(
+                "98. UDP socket that moves from a traced peer to an external one stays unskippable",
+                [
+                    ("record", rc == 0 and got == {"test_local": False, "test_external": True}, f"{got}\n{log}"),
+                    ("debug log", log_ok, reasons),
+                    ("external change", *catches(r, {"test_udp.py::test_external"})),
+                ],
+            )
+        finally:
+            ext.close()
+
+    # Case 99: only named lookup files under /etc are exempt. Changing /etc needs root, so the
+    # failing run sees an edited copy bind-mounted in a private user namespace when one is allowed.
+    with tempfile.TemporaryDirectory(prefix="sfci-py-r2-99-") as td, tempfile.NamedTemporaryFile() as edited:
+        from sfci_py.strace_tracer import parse_strace_per_scope
+
+        r = Path(td)
+        etc_file = next(
+            p for p in ("/etc/debian_version", "/etc/issue", "/etc/shells", "/etc/profile") if os.path.isfile(p)
+        )
+        original = Path(etc_file).read_text(encoding="utf-8")
+        (r / "expected.txt").write_text(original)
+        (r / "test_etc.py").write_text(
+            "import subprocess\n"
+            "def cat(p):\n    return subprocess.check_output(['cat', p], text=True)\n"
+            f"def test_app_conf():\n    assert cat({etc_file!r}) == cat('expected.txt')\n"
+            "def test_hosts():\n    assert cat('/etc/hosts') is not None\n"
+            "def test_git(tmp_path):\n"
+            "    subprocess.run(['git', 'init', '-q', str(tmp_path / 'g')], check=True)\n"
+        )
+        _init_git(r)
+        rc, _, log = run_action_entry(r, "record")
+        got = flags(r)
+
+        def probe(path: str, ret: str) -> bool:
+            lines = [
+                '10 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT',
+                "10 vfork() = 11",
+                '11 execve("/bin/cat", ["cat"], 0x0) = 0',
+                f'11 openat(AT_FDCWD<{r}>, "{path}", O_RDONLY) = {ret}',
+                "11 +++ exited with 0 +++",
+            ]
+            return parse_strace_per_scope("\n".join(lines), r, r)["test:0"]["unskippable"]
+
+        probes = {
+            p: probe(p, ret)
+            for p, ret in (
+                ("/etc/app.conf", "3</etc/app.conf>"),
+                ("/etc/app.conf.d/x", "3</etc/app.conf.d/x>"),
+                ("/etc/hosts.app", "-1 ENOENT (No such file or directory)"),
+                ("/etc/hosts", "3</etc/hosts>"),
+                ("/etc/ssl/openssl.cnf", "3</etc/ssl/openssl.cnf>"),
+            )
+        }
+        steps = [
+            ("record", rc == 0 and got == {"test_app_conf": True, "test_hosts": False, "test_git": False}, f"{got}\n{log}"),
+            ("probes", list(probes.values()) == [True, True, True, False, False], str(probes)),
+        ]
+        Path(edited.name).write_text(original + "edited\n", encoding="utf-8")
+        prefix = ("unshare", "-Urm", "sh", "-c", 'mount --bind "$0" "$1" && shift && exec "$@"', edited.name, etc_file)
+        if shutil.which("unshare") and subprocess.run([*prefix, "true"], capture_output=True).returncode == 0:
+            steps.append(("edited /etc", *catches(r, {"test_etc.py::test_app_conf"}, cmd_prefix=prefix)))
+        else:
+            print("NOTE       | review2          | 99. user namespaces unavailable; edited /etc run not exercised")
+        finish("99. Child reading an arbitrary /etc file stays unskippable; standard lookups do not", steps)
+
+    # Case 100: runner bookkeeping in the inherited env is ignored, but lookalike names are not
+    with tempfile.TemporaryDirectory(prefix="sfci-py-r2-100-") as td:
+        r = Path(td)
+        keys = ("GITHUB_DEPLOY_TARGET", "PYTEST_APP_MODE", "PYTEST_APP_TOKEN", "AZURE_CLIENT_SECRET")
+        code = f"import os; print([os.environ.get(k) for k in {keys!r}])"
+        (r / "test_env.py").write_text(
+            "import os, subprocess, sys\n"
+            f"CODE = {code!r}\n"
+            "def test_child():\n"
+            "    out = subprocess.check_output([sys.executable, '-c', CODE], text=True)\n"
+            "    assert out.strip() == '[None, None, None, None]'\n"
+            "def test_direct():\n    assert os.environ.get('PYTEST_APP_MODE') is None\n"
+        )
+        _init_git(r)
+        with tempfile.TemporaryDirectory(prefix="sfci-py-r2-gh-") as gh_td:
+            def runner_env(run: str) -> dict[str, str]:
+                return {
+                    "AZURE_EXTENSION_DIR": f"/opt/az/{run}",
+                    "XAUTHORITY": f"/run/{run}",
+                    "GITHUB_PATH": f"{gh_td}/{run}",
+                    "GITHUB_SHA": run,
+                    "GITHUB_RUN_ID": run,
+                    "GITHUB_HEAD_REF": run,
+                }
+
+            rc, _, log = run_action_entry(r, "record", env_overrides=runner_env("main"))
+            got = flags(r)
+            pr = runner_env("pr")
+            steps = [
+                ("record", rc == 0 and got == {"test_child": False, "test_direct": False}, f"{got}\n{log}"),
+                ("runner churn", *selects(r, "0", pr)),
+            ]
+            child, direct = "test_env.py::test_child", "test_env.py::test_direct"
+            for key, expect in (
+                ("GITHUB_DEPLOY_TARGET", {child}),
+                ("PYTEST_APP_MODE", {child, direct}),
+                ("PYTEST_APP_TOKEN", {child}),
+                ("AZURE_CLIENT_SECRET", {child}),
+            ):
+                steps.append((key, *catches(r, expect, {**pr, key: "gauntlet-bad-value"})))
+        finish("100. GitHub runner env churn is ignored; custom GITHUB_, PYTEST_, and AZURE_ values are caught", steps)
+
+    # Case 101: outside inputs are stored by absolute path, so a checkout at another depth agrees
+    with tempfile.TemporaryDirectory(prefix="sfci-py-r2-101-") as td:
+        base = Path(td).resolve()
+        home = base / "home"
+        home.mkdir()
+        gitconfig = home / ".gitconfig"
+        gitconfig.write_text("[user]\n\tname = v1\n")
+        r = base / "one"
+        r.mkdir()
+        (r / "test_home.py").write_text(
+            "import os, subprocess\n"
+            "def test_cfg():\n"
+            "    cfg = os.path.join(os.environ['HOME'], '.gitconfig')\n"
+            "    assert 'v1' in subprocess.check_output(['cat', cfg], text=True)\n"
+            "def test_other():\n    assert True\n"
+        )
+        env = {"HOME": str(home)}
+        _init_git(r)
+        rc, _, log = run_action_entry(r, "record", env_overrides=env)
+        assets = records(r)["test_cfg"]["assets"]
+        portable = str(gitconfig) in assets and not any(a.startswith("..") for a in assets)
+        moved = base / "a" / "b" / "c" / "one"
+        moved.parent.mkdir(parents=True)
+        shutil.move(str(r), str(moved))
+        steps = [
+            ("record", rc == 0 and portable and flags(moved)["test_cfg"] is False, f"{assets}\n{log}"),
+            ("moved", *selects(moved, "0", env)),
+        ]
+        gitconfig.write_text("[user]\n\tname = v2\n")
+        steps.append(("outside edit", *catches(moved, {"test_home.py::test_cfg"}, env)))
+        finish("101. Outside inputs hash the same from a checkout at another depth, and edits are caught", steps)
+
+    # Case 102: a short HMAC key is redacted like a long one
+    with tempfile.TemporaryDirectory(prefix="sfci-py-r2-102-") as td:
+        r = Path(td)
+        (r / "calc.py").write_text("def fn():\n    return 1\n")
+        (r / "test_key.py").write_text(
+            "import pytest\nimport calc\n"
+            "@pytest.mark.parametrize('v', ['zQ7'])\n"
+            "def test_param(v):\n    assert calc.fn() == 1\n"
+        )
+        _init_git(r)
+        rc, _, log = run_action_entry(r, "record", hmac_key="zQ7")
+        raw = (r / ".sfci" / "graph.json").read_text(encoding="utf-8")
+        (r / "calc.py").write_text("def fn():\n    return 2\n")
+        gt_rc, gt = run_pytest_ground_truth(r)
+        rc_sel, _, sel_log = run_action_entry(r, "select", hmac_key="zQ7")
+        finish(
+            "102. A three-character HMAC key is redacted from the graph and its test still runs",
+            [
+                ("redacted", rc == 0 and "zQ7" not in raw and "<redacted:" in raw, f"{raw}\n{log}"),
+                ("caught", gt == ["test_key.py::test_param[zQ7]"] and rc_sel != 0 and set(gt) <= set(parse_pytest_failed(sel_log)), sel_log),
+            ],
         )
 
     return failures
@@ -2437,8 +2839,9 @@ def main() -> int:
                     del os.environ[key]
                 failed_cases += run_standalone_python_subprocess_cases()
                 failed_cases += run_standalone_python_incremental_cases()
+                failed_cases += run_standalone_python_review2_cases()
 
-            total_py = len(cases) + 7 + 27 + 6 + 4
+            total_py = len(cases) + 7 + 27 + 6 + 5 + 7
             print(
                 f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "

@@ -1049,7 +1049,7 @@ export async function recordVitestGraph(
         os: process.platform,
         arch: process.arch,
         runtimeVersion: `node-${process.version}`,
-        adapterVersion: "0.4.0",
+        adapterVersion: "0.5.0",
       },
       globalHashes,
       envSnapshot,

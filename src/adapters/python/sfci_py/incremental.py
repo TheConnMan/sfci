@@ -5,6 +5,10 @@ Selection has already proven that every input of an unselected test is unchanged
 recorded edges still hold and only the per-file AST hashes need refreshing. Records of selected
 tests are always dropped, even when the new run produced no replacement, so a test that did
 not record is treated as new next time instead of being trusted on stale edges.
+
+A full recording also ties each test to earlier tests that mutated module state it reads. When only
+one side of such a pair is re-recorded that link is never observed, so it is rebuilt here from the
+`mutates` entry each mutating test carries.
 """
 from __future__ import annotations
 
@@ -26,11 +30,47 @@ def _load_graph(path: Path) -> dict:
     return decode_graph_string_table(json.loads(path.read_text(encoding="utf-8")))
 
 
-def _scrubbed_ids(ids: list[str]) -> set[str]:
+def _scrubbed_ids(ids: list[str]) -> list[str]:
     """Return ids as the graph stores them, where secret-bearing parameters are redacted."""
     probes = [{"id": i, "name": "", "unskippable": False} for i in ids]
     scrub_secret_values_in_graph({"tests": probes})
-    return {str(p["id"]) for p in probes}
+    return [str(p["id"]) for p in probes]
+
+
+def _touched_modules(record: dict) -> set[str]:
+    return set(record["modules"]) | {fn.rsplit("::", 1)[0] for fn in record["functions"]}
+
+
+def _inherit_mutator_state(tests: list[dict], fresh_ids: set[str], order: dict[str, int]) -> None:
+    """Give every test the edges of earlier tests that mutate a module it touches.
+
+    Pairs where both sides were kept already carry the link from the run that recorded them.
+    """
+    mutators: dict[str, list[dict]] = {}
+    for t in tests:
+        for mod in t["mutates"]["modules"] if "mutates" in t else ():
+            mutators.setdefault(mod, []).append(t)
+    # Resolved up front so an inherited module never pulls in further mutators
+    inherited: list[tuple[dict, list[dict]]] = []
+    for t in tests:
+        position = order.get(t["id"], len(order))
+        upstream = {
+            m["id"]: m["mutates"]
+            for mod in _touched_modules(t)
+            for m in mutators.get(mod, ())
+            if m is not t
+            and (t["id"] in fresh_ids or m["id"] in fresh_ids)
+            and order.get(m["id"], -1) <= position
+        }
+        inherited.append((t, list(upstream.values())))
+    for t, sources in inherited:
+        for src in sources:
+            functions = [fn for fn in src["functions"] if fn.rsplit("::", 1)[0] != t["file"]]
+            t["functions"] = sorted({*t["functions"], *functions})
+            t["modules"] = sorted({*t["modules"], *(fn.rsplit("::", 1)[0] for fn in functions)})
+            for field in ("assets", "envKeys", "dirReads"):
+                t[field] = sorted({*t[field], *src[field]})
+            t["unskippable"] = t["unskippable"] or src["unskippable"]
 
 
 def merge_incremental(
@@ -42,7 +82,8 @@ def merge_incremental(
 ) -> dict:
     """Return prior with deleted tests pruned, selected tests replaced, and hashes refreshed."""
     fresh: dict[str, Any] = subset or {}
-    keep_ids = _scrubbed_ids(discovered_ids) - _scrubbed_ids(selected_ids)
+    discovered = _scrubbed_ids(discovered_ids)
+    keep_ids = set(discovered) - set(_scrubbed_ids(selected_ids))
     kept = [t for t in prior["tests"] if t["id"] in keep_ids]
     tests = sorted(kept + fresh.get("tests", []), key=lambda t: str(t["id"]))
 
@@ -57,8 +98,12 @@ def merge_incremental(
         old = prior[section]
         return {**fresh.get(section, {}), **{k: old[k] for k in sorted(kept_refs) if k in old}}
 
-    modules = refs(tests, "modules") | {fn.rsplit("::", 1)[0] for fn in refs(tests, "functions")}
+    # Taken before inheritance: an input that only a re-recorded test verified needs its fresh digest
     kept_assets = refs(kept, "assets") | {m for m in refs(kept, "modules") if not m.endswith(".py")}
+    kept_env, kept_dirs = refs(kept, "envKeys"), refs(kept, "dirReads")
+    fresh_ids = {t["id"] for t in fresh.get("tests", [])}
+    _inherit_mutator_state(tests, fresh_ids, {tid: pos for pos, tid in enumerate(discovered)})
+    modules = refs(tests, "modules") | {fn.rsplit("::", 1)[0] for fn in refs(tests, "functions")}
     file_hashes: dict[str, Any] = {}
     for rel in sorted(m for m in modules if m.endswith(".py")):
         try:
@@ -69,7 +114,7 @@ def merge_incremental(
 
     # Kept tests carry env keys only when selection verified their digests against the active
     # HMAC key, so prior and fresh digests always share one key.
-    env_snapshot = carry("envSnapshot", refs(kept, "envKeys"))
+    env_snapshot = carry("envSnapshot", kept_env)
     return {
         **prior,
         "baseCommit": get_git_head(git_root),
@@ -81,7 +126,7 @@ def merge_incremental(
         "envSnapshot": env_snapshot,
         "fileHashes": file_hashes,
         "assetHashes": carry("assetHashes", kept_assets),
-        "dirHashes": carry("dirHashes", refs(kept, "dirReads")),
+        "dirHashes": carry("dirHashes", kept_dirs),
         "testFileHashes": carry("testFileHashes", {t["file"] for t in kept}),
         "tests": tests,
     }

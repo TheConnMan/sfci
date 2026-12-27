@@ -70,8 +70,10 @@ IGNORED_ENV_KEYS = {
     "COLUMNS",
     "LINES",
     "PYTEST_CURRENT_TEST",
-    "PYTEST_ADDOPTS",
     "PYTEST_VERSION",
+    "PYTEST_XDIST_WORKER",
+    "PYTEST_XDIST_WORKER_COUNT",
+    "PYTEST_XDIST_TESTRUNUID",
     "TERM",
     "NO_COLOR",
     "FORCE_COLOR",
@@ -96,7 +98,6 @@ IGNORED_ENV_PREFIXES = (
     "SFCI_STRACE_",
     "SFCI_VITEST_",
     "SFCI_NODE_",
-    "PYTEST_",
 )
 
 # Benign interpreter/process/library runtime keys. Reads of these never become
@@ -123,6 +124,7 @@ RUNTIME_ENV_KEYS = {
     "VIRTUAL_ENV",
     "CONDA_PREFIX",
     "PSYCOPG_IMPL",
+    "PYTEST_DEBUG_TEMPROOT",
 }
 
 RUNTIME_ENV_PREFIXES = (
@@ -274,7 +276,9 @@ def _collect_secret_needles() -> list[tuple[str, str]]:
         is_hmac = k == "SFCI_HMAC_KEY"
         if not is_hmac and not is_secret_env_key(k):
             continue
-        min_len = 4 if is_hmac else 6
+        # The HMAC key must never leak at any length. Other values need a floor, or a secret-like
+        # variable set to "1" or "ok" would redact ordinary text.
+        min_len = 1 if is_hmac else 6
         if len(v) < min_len:
             continue
 
@@ -346,20 +350,24 @@ def find_leaked_secret_in_json(serialized: str) -> str | None:
     return None
 
 
+_INTERNED_FIELDS = ("modules", "functions", "assets", "envKeys", "dirReads")
+
+
 def decode_graph_string_table(graph: dict) -> dict:
     """Resolve optional stringTable integer indices in test edge arrays back to strings in place."""
     table = graph.pop("stringTable", None)
     if not isinstance(table, list):
         return graph
     for t in graph.get("tests", []):
-        if not isinstance(t, dict):
-            continue
-        for field in ("modules", "functions", "assets", "envKeys", "dirReads"):
-            vals = t.get(field)
-            if isinstance(vals, list):
-                t[field] = [
-                    table[v] if isinstance(v, int) and 0 <= v < len(table) else v for v in vals
-                ]
+        for record in (t, t.get("mutates")) if isinstance(t, dict) else ():
+            if not isinstance(record, dict):
+                continue
+            for field in _INTERNED_FIELDS:
+                vals = record.get(field)
+                if isinstance(vals, list):
+                    record[field] = [
+                        table[v] if isinstance(v, int) and 0 <= v < len(table) else v for v in vals
+                    ]
     return graph
 
 
@@ -377,22 +385,25 @@ def encode_graph_string_table(graph: dict) -> dict:
         index_map[val] = idx
         return idx
 
+    def encode_edges(record: dict) -> dict:
+        return {
+            field: [intern(s) if isinstance(s, str) else s for s in record.get(field, ())]
+            for field in _INTERNED_FIELDS
+        }
+
     encoded_tests = []
     for t in graph.get("tests", []):
-        encoded_tests.append(
-            {
-                "id": t["id"],
-                "file": t["file"],
-                "name": t["name"],
-                "durationMs": t["durationMs"],
-                "modules": [intern(s) if isinstance(s, str) else s for s in t.get("modules", ())],
-                "functions": [intern(s) if isinstance(s, str) else s for s in t.get("functions", ())],
-                "assets": [intern(s) if isinstance(s, str) else s for s in t.get("assets", ())],
-                "envKeys": [intern(s) if isinstance(s, str) else s for s in t.get("envKeys", ())],
-                "dirReads": [intern(s) if isinstance(s, str) else s for s in t.get("dirReads", ())],
-                "unskippable": t["unskippable"],
-            }
-        )
+        encoded = {
+            "id": t["id"],
+            "file": t["file"],
+            "name": t["name"],
+            "durationMs": t["durationMs"],
+            **encode_edges(t),
+            "unskippable": t["unskippable"],
+        }
+        if "mutates" in t:
+            encoded["mutates"] = {**t["mutates"], **encode_edges(t["mutates"])}
+        encoded_tests.append(encoded)
 
     out = dict(graph)
     out["stringTable"] = table
@@ -1265,9 +1276,13 @@ class PythonTracer:
                 db_str = db_arg.decode("utf-8", "ignore") if isinstance(db_arg, bytes) else str(db_arg)
                 uri_path = db_str[len("file:") :].split("?", 1)[0] if db_str.startswith("file:") else db_str
                 if uri_path not in (":memory:", "") and not uri_path.startswith(":memory:"):
-                    rel = self._rel(Path(uri_path), resolve_symlinks=False)
-                    if rel and rel != ".":
+                    named = self._rel(Path(uri_path), resolve_symlinks=False)
+                    real = self._rel(Path(uri_path), resolve_symlinks=True)
+                    rels = [rel for rel in (named, real) if rel and rel != "."]
+                    for rel in rels:
                         self._add_asset(rel)
+                    if rels:
+                        pass
                     elif self._path_is_in_tempdir(uri_path):
                         # Test-created DB under the system temp dir (tmp_path
                         # style). Its contents are produced during the test
@@ -1292,10 +1307,12 @@ class PythonTracer:
             "subprocess.Popen",
             "os.system",
             "os.posix_spawn",
-            "os.fork",
-            "os.forkpty",
         ):
             self._record_spawn(event)
+        elif event in ("os.fork", "os.forkpty"):
+            # These return into Python bytecode in the child. Repo code that runs there before an
+            # execve is seen by neither sys.monitoring nor strace.
+            self._mark_unskippable()
 
     def _on_py_event(self, code, offset):
         if self._active:
@@ -1326,8 +1343,13 @@ class PythonTracer:
                 continue
             merge_frame_into(edges, prior)
 
-    def record_test_mutator_state(self, edges: dict[str, Any]) -> None:
-        """Record module-level state mutators executed during a test for downstream tests."""
+    def record_test_mutator_state(self, edges: dict[str, Any]) -> dict[str, Any] | None:
+        """Record module-level state mutators executed during a test for downstream tests.
+
+        Returns the `mutates` entry of the test record: the modules whose state the test changed and
+        the edges a later test touching them inherits. An incremental record that skips this test
+        still needs both.
+        """
         mutated_mods: set[str] = set()
         for rel, qual in edges["funcs"]:
             if rel.endswith(".py") and qual in self._get_mutator_qualnames(rel):
@@ -1335,6 +1357,18 @@ class PythonTracer:
         for mod in mutated_mods:
             bucket = self._module_mutator_edges.setdefault(mod, _new_dep_frame())
             merge_frame_into(bucket, edges)
+        if not mutated_mods:
+            return None
+        return {
+            "modules": sorted(mutated_mods),
+            "functions": sorted(f"{f}::{q}" for f, q in edges["funcs"]),
+            "assets": sorted(edges["assets"]),
+            "envKeys": sorted(edges["env"]),
+            "dirReads": sorted(edges["dirs"]),
+            "unskippable": edges["unskippable"],
+            # Replaced by the IO of those strace scopes when the trace is merged
+            "scopes": sorted(edges["scopes"]),
+        }
 
     def _record_imported_module(self, mod: Any) -> None:
         if not self._active or mod is None:
@@ -1616,8 +1650,10 @@ class PythonTracer:
             return orig_sock_recv_into(sock_self, *args, **kwargs)
 
         def hooked_sock_sendto(sock_self, *args, **kwargs):
-            if tracer._active and not tracer._sock_is_hermetic(sock_self):
-                addr = kwargs.get("address", args[2] if len(args) > 2 else None)
+            if tracer._active:
+                # sendto(data, address) or sendto(data, flags, address). The address is always
+                # checked, because one datagram socket can reach a different endpoint per call.
+                addr = args[-1] if len(args) > 1 else None
                 family = getattr(sock_self, "family", None)
                 if not tracer._sock_addr_is_local_bound(family, addr):
                     tracer._mark_socket_unskippable(family, addr)
@@ -1625,8 +1661,8 @@ class PythonTracer:
 
         def hooked_sock_recvfrom(sock_self, *args, **kwargs):
             res = orig_sock_recvfrom(sock_self, *args, **kwargs)
-            if tracer._active and not tracer._sock_is_hermetic(sock_self):
-                peer = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+            peer = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+            if tracer._active and (peer or not tracer._sock_is_hermetic(sock_self)):
                 family = getattr(sock_self, "family", None)
                 if not tracer._sock_addr_is_local_bound(family, peer):
                     tracer._mark_socket_unskippable(family, peer)
@@ -1958,7 +1994,7 @@ class PythonTracer:
                 "os": sys.platform,
                 "arch": arch,
                 "runtimeVersion": f"python-{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-                "adapterVersion": "0.4.0",
+                "adapterVersion": "0.5.0",
             },
             "globalHashes": global_hashes,
             "envSnapshot": env_snapshot,

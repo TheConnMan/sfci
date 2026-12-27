@@ -707,10 +707,11 @@ class SfciPytestPlugin:
 
                 touched_mods = set(self._transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
                 touched_mods.discard(tfile)
+                mutates = None
                 if passed_full:
                     own = edges.pop("own", edges)
                     self.tracer.apply_prior_mutator_state(touched_mods, edges)
-                    self.tracer.record_test_mutator_state(own)
+                    mutates = self.tracer.record_test_mutator_state(own)
 
                 test_mods = set(self._transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
                 test_mods.discard(tfile)
@@ -737,6 +738,7 @@ class SfciPytestPlugin:
                         "envKeys": sorted(edges["env"]),
                         "dirReads": sorted(edges["dirs"]),
                         "unskippable": edges["unskippable"],
+                        **({"mutates": mutates} if mutates else {}),
                     }
                 )
             else:

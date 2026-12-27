@@ -215,4 +215,50 @@ describe("Python adapter contracts shared with TypeScript", () => {
     assert.ok(fromTs.includes("MY_FLAG=caf\u00e9 = 1\0") && fromTs.includes("MY_API_TOKEN\0"));
     for (const hidden of ["s3cret-value", "rotates", "abc"]) assert.ok(!fromTs.includes(hidden));
   });
+
+  it("ignores GitHub runner noise but classifies lookalike variables normally", () => {
+    const noise = {
+      AZURE_EXTENSION_DIR: "/opt/az/azcliextensions",
+      XAUTHORITY: "/run/xauth",
+      GITHUB_PATH: "/runner/add_path",
+      GITHUB_SHA: "abc",
+      GITHUB_RUN_ID: "1",
+      GITHUB_WORKFLOW_REF: "o/r/.github/workflows/ci.yml@refs/pull/1/merge",
+      PYTEST_CURRENT_TEST: "t",
+      PYTEST_XDIST_WORKER: "gw0",
+    };
+    const tainting = {
+      AZURE_CLIENT_SECRET: "v",
+      GITHUB_TOKEN: "v",
+      PYTEST_APP_TOKEN: "v",
+    };
+    const tracked = { GITHUB_DEPLOY_TARGET: "prod", PYTEST_ADDOPTS: "-x" };
+    const classify = (env: Record<string, string>): { material: string; secrets: string[] } => {
+      const out: unknown = JSON.parse(
+        runAdapter(
+          "import json; from sfci_py.runner import ambient_env_material as m; r = m(); print(json.dumps({'material': r[0], 'secrets': r[1]}))",
+          env,
+        ),
+      );
+      return out as { material: string; secrets: string[] };
+    };
+    const base = classify({});
+    assert.deepEqual(classify(noise), base);
+    assert.deepEqual(base.secrets, []);
+
+    const env = { ...noise, ...tainting, ...tracked };
+    const got = classify(env);
+    assert.deepEqual(got.secrets, Object.keys(tainting).sort());
+    for (const [key, value] of Object.entries(tracked)) {
+      assert.ok(got.material.includes(`${key}=${value}\0`), key);
+    }
+    const fromTs = ambientEnvMaterial({
+      PATH: process.env["PATH"],
+      PYTHONDONTWRITEBYTECODE: "1",
+      LC_CTYPE: "C.UTF-8",
+      ...env,
+    });
+    const fromPython = classify({ ...env, LC_CTYPE: "C.UTF-8" }).material;
+    assert.equal(fromPython, fromTs);
+  });
 });

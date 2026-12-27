@@ -22,7 +22,7 @@ import { JsonGraphStore } from "../store/json-store.ts";
 import { GitVcsAdapter } from "../vcs/git-vcs.ts";
 import { extractRustStaticSignals, RustAstHasher } from "./rust-hasher.ts";
 
-const RUST_ADAPTER_VERSION = "0.4.0";
+const RUST_ADAPTER_VERSION = "0.5.0";
 
 const RUST_ROOT_GLOBAL_FILES = [
   "Cargo.toml",

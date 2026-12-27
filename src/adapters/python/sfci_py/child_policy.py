@@ -13,13 +13,46 @@ import site
 import sys
 from pathlib import Path
 
+from .path_resolver import PathResolver
+
+# Lookup data that libc, DNS, TLS, fonts, git, and terminfo read in almost every process. The rest
+# of /etc holds application config that can change behavior, so it is never exempt.
+_ETC_LOOKUPS = (
+    "/etc/alternatives",
+    "/etc/ca-certificates",
+    "/etc/default/locale",
+    "/etc/fonts",
+    "/etc/gai.conf",
+    "/etc/gitconfig",
+    "/etc/group",
+    "/etc/host.conf",
+    "/etc/hosts",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/ld.so.preload",
+    "/etc/locale.alias",
+    "/etc/localtime",
+    "/etc/magic",
+    "/etc/mime.types",
+    "/etc/nsswitch.conf",
+    "/etc/os-release",
+    "/etc/passwd",
+    "/etc/pki",
+    "/etc/protocols",
+    "/etc/resolv.conf",
+    "/etc/services",
+    "/etc/ssl",
+    "/etc/terminfo",
+    "/etc/timezone",
+)
 _OS_ROOTS = (
+    *_ETC_LOOKUPS,
     "/usr",
     "/lib",
     "/lib64",
     "/bin",
     "/sbin",
-    "/etc",
     "/proc",
     "/sys",
     "/dev",
@@ -37,6 +70,8 @@ _HOME_CACHE_ROOTS = (
 _GIT_DISCOVERY_NAMES = {".git", "HEAD"}
 # CPython startup probes `lib/python312.zip` next to every ancestor of the interpreter.
 _PYTHON_ZIP_RE = re.compile(r"python\d+\.zip")
+# Debian and Ubuntu link the system interpreter's startup hook here, so every child runs it.
+_ETC_SITECUSTOMIZE_RE = re.compile(r"/etc/python3\.\d+/sitecustomize\.py")
 
 
 def path_and_ancestors(path: str) -> list[str]:
@@ -74,12 +109,16 @@ class ChildPathPolicy:
         self.repo_packages = repo_packages or set()
         self.home = os.path.normpath(os.environ.get("HOME") or os.path.expanduser("~"))
         xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(self.home, ".config")
-        self._git_config_paths = {os.path.join(self.home, ".gitconfig")} | {
-            os.path.join(xdg, "git", name) for name in ("config", "attributes", "ignore")
-        }
-        self.path_dirs = {
-            os.path.normpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p)
-        }
+        resolver = PathResolver()
+        config_paths = [
+            "/etc/gitattributes",
+            os.path.join(self.home, ".gitconfig"),
+            *(os.path.join(xdg, "git", name) for name in ("config", "attributes", "ignore")),
+        ]
+        # Dotfile managers symlink these, so each hop and the file it ends at is tracked as well
+        self._tracked_config = {hop for p in config_paths for hop in resolver.spellings(p)}
+        path_env = os.environ.get("PATH", "").split(os.pathsep)
+        self.path_dirs = {hop for p in path_env if os.path.isabs(p) for hop in resolver.spellings(p)}
         roots = set(_OS_ROOTS)
         roots.update(os.path.join(self.home, rel) for rel in _HOME_CACHE_ROOTS)
         roots.update((sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix))
@@ -106,13 +145,13 @@ class ChildPathPolicy:
         return False
 
     def is_hash_tracked(self, path: str, missing: bool) -> bool:
-        """Outside inputs recorded as `../` assets, so creating or editing them reruns the test.
+        """Outside inputs recorded as absolute-path assets, so creating or editing them reruns the test.
 
-        Covers user git config plus negative lookups that nearly every tool performs: PATH
+        Covers git config and the system Python startup hook, plus negative lookups that nearly every tool performs: PATH
         probes, dotfiles under HOME, git's upward repository discovery, Python startup, and
         paths below a directory that does not exist at all (such as a stale library RPATH).
         """
-        if path in self._git_config_paths:
+        if path in self._tracked_config or _ETC_SITECUSTOMIZE_RE.fullmatch(path):
             return True
         if not missing:
             return False

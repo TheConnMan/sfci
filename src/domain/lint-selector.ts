@@ -4,7 +4,7 @@
  * Type-aware tools propagate along the import graph when an exported signature changes.
  */
 
-export type LintTool = "biome" | "eslint" | "ruff" | "prettier" | "tsc";
+export type LintTool = "biome" | "eslint" | "ruff" | "prettier" | "tsc" | "rustfmt" | "clippy";
 export type LintMode = "single-file" | "type-aware";
 
 export interface SignatureSnapshot {
@@ -47,6 +47,7 @@ const LOCKFILE_BASENAMES = new Set([
   "uv.lock",
   "pipfile.lock",
   "pdm.lock",
+  "cargo.lock",
 ]);
 
 const BIOME_EXTENSIONS = [
@@ -90,6 +91,8 @@ const PRETTIER_EXTENSIONS = [
 
 const TSC_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".d.ts"] as const;
 
+const RUST_EXTENSIONS = [".rs"] as const;
+
 export function basenameOf(relPath: string): string {
   const norm = relPath.replaceAll("\\", "/");
   const idx = norm.lastIndexOf("/");
@@ -105,6 +108,7 @@ export function extensionsForTool(tool: LintTool): readonly string[] {
   if (tool === "eslint") return ESLINT_EXTENSIONS;
   if (tool === "ruff") return RUFF_EXTENSIONS;
   if (tool === "prettier") return PRETTIER_EXTENSIONS;
+  if (tool === "rustfmt" || tool === "clippy") return RUST_EXTENSIONS;
   return TSC_EXTENSIONS;
 }
 
@@ -121,6 +125,18 @@ export function isLintConfigFile(relPath: string): boolean {
   if (base === "package.json") return true;
   if (base === "pyproject.toml") return true;
   if (base === "ruff.toml" || base === ".ruff.toml") return true;
+  if (
+    base === "cargo.toml" ||
+    base === "rustfmt.toml" ||
+    base === ".rustfmt.toml" ||
+    base === "clippy.toml" ||
+    base === ".clippy.toml" ||
+    base === "rust-toolchain.toml" ||
+    base === "rust-toolchain" ||
+    base === "build.rs"
+  ) {
+    return true;
+  }
   if (base.startsWith(".eslintrc")) return true;
   if (base.startsWith("eslint.config.")) return true;
   if (base.startsWith(".prettierrc")) return true;

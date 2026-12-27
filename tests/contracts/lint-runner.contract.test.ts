@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import { describe, it } from "node:test";
 import * as NodeURL from "node:url";
 import { type LintCommandRunner, runSelectiveLint } from "../../src/adapters/lint/lint-runner.ts";
+import type { LintTool } from "../../src/domain/lint-selector.ts";
 
 const SFCI_ROOT = NodePath.resolve(
   NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
@@ -61,12 +62,7 @@ class RecordingRunner implements LintCommandRunner {
   constructor(inner?: LintCommandRunner) {
     this.inner = inner;
   }
-  run(
-    tool: "biome" | "eslint" | "ruff" | "prettier" | "tsc",
-    files: string[],
-    cwd: string,
-    runAll: boolean,
-  ) {
+  run(tool: LintTool, files: string[], cwd: string, runAll: boolean) {
     this.calls.push({ tool, files: [...files], runAll });
     if (this.inner) return this.inner.run(tool, files, cwd, runAll);
     return { exitCode: 0, stdout: "", stderr: "" };
@@ -272,6 +268,58 @@ describe("lint-runner contract", () => {
       assert.equal(ok.exitCode, 0, JSON.stringify(ok));
       assert.equal(ok.plan.runAll, false);
       assert.deepEqual(ok.plan.files, ["packages/shared/src/a.ts"]);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs rustfmt and clippy selectively on changed Rust files and fails open on Cargo.toml/rustfmt.toml", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-lint-rust-"));
+    try {
+      initRepo(dir);
+      write(
+        dir,
+        "Cargo.toml",
+        '[package]\nname = "demo_lint"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      write(
+        dir,
+        "src/lib.rs",
+        "pub mod other;\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+      );
+      write(dir, "src/other.rs", "pub fn mul(a: i32, b: i32) -> i32 {\n    a * b\n}\n");
+      commitAll(dir, "init");
+
+      // Unformatted edit in src/lib.rs
+      write(dir, "src/lib.rs", "pub mod other;\npub fn add(a:i32,b:i32)->i32{a+b}\n");
+
+      const rustfmtCheck = spawnSync("rustfmt", ["--version"], { encoding: "utf-8" });
+      if (rustfmtCheck.status === 0) {
+        const fmtCli = runCli(dir, ["--tool", "rustfmt", "--base", "HEAD"]);
+        assert.notEqual(fmtCli.status, 0, fmtCli.stdout + fmtCli.stderr);
+        assert.match(fmtCli.stdout, /runAll=false/);
+        assert.match(fmtCli.stdout, /src\/lib\.rs/);
+        assert.doesNotMatch(fmtCli.stdout, /src\/other\.rs/);
+      }
+
+      // Config change fails open for both rustfmt and clippy
+      write(dir, "rustfmt.toml", "max_width = 100\n");
+      const fmtOpen = await runSelectiveLint({
+        cwd: dir,
+        tool: "rustfmt",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(fmtOpen.plan.runAll, true);
+      assert.match(fmtOpen.plan.runAllReason ?? "", /rustfmt\.toml/);
+
+      const clippyOpen = await runSelectiveLint({
+        cwd: dir,
+        tool: "clippy",
+        base: "HEAD",
+        runner: new RecordingRunner(),
+      });
+      assert.equal(clippyOpen.plan.runAll, true);
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }

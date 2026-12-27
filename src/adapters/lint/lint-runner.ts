@@ -11,6 +11,7 @@ import {
   type SignatureSnapshot,
   selectAffectedLintFiles,
 } from "../../domain/lint-selector.ts";
+import { loadCargoWorkspace } from "../rust/cargo-runner.ts";
 import { GitVcsAdapter } from "../vcs/git-vcs.ts";
 
 const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
@@ -29,6 +30,7 @@ const SKIP_WALK_DIRS = new Set([
   "venv",
   "__pycache__",
   ".pytest_cache",
+  "target",
 ]);
 
 const RESOLVE_EXTENSIONS = [
@@ -175,6 +177,10 @@ function detectTools(scopeRoot: string, gitRoot: string): LintTool[] {
     found.push("prettier");
   }
   if (rootHas(roots, "tsconfig.json")) found.push("tsc");
+  if (rootHas(roots, "Cargo.toml")) {
+    found.push("rustfmt");
+    found.push("clippy");
+  }
   if (found.length === 0) {
     if (rootHas(roots, "pyproject.toml") || walkFiles(scopeRoot).some((f) => f.endsWith(".py"))) {
       found.push("ruff");
@@ -348,7 +354,95 @@ export class DefaultLintCommandRunner implements LintCommandRunner {
       if (!bin) return { exitCode: 2, stdout: "", stderr: "prettier binary not found\n" };
       return spawnTool(bin, runAll ? ["--check", "."] : ["--check", ...relFiles], cwd);
     }
+    if (tool === "rustfmt") {
+      return runRustfmt(cwd, gitRoot, relFiles, runAll);
+    }
+    if (tool === "clippy") {
+      return runClippy(cwd, gitRoot, files, runAll);
+    }
     return runTsc(cwd, gitRoot, files, runAll);
+  }
+}
+
+function runRustfmt(
+  cwd: string,
+  gitRoot: string,
+  relFiles: string[],
+  runAll: boolean,
+): LintCommandResult {
+  const hasCargo =
+    NodeFS.existsSync(NodePath.join(cwd, "Cargo.toml")) ||
+    NodeFS.existsSync(NodePath.join(gitRoot, "Cargo.toml"));
+  if (runAll && hasCargo) {
+    const cargoBin = resolveBin(cwd, gitRoot, ["cargo"]);
+    if (!cargoBin) return { exitCode: 2, stdout: "", stderr: "cargo binary not found\n" };
+    return spawnTool(cargoBin, ["fmt", "--all", "--", "--check"], cwd);
+  }
+  const rustfmtBin = resolveBin(cwd, gitRoot, ["rustfmt"]);
+  if (!rustfmtBin) return { exitCode: 2, stdout: "", stderr: "rustfmt binary not found\n" };
+  let edition = "2021";
+  if (hasCargo) {
+    try {
+      const ws = loadCargoWorkspace(cwd, gitRoot);
+      const firstEdition = ws.packages[0]?.edition;
+      if (firstEdition) edition = firstEdition;
+    } catch {
+      // fall back to default edition
+    }
+  }
+  return spawnTool(rustfmtBin, ["--edition", edition, "--check", ...relFiles], cwd);
+}
+
+function runClippy(
+  cwd: string,
+  gitRoot: string,
+  files: string[],
+  runAll: boolean,
+): LintCommandResult {
+  const cargoBin = resolveBin(cwd, gitRoot, ["cargo"]);
+  if (!cargoBin) return { exitCode: 2, stdout: "", stderr: "cargo binary not found\n" };
+  if (runAll) {
+    return spawnTool(
+      cargoBin,
+      ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+      cwd,
+    );
+  }
+  try {
+    const ws = loadCargoWorkspace(cwd, gitRoot);
+    const affectedCrates = new Set<string>();
+    let failOpen = false;
+    for (const rel of files) {
+      const owner = ws.packages.find((pkg) => pkg.allRsFiles.includes(rel));
+      if (!owner || owner.isProcMacro) {
+        failOpen = true;
+        break;
+      }
+      const dependents = ws.transitiveDependents.get(owner.name) ?? new Set([owner.name]);
+      for (const dep of dependents) affectedCrates.add(dep);
+    }
+    if (failOpen || affectedCrates.size === 0) {
+      return spawnTool(
+        cargoBin,
+        ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+        cwd,
+      );
+    }
+    const pkgFlags: string[] = [];
+    for (const crate of [...affectedCrates].sort()) {
+      pkgFlags.push("-p", crate);
+    }
+    return spawnTool(
+      cargoBin,
+      ["clippy", ...pkgFlags, "--all-targets", "--", "-D", "warnings"],
+      cwd,
+    );
+  } catch {
+    return spawnTool(
+      cargoBin,
+      ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+      cwd,
+    );
   }
 }
 
@@ -680,7 +774,9 @@ export function parseLintTool(raw: string | undefined): LintTool | "auto" {
     norm === "eslint" ||
     norm === "ruff" ||
     norm === "prettier" ||
-    norm === "tsc"
+    norm === "tsc" ||
+    norm === "rustfmt" ||
+    norm === "clippy"
   ) {
     return norm;
   }

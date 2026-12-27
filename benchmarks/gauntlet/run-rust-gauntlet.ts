@@ -1,0 +1,689 @@
+#!/usr/bin/env node
+/**
+ * sfci End-to-End Adversarial Battle-Test Gauntlet (Rust + Cargo Workspace) - 16 cases.
+ *
+ * Drives EVERY case through the REAL `src/action-entry.ts` pipeline on a multi-crate
+ * Cargo workspace (`core_lib`, `app` depending on `core_lib`, independent `cli`, and
+ * `macros` proc-macro crate), verifying:
+ * - Ground truth actually fails on every bug case (0 vacuous passes)
+ * - 0 false negatives (0 misses)
+ * - Precision floor (comment-only edits and unrelated crate edits skip unaffected crates)
+ * - Secret hygiene (secret env values and SFCI_HMAC_KEY never appear in graph.json)
+ */
+import { execFileSync, spawnSync } from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+
+const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
+const SFCI_ROOT = NodePath.resolve(THIS_DIR, "../..");
+const ACTION_ENTRY = NodePath.join(SFCI_ROOT, "src/action-entry.ts");
+const GAUNTLET_HMAC_KEY = "sfci-rust-gauntlet-hmac-key-never-leak";
+const GAUNTLET_SECRET_VAL = "super-secret-rust-token-never-leak-98765";
+
+interface ActionRunResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  outputs: Record<string, string>;
+}
+
+interface RustGauntletCase {
+  name: string;
+  expectFail: boolean;
+  expectRunAll?: boolean;
+  minSkipPct?: number;
+  extraEnv?: Record<string, string>;
+  verify?: (res: ActionRunResult) => string | undefined;
+  mutate: (root: string) => void;
+}
+
+function write(root: string, rel: string, content: string): void {
+  const full = NodePath.join(root, rel);
+  NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+  NodeFS.writeFileSync(full, content, "utf-8");
+}
+
+function git(root: string, args: string[]): void {
+  execFileSync("git", args, { cwd: root, stdio: "ignore" });
+}
+
+function createRustWorkspace(root: string, includeSecretTest: boolean): void {
+  write(
+    root,
+    "Cargo.toml",
+    [
+      "[workspace]",
+      'members = ["crates/macros", "crates/core_lib", "crates/app", "crates/cli"]',
+      'resolver = "2"',
+      "",
+    ].join("\n"),
+  );
+
+  write(root, ".gitignore", "target/\n.sfci/\n");
+  write(root, "README.md", "# Rust Gauntlet Workspace\n");
+  write(root, "data/embedded.txt", "embedded-ok\n");
+  write(root, "data/runtime.txt", "runtime-ok\n");
+
+  // 1. Proc-macro crate
+  write(
+    root,
+    "crates/macros/Cargo.toml",
+    [
+      "[package]",
+      'name = "macros"',
+      'version = "0.1.0"',
+      'edition = "2021"',
+      "",
+      "[lib]",
+      "proc-macro = true",
+      "",
+    ].join("\n"),
+  );
+  write(
+    root,
+    "crates/macros/src/lib.rs",
+    [
+      "use proc_macro::TokenStream;",
+      "",
+      "#[proc_macro]",
+      "pub fn answer(_input: TokenStream) -> TokenStream {",
+      '    "42".parse().unwrap()',
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  // 2. Core library crate (depends on macros)
+  write(
+    root,
+    "crates/core_lib/Cargo.toml",
+    [
+      "[package]",
+      'name = "core_lib"',
+      'version = "0.1.0"',
+      'edition = "2021"',
+      "",
+      "[dependencies]",
+      'macros = { path = "../macros" }',
+      "",
+    ].join("\n"),
+  );
+  write(
+    root,
+    "crates/core_lib/src/lib.rs",
+    [
+      "pub const BASE_OFFSET: i32 = 10;",
+      "pub static SCALE: i32 = 2;",
+      "",
+      "#[derive(Debug, Clone, PartialEq)]",
+      "pub struct Item {",
+      "    pub value: i32,",
+      "}",
+      "",
+      "macro_rules! bump {",
+      "    ($x:expr) => {",
+      "        $x + 1",
+      "    };",
+      "}",
+      "",
+      'const EMBEDDED: &str = include_str!("../../../data/embedded.txt");',
+      "",
+      "pub fn compute(x: i32) -> i32 {",
+      "    bump!(x) * SCALE + BASE_OFFSET",
+      "}",
+      "",
+      "/// Adds two integers.",
+      "///",
+      "/// ```",
+      "/// assert_eq!(core_lib::doc_add(2, 3), 5);",
+      "/// ```",
+      "pub fn doc_add(a: i32, b: i32) -> i32 {",
+      "    a + b",
+      "}",
+      "",
+      "pub fn macro_answer() -> i32 {",
+      "    macros::answer!()",
+      "}",
+      "",
+      "pub fn embedded_val() -> &'static str {",
+      "    EMBEDDED.trim()",
+      "}",
+      "",
+      "pub fn runtime_asset_val() -> String {",
+      '    std::fs::read_to_string("../../data/runtime.txt")',
+      "        .unwrap()",
+      "        .trim()",
+      "        .to_string()",
+      "}",
+      "",
+      "pub fn env_mode() -> String {",
+      '    std::env::var("SFCI_RUST_MODE").unwrap_or_else(|_| "prod".to_string())',
+      "}",
+      "",
+      "#[cfg(test)]",
+      "mod tests {",
+      "    use super::*;",
+      "",
+      "    #[test]",
+      "    fn test_compute_and_item() {",
+      "        assert_eq!(compute(5), 22);",
+      "        assert_eq!(Item { value: 1 }, Item { value: 1 });",
+      "    }",
+      "",
+      "    #[test]",
+      "    fn test_macro_and_assets_and_env() {",
+      "        assert_eq!(macro_answer(), 42);",
+      '        assert_eq!(embedded_val(), "embedded-ok");',
+      '        assert_eq!(runtime_asset_val(), "runtime-ok");',
+      '        assert_eq!(env_mode(), "prod");',
+      "    }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  // 3. App crate (depends on core_lib)
+  write(
+    root,
+    "crates/app/Cargo.toml",
+    [
+      "[package]",
+      'name = "app"',
+      'version = "0.1.0"',
+      'edition = "2021"',
+      "",
+      "[dependencies]",
+      'core_lib = { path = "../core_lib" }',
+      "",
+    ].join("\n"),
+  );
+  write(
+    root,
+    "crates/app/src/lib.rs",
+    [
+      "pub fn run_app(x: i32) -> i32 {",
+      "    core_lib::compute(x) + core_lib::macro_answer()",
+      "}",
+      "",
+      "#[cfg(test)]",
+      "mod tests {",
+      "    use super::*;",
+      "",
+      "    #[test]",
+      "    fn test_app_unit() {",
+      "        assert_eq!(run_app(5), 64);",
+      "    }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  write(
+    root,
+    "crates/app/tests/app_int.rs",
+    [
+      "#[test]",
+      "fn test_app_integration() {",
+      "    assert_eq!(app::run_app(5), 64);",
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  // 4. Independent CLI crate (does NOT depend on core_lib or app)
+  write(
+    root,
+    "crates/cli/Cargo.toml",
+    [
+      "[package]",
+      'name = "cli"',
+      'version = "0.1.0"',
+      'edition = "2021"',
+      "",
+    ].join("\n"),
+  );
+  write(
+    root,
+    "crates/cli/src/lib.rs",
+    [
+      "pub fn format_label(name: &str) -> String {",
+      '    format!("cli:{name}")',
+      "}",
+      "",
+      "#[cfg(test)]",
+      "mod tests {",
+      "    use super::*;",
+      "",
+      "    #[test]",
+      "    fn test_cli_unit() {",
+      '        assert_eq!(format_label("ok"), "cli:ok");',
+      "    }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  write(
+    root,
+    "crates/cli/tests/cli_int.rs",
+    [
+      "#[test]",
+      "fn test_cli_integration() {",
+      '    assert_eq!(cli::format_label("run"), "cli:run");',
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  if (includeSecretTest) {
+    write(
+      root,
+      "crates/cli/tests/secret_env.rs",
+      [
+        "#[test]",
+        "fn test_secret_env_is_unskippable() {",
+        '    let val = std::env::var("SFCI_API_SECRET").unwrap_or_default();',
+        "    assert!(!val.is_empty());",
+        "}",
+        "",
+      ].join("\n"),
+    );
+  }
+
+  execFileSync("cargo", ["generate-lockfile"], { cwd: root, stdio: "ignore" });
+  git(root, ["init", "-q"]);
+  git(root, ["config", "user.email", "gauntlet@example.com"]);
+  git(root, ["config", "user.name", "gauntlet"]);
+  git(root, ["add", "."]);
+  git(root, ["commit", "-q", "-m", "initial rust workspace"]);
+}
+
+function runAction(
+  root: string,
+  mode: "record" | "select",
+  extraEnv: Record<string, string> = {},
+): ActionRunResult {
+  const outFile = NodePath.join(
+    NodeOS.tmpdir(),
+    `sfci-rust-out-${process.pid}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  NodeFS.writeFileSync(outFile, "", "utf-8");
+  try {
+    const proc = spawnSync(process.execPath, [ACTION_ENTRY], {
+      cwd: root,
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        SFCI_INPUT_MODE: mode,
+        SFCI_INPUT_LANGUAGE: "auto",
+        SFCI_INPUT_SCOPE: ".",
+        SFCI_INPUT_GRAPH_PATH: ".sfci/graph.json",
+        SFCI_HMAC_KEY: GAUNTLET_HMAC_KEY,
+        SFCI_RUST_MODE: "prod",
+        SFCI_API_SECRET: GAUNTLET_SECRET_VAL,
+        GITHUB_EVENT_NAME: mode === "record" ? "push" : "pull_request",
+        GITHUB_REF: mode === "record" ? "refs/heads/main" : "refs/pull/1/merge",
+        GITHUB_OUTPUT: outFile,
+        ...extraEnv,
+      },
+      maxBuffer: 128 * 1024 * 1024,
+    });
+
+    const outputs: Record<string, string> = {};
+    for (const line of NodeFS.readFileSync(outFile, "utf-8").split("\n")) {
+      const idx = line.indexOf("=");
+      if (idx > 0) outputs[line.slice(0, idx)] = line.slice(idx + 1);
+    }
+
+    return {
+      exitCode: proc.status ?? 1,
+      stdout: proc.stdout ?? "",
+      stderr: proc.stderr ?? "",
+      outputs,
+    };
+  } finally {
+    NodeFS.rmSync(outFile, { force: true });
+  }
+}
+
+function resetRepo(root: string, graphBackup: string): void {
+  git(root, ["checkout", "--", "."]);
+  git(root, ["clean", "-fd", "-e", "target", "-e", ".sfci"]);
+  NodeFS.mkdirSync(NodePath.join(root, ".sfci"), { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(root, ".sfci/graph.json"), graphBackup, "utf-8");
+}
+
+function runGroundTruthCargo(root: string, extraEnv: Record<string, string> = {}): number {
+  const proc = spawnSync("cargo", ["test", "--workspace"], {
+    cwd: root,
+    encoding: "utf-8",
+    env: {
+      ...process.env,
+      SFCI_RUST_MODE: "prod",
+      SFCI_API_SECRET: GAUNTLET_SECRET_VAL,
+      ...extraEnv,
+    },
+    maxBuffer: 128 * 1024 * 1024,
+  });
+  return proc.status ?? 1;
+}
+
+function main(): void {
+  const tmpRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-rust-gauntlet-"));
+  const zeroRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-rust-zero-"));
+  try {
+    createRustWorkspace(tmpRoot, true);
+
+    process.stdout.write("Recording baseline Rust workspace dependency graph...\n");
+    const rec = runAction(tmpRoot, "record");
+    if (rec.exitCode !== 0) {
+      throw new Error(`Baseline record failed:\n${rec.stdout}\n${rec.stderr}`);
+    }
+    if (rec.outputs["language"] !== "rust") {
+      throw new Error(`Expected language=auto to detect rust, got ${rec.outputs["language"]}`);
+    }
+
+    const graphPath = NodePath.join(tmpRoot, ".sfci/graph.json");
+    const graphBackup = NodeFS.readFileSync(graphPath, "utf-8");
+
+    // Verify secret hygiene right away
+    if (graphBackup.includes(GAUNTLET_HMAC_KEY)) {
+      throw new Error("SECRET LEAK: SFCI_HMAC_KEY found in graph.json");
+    }
+    if (graphBackup.includes(GAUNTLET_SECRET_VAL)) {
+      throw new Error("SECRET LEAK: SFCI_API_SECRET value found in graph.json");
+    }
+    const parsedGraph = JSON.parse(graphBackup) as {
+      tests: Array<{ id: string; unskippable: boolean; envKeys: string[] }>;
+    };
+    const secretRec = parsedGraph.tests.find((t) => t.id === "cli::test::secret_env");
+    if (!secretRec || !secretRec.unskippable) {
+      throw new Error("Expected cli::test::secret_env to be marked unskippable=true");
+    }
+    if (secretRec.envKeys.includes("SFCI_API_SECRET")) {
+      throw new Error("Expected SFCI_API_SECRET to be excluded from envKeys");
+    }
+
+    const cases: RustGauntletCase[] = [
+      {
+        name: "01_comment_only_edit_skips_workspace",
+        expectFail: false,
+        expectRunAll: false,
+        minSkipPct: 80,
+        mutate: (r) => {
+          const p = NodePath.join(r, "crates/core_lib/src/lib.rs");
+          NodeFS.writeFileSync(p, `// harmless normal comment\n${NodeFS.readFileSync(p, "utf-8")}`);
+        },
+        verify: (res) => {
+          if (res.stdout.includes("core_lib::lib") || res.stdout.includes("app::lib")) {
+            return "expected comment-only edit in core_lib to skip core_lib and app";
+          }
+          return undefined;
+        },
+      },
+      {
+        name: "02_core_fn_bug_runs_core_and_app_skips_cli",
+        expectFail: true,
+        expectRunAll: false,
+        mutate: (r) => {
+          const p = NodePath.join(r, "crates/core_lib/src/lib.rs");
+          const s = NodeFS.readFileSync(p, "utf-8");
+          NodeFS.writeFileSync(p, s.replace("bump!(x) * SCALE + BASE_OFFSET", "bump!(x) * SCALE + 999"));
+        },
+        verify: (res) => {
+          if (res.stdout.includes("cli::lib") || res.stdout.includes("cli::test::cli_int")) {
+            return "expected core_lib bug to skip unrelated cli crate";
+          }
+          if (Number(res.outputs["skipped-tests"] ?? "0") < 2) {
+            return `expected at least 2 skipped targets (cli), got ${res.outputs["skipped-tests"]}`;
+          }
+          return undefined;
+        },
+      },
+      {
+        name: "03_cli_fn_bug_runs_only_cli_skips_core_and_app",
+        expectFail: true,
+        expectRunAll: false,
+        minSkipPct: 50,
+        mutate: (r) => {
+          const p = NodePath.join(r, "crates/cli/src/lib.rs");
+          const s = NodeFS.readFileSync(p, "utf-8");
+          NodeFS.writeFileSync(p, s.replace('format!("cli:{name}")', 'format!("broken:{name}")'));
+        },
+        verify: (res) => {
+          if (res.stdout.includes("core_lib::") || res.stdout.includes("app::")) {
+            return "expected cli bug to skip core_lib and app";
+          }
+          return undefined;
+        },
+      },
+      {
+        name: "04_doctest_comment_bug_caught",
+        expectFail: true,
+        expectRunAll: false,
+        mutate: (r) => {
+          const p = NodePath.join(r, "crates/core_lib/src/lib.rs");
+          const s = NodeFS.readFileSync(p, "utf-8");
+          NodeFS.writeFileSync(
+            p,
+            s.replace(
+              "/// assert_eq!(core_lib::doc_add(2, 3), 5);",
+              "/// assert_eq!(core_lib::doc_add(2, 3), 999);",
+            ),
+          );
+        },
+      },
+      {
+        name: "05_const_static_skeleton_mutation_caught",
+        expectFail: true,
+        expectRunAll: false,
+        mutate: (r) => {
+          const p = NodePath.join(r, "crates/core_lib/src/lib.rs");
+          const s = NodeFS.readFileSync(p, "utf-8");
+          NodeFS.writeFileSync(p, s.replace("pub const BASE_OFFSET: i32 = 10;", "pub const BASE_OFFSET: i32 = 99;"));
+        },
+      },
+      {
+        name: "06_derive_and_macro_rules_mutation_caught",
+        expectFail: true,
+        expectRunAll: false,
+        mutate: (r) => {
+          const p = NodePath.join(r, "crates/core_lib/src/lib.rs");
+          const s = NodeFS.readFileSync(p, "utf-8");
+          NodeFS.writeFileSync(p, s.replace("$x + 1", "$x + 5"));
+        },
+      },
+      {
+        name: "07_include_str_asset_mutation_caught",
+        expectFail: true,
+        expectRunAll: false,
+        mutate: (r) => {
+          write(r, "data/embedded.txt", "embedded-broken\n");
+        },
+      },
+      {
+        name: "08_runtime_fs_asset_mutation_caught",
+        expectFail: true,
+        expectRunAll: false,
+        mutate: (r) => {
+          write(r, "data/runtime.txt", "runtime-broken\n");
+        },
+      },
+      {
+        name: "09_runtime_env_mutation_caught",
+        expectFail: true,
+        expectRunAll: false,
+        extraEnv: { SFCI_RUST_MODE: "staging-broken" },
+        mutate: () => {
+          // Pure env change, no file edit
+        },
+      },
+      {
+        name: "10_cargo_toml_edit_fails_open",
+        expectFail: false,
+        expectRunAll: true,
+        mutate: (r) => {
+          const p = NodePath.join(r, "Cargo.toml");
+          NodeFS.writeFileSync(p, `${NodeFS.readFileSync(p, "utf-8")}# comment\n`);
+        },
+      },
+      {
+        name: "11_build_rs_added_fails_open",
+        expectFail: false,
+        expectRunAll: true,
+        mutate: (r) => {
+          write(r, "crates/core_lib/build.rs", "fn main() {}\n");
+        },
+      },
+      {
+        name: "12_new_integration_test_runs_automatically",
+        expectFail: true,
+        expectRunAll: false,
+        mutate: (r) => {
+          write(
+            r,
+            "crates/cli/tests/new_test.rs",
+            "#[test]\nfn test_brand_new_failure() {\n    assert_eq!(1, 2);\n}\n",
+          );
+        },
+      },
+      {
+        name: "13_unrecognized_sql_file_fails_open",
+        expectFail: false,
+        expectRunAll: true,
+        mutate: (r) => {
+          write(r, "migrations/001.sql", "SELECT 1;\n");
+        },
+      },
+      {
+        name: "14_corrupt_cache_fails_open",
+        expectFail: false,
+        expectRunAll: true,
+        mutate: (r) => {
+          write(r, ".sfci/graph.json", '{"version":2}');
+        },
+      },
+      {
+        name: "15_syntax_error_fails_open",
+        expectFail: true,
+        mutate: (r) => {
+          write(r, "crates/cli/src/lib.rs", "pub fn broken( { 1 }\n");
+        },
+      },
+      {
+        name: "16_proc_macro_crate_edit_fails_open",
+        expectFail: true,
+        expectRunAll: true,
+        mutate: (r) => {
+          const p = NodePath.join(r, "crates/macros/src/lib.rs");
+          const s = NodeFS.readFileSync(p, "utf-8");
+          NodeFS.writeFileSync(p, s.replace('"42"', '"99"'));
+        },
+      },
+    ];
+
+    let passed = 0;
+    let misses = 0;
+    let vacuous = 0;
+    let precisionFailures = 0;
+
+    for (const c of cases) {
+      resetRepo(tmpRoot, graphBackup);
+      c.mutate(tmpRoot);
+
+      // Verify ground truth actually fails for every expectFail case (no vacuous passes!)
+      if (c.expectFail) {
+        const gtRc = runGroundTruthCargo(tmpRoot, c.extraEnv);
+        if (gtRc === 0) {
+          vacuous++;
+          process.stderr.write(`FAIL [VACUOUS] ${c.name}: ground truth cargo test passed!\n`);
+          continue;
+        }
+      }
+
+      const res = runAction(tmpRoot, "select", c.extraEnv);
+      const actualFail = res.exitCode !== 0;
+      const actualRunAll = res.outputs["run-all"] === "true";
+      const actualSkipPct = Number(res.outputs["skip-pct"] ?? "0");
+
+      if (c.expectFail && !actualFail) {
+        misses++;
+        process.stderr.write(`FAIL [MISS] ${c.name}: sfci exited 0 on a failing mutation!\n`);
+        continue;
+      }
+      if (!c.expectFail && actualFail) {
+        precisionFailures++;
+        process.stderr.write(
+          `FAIL [UNEXPECTED_FAIL] ${c.name}: exit=${res.exitCode}\n${res.stdout}\n${res.stderr}\n`,
+        );
+        continue;
+      }
+      if (c.expectRunAll !== undefined && actualRunAll !== c.expectRunAll) {
+        precisionFailures++;
+        process.stderr.write(
+          `FAIL [RUN_ALL] ${c.name}: expected runAll=${c.expectRunAll}, got ${actualRunAll}\n${res.stdout}\n`,
+        );
+        continue;
+      }
+      if (c.minSkipPct !== undefined && actualSkipPct < c.minSkipPct) {
+        precisionFailures++;
+        process.stderr.write(
+          `FAIL [PRECISION] ${c.name}: expected skip-pct >= ${c.minSkipPct}%, got ${actualSkipPct}%\n`,
+        );
+        continue;
+      }
+      if (c.verify) {
+        const err = c.verify(res);
+        if (err) {
+          precisionFailures++;
+          process.stderr.write(`FAIL [VERIFY] ${c.name}: ${err}\n`);
+          continue;
+        }
+      }
+
+      passed++;
+      process.stdout.write(
+        `PASS ${c.name} (fail=${actualFail}, runAll=${actualRunAll}, skip=${actualSkipPct.toFixed(1)}%)\n`,
+      );
+    }
+
+    // 17. Zero-selected docs-only edit in clean workspace (no unskippable tests): exits 0 without running cargo
+    createRustWorkspace(zeroRoot, false);
+    const zeroRec = runAction(zeroRoot, "record");
+    if (zeroRec.exitCode !== 0) {
+      throw new Error(`Zero-selected baseline record failed:\n${zeroRec.stdout}\n${zeroRec.stderr}`);
+    }
+    write(zeroRoot, "README.md", "# Updated documentation only\n");
+    const zeroSel = runAction(zeroRoot, "select");
+    const zeroOk =
+      zeroSel.exitCode === 0 &&
+      zeroSel.outputs["run-all"] === "false" &&
+      zeroSel.outputs["selected-tests"] === "0" &&
+      zeroSel.outputs["skip-pct"] === "100.0" &&
+      !zeroSel.stdout.includes("Running unittests");
+    if (!zeroOk) {
+      precisionFailures++;
+      process.stderr.write(
+        `FAIL [ZERO_SELECTED] 17_docs_only_zero_selected: outputs=${JSON.stringify(zeroSel.outputs)}\n${zeroSel.stdout}\n`,
+      );
+    } else {
+      passed++;
+      process.stdout.write(
+        `PASS 17_docs_only_zero_selected (fail=false, runAll=false, skip=100.0%)\n`,
+      );
+    }
+
+    const total = cases.length + 1;
+    process.stdout.write(
+      `\nRust Gauntlet Summary: ${passed}/${total} passed, ${misses} misses, ${vacuous} vacuous, ${precisionFailures} precision failures.\n`,
+    );
+    if (misses > 0 || vacuous > 0 || precisionFailures > 0 || passed !== total) {
+      process.exitCode = 1;
+    }
+  } finally {
+    NodeFS.rmSync(tmpRoot, { recursive: true, force: true });
+    NodeFS.rmSync(zeroRoot, { recursive: true, force: true });
+  }
+}
+
+main();

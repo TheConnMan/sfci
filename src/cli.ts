@@ -2,6 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { PythonAstHasher } from "./adapters/python/py-hasher-port.ts";
+import { discoverRustTests, recordRustGraph } from "./adapters/rust/cargo-runner.ts";
 import {
   buildWorkspaceSnapshot,
   CompositeAstHasher,
@@ -151,6 +152,27 @@ async function cmdDiscoverVitest(args: string[]): Promise<number> {
   return 0;
 }
 
+async function cmdRecordRust(args: string[]): Promise<number> {
+  const scopeRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
+  const graphPath = NodePath.resolve(
+    parseFlag(args, "--graph") ?? NodePath.join(scopeRoot, ".sfci/graph.json"),
+  );
+  const graph = await recordRustGraph(scopeRoot, graphPath);
+  process.stdout.write(
+    `${JSON.stringify({ recorded: graph.tests.length, graphPath, baseCommit: graph.baseCommit }, null, 2)}\n`,
+  );
+  return 0;
+}
+
+async function cmdDiscoverRust(args: string[]): Promise<number> {
+  const scopeRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
+  const vcs = new GitVcsAdapter();
+  const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
+  const tests = discoverRustTests(scopeRoot, gitRoot);
+  process.stdout.write(`${JSON.stringify(tests, null, 2)}\n`);
+  return 0;
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
   let code = 0;
@@ -164,9 +186,13 @@ async function main(): Promise<void> {
     code = await cmdRecordVitest(rest);
   } else if (cmd === "discover-vitest") {
     code = await cmdDiscoverVitest(rest);
+  } else if (cmd === "record-rust") {
+    code = await cmdRecordRust(rest);
+  } else if (cmd === "discover-rust") {
+    code = await cmdDiscoverRust(rest);
   } else {
     process.stderr.write(
-      "Usage: sfci <select|lint|hash|record-vitest|discover-vitest> [options]\n",
+      "Usage: sfci <select|lint|hash|record-vitest|discover-vitest|record-rust|discover-rust> [options]\n",
     );
     code = 2;
   }

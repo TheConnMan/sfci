@@ -192,6 +192,26 @@ export function hashDirListing(dirPath: string): string {
 }
 
 const cachedPythonVersions = new Map<string, string>();
+let cachedRustcVersion: string | undefined;
+let cachedCargoVersion: string | undefined;
+
+function getCurrentRustToolVersion(bin: "rustc" | "cargo"): string {
+  if (bin === "rustc" && cachedRustcVersion !== undefined) return cachedRustcVersion;
+  if (bin === "cargo" && cachedCargoVersion !== undefined) return cachedCargoVersion;
+  let resolved = "UNKNOWN";
+  try {
+    const out = execFileSync(bin, ["--version"], {
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (out) resolved = out;
+  } catch {
+    resolved = "UNKNOWN";
+  }
+  if (bin === "rustc") cachedRustcVersion = resolved;
+  else cachedCargoVersion = resolved;
+  return resolved;
+}
 
 function getCurrentPythonVersion(): string {
   const pyBin = process.env["SFCI_INPUT_PYTHON_BIN"] || "python3";
@@ -220,8 +240,15 @@ export function resolveCurrentRuntimeValue(key: string): string {
   if (key === "runtime:os") return process.platform;
   if (key === "runtime:arch") return process.arch;
   if (key === "runtime:python") return getCurrentPythonVersion();
+  if (key === "runtime:rustc") return getCurrentRustToolVersion("rustc");
+  if (key === "runtime:cargo") return getCurrentRustToolVersion("cargo");
   if (key === "config:pytest") return (process.env["SFCI_INPUT_PYTEST_ARGS"] ?? "").trim();
   if (key === "config:node-test") return (process.env["SFCI_INPUT_NODE_TEST_ARGS"] ?? "").trim();
+  if (key === "config:cargo") {
+    const args = (process.env["SFCI_INPUT_CARGO_ARGS"] ?? "").trim();
+    const runner = (process.env["SFCI_INPUT_CARGO_RUNNER"] ?? "").trim();
+    return `${runner}:${args}`;
+  }
   return "UNKNOWN_RUNTIME_KEY";
 }
 

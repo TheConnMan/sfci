@@ -47,6 +47,11 @@ const CONFIG_BASENAMES = new Set([
   "vite.config.mts",
   "dockerfile",
   "makefile",
+  "cargo.toml",
+  "cargo.lock",
+  "build.rs",
+  "rust-toolchain.toml",
+  "rust-toolchain",
 ]);
 
 const SAFE_TRACKED_DIR_EXTENSIONS = new Set([

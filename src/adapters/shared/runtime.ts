@@ -8,6 +8,7 @@ import type {
   WorkspaceSnapshot,
 } from "../../domain/types.ts";
 import { PythonAstHasher } from "../python/py-hasher-port.ts";
+import { RustAstHasher } from "../rust/rust-hasher.ts";
 import { OxcAstHasher } from "../ts/oxc-hasher.ts";
 import { computeVitestConfigFingerprint } from "../ts/vitest-runner.ts";
 import { GitVcsAdapter } from "../vcs/git-vcs.ts";
@@ -49,19 +50,26 @@ export function validateGraphProvenance(
 export class CompositeAstHasher implements AstHasherPort {
   private readonly pyHasher: PythonAstHasher;
   private readonly tsHasher: OxcAstHasher;
+  private readonly rustHasher: RustAstHasher;
 
   constructor(repoRoot: string, pyPrecomputed?: Map<string, FileHashes>) {
     this.pyHasher = new PythonAstHasher(pyPrecomputed);
     this.tsHasher = new OxcAstHasher(repoRoot);
+    this.rustHasher = new RustAstHasher();
   }
 
   canHash(relPath: string): boolean {
-    return this.pyHasher.canHash(relPath) || this.tsHasher.canHash(relPath);
+    return (
+      this.pyHasher.canHash(relPath) ||
+      this.tsHasher.canHash(relPath) ||
+      this.rustHasher.canHash(relPath)
+    );
   }
 
   async hashSource(relPath: string, code: string): Promise<FileHashes> {
     if (this.pyHasher.canHash(relPath)) return this.pyHasher.hashSource(relPath, code);
     if (this.tsHasher.canHash(relPath)) return this.tsHasher.hashSource(relPath, code);
+    if (this.rustHasher.canHash(relPath)) return this.rustHasher.hashSource(relPath, code);
     throw new Error(`No AST hasher registered for ${relPath}`);
   }
 }

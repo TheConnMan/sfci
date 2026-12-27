@@ -6,7 +6,7 @@ inputs:
     required: false
     default: "auto"
   language:
-    description: "auto, python, vitest, node-test, or ts"
+    description: "auto, python, vitest, node-test, ts, or rust"
     required: false
     default: "auto"
   scope:
@@ -43,6 +43,14 @@ inputs:
     default: ""
   node-test-args:
     description: "Optional extra space-separated arguments forwarded to node --test"
+    required: false
+    default: ""
+  cargo-args:
+    description: "Optional extra space-separated arguments forwarded to cargo test"
+    required: false
+    default: ""
+  cargo-runner:
+    description: "Optional Rust test runner: cargo (default) or nextest"
     required: false
     default: ""
 outputs:
@@ -215,6 +223,8 @@ runs:
         SFCI_INPUT_VITEST_CONFIG: ${{ inputs.vitest-config }}
         SFCI_INPUT_PYTEST_ARGS: ${{ inputs.pytest-args }}
         SFCI_INPUT_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
+        SFCI_INPUT_CARGO_ARGS: ${{ inputs.cargo-args }}
+        SFCI_INPUT_CARGO_RUNNER: ${{ inputs.cargo-runner }}
         SFCI_HMAC_KEY: ${{ inputs.hmac-key }}
       run: |
         node "${{ github.action_path }}/src/action-entry.ts"

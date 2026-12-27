@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, it } from "node:test";
 import { PythonAstHasher } from "../../src/adapters/python/py-hasher-port.ts";
+import { RustAstHasher } from "../../src/adapters/rust/rust-hasher.ts";
 import { OxcAstHasher } from "../../src/adapters/ts/oxc-hasher.ts";
 import type { AstHasherPort } from "../../src/domain/types.ts";
 
@@ -42,6 +43,19 @@ const CASES: HasherCase[] = [
     fnEditCode: "K = 2\ndef add(a, b):\n    return a + b + 1\ndef mul(a, b):\n    return a * b\n",
     fnName: "add",
     brokenCode: "def broken(:\n    return 1\n",
+  },
+  {
+    label: "RustAstHasher (Rust)",
+    create: () => new RustAstHasher(),
+    file: "src/calc.rs",
+    baseCode:
+      "pub const K: i32 = 2;\npub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn mul(a: i32, b: i32) -> i32 { a * b }\n",
+    commentOnlyCode:
+      "// comment\npub const K: i32 = 2;\npub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn mul(a: i32, b: i32) -> i32 { a * b }\n",
+    fnEditCode:
+      "pub const K: i32 = 2;\npub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\npub fn mul(a: i32, b: i32) -> i32 { a * b }\n",
+    fnName: "add",
+    brokenCode: "pub fn broken( { 1 }",
   },
 ];
 

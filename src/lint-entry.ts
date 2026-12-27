@@ -31,7 +31,9 @@ function parseLintTool(raw: string | undefined): LintTool | "auto" {
     norm === "eslint" ||
     norm === "ruff" ||
     norm === "prettier" ||
-    norm === "tsc"
+    norm === "tsc" ||
+    norm === "rustfmt" ||
+    norm === "clippy"
   ) {
     return norm;
   }
@@ -96,7 +98,7 @@ function canSkipWithoutRunner(scope: string, tool: LintTool | "auto", base: stri
 export async function runLintCli(args: string[]): Promise<number> {
   if (args.includes("--help") || args.includes("-h")) {
     process.stdout.write(
-      "Usage: sfci lint [--tool auto|biome|eslint|ruff|prettier|tsc] [--base <ref>] [--scope <dir>]\n",
+      "Usage: sfci lint [--tool auto|biome|eslint|ruff|prettier|tsc|rustfmt|clippy] [--base <ref>] [--scope <dir>]\n",
     );
     return 0;
   }

@@ -13,6 +13,12 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import {
+  discoverRustTests,
+  RustTestFailureError,
+  recordRustGraph,
+  runSelectedRustTargets,
+} from "./adapters/rust/cargo-runner.ts";
+import {
   buildWorkspaceSnapshot,
   CompositeAstHasher,
   validateGraphProvenance,
@@ -42,7 +48,7 @@ import type {
 const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const PY_ADAPTER_DIR = NodePath.join(THIS_DIR, "adapters/python");
 
-type Lang = "python" | "vitest" | "node-test";
+type Lang = "python" | "vitest" | "node-test" | "rust";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -130,6 +136,7 @@ const DETECT_SKIP_DIRS = new Set([
   "dist",
   "build",
   "coverage",
+  "target",
 ]);
 
 const PY_TEST_FILE_RE = /^(?:test_.*|.*_test)\.py$/i;
@@ -193,16 +200,26 @@ function detectLanguage(scopeRoot: string, requested: string): Lang {
   if (norm === "python" || norm === "pytest") return "python";
   if (norm === "vitest") return "vitest";
   if (norm === "node" || norm === "node-test") return "node-test";
+  if (norm === "rust" || norm === "cargo" || norm === "nextest" || norm === "cargo-nextest") {
+    return "rust";
+  }
   if (norm === "ts" || norm === "js") {
     return preferVitestForJs(scopeRoot) ? "vitest" : "node-test";
   }
 
+  const hasCargo = NodeFS.existsSync(NodePath.join(scopeRoot, "Cargo.toml"));
   const { hasPy, hasJs } = scanTestLanguages(scopeRoot);
+  if (hasCargo && (hasPy || hasJs)) {
+    throw new Error(
+      `Ambiguous language: auto in ${scopeRoot} (found Cargo.toml alongside Python or JS/TS test files). Set language explicitly to rust, python, vitest, or node-test.`,
+    );
+  }
   if (hasPy && hasJs) {
     throw new Error(
       `Ambiguous language: auto in ${scopeRoot} (found both Python and JS/TS test files). Set language explicitly to python, vitest, or node-test.`,
     );
   }
+  if (hasCargo) return "rust";
   if (hasPy) return "python";
   if (hasJs) return preferVitestForJs(scopeRoot) ? "vitest" : "node-test";
 
@@ -220,7 +237,7 @@ function detectLanguage(scopeRoot: string, requested: string): Lang {
   if (hasJsConfig) return preferVitestForJs(scopeRoot) ? "vitest" : "node-test";
   if (hasPyConfig) return "python";
   throw new Error(
-    `Could not detect test language in ${scopeRoot}. Set language explicitly to python, vitest, or node-test.`,
+    `Could not detect test language in ${scopeRoot}. Set language explicitly to rust, python, vitest, or node-test.`,
   );
 }
 
@@ -645,6 +662,7 @@ async function main(): Promise<void> {
   const vitestConfig = process.env["SFCI_INPUT_VITEST_CONFIG"] || undefined;
   const extraPytestArgs = parseExtraArgs(process.env["SFCI_INPUT_PYTEST_ARGS"]);
   const extraNodeTestArgs = parseExtraArgs(process.env["SFCI_INPUT_NODE_TEST_ARGS"]);
+  const extraCargoArgs = parseExtraArgs(process.env["SFCI_INPUT_CARGO_ARGS"]);
   const canaryRate = Math.max(
     0,
     Math.min(1, Number(process.env["SFCI_INPUT_CANARY_RATE"] || "0") || 0),
@@ -693,6 +711,28 @@ async function main(): Promise<void> {
             const plain = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
             rc = plain.exitCode;
             totalTests = plain.totalCount;
+            graphSaved = false;
+          }
+        }
+      } else if (lang === "rust") {
+        try {
+          const g = await recordRustGraph(scopeRoot, graphPath, extraCargoArgs);
+          totalTests = g.tests.length;
+          graphSaved = NodeFS.existsSync(graphPath);
+        } catch (recErr) {
+          NodeFS.rmSync(graphPath, { force: true });
+          if (recErr instanceof RustTestFailureError) {
+            process.stderr.write(`${recErr.message}\n`);
+            rc = recErr.exitCode;
+            totalTests = recErr.totalCount;
+            graphSaved = false;
+          } else {
+            process.stderr.write(
+              `sfci: Rust recording failed (${recErr instanceof Error ? recErr.message : String(recErr)}); failing open to plain cargo test (no cache save).\n`,
+            );
+            const plain = runSelectedRustTargets(scopeRoot, undefined, extraCargoArgs);
+            rc = plain.exitCode;
+            totalTests = plain.executedCount + plain.ignoredCount;
             graphSaved = false;
           }
         }
@@ -818,11 +858,13 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Vitest or node-test selection
+  // Vitest, node-test, or Rust selection
   const discovered =
     lang === "vitest"
       ? reconcileVitestTests(scopeRoot, gitRoot, graph, vitestConfig)
-      : discoverNodeTestFiles(scopeRoot, gitRoot);
+      : lang === "rust"
+        ? discoverRustTests(scopeRoot, gitRoot)
+        : discoverNodeTestFiles(scopeRoot, gitRoot);
 
   let plan: SelectionPlan;
   if (!graph) {
@@ -899,6 +941,21 @@ async function main(): Promise<void> {
       } else {
         rc = res.exitCode;
       }
+    }
+  } else if (lang === "rust") {
+    if (plan.runAll || discovered.length === 0) {
+      if (discovered.length === 0) {
+        effectiveRunAll = true;
+        effectiveReason =
+          effectiveReason ??
+          "0 Rust test targets discovered; falling back to cargo test --workspace";
+      }
+      const res = runSelectedRustTargets(scopeRoot, undefined, extraCargoArgs);
+      rc = res.exitCode;
+    } else if (plan.selected.length > 0) {
+      const selectedIds = [...new Set(plan.selected.map((s) => s.testId))].sort();
+      const res = runSelectedRustTargets(scopeRoot, selectedIds, extraCargoArgs);
+      rc = res.exitCode;
     }
   } else {
     // node-test: align full-run fallback discovery with recording

@@ -2,9 +2,10 @@
 
 Methodology: Each row replays a genuine historical production-code commit diff in reverse (`git diff C C~1 -- <prod_files>`) against the current passing HEAD of a strictly MIT-licensed public repository, using the real `src/action-entry.ts` pipeline (with Linux `strace --seccomp-bpf` enabled on Python and Rust, Vitest `loadConfigFromFile` and whole-file execution without `-t`, and structured per-test failing-ID containment `gt_failed <= sel_failed` from pytest JUnit XML, Vitest JSON, and Cargo test output). These are reverse-patch commit replays rather than historical CI workflow-run pairs (see `mine.py` for GitHub API CI-pair mining and `SYNTHETIC_MUTATIONS.md` for controlled synthetic mutations).
 
+Selection filtering: commits whose reverse patch produces 0 ground-truth failures are skipped, so every reported row is a non-vacuous failure. `fastapi/fastapi` excludes `tests/test_tutorial`, `tests/test_telemetry`, `tests/test_prepare_release.py`, `tests/test_dependency_concurrency.py`, `tests/test_dependency_concurrency_annotations.py`, and `tests/test_fastapi_cli.py`.
 
 Replayed **64** historical reverse-patch commits across **6** MIT repositories.
-Empirical per-test failing-ID recall: **100.00%** (305/305 ground-truth failing test IDs reproduced; missed=0).
+Runtime test-assertion recall: **301/301** across 60 TypeScript and Python commits. The 4 `ratatui/ratatui` rows are compile-error replays (**4/4** caught), not runtime test-assertion failures.
 Aggregate wall-clock speedup (`sum(full_s)/sum(sfci_s)`): **1.27x** (1331.24s full vs 1048.10s sfci) | Average test skip rate: **47.4%**.
 
 ## Per-Repository Summary
@@ -15,10 +16,12 @@ Aggregate wall-clock speedup (`sum(full_s)/sum(sfci_s)`): **1.27x** (1331.24s fu
 | honojs/hono (main src suite) | 16 | 100.00% | 92.9% | 37.49s | 3.50x | 2.32x |
 | fastapi/fastapi (core suite) | 12 | 100.00% | 0.1% | 275.89s | 0.97x | 0.94x |
 | psf/black (format + cli suite) | 10 | 100.00% | 11.9% | 162.64s | 1.00x | 1.10x |
-| ratatui/ratatui (Rust workspace) | 4 | 100.00% | 5.9% | 18.91s | 0.74x | 0.75x |
+| ratatui/ratatui (Rust workspace, compile-error replays) | 4 | 100.00% | 5.9% | 18.91s | 0.74x | 0.75x |
 | pytest-dev/pytest (core suite) | 6 | 100.00% | 5.5% | 77.16s | 0.96x | 0.99x |
 
 ## Replayed Historical Commits
+
+The four `ratatui/ratatui` rows below are compile-error replays (4/4 caught). All other rows are runtime test-assertion failures.
 
 | Repo (MIT) | Commit | Subject | Total | Selected | Skip % | GT Failing | Recall | Full (s) | sfci (s) | Speedup |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

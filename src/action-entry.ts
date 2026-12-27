@@ -14,8 +14,11 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import {
   discoverRustTests,
+  loadCargoWorkspace,
   RustTestFailureError,
+  type RustWorkspaceInfo,
   recordRustGraph,
+  runCargoWorkspaceForAudit,
   runSelectedRustTargets,
 } from "./adapters/rust/cargo-runner.ts";
 import {
@@ -726,6 +729,35 @@ function attrValue(attrs: string, name: string): string | undefined {
   return m?.[1];
 }
 
+function existingPyFile(absPath: string): boolean {
+  try {
+    return NodeFS.statSync(absPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveJunitClassname(
+  classname: string,
+  gitRoot: string,
+  scopeRoot: string,
+): { file: string; classParts: string[] } {
+  const segments = classname.split(".").filter((seg) => seg.length > 0);
+  for (let n = segments.length; n >= 1; n--) {
+    const relPy = `${segments.slice(0, n).join("/")}.py`;
+    const scopeAbs = NodePath.join(scopeRoot, relPy);
+    const gitAbs = NodePath.join(gitRoot, relPy);
+    if (existingPyFile(scopeAbs)) {
+      return { file: toGitRel(gitRoot, scopeRoot, scopeAbs), classParts: segments.slice(n) };
+    }
+    if (existingPyFile(gitAbs)) {
+      return { file: toGitRel(gitRoot, scopeRoot, gitAbs), classParts: segments.slice(n) };
+    }
+  }
+  const fallback = classname ? `${classname.replaceAll(".", "/")}.py` : "unknown.py";
+  return { file: toGitRel(gitRoot, scopeRoot, fallback), classParts: [] };
+}
+
 function parseJunitFailures(xml: string, gitRoot: string, scopeRoot: string): FailedTest[] {
   const failures: FailedTest[] = [];
   const re = /<testcase\b([^>]*)\/>|<testcase\b([^>]*)>([\s\S]*?)<\/testcase>/g;
@@ -736,12 +768,23 @@ function parseJunitFailures(xml: string, gitRoot: string, scopeRoot: string): Fa
     const name = attrValue(attrs, "name") ?? "unknown";
     const classname = attrValue(attrs, "classname") ?? "";
     const fileAttr = attrValue(attrs, "file");
-    const file = fileAttr
-      ? toGitRel(gitRoot, scopeRoot, fileAttr)
-      : classname.replaceAll(".", "/").concat(".py");
-    const classTail = classname.includes(".") ? (classname.split(".").pop() ?? "") : "";
+    let file: string;
+    let classParts: string[] = [];
+    if (fileAttr) {
+      file = toGitRel(gitRoot, scopeRoot, fileAttr);
+      const resolved = resolveJunitClassname(classname, gitRoot, scopeRoot);
+      classParts = resolved.classParts;
+      if (classParts.length === 0) {
+        const classTail = classname.includes(".") ? (classname.split(".").pop() ?? "") : "";
+        if (classTail && /^[A-Z]/.test(classTail)) classParts = [classTail];
+      }
+    } else {
+      const resolved = resolveJunitClassname(classname, gitRoot, scopeRoot);
+      file = resolved.file;
+      classParts = resolved.classParts;
+    }
     const id =
-      classTail && /^[A-Z]/.test(classTail) ? `${file}::${classTail}::${name}` : `${file}::${name}`;
+      classParts.length > 0 ? `${file}::${classParts.join("::")}::${name}` : `${file}::${name}`;
     failures.push({ id, file, name });
   }
   return failures;
@@ -780,54 +823,139 @@ function parseVitestFailures(jsonPath: string, gitRoot: string, scopeRoot: strin
   }
 }
 
+function looksLikeNodeTestFile(raw: string): boolean {
+  return /\.(?:test|spec)\.[cm]?[jt]s$/i.test(raw.replace(/^file:\/\//, ""));
+}
+
 function parseNodeTestFailures(output: string, gitRoot: string, scopeRoot: string): FailedTest[] {
   const failures: FailedTest[] = [];
   const seen = new Set<string>();
+  const addFile = (raw: string, name?: string): void => {
+    const cleaned = raw.replace(/^file:\/\//, "").trim();
+    const file = toGitRel(gitRoot, scopeRoot, cleaned);
+    if (!file || seen.has(file)) return;
+    seen.add(file);
+    failures.push({ id: file, file, name: name && name.length > 0 ? name : file });
+  };
+
   const testAt = /(?:test at |not ok \d+ - )(\S+\.(?:test|spec)\.[cm]?[jt]s)/gi;
   for (const m of output.matchAll(testAt)) {
-    const raw = (m[1] ?? "").replace(/^file:\/\//, "");
-    const file = toGitRel(gitRoot, scopeRoot, raw);
-    if (!file || seen.has(file)) continue;
-    seen.add(file);
-    failures.push({ id: file, file, name: file });
+    addFile(m[1] ?? "");
   }
+
+  let tapFile = "";
+  for (const line of output.split(/\r?\n/)) {
+    const sub = /^# Subtest:\s+(.+)$/.exec(line);
+    if (sub?.[1] && looksLikeNodeTestFile(sub[1])) {
+      tapFile = sub[1].trim();
+      continue;
+    }
+    const notOk = /^\s*not ok \d+ - (.+)$/.exec(line);
+    if (!notOk?.[1]) continue;
+    const label = notOk[1].trim();
+    if (looksLikeNodeTestFile(label)) {
+      addFile(label, label);
+    } else if (tapFile) {
+      addFile(tapFile, label);
+    }
+  }
+
   if (failures.length === 0 && /fail|✖|not ok/i.test(output)) {
     const fileLine = /(?:^|\n)#?\s*((?:\/|\w)[^\n]*\.(?:test|spec)\.[cm]?[jt]s)\s*(?:\n|$)/g;
     for (const m of output.matchAll(fileLine)) {
-      const file = toGitRel(gitRoot, scopeRoot, m[1] ?? "");
-      if (!file || seen.has(file)) continue;
-      seen.add(file);
-      failures.push({ id: file, file, name: file });
+      addFile(m[1] ?? "");
     }
   }
   return failures;
 }
 
-function parseRustFailures(output: string, discovered: DiscoveredTest[]): FailedTest[] {
+function cargoArtifactStem(artifactPath: string): string | undefined {
+  const base = artifactPath.replaceAll("\\", "/").split("/").pop() ?? "";
+  const noExe = base.toLowerCase().endsWith(".exe") ? base.slice(0, -4) : base;
+  const hashed = /^(.*)-[0-9a-fA-F]+$/.exec(noExe);
+  return hashed?.[1] ?? (noExe.length > 0 ? noExe : undefined);
+}
+
+function matchRustUnittestTarget(
+  src: string,
+  artifactPath: string | undefined,
+  discovered: DiscoveredTest[],
+  ws: RustWorkspaceInfo,
+): { target: DiscoveredTest | undefined; pkgName: string | undefined } {
+  const srcNorm = src.replaceAll("\\", "/");
+  const stem = artifactPath ? cargoArtifactStem(artifactPath) : undefined;
+  if (stem) {
+    const libPkg = ws.packages.find((pkg) => pkg.name.replaceAll("-", "_") === stem);
+    if (libPkg && (srcNorm.endsWith("lib.rs") || srcNorm.includes("/lib.rs"))) {
+      return {
+        target: discovered.find((t) => t.id === `${libPkg.name}::lib`),
+        pkgName: libPkg.name,
+      };
+    }
+    for (const pkg of ws.packages) {
+      for (const target of pkg.targets) {
+        if (target.kind === "bin" && target.targetName.replaceAll("-", "_") === stem) {
+          return {
+            target: discovered.find((t) => t.id === target.id),
+            pkgName: pkg.name,
+          };
+        }
+      }
+    }
+    if (libPkg) {
+      return {
+        target: discovered.find((t) => t.id === `${libPkg.name}::lib`),
+        pkgName: libPkg.name,
+      };
+    }
+  }
+  const fallback =
+    discovered.find((t) => t.id.endsWith("::lib") && srcNorm.endsWith("lib.rs")) ??
+    discovered.find((t) => t.file.endsWith(srcNorm) || srcNorm.endsWith(t.file));
+  return { target: fallback, pkgName: fallback?.id.split("::")[0] };
+}
+
+function parseRustFailures(
+  output: string,
+  discovered: DiscoveredTest[],
+  ws: RustWorkspaceInfo,
+): FailedTest[] {
   const failures: FailedTest[] = [];
   const seen = new Set<string>();
   let current: DiscoveredTest | undefined;
+  let currentPkg: string | undefined;
   const lines = output.split(/\r?\n/);
   for (const line of lines) {
-    const runningUni = /^\s*Running unittests (\S+)/.exec(line);
-    const runningTest = /^\s*Running tests\/(\S+\.rs)/.exec(line);
+    const runningUni = /^\s*Running unittests (\S+)(?: \((\S+)\))?/.exec(line);
+    const runningTest = /^\s*Running tests\/(\S+\.rs)(?: \((\S+)\))?/.exec(line);
     const docTests = /^\s*Doc-tests\s+(\S+)/.exec(line);
     if (runningUni?.[1]) {
-      const src = runningUni[1].replaceAll("\\", "/");
-      current =
-        discovered.find((t) => t.id.endsWith("::lib") && src.includes("lib.rs")) ??
-        discovered.find(
-          (t) => t.id.includes("::bin::") && src.includes(t.id.split("::").pop() ?? ""),
-        ) ??
-        discovered.find((t) => t.file.endsWith(src) || src.endsWith(t.file));
+      const matched = matchRustUnittestTarget(runningUni[1], runningUni[2], discovered, ws);
+      current = matched.target;
+      currentPkg = matched.pkgName;
     } else if (runningTest?.[1]) {
-      const src = `tests/${runningTest[1]}`;
-      current = discovered.find(
-        (t) => t.file.endsWith(src) || t.file.endsWith(runningTest[1] ?? ""),
+      const tname = runningTest[1].replace(/\.rs$/i, "");
+      const stem = runningTest[2] ? cargoArtifactStem(runningTest[2]) : tname.replaceAll("-", "_");
+      const pkgMatches = ws.packages.filter((pkg) =>
+        pkg.targets.some(
+          (t) =>
+            t.kind === "test" &&
+            (t.targetName === tname || t.targetName.replaceAll("-", "_") === stem),
+        ),
       );
+      const pkg =
+        (currentPkg ? pkgMatches.find((p) => p.name === currentPkg) : undefined) ??
+        (pkgMatches.length === 1 ? pkgMatches[0] : undefined) ??
+        pkgMatches.find((p) => p.name.replaceAll("-", "_") === stem);
+      const targetId = pkg ? `${pkg.name}::test::${tname}` : undefined;
+      current =
+        (targetId ? discovered.find((t) => t.id === targetId) : undefined) ??
+        discovered.find((t) => t.file.endsWith(`tests/${runningTest[1]}`));
+      if (pkg) currentPkg = pkg.name;
     } else if (docTests?.[1]) {
       const pkg = docTests[1];
       current = discovered.find((t) => t.id === `${pkg}::doc`);
+      currentPkg = pkg;
     }
     const failed = /^\s*test (\S+) \.\.\. FAILED/.exec(line);
     if (failed?.[1]) {
@@ -962,7 +1090,7 @@ function failureWouldBeSelected(
   return false;
 }
 
-function runFullSuiteForAudit(
+async function runFullSuiteForAudit(
   lang: Lang,
   scopeRoot: string,
   gitRoot: string,
@@ -971,7 +1099,7 @@ function runFullSuiteForAudit(
   extraPytestArgs: string[],
   extraNodeTestArgs: string[],
   extraCargoArgs: string[],
-): FullSuiteResult {
+): Promise<FullSuiteResult> {
   if (lang === "python") {
     const pyBin = resolvePythonBin(scopeRoot, gitRoot);
     const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-audit-junit-"));
@@ -1026,16 +1154,17 @@ function runFullSuiteForAudit(
 
   if (lang === "rust") {
     const discovered = discoverRustTests(scopeRoot, gitRoot);
-    const res = runSelectedRustTargets(scopeRoot, undefined, extraCargoArgs);
+    const ws = loadCargoWorkspace(scopeRoot, gitRoot);
+    const res = await runCargoWorkspaceForAudit(scopeRoot, gitRoot, extraCargoArgs);
     return {
       exitCode: res.exitCode,
-      failures: parseRustFailures(res.output, discovered),
+      failures: parseRustFailures(res.output, discovered, ws),
       totalTests: discovered.length,
     };
   }
 
   const discovered = discoverNodeTestFiles(scopeRoot, gitRoot);
-  const args = ["--test"];
+  const args = ["--test", "--test-reporter=spec"];
   const extraFlags = extraNodeTestArgs.filter((a) => a.startsWith("-"));
   if (extraNodeTestArgs.length > 0) args.push(...extraFlags);
   for (const tf of discovered) {
@@ -1065,7 +1194,6 @@ async function computeAuditSelection(
   vitestConfig: string | undefined,
   extraVitestArgs: string[],
   extraPytestArgs: string[],
-  canaryRate: number,
 ): Promise<AuditSelection> {
   if (lang === "python") {
     const pyBin = resolvePythonBin(scopeRoot, gitRoot);
@@ -1080,8 +1208,7 @@ async function computeAuditSelection(
         selectedCount: discovered.length,
       };
     }
-    const withCanary = applyCanaryAudit(plan, discovered, canaryRate);
-    return planToAuditSelection(withCanary);
+    return planToAuditSelection(plan);
   }
 
   const discovered =
@@ -1106,7 +1233,6 @@ async function computeAuditSelection(
     const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discovered, vitestConfig);
     const hasher = new CompositeAstHasher(scopeRoot);
     plan = await selectAffectedTests(graph, snapshot, hasher);
-    plan = applyCanaryAudit(plan, discovered, canaryRate);
   }
   return planToAuditSelection(plan);
 }
@@ -1340,7 +1466,6 @@ async function main(): Promise<void> {
           vitestConfig,
           extraVitestArgs,
           extraPytestArgs,
-          canaryRate,
         );
       } catch (err) {
         process.stderr.write(
@@ -1355,7 +1480,7 @@ async function main(): Promise<void> {
         };
       }
     }
-    const suite = runFullSuiteForAudit(
+    const suite = await runFullSuiteForAudit(
       lang,
       scopeRoot,
       gitRoot,

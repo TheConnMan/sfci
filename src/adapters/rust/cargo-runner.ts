@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -964,6 +964,57 @@ function runCargoCommand(
 }
 
 /**
+ * Run the full Cargo workspace suite for merge-queue audit, collecting stdout and
+ * stderr chunks in arrival order so `Running unittests ...` lines stay next to the
+ * test results they introduce.
+ */
+export function runCargoWorkspaceForAudit(
+  scopeRoot: string,
+  gitRoot: string,
+  extraCargoArgs: string[] = [],
+): Promise<RustRunResult> {
+  const cwd = NodeFS.existsSync(scopeRoot)
+    ? NodePath.resolve(scopeRoot)
+    : NodePath.resolve(gitRoot);
+  return new Promise((resolve) => {
+    const child = spawn("cargo", ["test", "--workspace", "--no-fail-fast", ...extraCargoArgs], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const chunks: string[] = [];
+    let settled = false;
+    const finish = (exitCode: number): void => {
+      if (settled) return;
+      settled = true;
+      const output = chunks.join("");
+      const counts = parseCargoTestCounts(output);
+      resolve({
+        exitCode,
+        executedCount: counts.passed + counts.failed,
+        ignoredCount: counts.ignored,
+        output,
+      });
+    };
+    const onChunk = (chunk: string | Buffer): void => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf-8");
+      chunks.push(text);
+    };
+    child.stdout?.setEncoding("utf-8");
+    child.stderr?.setEncoding("utf-8");
+    child.stdout?.on("data", (chunk: string | Buffer) => {
+      process.stdout.write(chunk);
+      onChunk(chunk);
+    });
+    child.stderr?.on("data", (chunk: string | Buffer) => {
+      process.stderr.write(chunk);
+      onChunk(chunk);
+    });
+    child.on("error", () => finish(1));
+    child.on("close", (code) => finish(code ?? 1));
+  });
+}
+
+/**
  * Execute either the full Cargo workspace test suite (when selectedTargetIds is undefined)
  * or only the selected Rust test targets (`<pkg>::lib`, `<pkg>::doc`, `<pkg>::bin::<name>`,
  * `<pkg>::test::<name>`).
@@ -1073,7 +1124,11 @@ export function runSelectedRustTargets(
     const pkgFlags = fullPkgs.flatMap((p) => ["-p", specOf(p)]);
     if (nextest) {
       absorb(runCargoCommand(absScope, ["nextest", "run", ...pkgFlags, ...extraCargoArgs]));
-      absorb(runCargoCommand(absScope, ["test", "--doc", ...pkgFlags, ...extraCargoArgs]));
+      const docPkgs = fullPkgs.filter((p) => totalTargetsByPkg?.get(p)?.has(`${p}::doc`) === true);
+      if (docPkgs.length > 0) {
+        const docFlags = docPkgs.flatMap((p) => ["-p", specOf(p)]);
+        absorb(runCargoCommand(absScope, ["test", "--doc", ...docFlags, ...extraCargoArgs]));
+      }
     } else {
       absorb(runCargoCommand(absScope, ["test", ...pkgFlags, ...extraCargoArgs]));
     }

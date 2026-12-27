@@ -14,6 +14,14 @@ For every real historical commit C that touched production code:
   4. Runs `src/action-entry.ts` (`mode=select`), measuring real wall-clock time and skip %
   5. Verifies 100.0% reproduction of ground-truth failures
   6. Writes `REPORT.md` and `results.json` with aggregate + per-repo median speedups
+
+Selection filtering: commits whose reverse patch produces 0 ground-truth failures are
+skipped (non-vacuous filter). `fastapi/fastapi` excludes `tests/test_tutorial`,
+`tests/test_telemetry`, `tests/test_prepare_release.py`,
+`tests/test_dependency_concurrency.py`,
+`tests/test_dependency_concurrency_annotations.py`, and `tests/test_fastapi_cli.py`.
+The `ratatui/ratatui` rows in this corpus are compile-error replays, not runtime
+test-assertion failures.
 """
 from __future__ import annotations
 
@@ -71,6 +79,8 @@ REPO_SPECS: list[dict[str, Any]] = [
         "scope_rel": ".",
         "lang": "python",
         "python_bin_rel": ".venv/bin/python",
+        # fastapi excludes tutorial, telemetry, prepare_release, dependency_concurrency,
+        # dependency_concurrency_annotations, and fastapi_cli tests from the core suite.
         "pytest_args": "-o addopts= -W default tests --ignore=tests/test_tutorial --ignore=tests/test_telemetry --ignore=tests/test_prepare_release.py --ignore=tests/test_dependency_concurrency.py --ignore=tests/test_dependency_concurrency_annotations.py --ignore=tests/test_fastapi_cli.py -q --tb=no",
         "prod_prefix": "fastapi/",
         "prod_ext": (".py",),
@@ -422,14 +432,17 @@ def replay_repo(spec: dict[str, Any], skip_shas: set[str] | None = None) -> list
         if spec["lang"] == "vitest":
             gt_ok, _, gt_failed, full_s = run_vitest_gt(spec["gt_cmd_fn"](scope), scope)
             if gt_ok or not gt_failed or "<parse-error>" in gt_failed:
+                # Non-vacuous filter: skip commits whose reverse patch produces 0 failures.
                 continue
         elif spec["lang"] == "rust":
             gt_rc, gt_failed, full_s = run_cargo_gt(scope)
             if gt_rc == 0 or gt_rc == 124 or not gt_failed:
+                # Non-vacuous filter: skip commits whose reverse patch produces 0 failures.
                 continue
         else:
             gt_rc, gt_failed, full_s = run_pytest_gt(py_bin, pytest_args, scope)
             if gt_rc == 0 or gt_rc == 124 or not gt_failed or "<junit-parse-error>" in gt_failed:
+                # Non-vacuous filter: skip commits whose reverse patch produces 0 failures.
                 continue
 
         # Run real action-entry.ts select + execution
@@ -532,10 +545,13 @@ def write_report(rows: list[dict[str, Any]], report_path: Path, results_path: Pa
         "",
         "Methodology: Each row replays a genuine historical production-code commit diff in reverse (`git diff C C~1 -- <prod_files>`) against the current passing HEAD of a strictly MIT-licensed public repository, using the real `src/action-entry.ts` pipeline (with Linux `strace --seccomp-bpf` enabled on Python and Rust, Vitest `loadConfigFromFile` and whole-file execution without `-t`, and structured per-test failing-ID containment `gt_failed <= sel_failed` from pytest JUnit XML, Vitest JSON, and Cargo test output). These are reverse-patch commit replays rather than historical CI workflow-run pairs (see `mine.py` for GitHub API CI-pair mining and `SYNTHETIC_MUTATIONS.md` for controlled synthetic mutations).",
         "",
+        "Selection filtering: commits whose reverse patch produces 0 ground-truth failures are skipped, so every reported row is a non-vacuous failure. `fastapi/fastapi` excludes `tests/test_tutorial`, `tests/test_telemetry`, `tests/test_prepare_release.py`, `tests/test_dependency_concurrency.py`, `tests/test_dependency_concurrency_annotations.py`, and `tests/test_fastapi_cli.py`.",
+        "",
         *skipped_notes,
         "",
         f"Replayed **{len(rows)}** historical reverse-patch commits across **{len(by_repo)}** MIT repositories.",
         f"Empirical per-test failing-ID recall: **{recall_pct:.2f}%** ({total_gt - total_missed}/{total_gt} ground-truth failing test IDs reproduced; missed={total_missed}).",
+        "Runtime test-assertion failures and Rust compile-error replays are labeled separately: TypeScript and Python rows are runtime assertion failures, and `ratatui/ratatui` rows are compile-error replays.",
         f"Aggregate wall-clock speedup (`sum(full_s)/sum(sfci_s)`): **{agg_speedup:.2f}x** ({total_full:.2f}s full vs {total_sfci:.2f}s sfci) | Average test skip rate: **{avg_skip:.1f}%**.",
         "",
         "## Per-Repository Summary",

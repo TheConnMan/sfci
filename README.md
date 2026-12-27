@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { filter: blob:none }
+        with: { fetch-depth: 0, filter: blob:none }
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - run: npm ci
@@ -31,11 +31,11 @@ jobs:
           hmac-key: ${{ secrets.SFCI_HMAC_KEY }}
 ```
 
-Pushes to `main` record a compact string-interned dependency graph into `actions/cache`. PRs run only tests whose AST, file, directory, or env inputs changed, including on diverged branches and treeless (`filter: blob:none`) clones. `merge_group` with `mode: audit` runs the full suite and alerts if PR selection would have skipped any failing test. Pure Python and Rust workflows can omit `actions/setup-node` because the action provisions Node 22 automatically when absent and caches its own runtime dependencies. Anything unrecognized, corrupt, or unparseable fails open to the full suite. `hmac-key` is optional (any random string in repo secrets); omit it to run zero-secret, or set it to let non-secret env-reading tests skip safely via keyed digests.
+Pushes to `main` record a compact string-interned dependency graph into `actions/cache`. PRs run only tests whose AST, file, directory, or env inputs changed, including on diverged branches and blobless (`fetch-depth: 0`, `filter: blob:none`) clones. `merge_group` with `mode: audit` runs the full suite and alerts if PR selection would have skipped any failing test. Pure Python and Rust workflows can omit `actions/setup-node` because the action provisions a private Node 22 for its own steps without changing the job `PATH` or the project's Node version, and caches its own runtime dependencies. `node --test` suites still need Node 22.18+ on the project runtime. Anything unrecognized, corrupt, or unparseable fails open to the full suite. `hmac-key` is optional (any random string in repo secrets); omit it to run zero-secret, or set it to let non-secret env-reading tests skip safely via keyed digests.
 
 ## Live results
 
-All runs used stock `ubuntu-latest` runners or `src/action-entry.ts` with exact per-test failing-ID verification (`gt_failed <= sel_failed`). Across 64 historical MIT OSS commits (305 failing test IDs) and 138 adversarial gauntlet cases, `sfci` recorded 0 escapes. Modular suites see large skip rates and speedups; tightly coupled core-hub edits safely run near-full without missing failures.
+All runs used stock `ubuntu-latest` runners or `src/action-entry.ts` with exact per-test failing-ID verification (`gt_failed <= sel_failed`). Across 64 historical MIT OSS commits, `sfci` reproduced 301/301 runtime test-assertion failures on 60 TypeScript and Python commits and 4/4 compile-error replays on `ratatui/ratatui`, plus 138 adversarial gauntlet cases, with 0 escapes. Modular suites see large skip rates and speedups; tightly coupled core-hub edits safely run near-full without missing failures.
 
 | Repo / Suite | What ran | Before | With `sfci` | Escapes / Status | Proof |
 | --- | --- | ---: | ---: | --- | --- |
@@ -43,11 +43,11 @@ All runs used stock `ubuntu-latest` runners or `src/action-entry.ts` with exact 
 | `pingdotgg/t3code` PR #66142 (verbatim) | Cold `sfci lint` (`tsc`, 374 files) | 13.4s `tsc` | **5.2s to 5.7s** (2/374 files, 99.5% skipped) | 0 escapes (2 / 2 green) | [PR #5](https://github.com/TheConnMan/t3code/pull/5) |
 | `TheConnMan/t3code` PR #1 | Cold `ubuntu-latest` single-fn PR (1,846 tests) | 57s job (27.0s Vitest) | **30s** job (**3.3s** Vitest, 91.5% skipped; `tsc` **2.2s**) | Green (in video) | [Run 52036198246](https://github.com/TheConnMan/t3code/actions/runs/52036198246) |
 | `TheConnMan/t3code` bug PR | Planted regression in `changedFileKind.ts` | Fails full suite | **Caught red** in 43s (5.8s Vitest, 91.5% skipped) | 0 escapes (2 / 2 caught) | [Run 52036357090](https://github.com/TheConnMan/t3code/actions/runs/52036357090) |
-| `honojs/hono` (Vitest 5 multi-project) | 16 historical commits (5,869 tests) | 12.9s avg full | **3.50x** median speedup (92.9% avg skip, up to 7.35x) | 0 escapes (49 / 49 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
-| `pingdotgg/t3code` (`packages/shared`) | 16 historical commits (1,845 tests) | 14.3s avg full | **2.79x** median speedup (85.5% avg skip) | 0 escapes (32 / 32 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
+| `honojs/hono` (Vitest 5 multi-project) | 16 historical commits (5,846 tests) | 13.48s avg full | **3.50x** median speedup (92.9% avg skip, up to 7.35x) | 0 escapes (49 / 49 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
+| `pingdotgg/t3code` (`packages/shared`) | 16 historical commits (1,845 tests) | 14.14s avg full | **2.79x** median speedup (85.5% avg skip) | 0 escapes (32 / 32 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | `psf/black` (Python pytest) | 10 historical commits (651 tests) | 45.2s avg full | **1.10x** agg (up to **5.59x** / 59.4% skip on CLI edits; runs full on core formatter) | 0 escapes (10 / 10 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | `fastapi/fastapi` (Python pytest) | 12 core-hub commits (3,309 tests) | 26.2s avg full | **0.94x** agg (0.1% skip; core routing/OpenAPI hubs run full safely) | 0 escapes (186 / 186 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
-| `ratatui/ratatui` (Rust workspace) | 4 workspace commits (88 targets) | 2.7s avg full | Up to **1.81x** on macro crate (5.9% avg target skip) | 0 escapes (4 / 4 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
+| `ratatui/ratatui` (Rust workspace) | 4 compile-error replays (89 workspace targets) | 2.75s avg full | **0.75x** agg (up to **1.81x** on macro crate; 5.9% avg skip) | 0 escapes (4 / 4 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | `pytest-dev/pytest` (self-hosting) | 6 core commits (625 tests) | 18.6s avg full | **0.99x** agg (5.5% avg skip, up to 32.3% / 1.16x) | 0 escapes (24 / 24 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | Adversarial gauntlet | 76 Python (`strace`) + 45 TS/Node + 17 Rust | 138 cases | **138 / 138** pass | 0 escapes | [gauntlet](benchmarks/gauntlet/run-gauntlet.py) |
 

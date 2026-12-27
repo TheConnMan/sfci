@@ -102,6 +102,62 @@ describe("VcsPort contract: GitVcsAdapter", () => {
     }
   });
 
+  it("fetches a missing origin commit without making a full clone shallow or partial", () => {
+    const origin = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-vcs-origin-"));
+    const clone = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-vcs-clone-"));
+    const prevNoFetch = process.env["SFCI_NO_GIT_FETCH"];
+    delete process.env["SFCI_NO_GIT_FETCH"];
+    try {
+      const vcs = new GitVcsAdapter();
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: origin });
+      execFileSync("git", ["config", "user.email", "ci@example.com"], { cwd: origin });
+      execFileSync("git", ["config", "user.name", "ci"], { cwd: origin });
+      NodeFS.writeFileSync(NodePath.join(origin, "a.txt"), "a\n");
+      execFileSync("git", ["add", "."], { cwd: origin });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: origin });
+
+      execFileSync("git", ["clone", "-q", origin, clone]);
+      NodeFS.writeFileSync(NodePath.join(origin, "b.txt"), "b\n");
+      execFileSync("git", ["add", "."], { cwd: origin });
+      execFileSync("git", ["commit", "-q", "-m", "second"], { cwd: origin });
+      const missing = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: origin,
+        encoding: "utf-8",
+      }).trim();
+
+      assert.equal(vcs.isCommitReachable(clone, missing), true);
+
+      let partialFilter = "";
+      try {
+        partialFilter = execFileSync(
+          "git",
+          ["config", "--get", "remote.origin.partialclonefilter"],
+          {
+            cwd: clone,
+            encoding: "utf-8",
+          },
+        ).trim();
+      } catch {
+        partialFilter = "";
+      }
+      assert.equal(partialFilter, "");
+
+      const shallow = execFileSync("git", ["rev-parse", "--is-shallow-repository"], {
+        cwd: clone,
+        encoding: "utf-8",
+      }).trim();
+      assert.equal(shallow, "false");
+    } finally {
+      if (prevNoFetch === undefined) {
+        delete process.env["SFCI_NO_GIT_FETCH"];
+      } else {
+        process.env["SFCI_NO_GIT_FETCH"] = prevNoFetch;
+      }
+      NodeFS.rmSync(origin, { recursive: true, force: true });
+      NodeFS.rmSync(clone, { recursive: true, force: true });
+    }
+  });
+
   it("returns false for a missing or nonexistent SHA", () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-vcs-missing-"));
     const prevNoFetch = process.env["SFCI_NO_GIT_FETCH"];

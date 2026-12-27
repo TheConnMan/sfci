@@ -38,17 +38,14 @@ function originRemoteExists(repoRoot: string): boolean {
 /**
  * Best-effort fetch of a missing commit from origin. Failures are ignored so
  * callers can fail open when the object is still unreachable.
+ *
+ * Never pass `--depth` or `--filter` here: those flags mutate a full clone into
+ * a shallow or partial clone and can hide the shared history `merge-base` needs.
  */
 function tryFetchCommit(repoRoot: string, commit: string): void {
   if (process.env["SFCI_NO_GIT_FETCH"] === "1") return;
   if (!originRemoteExists(repoRoot)) return;
-  const filtered = runGit(
-    repoRoot,
-    ["fetch", "--no-tags", "--filter=blob:none", "--depth=1", "origin", commit],
-    15_000,
-  );
-  if (filtered.ok) return;
-  runGit(repoRoot, ["fetch", "--no-tags", "--depth=1", "origin", commit], 15_000);
+  runGit(repoRoot, ["fetch", "--no-tags", "origin", commit], 15_000);
 }
 
 function isIgnoredTransientPath(p: string): boolean {

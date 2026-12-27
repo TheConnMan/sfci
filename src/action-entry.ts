@@ -14,8 +14,11 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import {
   discoverRustTests,
+  loadCargoWorkspace,
   RustTestFailureError,
+  type RustWorkspaceInfo,
   recordRustGraph,
+  runCargoWorkspaceForAudit,
   runSelectedRustTargets,
 } from "./adapters/rust/cargo-runner.ts";
 import {
@@ -241,10 +244,11 @@ function detectLanguage(scopeRoot: string, requested: string): Lang {
   );
 }
 
-function resolveMode(requested: string): "record" | "select" {
+function resolveMode(requested: string): "record" | "select" | "audit" {
   const norm = requested.toLowerCase();
   if (norm === "record") return "record";
   if (norm === "select" || norm === "run") return "select";
+  if (norm === "audit") return "audit";
   const eventName = process.env["GITHUB_EVENT_NAME"] ?? "";
   if (eventName === "pull_request" || eventName === "pull_request_target") {
     return "select";
@@ -443,6 +447,15 @@ function isStraceUsable(): boolean {
   return probe.status === 0;
 }
 
+function isStraceSeccompUsable(): boolean {
+  if (process.platform !== "linux" || process.env["SFCI_DISABLE_STRACE"] === "1") return false;
+  const probe = spawnSync("strace", ["-f", "--seccomp-bpf", "-e", "trace=none", "--", "true"], {
+    stdio: "ignore",
+    timeout: 5000,
+  });
+  return probe.status === 0;
+}
+
 const STRACE_SYSCALL_SPEC =
   "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,getdents,getdents64,chdir,fchdir,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3";
 
@@ -516,27 +529,25 @@ function runPythonRecord(
       SFCI_STRACE_MARKERS: "1",
       SFCI_STRACE_MARKER_MAP: markerMap,
     };
-    const proc = spawnSync(
-      "strace",
-      [
-        "-f",
-        "-y",
-        "-e",
-        `trace=${STRACE_SYSCALL_SPEC}`,
-        "-s",
-        "256",
-        "-o",
-        traceLog,
-        "--",
-        pythonBin,
-        ...pytestArgs,
-      ],
-      {
-        cwd: scopeRoot,
-        env,
-        stdio: "inherit",
-      },
+    const straceArgs = ["-f"];
+    if (isStraceSeccompUsable()) straceArgs.push("--seccomp-bpf");
+    straceArgs.push(
+      "-y",
+      "-e",
+      `trace=${STRACE_SYSCALL_SPEC}`,
+      "-s",
+      "256",
+      "-o",
+      traceLog,
+      "--",
+      pythonBin,
+      ...pytestArgs,
     );
+    const proc = spawnSync("strace", straceArgs, {
+      cwd: scopeRoot,
+      env,
+      stdio: "inherit",
+    });
     const rc = proc.status ?? 1;
     if (rc === 3 || rc === 4) {
       return runPlainFallback(`strace-instrumented pytest exited with code ${rc}`);
@@ -653,6 +664,645 @@ function runPythonSelect(
   }
 }
 
+interface FailedTest {
+  id: string;
+  file: string;
+  name: string;
+}
+
+interface LoadedGraph {
+  graph: DependencyGraph | undefined;
+  loadFailureReason: string | undefined;
+}
+
+interface AuditSelection {
+  runAll: boolean;
+  selectedIds: Set<string>;
+  selectedFiles: Set<string>;
+  totalCount: number;
+  selectedCount: number;
+}
+
+interface FullSuiteResult {
+  exitCode: number;
+  failures: FailedTest[];
+  totalTests: number;
+}
+
+function loadValidatedGraph(
+  graphPath: string,
+  graphRel: string,
+  lang: Lang,
+  scopeRel: string,
+): LoadedGraph {
+  try {
+    const graph = new JsonGraphStore().load(graphPath);
+    if (!graph) {
+      return { graph: undefined, loadFailureReason: `cache miss: ${graphRel} not found` };
+    }
+    const expectedLang = lang === "vitest" ? "ts" : lang;
+    const provErr = validateGraphProvenance(graph, expectedLang, scopeRel);
+    if (provErr) {
+      return { graph: undefined, loadFailureReason: provErr };
+    }
+    return { graph, loadFailureReason: undefined };
+  } catch (err) {
+    return {
+      graph: undefined,
+      loadFailureReason: `corrupt or incompatible cache: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+function toGitRel(gitRoot: string, scopeRoot: string, maybeRel: string): string {
+  const abs = NodePath.isAbsolute(maybeRel) ? maybeRel : NodePath.resolve(scopeRoot, maybeRel);
+  const rel = NodePath.relative(gitRoot, abs).replaceAll("\\", "/");
+  if (!rel || rel.startsWith("..") || NodePath.isAbsolute(rel)) {
+    return maybeRel.replaceAll("\\", "/");
+  }
+  return rel;
+}
+
+function attrValue(attrs: string, name: string): string | undefined {
+  const re = new RegExp(`\\b${name}="([^"]*)"`);
+  const m = re.exec(attrs);
+  return m?.[1];
+}
+
+function existingPyFile(absPath: string): boolean {
+  try {
+    return NodeFS.statSync(absPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveJunitClassname(
+  classname: string,
+  gitRoot: string,
+  scopeRoot: string,
+): { file: string; classParts: string[] } {
+  const segments = classname.split(".").filter((seg) => seg.length > 0);
+  for (let n = segments.length; n >= 1; n--) {
+    const relPy = `${segments.slice(0, n).join("/")}.py`;
+    const scopeAbs = NodePath.join(scopeRoot, relPy);
+    const gitAbs = NodePath.join(gitRoot, relPy);
+    if (existingPyFile(scopeAbs)) {
+      return { file: toGitRel(gitRoot, scopeRoot, scopeAbs), classParts: segments.slice(n) };
+    }
+    if (existingPyFile(gitAbs)) {
+      return { file: toGitRel(gitRoot, scopeRoot, gitAbs), classParts: segments.slice(n) };
+    }
+  }
+  const fallback = classname ? `${classname.replaceAll(".", "/")}.py` : "unknown.py";
+  return { file: toGitRel(gitRoot, scopeRoot, fallback), classParts: [] };
+}
+
+function parseJunitFailures(xml: string, gitRoot: string, scopeRoot: string): FailedTest[] {
+  const failures: FailedTest[] = [];
+  const re = /<testcase\b([^>]*)\/>|<testcase\b([^>]*)>([\s\S]*?)<\/testcase>/g;
+  for (const m of xml.matchAll(re)) {
+    const attrs = m[1] ?? m[2] ?? "";
+    const body = m[3] ?? "";
+    if (!/<failure\b|<error\b/.test(body)) continue;
+    const name = attrValue(attrs, "name") ?? "unknown";
+    const classname = attrValue(attrs, "classname") ?? "";
+    const fileAttr = attrValue(attrs, "file");
+    let file: string;
+    let classParts: string[] = [];
+    if (fileAttr) {
+      file = toGitRel(gitRoot, scopeRoot, fileAttr);
+      const resolved = resolveJunitClassname(classname, gitRoot, scopeRoot);
+      classParts = resolved.classParts;
+      if (classParts.length === 0) {
+        const classTail = classname.includes(".") ? (classname.split(".").pop() ?? "") : "";
+        if (classTail && /^[A-Z]/.test(classTail)) classParts = [classTail];
+      }
+    } else {
+      const resolved = resolveJunitClassname(classname, gitRoot, scopeRoot);
+      file = resolved.file;
+      classParts = resolved.classParts;
+    }
+    const id =
+      classParts.length > 0 ? `${file}::${classParts.join("::")}::${name}` : `${file}::${name}`;
+    failures.push({ id, file, name });
+  }
+  return failures;
+}
+
+function parseVitestFailures(jsonPath: string, gitRoot: string, scopeRoot: string): FailedTest[] {
+  if (!NodeFS.existsSync(jsonPath)) return [];
+  try {
+    const parsed: unknown = JSON.parse(NodeFS.readFileSync(jsonPath, "utf-8"));
+    if (!isRecord(parsed) || !Array.isArray(parsed["testResults"])) return [];
+    const failures: FailedTest[] = [];
+    for (const suite of parsed["testResults"]) {
+      if (!isRecord(suite)) continue;
+      const suiteName = typeof suite["name"] === "string" ? suite["name"] : "";
+      const file = suiteName ? toGitRel(gitRoot, scopeRoot, suiteName) : "";
+      const assertions = Array.isArray(suite["assertionResults"]) ? suite["assertionResults"] : [];
+      for (const assertion of assertions) {
+        if (!isRecord(assertion)) continue;
+        const status = typeof assertion["status"] === "string" ? assertion["status"] : "";
+        if (status !== "failed" && status !== "fail") continue;
+        const title = typeof assertion["title"] === "string" ? assertion["title"] : "unknown";
+        const fullName =
+          typeof assertion["fullName"] === "string" && assertion["fullName"].length > 0
+            ? assertion["fullName"]
+            : title;
+        failures.push({ id: `${file}::${fullName}`, file, name: fullName });
+      }
+      const suiteStatus = typeof suite["status"] === "string" ? suite["status"] : "";
+      if (assertions.length === 0 && (suiteStatus === "failed" || suiteStatus === "fail") && file) {
+        failures.push({ id: `${file}::<suite>`, file, name: file });
+      }
+    }
+    return failures;
+  } catch {
+    return [];
+  }
+}
+
+function looksLikeNodeTestFile(raw: string): boolean {
+  return /\.(?:test|spec)\.[cm]?[jt]s$/i.test(raw.replace(/^file:\/\//, ""));
+}
+
+function parseNodeTestFailures(output: string, gitRoot: string, scopeRoot: string): FailedTest[] {
+  const failures: FailedTest[] = [];
+  const seen = new Set<string>();
+  const addFile = (raw: string, name?: string): void => {
+    const cleaned = raw.replace(/^file:\/\//, "").trim();
+    const file = toGitRel(gitRoot, scopeRoot, cleaned);
+    if (!file || seen.has(file)) return;
+    seen.add(file);
+    failures.push({ id: file, file, name: name && name.length > 0 ? name : file });
+  };
+
+  const testAt = /(?:test at |not ok \d+ - )(\S+\.(?:test|spec)\.[cm]?[jt]s)/gi;
+  for (const m of output.matchAll(testAt)) {
+    addFile(m[1] ?? "");
+  }
+
+  let tapFile = "";
+  for (const line of output.split(/\r?\n/)) {
+    const sub = /^# Subtest:\s+(.+)$/.exec(line);
+    if (sub?.[1] && looksLikeNodeTestFile(sub[1])) {
+      tapFile = sub[1].trim();
+      continue;
+    }
+    const notOk = /^\s*not ok \d+ - (.+)$/.exec(line);
+    if (!notOk?.[1]) continue;
+    const label = notOk[1].trim();
+    if (looksLikeNodeTestFile(label)) {
+      addFile(label, label);
+    } else if (tapFile) {
+      addFile(tapFile, label);
+    }
+  }
+
+  if (failures.length === 0 && /fail|✖|not ok/i.test(output)) {
+    const fileLine = /(?:^|\n)#?\s*((?:\/|\w)[^\n]*\.(?:test|spec)\.[cm]?[jt]s)\s*(?:\n|$)/g;
+    for (const m of output.matchAll(fileLine)) {
+      addFile(m[1] ?? "");
+    }
+  }
+  return failures;
+}
+
+function cargoArtifactStem(artifactPath: string): string | undefined {
+  const base = artifactPath.replaceAll("\\", "/").split("/").pop() ?? "";
+  const noExe = base.toLowerCase().endsWith(".exe") ? base.slice(0, -4) : base;
+  const hashed = /^(.*)-[0-9a-fA-F]+$/.exec(noExe);
+  return hashed?.[1] ?? (noExe.length > 0 ? noExe : undefined);
+}
+
+function matchRustUnittestTarget(
+  src: string,
+  artifactPath: string | undefined,
+  discovered: DiscoveredTest[],
+  ws: RustWorkspaceInfo,
+): { target: DiscoveredTest | undefined; pkgName: string | undefined } {
+  const srcNorm = src.replaceAll("\\", "/");
+  const stem = artifactPath ? cargoArtifactStem(artifactPath) : undefined;
+  if (stem) {
+    const libPkg = ws.packages.find((pkg) => pkg.name.replaceAll("-", "_") === stem);
+    if (libPkg && (srcNorm.endsWith("lib.rs") || srcNorm.includes("/lib.rs"))) {
+      return {
+        target: discovered.find((t) => t.id === `${libPkg.name}::lib`),
+        pkgName: libPkg.name,
+      };
+    }
+    for (const pkg of ws.packages) {
+      for (const target of pkg.targets) {
+        if (target.kind === "bin" && target.targetName.replaceAll("-", "_") === stem) {
+          return {
+            target: discovered.find((t) => t.id === target.id),
+            pkgName: pkg.name,
+          };
+        }
+      }
+    }
+    if (libPkg) {
+      return {
+        target: discovered.find((t) => t.id === `${libPkg.name}::lib`),
+        pkgName: libPkg.name,
+      };
+    }
+  }
+  const fallback =
+    discovered.find((t) => t.id.endsWith("::lib") && srcNorm.endsWith("lib.rs")) ??
+    discovered.find((t) => t.file.endsWith(srcNorm) || srcNorm.endsWith(t.file));
+  return { target: fallback, pkgName: fallback?.id.split("::")[0] };
+}
+
+function parseRustFailures(
+  output: string,
+  discovered: DiscoveredTest[],
+  ws: RustWorkspaceInfo,
+): FailedTest[] {
+  const failures: FailedTest[] = [];
+  const seen = new Set<string>();
+  let current: DiscoveredTest | undefined;
+  let currentPkg: string | undefined;
+  const lines = output.split(/\r?\n/);
+  for (const line of lines) {
+    const runningUni = /^\s*Running unittests (\S+)(?: \((\S+)\))?/.exec(line);
+    const runningTest = /^\s*Running tests\/(\S+\.rs)(?: \((\S+)\))?/.exec(line);
+    const docTests = /^\s*Doc-tests\s+(\S+)/.exec(line);
+    if (runningUni?.[1]) {
+      const matched = matchRustUnittestTarget(runningUni[1], runningUni[2], discovered, ws);
+      current = matched.target;
+      currentPkg = matched.pkgName;
+    } else if (runningTest?.[1]) {
+      const tname = runningTest[1].replace(/\.rs$/i, "");
+      const stem = runningTest[2] ? cargoArtifactStem(runningTest[2]) : tname.replaceAll("-", "_");
+      const pkgMatches = ws.packages.filter((pkg) =>
+        pkg.targets.some(
+          (t) =>
+            t.kind === "test" &&
+            (t.targetName === tname || t.targetName.replaceAll("-", "_") === stem),
+        ),
+      );
+      const pkg =
+        (currentPkg ? pkgMatches.find((p) => p.name === currentPkg) : undefined) ??
+        (pkgMatches.length === 1 ? pkgMatches[0] : undefined) ??
+        pkgMatches.find((p) => p.name.replaceAll("-", "_") === stem);
+      const targetId = pkg ? `${pkg.name}::test::${tname}` : undefined;
+      current =
+        (targetId ? discovered.find((t) => t.id === targetId) : undefined) ??
+        discovered.find((t) => t.file.endsWith(`tests/${runningTest[1]}`));
+      if (pkg) currentPkg = pkg.name;
+    } else if (docTests?.[1]) {
+      const pkg = docTests[1];
+      current = discovered.find((t) => t.id === `${pkg}::doc`);
+      currentPkg = pkg;
+    }
+    const failed = /^\s*test (\S+) \.\.\. FAILED/.exec(line);
+    if (failed?.[1]) {
+      const target = current;
+      const id = target?.id ?? failed[1];
+      if (seen.has(id)) continue;
+      seen.add(id);
+      failures.push({ id, file: target?.file ?? "", name: failed[1] });
+    }
+  }
+  return failures;
+}
+
+function collectPythonTests(
+  pythonBin: string,
+  scopeRoot: string,
+  gitRoot: string,
+  extraPytestArgs: string[],
+): DiscoveredTest[] {
+  const proc = spawnSync(pythonBin, ["-m", "pytest", "--collect-only", "-q", ...extraPytestArgs], {
+    cwd: scopeRoot,
+    encoding: "utf-8",
+    env: {
+      ...process.env,
+      PYTHONDONTWRITEBYTECODE: "1",
+      SFCI_GIT_ROOT: gitRoot,
+      SFCI_SCOPE_ROOT: scopeRoot,
+    },
+  });
+  const out = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
+  const tests: DiscoveredTest[] = [];
+  for (const rawLine of out.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("=") || line.includes(" collected")) continue;
+    if (!line.includes(".py")) continue;
+    const filePart = line.split("::", 1)[0] ?? line;
+    const file = toGitRel(gitRoot, scopeRoot, filePart);
+    const suffix = line.includes("::") ? line.slice(line.indexOf("::") + 2) : "";
+    const id = suffix ? `${file}::${suffix}` : file;
+    const name = suffix ? (suffix.split("::").pop() ?? suffix) : file;
+    tests.push({ id, file, name });
+  }
+  return tests;
+}
+
+function selectPythonPlan(
+  scopeRoot: string,
+  graphPath: string,
+  discovered: DiscoveredTest[],
+): SelectionPlan | undefined {
+  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-audit-py-"));
+  const discPath = NodePath.join(tmpDir, "discovered.json");
+  try {
+    NodeFS.writeFileSync(discPath, JSON.stringify(discovered), "utf-8");
+    const proc = spawnSync(
+      process.execPath,
+      [
+        NodePath.join(THIS_DIR, "cli.ts"),
+        "select",
+        "--graph",
+        graphPath,
+        "--repo",
+        scopeRoot,
+        "--discovered",
+        discPath,
+      ],
+      { encoding: "utf-8", cwd: scopeRoot },
+    );
+    if (proc.status !== 0) return undefined;
+    const parsed: unknown = JSON.parse(proc.stdout ?? "");
+    if (!isRecord(parsed) || typeof parsed["runAll"] !== "boolean") return undefined;
+    const selectedRaw = Array.isArray(parsed["selected"]) ? parsed["selected"] : [];
+    const selected: SelectionReason[] = [];
+    for (const item of selectedRaw) {
+      if (!isRecord(item)) continue;
+      const testId = item["testId"];
+      const file = item["file"];
+      const name = item["name"];
+      const why = item["why"];
+      if (
+        typeof testId === "string" &&
+        typeof file === "string" &&
+        typeof name === "string" &&
+        typeof why === "string"
+      ) {
+        selected.push({ testId, file, name, why });
+      }
+    }
+    return {
+      runAll: parsed["runAll"],
+      runAllReason: typeof parsed["runAllReason"] === "string" ? parsed["runAllReason"] : undefined,
+      changedSymbols: [],
+      selected,
+      skippedCount: typeof parsed["skippedCount"] === "number" ? parsed["skippedCount"] : 0,
+      totalCount: typeof parsed["totalCount"] === "number" ? parsed["totalCount"] : selected.length,
+      fileLevelWouldRunCount:
+        typeof parsed["fileLevelWouldRunCount"] === "number"
+          ? parsed["fileLevelWouldRunCount"]
+          : selected.length,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function planToAuditSelection(plan: SelectionPlan): AuditSelection {
+  return {
+    runAll: plan.runAll,
+    selectedIds: new Set(plan.selected.map((s) => s.testId)),
+    selectedFiles: new Set(plan.selected.map((s) => s.file)),
+    totalCount: plan.totalCount,
+    selectedCount: plan.selected.length,
+  };
+}
+
+function failureWouldBeSelected(
+  selection: AuditSelection,
+  fail: FailedTest,
+  fileGranular: boolean,
+): boolean {
+  if (selection.runAll) return true;
+  if (selection.selectedIds.has(fail.id)) return true;
+  if (fileGranular && fail.file && selection.selectedFiles.has(fail.file)) return true;
+  if (fail.file && fail.name) {
+    for (const id of selection.selectedIds) {
+      if (id === `${fail.file}::${fail.name}`) return true;
+      if (id.startsWith(`${fail.file}::`) && id.endsWith(`::${fail.name}`)) return true;
+    }
+  }
+  return false;
+}
+
+async function runFullSuiteForAudit(
+  lang: Lang,
+  scopeRoot: string,
+  gitRoot: string,
+  vitestConfig: string | undefined,
+  extraVitestArgs: string[],
+  extraPytestArgs: string[],
+  extraNodeTestArgs: string[],
+  extraCargoArgs: string[],
+): Promise<FullSuiteResult> {
+  if (lang === "python") {
+    const pyBin = resolvePythonBin(scopeRoot, gitRoot);
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-audit-junit-"));
+    const junitOut = NodePath.join(tmpDir, "junit.xml");
+    try {
+      const proc = spawnSync(
+        pyBin,
+        ["-m", "pytest", `--junitxml=${junitOut}`, ...extraPytestArgs],
+        {
+          cwd: scopeRoot,
+          env: {
+            ...process.env,
+            PYTHONDONTWRITEBYTECODE: "1",
+            SFCI_GIT_ROOT: gitRoot,
+            SFCI_SCOPE_ROOT: scopeRoot,
+            SFCI_PYTEST_JUNIT_OUT: junitOut,
+          },
+          stdio: "inherit",
+        },
+      );
+      const xml = NodeFS.existsSync(junitOut) ? NodeFS.readFileSync(junitOut, "utf-8") : "";
+      const failures = xml ? parseJunitFailures(xml, gitRoot, scopeRoot) : [];
+      const totalMatch = /tests="(\d+)"/.exec(xml);
+      return {
+        exitCode: proc.status ?? 1,
+        failures,
+        totalTests: totalMatch ? Number(totalMatch[1]) : failures.length,
+      };
+    } finally {
+      NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  if (lang === "vitest") {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-audit-vitest-"));
+    const jsonOut = NodePath.join(tmpDir, "report.json");
+    const prev = process.env["SFCI_VITEST_JSON_OUT"];
+    process.env["SFCI_VITEST_JSON_OUT"] = jsonOut;
+    try {
+      const res = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig, extraVitestArgs);
+      return {
+        exitCode: res.exitCode,
+        failures: parseVitestFailures(jsonOut, gitRoot, scopeRoot),
+        totalTests: res.totalCount,
+      };
+    } finally {
+      if (prev === undefined) delete process.env["SFCI_VITEST_JSON_OUT"];
+      else process.env["SFCI_VITEST_JSON_OUT"] = prev;
+      NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  if (lang === "rust") {
+    const discovered = discoverRustTests(scopeRoot, gitRoot);
+    const ws = loadCargoWorkspace(scopeRoot, gitRoot);
+    const res = await runCargoWorkspaceForAudit(scopeRoot, gitRoot, extraCargoArgs);
+    return {
+      exitCode: res.exitCode,
+      failures: parseRustFailures(res.output, discovered, ws),
+      totalTests: discovered.length,
+    };
+  }
+
+  const discovered = discoverNodeTestFiles(scopeRoot, gitRoot);
+  const args = ["--test", "--test-reporter=spec"];
+  const extraFlags = extraNodeTestArgs.filter((a) => a.startsWith("-"));
+  if (extraNodeTestArgs.length > 0) args.push(...extraFlags);
+  for (const tf of discovered) {
+    args.push(NodePath.join(gitRoot, tf.file));
+  }
+  const proc = spawnSync(process.execPath, args, {
+    cwd: scopeRoot,
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (proc.stdout) process.stdout.write(proc.stdout);
+  if (proc.stderr) process.stderr.write(proc.stderr);
+  const combined = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
+  return {
+    exitCode: proc.status ?? 1,
+    failures: parseNodeTestFailures(combined, gitRoot, scopeRoot),
+    totalTests: discovered.length,
+  };
+}
+
+async function computeAuditSelection(
+  lang: Lang,
+  scopeRoot: string,
+  gitRoot: string,
+  graph: DependencyGraph,
+  graphPath: string,
+  vitestConfig: string | undefined,
+  extraVitestArgs: string[],
+  extraPytestArgs: string[],
+): Promise<AuditSelection> {
+  if (lang === "python") {
+    const pyBin = resolvePythonBin(scopeRoot, gitRoot);
+    const discovered = collectPythonTests(pyBin, scopeRoot, gitRoot, extraPytestArgs);
+    const plan = selectPythonPlan(scopeRoot, graphPath, discovered);
+    if (!plan) {
+      return {
+        runAll: true,
+        selectedIds: new Set(discovered.map((t) => t.id)),
+        selectedFiles: new Set(discovered.map((t) => t.file)),
+        totalCount: discovered.length,
+        selectedCount: discovered.length,
+      };
+    }
+    return planToAuditSelection(plan);
+  }
+
+  const discovered =
+    lang === "vitest"
+      ? reconcileVitestTests(scopeRoot, gitRoot, graph, vitestConfig, extraVitestArgs)
+      : lang === "rust"
+        ? discoverRustTests(scopeRoot, gitRoot)
+        : discoverNodeTestFiles(scopeRoot, gitRoot);
+
+  let plan: SelectionPlan;
+  if (graph.tests.length > 0 && discovered.length === 0) {
+    plan = {
+      runAll: true,
+      runAllReason: "graph has recorded tests but discovery found 0 tests",
+      changedSymbols: [],
+      selected: [],
+      skippedCount: 0,
+      totalCount: 0,
+      fileLevelWouldRunCount: 0,
+    };
+  } else {
+    const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discovered, vitestConfig);
+    const hasher = new CompositeAstHasher(scopeRoot);
+    plan = await selectAffectedTests(graph, snapshot, hasher);
+  }
+  return planToAuditSelection(plan);
+}
+
+function emitAuditOutputs(
+  lang: Lang,
+  suite: FullSuiteResult,
+  selection: AuditSelection | undefined,
+  cacheMissReason: string | undefined,
+  wallS: string,
+): void {
+  const fileGranular = lang === "vitest" || lang === "node-test";
+  const escapes: FailedTest[] = [];
+  if (selection && !selection.runAll) {
+    for (const fail of suite.failures) {
+      if (!failureWouldBeSelected(selection, fail, fileGranular)) escapes.push(fail);
+    }
+    if (suite.exitCode !== 0 && suite.failures.length === 0) {
+      escapes.push({ id: "<suite>", file: "", name: "unidentified suite failure" });
+    }
+  }
+
+  const selectedCount = selection?.runAll
+    ? suite.totalTests
+    : (selection?.selectedCount ?? suite.totalTests);
+  const skippedCount = Math.max(0, suite.totalTests - selectedCount);
+  const skipPct =
+    suite.totalTests === 0 ? 0 : Math.round((skippedCount / suite.totalTests) * 1000) / 10;
+
+  setOutput("run-all", "true");
+  setOutput("total-tests", String(suite.totalTests));
+  setOutput("selected-tests", String(suite.totalTests));
+  setOutput("skipped-tests", "0");
+  setOutput("skip-pct", "0.0");
+  setOutput("wall-seconds", wallS);
+  setOutput("should-save-cache", "false");
+  setOutput("audit-escapes", String(escapes.length));
+  setOutput("audit-passed", escapes.length === 0 ? "true" : "false");
+
+  const summaryLines = [
+    "## sfci Summary",
+    "",
+    "| Mode | Language | Total Tests | Would Select | Would Skip | Wall Time | Audit Escapes | Audit Passed |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+    `| audit | ${lang} | ${suite.totalTests} | ${selectedCount} | ${skippedCount} (${skipPct.toFixed(1)}%) | ${wallS}s | ${escapes.length} | ${escapes.length === 0 ? "yes" : "no"} |`,
+  ];
+  if (cacheMissReason) {
+    summaryLines.push(
+      "",
+      `Cache miss: \`${cacheMissReason}\`. Full suite ran; audit recorded 0 escapes.`,
+    );
+  }
+  if (escapes.length > 0) {
+    const ids = escapes.map((e) => e.id).join(", ");
+    process.stderr.write(
+      `::warning::sfci merge-queue audit detected ${escapes.length} escape(s): ${ids}\n`,
+    );
+    summaryLines.push(
+      "",
+      "### Merge-queue selection escapes",
+      "",
+      "| Test ID | File |",
+      "| --- | --- |",
+      ...escapes.map((e) => `| \`${e.id}\` | \`${e.file}\` |`),
+    );
+  }
+  writeSummary(summaryLines);
+  process.exitCode = suite.exitCode;
+}
+
 async function main(): Promise<void> {
   const t0 = performance.now();
   const requestedMode = process.env["SFCI_INPUT_MODE"] || "auto";
@@ -660,6 +1310,7 @@ async function main(): Promise<void> {
   const scope = process.env["SFCI_INPUT_SCOPE"] || ".";
   const graphRel = process.env["SFCI_INPUT_GRAPH_PATH"] || ".sfci/graph.json";
   const vitestConfig = process.env["SFCI_INPUT_VITEST_CONFIG"] || undefined;
+  const extraVitestArgs = parseExtraArgs(process.env["SFCI_INPUT_VITEST_ARGS"]);
   const extraPytestArgs = parseExtraArgs(process.env["SFCI_INPUT_PYTEST_ARGS"]);
   const extraNodeTestArgs = parseExtraArgs(process.env["SFCI_INPUT_NODE_TEST_ARGS"]);
   const extraCargoArgs = parseExtraArgs(process.env["SFCI_INPUT_CARGO_ARGS"]);
@@ -695,7 +1346,7 @@ async function main(): Promise<void> {
         }
       } else if (lang === "vitest") {
         try {
-          const g = await recordVitestGraph(scopeRoot, graphPath, vitestConfig);
+          const g = await recordVitestGraph(scopeRoot, graphPath, vitestConfig, extraVitestArgs);
           totalTests = g.tests.length;
           graphSaved = NodeFS.existsSync(graphPath);
         } catch (recErr) {
@@ -708,7 +1359,13 @@ async function main(): Promise<void> {
             process.stderr.write(
               `sfci: Vitest recording failed (${recErr instanceof Error ? recErr.message : String(recErr)}); failing open to plain Vitest run (no cache save).\n`,
             );
-            const plain = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
+            const plain = runVitestFiles(
+              scopeRoot,
+              gitRoot,
+              undefined,
+              vitestConfig,
+              extraVitestArgs,
+            );
             rc = plain.exitCode;
             totalTests = plain.totalCount;
             graphSaved = false;
@@ -795,6 +1452,55 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (mode === "audit") {
+    const loaded = loadValidatedGraph(graphPath, graphRel, lang, scopeRel);
+    let selection: AuditSelection | undefined;
+    if (loaded.graph) {
+      try {
+        selection = await computeAuditSelection(
+          lang,
+          scopeRoot,
+          gitRoot,
+          loaded.graph,
+          graphPath,
+          vitestConfig,
+          extraVitestArgs,
+          extraPytestArgs,
+        );
+      } catch (err) {
+        process.stderr.write(
+          `sfci: audit selection failed (${err instanceof Error ? err.message : String(err)}); treating as run-all.\n`,
+        );
+        selection = {
+          runAll: true,
+          selectedIds: new Set(),
+          selectedFiles: new Set(),
+          totalCount: 0,
+          selectedCount: 0,
+        };
+      }
+    }
+    const suite = await runFullSuiteForAudit(
+      lang,
+      scopeRoot,
+      gitRoot,
+      vitestConfig,
+      extraVitestArgs,
+      extraPytestArgs,
+      extraNodeTestArgs,
+      extraCargoArgs,
+    );
+    const wallS = ((performance.now() - t0) / 1000).toFixed(2);
+    emitAuditOutputs(
+      lang,
+      suite,
+      selection,
+      loaded.graph ? undefined : loaded.loadFailureReason,
+      wallS,
+    );
+    return;
+  }
+
   // Select mode: load, validate schema, and validate full provenance (fail open on any mismatch)
   let graph: DependencyGraph | undefined;
   let loadFailureReason: string | undefined;
@@ -861,7 +1567,7 @@ async function main(): Promise<void> {
   // Vitest, node-test, or Rust selection
   const discovered =
     lang === "vitest"
-      ? reconcileVitestTests(scopeRoot, gitRoot, graph, vitestConfig)
+      ? reconcileVitestTests(scopeRoot, gitRoot, graph, vitestConfig, extraVitestArgs)
       : lang === "rust"
         ? discoverRustTests(scopeRoot, gitRoot)
         : discoverNodeTestFiles(scopeRoot, gitRoot);
@@ -905,7 +1611,7 @@ async function main(): Promise<void> {
 
   if (lang === "vitest") {
     if (plan.runAll) {
-      const res = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
+      const res = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig, extraVitestArgs);
       rc = res.exitCode;
       if (res.totalCount > 0) {
         reportedTotal = res.totalCount;
@@ -924,14 +1630,20 @@ async function main(): Promise<void> {
       reportedSelected = Math.max(plan.selected.length, fileExpandedSelected);
       reportedSkipped = Math.max(0, reportedTotal - reportedSelected);
 
-      const res = runVitestFiles(scopeRoot, gitRoot, selectedFiles, vitestConfig);
+      const res = runVitestFiles(scopeRoot, gitRoot, selectedFiles, vitestConfig, extraVitestArgs);
       if (res.exitCode === 0 && res.executedCount === 0 && res.skippedCount === 0) {
         process.stderr.write(
           "sfci: executed-count invariant violated (Vitest executed 0 tests for selected files); failing open to full suite.\n",
         );
         effectiveRunAll = true;
         effectiveReason = "executed-count invariant violated (0 tests executed)";
-        const fallback = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig);
+        const fallback = runVitestFiles(
+          scopeRoot,
+          gitRoot,
+          undefined,
+          vitestConfig,
+          extraVitestArgs,
+        );
         reportedSelected = reportedTotal;
         reportedSkipped = 0;
         rc =

@@ -8,13 +8,14 @@ numpy, native libraries, os.system, ProcessPoolExecutor, Path.exists, symlinks):
   - stat / lstat / newfstatat / statx: repo paths (including ENOENT) -> assets + parent dirReads
   - readlink / readlinkat: symlink paths -> assets
   - getdents / getdents64: directory listings -> dirReads
-  - chdir / fchdir: per-PID working directory tracking (supports monkeypatch.chdir)
+  - chdir / fchdir: per-process working directory tracking (supports monkeypatch.chdir)
   - connect / sendto / recvfrom: network/socket IO -> unskippable
   - execve / fork / vfork / clone (non-thread): subprocesses -> unskippable
 
 Supports nested scope attribution via `/__sfci_scope_push__/<key>` and
 `/__sfci_scope_pop__/<key>` lstat markers emitted by `pytest_sfci` and `runner`
-for tests, fixtures, test files, and imported modules.
+for tests, fixtures, test files, and imported modules. Scope stacks, working directories, and
+fd tables belong to the thread group, so reused pool threads always see the live test scope.
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ _RESUMED_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+<\.\.\.\s+(\w+)\s+resume
 _QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _FD_PATH_RE = re.compile(r"^\s*(\d+)<([^>]+)>")
 _RET_FD_RE = re.compile(r"^\s*(\d+)")
+_SPAWN_SYSCALLS = ("fork", "vfork", "clone", "clone3")
 _PUSH_MARKER_PREFIX = "/__sfci_scope_push__/"
 _POP_MARKER_PREFIX = "/__sfci_scope_pop__/"
 
@@ -135,10 +137,6 @@ def _update_cwd_and_fds(
             fd = args_str.split(",", 1)[0].strip()
             if (pid, fd) in fd_to_abs:
                 pid_cwd[pid] = fd_to_abs[(pid, fd)]
-    elif syscall in ("fork", "vfork", "clone", "clone3"):
-        m = _RET_FD_RE.match(ret_str)
-        if m and m.group(1) != "0":
-            pid_cwd[m.group(1)] = cur_cwd
     elif syscall in ("open", "openat") and "O_DIRECTORY" in args_str:
         m_ret = _RET_FD_RE.match(ret_str)
         if m_ret:
@@ -274,17 +272,102 @@ def _apply_syscall_line(
             bucket["assets"].add(rel)
 
 
+def _spawned_child_pid(syscall: str, ret_str: str) -> str | None:
+    if syscall not in _SPAWN_SYSCALLS:
+        return None
+    m = _RET_FD_RE.match(ret_str)
+    return m.group(1) if m and m.group(1) != "0" else None
+
+
+class _ProcessTree:
+    """Process/thread relationships collected from the whole log before any IO is attributed."""
+
+    def __init__(self, lines: list[tuple[str, str, str, str]]):
+        self.parent_of: dict[str, tuple[str, bool]] = {}
+        for pid, syscall, args_str, ret_str in lines:
+            child_pid = _spawned_child_pid(syscall, ret_str)
+            if child_pid is not None:
+                self.parent_of[child_pid] = (pid, "CLONE_THREAD" in args_str)
+
+    def resolve_tgid(self, pid: str) -> str:
+        """Walk CLONE_THREAD links up to the thread-group leader."""
+        cur = pid
+        seen: set[str] = set()
+        while cur not in seen:
+            seen.add(cur)
+            link = self.parent_of.get(cur)
+            if link is None or not link[1]:
+                return cur
+            cur = link[0]
+        return cur
+
+    def parent_tgid(self, tgid: str) -> str | None:
+        link = self.parent_of.get(tgid)
+        return self.resolve_tgid(link[0]) if link is not None else None
+
+
 def parse_strace_per_scope(log_text: str, repo_root: Path, cwd: Path | None = None) -> dict[str, dict]:
-    """Parse a scope-marker-delimited strace log into per-scope IO summaries."""
+    """Parse a scope-marker-delimited strace log into per-scope IO summaries.
+
+    Pass 1 builds the process tree, because strace may log a child's syscalls before its parent's
+    `<... clone resumed>` line. Pass 2 attributes each syscall to the live scope of its thread group.
+    """
     repo_root = repo_root.resolve()
     base_cwd = (cwd or repo_root).resolve()
     per_scope: dict[str, dict] = {}
-    pid_cwd: dict[str, Path] = {}
+    tgid_cwd: dict[str, Path] = {}
     fd_to_abs: dict[tuple[str, str], Path] = {}
-    scope_stack: list[str] = []
+    tgid_scope_stacks: dict[str, list[str]] = {}
+    forked_scopes: dict[str, list[str]] = {}
+    seen_before_spawn_line: set[str] = set()
 
-    for pid, syscall, args_str, ret_str in _reassemble_strace_lines(log_text):
-        _update_cwd_and_fds(pid, syscall, args_str, ret_str, base_cwd, pid_cwd, fd_to_abs)
+    lines = _reassemble_strace_lines(log_text)
+    tree = _ProcessTree(lines)
+
+    def active_scopes(tgid: str) -> list[str]:
+        """Live scope of tgid, or for a forked child its fork-time scope plus the ancestor's live one.
+
+        Including the live ancestor scope covers children seen before their fork line resumes and
+        long-lived process pools reused by later tests.
+        """
+        keys: list[str] = []
+        seen: set[str] = set()
+        cur: str | None = tgid
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            stack = tgid_scope_stacks.get(cur)
+            if stack:
+                keys.append(stack[-1])
+                break
+            keys.extend(forked_scopes.get(cur, ()))
+            cur = tree.parent_tgid(cur)
+        return list(dict.fromkeys(keys))
+
+    def inherited_cwd(tgid: str) -> Path:
+        seen: set[str] = set()
+        cur: str | None = tgid
+        while cur is not None and cur not in seen:
+            if cur in tgid_cwd:
+                return tgid_cwd[cur]
+            seen.add(cur)
+            cur = tree.parent_tgid(cur)
+        return base_cwd
+
+    for pid, syscall, args_str, ret_str in lines:
+        tgid = tree.resolve_tgid(pid)
+        if tgid not in tgid_cwd:
+            tgid_cwd[tgid] = inherited_cwd(tgid)
+            seen_before_spawn_line.add(tgid)
+        _update_cwd_and_fds(tgid, syscall, args_str, ret_str, base_cwd, tgid_cwd, fd_to_abs)
+
+        child_pid = _spawned_child_pid(syscall, ret_str)
+        if child_pid is not None and "CLONE_THREAD" not in args_str:
+            forked_scopes[child_pid] = active_scopes(tgid)
+            # Keep a chdir the child already made if its syscalls were logged first
+            if child_pid in seen_before_spawn_line:
+                seen_before_spawn_line.discard(child_pid)
+            else:
+                tgid_cwd[child_pid] = tgid_cwd[tgid]
 
         if syscall in ("stat", "lstat", "newfstatat", "statx"):
             quoted = _QUOTED_RE.findall(args_str)
@@ -292,28 +375,29 @@ def parse_strace_per_scope(log_text: str, repo_root: Path, cwd: Path | None = No
                 raw_p = quoted[0]
                 if raw_p.startswith(_PUSH_MARKER_PREFIX):
                     key = raw_p[len(_PUSH_MARKER_PREFIX) :]
-                    scope_stack.append(key)
+                    tgid_scope_stacks.setdefault(tgid, []).append(key)
                     per_scope.setdefault(key, _empty_bucket())
                     continue
                 if raw_p.startswith(_POP_MARKER_PREFIX):
                     key = raw_p[len(_POP_MARKER_PREFIX) :]
-                    if scope_stack and scope_stack[-1] == key:
-                        scope_stack.pop()
-                    elif key in scope_stack:
-                        idx = len(scope_stack) - 1 - scope_stack[::-1].index(key)
-                        scope_stack.pop(idx)
+                    stack = tgid_scope_stacks.get(tgid)
+                    if stack:
+                        if stack[-1] == key:
+                            stack.pop()
+                        elif key in stack:
+                            idx = len(stack) - 1 - stack[::-1].index(key)
+                            stack.pop(idx)
                     continue
 
-        if scope_stack:
-            active_key = scope_stack[-1]
+        for active_key in active_scopes(tgid):
             _apply_syscall_line(
-                pid,
+                tgid,
                 syscall,
                 args_str,
                 ret_str,
                 repo_root,
                 base_cwd,
-                pid_cwd,
+                tgid_cwd,
                 fd_to_abs,
                 per_scope[active_key],
             )
@@ -347,14 +431,19 @@ def merge_strace_into_graph(
     scope_root: Path,
 ) -> None:
     """Merge per-test, per-fixture, per-file, and per-module OS-boundary strace IO into graph.json."""
-    from .runner import hash_dir_listing, hash_raw_file, safe_write_graph_json
+    from .runner import (
+        decode_graph_string_table,
+        hash_dir_listing,
+        hash_raw_file,
+        safe_write_graph_json,
+    )
 
     if not log_path.exists() or not marker_map_path.exists() or not graph_path.exists():
         return
     log_text = log_path.read_text(encoding="utf-8", errors="ignore")
     marker_meta: dict = json.loads(marker_map_path.read_text(encoding="utf-8"))
     per_scope = parse_strace_per_scope(log_text, git_root, scope_root)
-    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    graph = decode_graph_string_table(json.loads(graph_path.read_text(encoding="utf-8")))
 
     test_markers: dict[str, str] = marker_meta.get("tests", {})
     file_markers: dict[str, str] = marker_meta.get("files", {})

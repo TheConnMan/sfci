@@ -6,19 +6,46 @@ import type { VcsPort } from "../../domain/types.ts";
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
-function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
+function runGit(
+  cwd: string,
+  args: string[],
+  timeoutMs?: number,
+): { ok: boolean; stdout: string; stderr: string } {
   try {
     const stdout = execFileSync("git", args, {
       cwd,
       encoding: "utf-8",
       maxBuffer: GIT_MAX_BUFFER,
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: timeoutMs,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
     });
     return { ok: true, stdout, stderr: "" };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, stdout: "", stderr: msg };
   }
+}
+
+function commitObjectExists(repoRoot: string, commit: string): boolean {
+  return runGit(repoRoot, ["cat-file", "-e", `${commit}^{commit}`]).ok;
+}
+
+function originRemoteExists(repoRoot: string): boolean {
+  return runGit(repoRoot, ["remote", "get-url", "origin"]).ok;
+}
+
+/**
+ * Best-effort fetch of a missing commit from origin. Failures are ignored so
+ * callers can fail open when the object is still unreachable.
+ *
+ * Never pass `--depth` or `--filter` here: those flags mutate a full clone into
+ * a shallow or partial clone and can hide the shared history `merge-base` needs.
+ */
+function tryFetchCommit(repoRoot: string, commit: string): void {
+  if (process.env["SFCI_NO_GIT_FETCH"] === "1") return;
+  if (!originRemoteExists(repoRoot)) return;
+  runGit(repoRoot, ["fetch", "--no-tags", "origin", commit], 15_000);
 }
 
 function isIgnoredTransientPath(p: string): boolean {
@@ -84,10 +111,14 @@ export class GitVcsAdapter implements VcsPort {
 
   isCommitReachable(repoRoot: string, commit: string): boolean {
     if (!commit || !HEX_SHA_RE.test(commit)) return false;
-    const exists = runGit(repoRoot, ["cat-file", "-e", `${commit}^{commit}`]);
-    if (!exists.ok) return false;
-    const ancestor = runGit(repoRoot, ["merge-base", "--is-ancestor", commit, "HEAD"]);
-    return ancestor.ok;
+    if (!commitObjectExists(repoRoot, commit)) {
+      tryFetchCommit(repoRoot, commit);
+      if (!commitObjectExists(repoRoot, commit)) return false;
+    }
+    // Shared history is enough: git diff <baseCommit> compares that exact tree to
+    // the working tree, so files changed on either diverged side are included.
+    const mergeBase = runGit(repoRoot, ["merge-base", commit, "HEAD"]);
+    return mergeBase.ok && mergeBase.stdout.trim().length > 0;
   }
 
   getChangedFilesSince(repoRoot: string, baseCommit: string): string[] {

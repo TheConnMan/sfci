@@ -267,15 +267,71 @@ def find_leaked_secret_in_json(serialized: str) -> str | None:
     return None
 
 
+def decode_graph_string_table(graph: dict) -> dict:
+    """Resolve optional stringTable integer indices in test edge arrays back to strings in place."""
+    table = graph.pop("stringTable", None)
+    if not isinstance(table, list):
+        return graph
+    for t in graph.get("tests", []):
+        if not isinstance(t, dict):
+            continue
+        for field in ("modules", "functions", "assets", "envKeys", "dirReads"):
+            vals = t.get(field)
+            if isinstance(vals, list):
+                t[field] = [
+                    table[v] if isinstance(v, int) and 0 <= v < len(table) else v for v in vals
+                ]
+    return graph
+
+
+def encode_graph_string_table(graph: dict) -> dict:
+    """Return a compact wire copy of graph with repeated test edge strings interned into stringTable."""
+    table: list[str] = []
+    index_map: dict[str, int] = {}
+
+    def intern(val: str) -> int:
+        idx = index_map.get(val)
+        if idx is not None:
+            return idx
+        idx = len(table)
+        table.append(val)
+        index_map[val] = idx
+        return idx
+
+    encoded_tests = []
+    for t in graph.get("tests", []):
+        encoded_tests.append(
+            {
+                "id": t["id"],
+                "file": t["file"],
+                "name": t["name"],
+                "durationMs": t["durationMs"],
+                "modules": [intern(s) if isinstance(s, str) else s for s in t.get("modules", ())],
+                "functions": [intern(s) if isinstance(s, str) else s for s in t.get("functions", ())],
+                "assets": [intern(s) if isinstance(s, str) else s for s in t.get("assets", ())],
+                "envKeys": [intern(s) if isinstance(s, str) else s for s in t.get("envKeys", ())],
+                "dirReads": [intern(s) if isinstance(s, str) else s for s in t.get("dirReads", ())],
+                "unskippable": t["unskippable"],
+            }
+        )
+
+    out = dict(graph)
+    out["stringTable"] = table
+    out["tests"] = encoded_tests
+    return out
+
+
 def safe_write_graph_json(graph_path: Path, graph: dict) -> bool:
-    """Scrub, verify zero secret leakage in final JSON, and write graph_path.
+    """Scrub, intern repeated edge strings, verify zero secret leakage, and write graph_path.
 
     On a residual leak or benign collision (e.g. POSTGRES_PASSWORD=postgres matching src/postgres.js),
     logs a clear warning naming only the key (never the value), removes graph_path, and returns False
     so the build fails open cleanly without crashing.
     """
+    decode_graph_string_table(graph)
     scrub_secret_values_in_graph(graph)
-    payload = json.dumps(graph, indent=2) + "\n"
+    encoded = encode_graph_string_table(graph)
+    payload = json.dumps(encoded, separators=(",", ":")) + "\n"
     leaked_key = find_leaked_secret_in_json(payload)
     if leaked_key is not None:
         sys.stderr.write(
@@ -555,10 +611,11 @@ def _emit_strace_scope(action: str, key: str) -> None:
 class PythonTracer:
     """Drop-in per-test dependency recorder for Python 3.12+."""
 
-    def __init__(self, scope_root: Path, git_root: Path | None = None):
+    def __init__(self, scope_root: Path, git_root: Path | None = None, marker_prefix: str = ""):
         self.scope_root = scope_root.resolve()
         self.repo_root = (git_root or get_git_root(self.scope_root)).resolve()
         self.root_str = str(self.repo_root)
+        self._marker_prefix = marker_prefix
         self._active = False
         self._in_collection = False
         self._in_hook = False
@@ -1011,7 +1068,7 @@ class PythonTracer:
                 return orig_exec_module(loader_self, module)
 
             frame = tracer.push_dep_frame()
-            mkey = f"mod:{tracer._mod_strace_idx}"
+            mkey = f"{tracer._marker_prefix}mod:{tracer._mod_strace_idx}"
             tracer._mod_strace_idx += 1
             tracer._mod_strace_markers[mkey] = rel
             if Path(rel).name == "conftest.py":

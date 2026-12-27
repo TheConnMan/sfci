@@ -111,6 +111,21 @@ describe("RustAstHasher soundness", () => {
     assert.ok(h.functions["tricky"]);
   });
 
+  it("handles macro_rules! definitions containing fn $ident metavariables", async () => {
+    const code = [
+      "macro_rules! def_bench {",
+      "  ($fname:ident) => (",
+      "    pub fn $fname() -> usize { 42 }",
+      "  );",
+      "}",
+      "pub fn helper() -> usize { 1 }",
+    ].join("\n");
+    const h = await hasher.hashSource("benches/buf.rs", code);
+    assert.ok(h.functions["helper"]);
+    const mutated = code.replace("42", "99");
+    assert.notEqual((await hasher.hashSource("benches/buf.rs", mutated)).module, h.module);
+  });
+
   it("throws on syntax/parse errors so the selector fails open", async () => {
     await assert.rejects(() => hasher.hashSource("src/bad.rs", "pub fn broken( { 1 }"));
     await assert.rejects(() => hasher.hashSource("src/bad.rs", "pub fn unclosed() { let x = 1;"));

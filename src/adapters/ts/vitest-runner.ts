@@ -80,14 +80,184 @@ const JS_TS_EXTS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"
 const IMPORT_RE =
   /(?:import|export)\s+(?:[^"'()]*?\s+from\s+)?["']([^"']+)["']|require\s*\(\s*["']([^"']+)["']\s*\)/g;
 
+function stripJsonComments(text: string): string {
+  let out = "";
+  let inStr = false;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    const next = text[i + 1];
+    if (inStr) {
+      out += ch;
+      if (ch === "\\" && next !== undefined) {
+        out += next;
+        i++;
+      } else if (ch === quote) {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = true;
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+interface TsPathRule {
+  pattern: string;
+  targets: string[];
+  baseDir: string;
+}
+
+interface LoadedTsPaths {
+  baseUrlDir?: string | undefined;
+  rules: TsPathRule[];
+}
+
+function resolveTsExtendsPath(fromFile: string, ext: string): string | undefined {
+  const dir = NodePath.dirname(fromFile);
+  if (ext.startsWith(".") || NodePath.isAbsolute(ext)) {
+    const base = NodePath.resolve(dir, ext);
+    if (NodeFS.existsSync(base) && NodeFS.statSync(base).isFile()) return base;
+    if (NodeFS.existsSync(`${base}.json`)) return `${base}.json`;
+    const nested = NodePath.join(base, "tsconfig.json");
+    if (NodeFS.existsSync(nested)) return nested;
+    return undefined;
+  }
+  let cur = dir;
+  while (true) {
+    const nm = NodePath.join(cur, "node_modules", ext);
+    if (NodeFS.existsSync(nm) && NodeFS.statSync(nm).isFile()) return nm;
+    if (NodeFS.existsSync(`${nm}.json`)) return `${nm}.json`;
+    const pkgTsconfig = NodePath.join(nm, "tsconfig.json");
+    if (NodeFS.existsSync(pkgTsconfig)) return pkgTsconfig;
+    const parent = NodePath.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return undefined;
+}
+
+function loadTsPathsFromFile(filePath: string, seen: Set<string>): LoadedTsPaths {
+  const abs = NodePath.resolve(filePath);
+  if (seen.has(abs) || !NodeFS.existsSync(abs)) return { rules: [] };
+  seen.add(abs);
+  try {
+    const parsed: unknown = JSON.parse(stripJsonComments(NodeFS.readFileSync(abs, "utf-8")));
+    if (!isRecord(parsed)) return { rules: [] };
+    let baseUrlDir: string | undefined;
+    const rules: TsPathRule[] = [];
+    const ext = parsed["extends"];
+    const extList = typeof ext === "string" ? [ext] : Array.isArray(ext) ? ext : [];
+    for (const item of extList) {
+      if (typeof item !== "string") continue;
+      const parentPath = resolveTsExtendsPath(abs, item);
+      if (!parentPath) continue;
+      const parentLoaded = loadTsPathsFromFile(parentPath, seen);
+      if (parentLoaded.baseUrlDir) baseUrlDir = parentLoaded.baseUrlDir;
+      rules.push(...parentLoaded.rules);
+    }
+    const co = parsed["compilerOptions"];
+    if (isRecord(co)) {
+      const cfgDir = NodePath.dirname(abs);
+      if (typeof co["baseUrl"] === "string") {
+        baseUrlDir = NodePath.resolve(cfgDir, co["baseUrl"]);
+      }
+      const pathsObj = co["paths"];
+      if (isRecord(pathsObj)) {
+        const ruleBase = baseUrlDir ?? cfgDir;
+        const ownRules: TsPathRule[] = [];
+        for (const [pattern, rawTargets] of Object.entries(pathsObj)) {
+          if (!Array.isArray(rawTargets)) continue;
+          const targets = rawTargets.filter((t): t is string => typeof t === "string");
+          if (targets.length > 0) {
+            ownRules.push({ pattern, targets, baseDir: ruleBase });
+          }
+        }
+        rules.unshift(...ownRules);
+      }
+    }
+    return { baseUrlDir, rules };
+  } catch {
+    return { rules: [] };
+  }
+}
+
+function extractConditionalTargets(entry: unknown): string[] {
+  if (typeof entry === "string") return [entry];
+  if (Array.isArray(entry)) {
+    const out: string[] = [];
+    for (const item of entry) out.push(...extractConditionalTargets(item));
+    return out;
+  }
+  if (isRecord(entry)) {
+    const out: string[] = [];
+    for (const key of ["import", "default", "node", "require", "types"]) {
+      if (Object.hasOwn(entry, key)) {
+        out.push(...extractConditionalTargets(entry[key]));
+      }
+    }
+    for (const [key, val] of Object.entries(entry)) {
+      if (!["import", "default", "node", "require", "types"].includes(key)) {
+        out.push(...extractConditionalTargets(val));
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
 function computeStaticTransitiveJsClosure(gitRoot: string, startRel: string): Set<string> {
   const visited = new Set<string>();
   const queue = [startRel];
+  let realGitRoot = NodePath.resolve(gitRoot);
+  try {
+    if (NodeFS.existsSync(realGitRoot)) realGitRoot = NodeFS.realpathSync(realGitRoot);
+  } catch {
+    // keep lexical gitRoot
+  }
 
-  const resolveRel = (fromRel: string, spec: string): string | undefined => {
-    if (!spec.startsWith(".")) return undefined;
-    const baseDir = NodePath.dirname(NodePath.join(gitRoot, fromRel));
-    const rawTarget = NodePath.resolve(baseDir, spec);
+  const tsconfigCache = new Map<string, LoadedTsPaths>();
+  const pkgJsonCache = new Map<string, Record<string, unknown> | null>();
+
+  const toCleanRel = (absFile: string): string | undefined => {
+    let resolved = absFile;
+    try {
+      resolved = NodeFS.realpathSync(absFile);
+    } catch {
+      // keep lexical path
+    }
+    const rel = NodePath.relative(realGitRoot, resolved).replaceAll("\\", "/");
+    if (
+      !rel ||
+      rel.startsWith("..") ||
+      rel.startsWith("node_modules/") ||
+      rel.includes("/node_modules/") ||
+      rel.startsWith(".git/") ||
+      rel.startsWith(".sfci/")
+    ) {
+      return undefined;
+    }
+    return rel;
+  };
+
+  const tryFileCandidate = (rawTarget: string): string | undefined => {
     const candidates: string[] = [rawTarget];
     if (/\.[cm]?js$/i.test(rawTarget)) {
       candidates.push(rawTarget.replace(/\.js$/i, ".ts"), rawTarget.replace(/\.js$/i, ".tsx"));
@@ -99,17 +269,204 @@ function computeStaticTransitiveJsClosure(gitRoot: string, startRel: string): Se
     }
     for (const c of candidates) {
       if (NodeFS.existsSync(c) && NodeFS.statSync(c).isFile()) {
-        const rel = NodePath.relative(gitRoot, c).replaceAll("\\", "/");
-        if (
-          !rel.startsWith("..") &&
-          !rel.startsWith("node_modules/") &&
-          !rel.includes("/node_modules/")
-        ) {
-          return rel;
-        }
+        const rel = toCleanRel(c);
+        if (rel) return rel;
       }
     }
     return undefined;
+  };
+
+  const readPkgJson = (dir: string): Record<string, unknown> | null => {
+    if (pkgJsonCache.has(dir)) return pkgJsonCache.get(dir) ?? null;
+    const p = NodePath.join(dir, "package.json");
+    if (!NodeFS.existsSync(p) || !NodeFS.statSync(p).isFile()) {
+      pkgJsonCache.set(dir, null);
+      return null;
+    }
+    try {
+      const parsed: unknown = JSON.parse(NodeFS.readFileSync(p, "utf-8"));
+      const rec = isRecord(parsed) ? parsed : null;
+      pkgJsonCache.set(dir, rec);
+      return rec;
+    } catch {
+      pkgJsonCache.set(dir, null);
+      return null;
+    }
+  };
+
+  const findNearestTsPaths = (startDir: string): LoadedTsPaths => {
+    let cur = startDir;
+    while (true) {
+      const cfg = NodePath.join(cur, "tsconfig.json");
+      if (NodeFS.existsSync(cfg) && NodeFS.statSync(cfg).isFile()) {
+        let cached = tsconfigCache.get(cfg);
+        if (!cached) {
+          cached = loadTsPathsFromFile(cfg, new Set());
+          tsconfigCache.set(cfg, cached);
+        }
+        return cached;
+      }
+      if (cur === realGitRoot) break;
+      const parent = NodePath.dirname(cur);
+      if (parent === cur || !parent.startsWith(realGitRoot)) break;
+      cur = parent;
+    }
+    return { rules: [] };
+  };
+
+  const resolvePackageImports = (baseDir: string, spec: string): string | undefined => {
+    let cur = baseDir;
+    while (true) {
+      const pkg = readPkgJson(cur);
+      if (pkg && isRecord(pkg["imports"])) {
+        const importsMap = pkg["imports"];
+        for (const [pattern, rawTarget] of Object.entries(importsMap)) {
+          const starIdx = pattern.indexOf("*");
+          let matched: string | undefined;
+          if (starIdx === -1) {
+            if (pattern === spec) matched = "";
+          } else {
+            const prefix = pattern.slice(0, starIdx);
+            const suffix = pattern.slice(starIdx + 1);
+            if (
+              spec.startsWith(prefix) &&
+              spec.endsWith(suffix) &&
+              spec.length >= prefix.length + suffix.length
+            ) {
+              matched = spec.slice(prefix.length, spec.length - suffix.length);
+            }
+          }
+          if (matched === undefined) continue;
+          for (const target of extractConditionalTargets(rawTarget)) {
+            if (!target.startsWith(".")) continue;
+            const subst = starIdx === -1 ? target : target.replace("*", matched);
+            const found = tryFileCandidate(NodePath.resolve(cur, subst));
+            if (found) return found;
+          }
+        }
+        return undefined;
+      }
+      if (cur === realGitRoot) break;
+      const parent = NodePath.dirname(cur);
+      if (parent === cur || !parent.startsWith(realGitRoot)) break;
+      cur = parent;
+    }
+    return undefined;
+  };
+
+  const resolveTsAlias = (baseDir: string, spec: string): string | undefined => {
+    const loaded = findNearestTsPaths(baseDir);
+    for (const rule of loaded.rules) {
+      const starIdx = rule.pattern.indexOf("*");
+      let matched: string | undefined;
+      if (starIdx === -1) {
+        if (rule.pattern === spec) matched = "";
+      } else {
+        const prefix = rule.pattern.slice(0, starIdx);
+        const suffix = rule.pattern.slice(starIdx + 1);
+        if (
+          spec.startsWith(prefix) &&
+          spec.endsWith(suffix) &&
+          spec.length >= prefix.length + suffix.length
+        ) {
+          matched = spec.slice(prefix.length, spec.length - suffix.length);
+        }
+      }
+      if (matched === undefined) continue;
+      for (const target of rule.targets) {
+        const subst = starIdx === -1 ? target : target.replace("*", matched);
+        const found = tryFileCandidate(NodePath.resolve(rule.baseDir, subst));
+        if (found) return found;
+      }
+    }
+    if (loaded.baseUrlDir) {
+      const found = tryFileCandidate(NodePath.resolve(loaded.baseUrlDir, spec));
+      if (found) return found;
+    }
+    return undefined;
+  };
+
+  const resolveWorkspacePackage = (baseDir: string, spec: string): string | undefined => {
+    const parts = spec.split("/");
+    let pkgName: string;
+    let subpath: string;
+    if (spec.startsWith("@")) {
+      if (parts.length < 2) return undefined;
+      pkgName = `${parts[0]}/${parts[1]}`;
+      subpath = parts.slice(2).join("/");
+    } else {
+      pkgName = parts[0] ?? "";
+      subpath = parts.slice(1).join("/");
+    }
+    if (!pkgName) return undefined;
+    let cur = baseDir;
+    while (true) {
+      const nmPkg = NodePath.join(cur, "node_modules", pkgName);
+      if (NodeFS.existsSync(nmPkg)) {
+        try {
+          const realPkg = NodeFS.realpathSync(nmPkg);
+          const relPkg = NodePath.relative(realGitRoot, realPkg).replaceAll("\\", "/");
+          if (
+            relPkg &&
+            !relPkg.startsWith("..") &&
+            !relPkg.startsWith("node_modules/") &&
+            !relPkg.includes("/node_modules/")
+          ) {
+            if (subpath) {
+              const direct = tryFileCandidate(NodePath.join(realPkg, subpath));
+              if (direct) return direct;
+            }
+            const pkgJson = readPkgJson(realPkg);
+            if (pkgJson) {
+              const exportsField = pkgJson["exports"];
+              const exportKey = subpath ? `./${subpath}` : ".";
+              if (isRecord(exportsField) && Object.hasOwn(exportsField, exportKey)) {
+                for (const target of extractConditionalTargets(exportsField[exportKey])) {
+                  const found = tryFileCandidate(NodePath.resolve(realPkg, target));
+                  if (found) return found;
+                }
+              } else if (!subpath && typeof exportsField === "string") {
+                const found = tryFileCandidate(NodePath.resolve(realPkg, exportsField));
+                if (found) return found;
+              }
+              if (!subpath) {
+                for (const field of ["module", "main"]) {
+                  const entry = pkgJson[field];
+                  if (typeof entry === "string") {
+                    const found = tryFileCandidate(NodePath.resolve(realPkg, entry));
+                    if (found) return found;
+                  }
+                }
+              }
+            }
+            if (!subpath) {
+              const idx = tryFileCandidate(NodePath.join(realPkg, "index"));
+              if (idx) return idx;
+            }
+          }
+        } catch {
+          // ignore realpath errors
+        }
+        return undefined;
+      }
+      if (cur === realGitRoot) break;
+      const parent = NodePath.dirname(cur);
+      if (parent === cur || !parent.startsWith(realGitRoot)) break;
+      cur = parent;
+    }
+    return undefined;
+  };
+
+  const resolveSpec = (fromRel: string, spec: string): string | undefined => {
+    const baseDir = NodePath.dirname(NodePath.join(realGitRoot, fromRel));
+    if (spec.startsWith(".")) {
+      return tryFileCandidate(NodePath.resolve(baseDir, spec));
+    }
+    if (spec.startsWith("#")) {
+      return resolvePackageImports(baseDir, spec);
+    }
+    if (spec.startsWith("node:")) return undefined;
+    return resolveTsAlias(baseDir, spec) ?? resolveWorkspacePackage(baseDir, spec);
   };
 
   while (queue.length > 0) {
@@ -117,7 +474,7 @@ function computeStaticTransitiveJsClosure(gitRoot: string, startRel: string): Se
     if (!rel || visited.has(rel)) continue;
     visited.add(rel);
     if (!/\.[cm]?[jt]sx?$/i.test(rel)) continue;
-    const full = NodePath.join(gitRoot, rel);
+    const full = NodePath.join(realGitRoot, rel);
     if (!NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) continue;
     let src = "";
     try {
@@ -128,7 +485,7 @@ function computeStaticTransitiveJsClosure(gitRoot: string, startRel: string): Se
     for (const m of src.matchAll(IMPORT_RE)) {
       const spec = m[1] ?? m[2];
       if (!spec) continue;
-      const target = resolveRel(rel, spec);
+      const target = resolveSpec(rel, spec);
       if (target && !visited.has(target)) queue.push(target);
     }
   }
@@ -235,9 +592,31 @@ export function computeVitestConfigFingerprint(scopeRoot: string, explicitConfig
   return `${rel}:${hashRawFile(resolved)}`;
 }
 
-function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?: string): string {
+function extractRequestedVitestProjects(extraArgs: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < extraArgs.length; i++) {
+    const arg = extraArgs[i] ?? "";
+    if (arg === "--project" && i + 1 < extraArgs.length) {
+      const val = extraArgs[i + 1];
+      if (val) out.push(val);
+      i++;
+    } else if (arg.startsWith("--project=")) {
+      const val = arg.slice("--project=".length);
+      if (val) out.push(val);
+    }
+  }
+  return out;
+}
+
+function writeWrapperConfig(
+  shardDir: string,
+  absScope: string,
+  explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
+): string {
   const existing = findVitestConfig(absScope, explicitConfig);
   const configDir = existing ? NodePath.dirname(existing) : absScope;
+  const requestedProjects = extractRequestedVitestProjects(extraVitestArgs);
 
   const wrapperPath = NodePath.join(shardDir, "sfci.vitest.config.mjs");
   const metaPath = NodePath.join(shardDir, "config-meta.json");
@@ -251,6 +630,7 @@ function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?:
     `const existingConfig = ${JSON.stringify(existing ?? null)};`,
     `const sfciRoot = ${JSON.stringify(SFCI_ROOT)};`,
     `const metaPath = ${JSON.stringify(metaPath)};`,
+    `const requestedProjects = ${JSON.stringify(requestedProjects)};`,
     `async function loadUserConfig(env) {`,
     `  if (!existingConfig) return {};`,
     `  for (const base of [configDir, absScope, sfciRoot]) {`,
@@ -272,10 +652,54 @@ function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?:
     `export default async function sfciVitestConfig(env) {`,
     `  const resolved = await loadUserConfig(env);`,
     `  const testObj = resolved?.test ?? {};`,
-    `  const prevSetup = testObj.setupFiles;`,
-    `  const rawList = Array.isArray(prevSetup) ? [...prevSetup] : prevSetup ? [prevSetup] : [];`,
-    `  const setupList = rawList.map((f) => (typeof f === "string" && !NodePath.isAbsolute(f) ? NodePath.resolve(configDir, f) : f));`,
-    `  setupList.unshift(${JSON.stringify(VITEST_SETUP)});`,
+    `  const vitestSetup = ${JSON.stringify(VITEST_SETUP)};`,
+    `  const normalizeSetupFiles = (prevSetup, baseDir) => {`,
+    `    const rawList = Array.isArray(prevSetup) ? [...prevSetup] : prevSetup ? [prevSetup] : [];`,
+    `    const list = rawList.map((f) => (typeof f === "string" && !NodePath.isAbsolute(f) ? NodePath.resolve(baseDir, f) : f));`,
+    `    if (!list.includes(vitestSetup)) list.unshift(vitestSetup);`,
+    `    return list;`,
+    `  };`,
+    `  const effectiveIsolate = testObj.isolate ?? true;`,
+    `  let hasNonIsolatedProject = effectiveIsolate === false;`,
+    `  let hasExternalProjects = false;`,
+    `  const inlineProjectNames = new Set();`,
+    `  const patchProjectList = (rawProjects) => {`,
+    `    if (!Array.isArray(rawProjects)) return rawProjects;`,
+    `    const patched = [];`,
+    `    for (const proj of rawProjects) {`,
+    `      if (typeof proj === "string") {`,
+    `        if (requestedProjects.length === 0) hasExternalProjects = true;`,
+    `        patched.push(proj);`,
+    `        continue;`,
+    `      }`,
+    `      if (proj && typeof proj === "object" && !Array.isArray(proj)) {`,
+    `        const projDir = typeof proj.root === "string" ? NodePath.resolve(configDir, proj.root) : configDir;`,
+    `        const projTest = proj.test && typeof proj.test === "object" ? proj.test : {};`,
+    `        if (typeof projTest.name === "string" && projTest.name) inlineProjectNames.add(projTest.name);`,
+    `        const projIsolate = projTest.isolate ?? effectiveIsolate;`,
+    `        if (projIsolate === false) hasNonIsolatedProject = true;`,
+    `        const projSetupFiles = proj.extends === true ? (Array.isArray(projTest.setupFiles) ? [...projTest.setupFiles] : projTest.setupFiles ? [projTest.setupFiles] : []).map((f) => (typeof f === "string" && !NodePath.isAbsolute(f) ? NodePath.resolve(projDir, f) : f)) : normalizeSetupFiles(projTest.setupFiles, projDir);`,
+    `        patched.push({`,
+    `          ...proj,`,
+    `          test: {`,
+    `            ...projTest,`,
+    `            isolate: projIsolate,`,
+    `            setupFiles: projSetupFiles,`,
+    `          },`,
+    `        });`,
+    `        continue;`,
+    `      }`,
+    `      patched.push(proj);`,
+    `    }`,
+    `    if (requestedProjects.length > 0 && rawProjects.some((p) => typeof p === "string")) {`,
+    `      const allRequestedInline = requestedProjects.every((name) => inlineProjectNames.has(name));`,
+    `      if (!allRequestedInline) hasExternalProjects = true;`,
+    `    }`,
+    `    return patched;`,
+    `  };`,
+    `  const setupList = normalizeSetupFiles(testObj.setupFiles, configDir);`,
+    `  const patchedProjects = patchProjectList(testObj.projects);`,
+    `  const patchedWorkspace = patchProjectList(testObj.workspace);`,
     `  const rawGlobalSetup = testObj.globalSetup;`,
     `  const globalSetupList = (Array.isArray(rawGlobalSetup) ? rawGlobalSetup : rawGlobalSetup ? [rawGlobalSetup] : [])`,
     `    .filter((f) => typeof f === "string")`,
@@ -283,9 +707,12 @@ function writeWrapperConfig(shardDir: string, absScope: string, explicitConfig?:
     `  const resolvedTestDir = typeof testObj.dir === "string" ? NodePath.resolve(configDir, testObj.dir) : absScope;`,
     `  const sequenceHooks = testObj.sequence && typeof testObj.sequence.hooks === "string" ? testObj.sequence.hooks : null;`,
     `  try {`,
-    `    NodeFS.writeFileSync(metaPath, JSON.stringify({ globalSetup: globalSetupList, existingConfig, sequenceHooks, resolvedTestDir }), "utf-8");`,
+    `    NodeFS.writeFileSync(metaPath, JSON.stringify({ globalSetup: globalSetupList, existingConfig, sequenceHooks, resolvedTestDir, isolate: effectiveIsolate, hasNonIsolatedProject, hasExternalProjects }), "utf-8");`,
     `  } catch {}`,
-    `  return { ...resolved, root: resolved?.root ?? absScope, test: { ...testObj, isolate: true, dir: resolvedTestDir, setupFiles: setupList } };`,
+    `  const nextTest = { ...testObj, isolate: effectiveIsolate, dir: resolvedTestDir, setupFiles: setupList, coverage: { ...(testObj.coverage && typeof testObj.coverage === "object" ? testObj.coverage : {}), enabled: false } };`,
+    `  if (patchedProjects !== undefined) nextTest.projects = patchedProjects;`,
+    `  if (patchedWorkspace !== undefined) nextTest.workspace = patchedWorkspace;`,
+    `  return { ...resolved, root: resolved?.root ?? absScope, test: nextTest };`,
     `}`,
   ];
   NodeFS.writeFileSync(wrapperPath, `${lines.join("\n")}\n`, "utf-8");
@@ -296,11 +723,15 @@ function listVitestFilesViaCli(
   absScope: string,
   absGit: string,
   explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
 ): string[] | undefined {
   const vitestCmd = resolveVitestCommand(absScope);
   const args = [...vitestCmd.prefix, "list", "--filesOnly", "--json"];
   if (explicitConfig) {
     args.push("--config", NodePath.resolve(absScope, explicitConfig));
+  }
+  if (extraVitestArgs.length > 0) {
+    args.push(...extraVitestArgs);
   }
   const proc = spawnSync(vitestCmd.bin, args, {
     cwd: absScope,
@@ -340,10 +771,11 @@ export function discoverVitestTestFiles(
   scopeRoot: string,
   gitRoot: string,
   explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
 ): string[] {
   const absScope = NodePath.resolve(scopeRoot);
   const absGit = NodePath.resolve(gitRoot);
-  const fromCli = listVitestFilesViaCli(absScope, absGit, explicitConfig);
+  const fromCli = listVitestFilesViaCli(absScope, absGit, explicitConfig, extraVitestArgs);
   if (fromCli !== undefined) return fromCli;
 
   const out: string[] = [];
@@ -374,9 +806,10 @@ export function reconcileVitestTests(
   gitRoot: string,
   graph: DependencyGraph | undefined,
   explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
 ): DiscoveredTest[] {
   const absGit = NodePath.resolve(gitRoot);
-  const diskFiles = discoverVitestTestFiles(scopeRoot, gitRoot, explicitConfig);
+  const diskFiles = discoverVitestTestFiles(scopeRoot, gitRoot, explicitConfig, extraVitestArgs);
   if (!graph) {
     return diskFiles.map((f) => ({ id: `${f}::<file>`, file: f, name: f }));
   }
@@ -407,6 +840,7 @@ export async function recordVitestGraph(
   scopeRoot: string,
   graphPath: string,
   explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
 ): Promise<DependencyGraph> {
   const absScope = NodePath.resolve(scopeRoot);
   const vcs = new GitVcsAdapter();
@@ -415,7 +849,7 @@ export async function recordVitestGraph(
 
   const shardDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-vitest-shards-"));
   const vitestCmd = resolveVitestCommand(absScope);
-  const wrapperConfig = writeWrapperConfig(shardDir, absScope, explicitConfig);
+  const wrapperConfig = writeWrapperConfig(shardDir, absScope, explicitConfig, extraVitestArgs);
   const jsonReportPath = NodePath.join(shardDir, "vitest-report.json");
 
   try {
@@ -429,6 +863,7 @@ export async function recordVitestGraph(
         "--reporter=default",
         "--reporter=json",
         `--outputFile=${jsonReportPath}`,
+        ...extraVitestArgs,
       ],
       {
         cwd: absScope,
@@ -469,6 +904,7 @@ export async function recordVitestGraph(
     let configMetaGlobalSetup: string[] = [];
     let configMetaExisting: string | undefined;
     let sequenceHooksList = false;
+    let hasExternalProjects = false;
     const metaPath = NodePath.join(shardDir, "config-meta.json");
     if (NodeFS.existsSync(metaPath)) {
       try {
@@ -485,6 +921,9 @@ export async function recordVitestGraph(
           if (metaRaw["sequenceHooks"] === "list") {
             sequenceHooksList = true;
           }
+          if (metaRaw["hasExternalProjects"] === true) {
+            hasExternalProjects = true;
+          }
         }
       } catch {
         // ignore malformed config meta
@@ -499,7 +938,7 @@ export async function recordVitestGraph(
       );
       tests.push(...parseShardTests(parsed));
     }
-    if (sequenceHooksList) {
+    if (sequenceHooksList || hasExternalProjects) {
       for (const t of tests) {
         t.unskippable = true;
       }
@@ -581,6 +1020,9 @@ export async function recordVitestGraph(
     const globalHashes: Record<string, string> = {
       ...collectGlobalFileHashes(gitRoot, absScope, JS_GLOBAL_FILES),
       "config:vitest": computeVitestConfigFingerprint(absScope, explicitConfig),
+      ...(extraVitestArgs.length > 0
+        ? { "config:vitest-args": extraVitestArgs.join(" ").trim() }
+        : {}),
       "runtime:node": process.version,
       "runtime:os": process.platform,
       "runtime:arch": process.arch,
@@ -635,6 +1077,7 @@ export function runVitestFiles(
   gitRoot: string,
   files?: string[],
   explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
 ): VitestRunResult {
   const absScope = NodePath.resolve(scopeRoot);
   const absGit = NodePath.resolve(gitRoot);
@@ -654,12 +1097,30 @@ export function runVitestFiles(
       args.push("--config", NodePath.resolve(absScope, explicitConfig));
     }
     if (files && files.length > 0) {
+      // Forward only flag arguments (e.g. --project main, --coverage.enabled=false) alongside explicit files
+      for (let i = 0; i < extraVitestArgs.length; i++) {
+        const a = extraVitestArgs[i] ?? "";
+        if (a.startsWith("-")) {
+          args.push(a);
+          if (
+            !a.includes("=") &&
+            i + 1 < extraVitestArgs.length &&
+            !(extraVitestArgs[i + 1] ?? "").startsWith("-")
+          ) {
+            args.push(extraVitestArgs[i + 1] ?? "");
+            i++;
+          }
+        }
+      }
       // Convert gitRoot-relative paths to scopeRoot-relative paths for Vitest CLI
       const scopeFiles = files.map((f) =>
         NodePath.relative(absScope, NodePath.join(absGit, f)).replaceAll("\\", "/"),
       );
       args.push(...scopeFiles);
     } else {
+      if (extraVitestArgs.length > 0) {
+        args.push(...extraVitestArgs);
+      }
       // On full runs in a monorepo subpackage whose config lives in a parent directory,
       // pass --dir matching scopeRoot so sibling packages are not accidentally run.
       const existing = findVitestConfig(absScope, explicitConfig);

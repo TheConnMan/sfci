@@ -2,7 +2,7 @@ name: "sfci"
 description: "Stupid fast and simple CI. Test only what changed."
 inputs:
   mode:
-    description: "auto (record on default branch, select on PR), record, or select"
+    description: "auto (record on default branch, select on PR), record, select, or audit"
     required: false
     default: "auto"
   language:
@@ -37,6 +37,10 @@ inputs:
     description: "Optional path to vitest/vite config relative to scope"
     required: false
     default: ""
+  vitest-args:
+    description: "Optional extra space-separated arguments forwarded to vitest (e.g. --project main)"
+    required: false
+    default: ""
   pytest-args:
     description: "Optional extra space-separated arguments forwarded to pytest"
     required: false
@@ -55,7 +59,7 @@ inputs:
     default: ""
 outputs:
   mode:
-    description: "Effective execution mode (record or select)"
+    description: "Effective execution mode (record, select, or audit)"
     value: ${{ steps.sfci.outputs.mode }}
   run-all:
     description: "true when sfci ran the full suite (record mode or fail-open)"
@@ -75,9 +79,97 @@ outputs:
   wall-seconds:
     description: "Wall-clock seconds spent in sfci"
     value: ${{ steps.sfci.outputs.wall-seconds }}
+  audit-escapes:
+    description: "Number of merge-queue audit escapes (failing tests PR selection would have skipped)"
+    value: ${{ steps.sfci.outputs.audit-escapes }}
+  audit-passed:
+    description: "true when merge-queue audit found zero selection escapes"
+    value: ${{ steps.sfci.outputs.audit-passed }}
 runs:
   using: "composite"
   steps:
+    - name: Restore private Node.js cache
+      id: node-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/sfci-node
+        key: sfci-private-node-v22.21.1-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Check Node.js runtime
+      id: node-check
+      shell: bash
+      run: |
+        set -euo pipefail
+        version_ok() {
+          local bin="$1"
+          local ver major minor
+          ver="$("$bin" -v 2>/dev/null || true)"
+          major="$(printf '%s' "$ver" | sed -E 's/^v([0-9]+)\..*/\1/')"
+          minor="$(printf '%s' "$ver" | sed -E 's/^v[0-9]+\.([0-9]+).*/\2/')"
+          if [ -n "$major" ] && [ -n "$minor" ] && { [ "$major" -gt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -ge 18 ]; }; }; then
+            return 0
+          fi
+          return 1
+        }
+        emit_node() {
+          echo "node_bin=$1" >> "$GITHUB_OUTPUT"
+          echo "private_node=$2" >> "$GITHUB_OUTPUT"
+        }
+
+        if command -v node >/dev/null 2>&1 && version_ok "$(command -v node)"; then
+          emit_node "$(command -v node)" "false"
+          exit 0
+        fi
+
+        TOOL_CACHE="${RUNNER_TOOL_CACHE:-}"
+        if [ -n "$TOOL_CACHE" ]; then
+          shopt -s nullglob
+          for cand in "$TOOL_CACHE"/node/22.*/bin/node "$TOOL_CACHE"/node/22.*/*/bin/node \
+                      "$TOOL_CACHE"/node/24.*/bin/node "$TOOL_CACHE"/node/24.*/*/bin/node; do
+            if [ -x "$cand" ] && version_ok "$cand"; then
+              emit_node "$cand" "false"
+              exit 0
+            fi
+          done
+        fi
+
+        DEST="${{ runner.temp }}/sfci-node"
+        if [ -x "$DEST/bin/node" ] && version_ok "$DEST/bin/node"; then
+          emit_node "$DEST/bin/node" "true"
+          exit 0
+        fi
+
+        NODE_DIST="v22.21.1"
+        ARCH="$(uname -m)"
+        case "$ARCH" in
+          x86_64|amd64) NODE_ARCH="x64" ;;
+          aarch64|arm64) NODE_ARCH="arm64" ;;
+          *)
+            echo "::error::sfci cannot provision Node.js 22 on unsupported architecture ${ARCH}"
+            exit 1
+            ;;
+        esac
+        TMP_DL="${{ runner.temp }}/sfci-node-dl"
+        mkdir -p "$TMP_DL"
+        curl -fsSL "https://nodejs.org/dist/${NODE_DIST}/node-${NODE_DIST}-linux-${NODE_ARCH}.tar.xz" \
+          -o "$TMP_DL/node.tar.xz"
+        tar -xJf "$TMP_DL/node.tar.xz" -C "$TMP_DL"
+        rm -rf "$DEST"
+        mv "$TMP_DL/node-${NODE_DIST}-linux-${NODE_ARCH}" "$DEST"
+        rm -rf "$TMP_DL"
+        if [ ! -x "$DEST/bin/node" ] || ! version_ok "$DEST/bin/node"; then
+          echo "::error::sfci failed to provision a private Node.js >= 22.18.0"
+          exit 1
+        fi
+        emit_node "$DEST/bin/node" "true"
+
+    - name: Save private Node.js cache
+      if: steps.node-check.outputs.private_node == 'true' && steps.node-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/sfci-node
+        key: sfci-private-node-v22.21.1-${{ runner.os }}-${{ runner.arch }}
+
     - name: Compute sfci cache metadata
       id: meta
       shell: bash
@@ -87,17 +179,20 @@ runs:
         SFCI_GRAPH_PATH: ${{ inputs.graph-path }}
         SFCI_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_VITEST_CONFIG: ${{ inputs.vitest-config }}
+        SFCI_VITEST_ARGS: ${{ inputs.vitest-args }}
         SFCI_PYTEST_ARGS: ${{ inputs.pytest-args }}
         SFCI_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
+        SFCI_NODE_BIN: ${{ steps.node-check.outputs.node_bin }}
       run: |
-        NODE_VER="$(node -v 2>/dev/null || echo none)"
+        NODE_BIN="${SFCI_NODE_BIN}"
+        NODE_VER="$("$NODE_BIN" -v 2>/dev/null || echo none)"
         NODE_MAJOR="$(printf '%s' "$NODE_VER" | sed -E 's/^v([0-9]+)\.([0-9]+).*/\1/')"
         NODE_MINOR="$(printf '%s' "$NODE_VER" | sed -E 's/^v([0-9]+)\.([0-9]+).*/\2/')"
         if [ -z "$NODE_MAJOR" ] || [ -z "$NODE_MINOR" ] || [ "$NODE_MAJOR" -lt 22 ] || { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 18 ]; }; then
           echo "::error::sfci requires Node.js >= 22.18.0 (found ${NODE_VER})"
           exit 1
         fi
-        META_JSON="$(node -e '
+        META_JSON="$("$NODE_BIN" -e '
           const fs = require("node:fs");
           const path = require("node:path");
           const crypto = require("node:crypto");
@@ -178,27 +273,47 @@ runs:
               ? crypto.createHash("sha256").update(fs.readFileSync(cfgAbs)).digest("hex").slice(0, 12)
               : "missing";
           }
+          const vitestArgs = (process.env.SFCI_VITEST_ARGS || "").trim();
           const pytestArgs = (process.env.SFCI_PYTEST_ARGS || "").trim();
           const nodeTestArgs = (process.env.SFCI_NODE_TEST_ARGS || "").trim();
           const scopeHash = crypto.createHash("sha256").update(process.env.SFCI_SCOPE || ".").digest("hex").slice(0, 12);
-          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${pytestArgs}:${nodeTestArgs}`).digest("hex").slice(0, 12);
+          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${vitestArgs}:${pytestArgs}:${nodeTestArgs}`).digest("hex").slice(0, 12);
           const cachePath = path.relative(cwd, graphAbs) || graphAbs;
           console.log(JSON.stringify({ pyVer, scopeHash, configHash, cachePath }));
         ')"
-        PY_VER="$(printf '%s' "$META_JSON" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).pyVer)')"
-        SCOPE_HASH="$(printf '%s' "$META_JSON" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).scopeHash)')"
-        CONFIG_HASH="$(printf '%s' "$META_JSON" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).configHash)')"
-        CACHE_PATH="$(printf '%s' "$META_JSON" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).cachePath)')"
+        PY_VER="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).pyVer)')"
+        SCOPE_HASH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).scopeHash)')"
+        CONFIG_HASH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).configHash)')"
+        CACHE_PATH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).cachePath)')"
         ADAPTER_VER="v0.4"
         echo "runtime=${NODE_VER}-py${PY_VER}-${ADAPTER_VER}" >> "$GITHUB_OUTPUT"
         echo "scope_hash=${SCOPE_HASH}-${CONFIG_HASH}" >> "$GITHUB_OUTPUT"
         echo "cache_path=${CACHE_PATH}" >> "$GITHUB_OUTPUT"
+        DEPS_HASH="$("$NODE_BIN" -e '
+          const fs = require("node:fs");
+          const crypto = require("node:crypto");
+          process.stdout.write(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"));
+        ' "${{ github.action_path }}/package-lock.json")"
+        echo "deps_hash=${DEPS_HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore sfci action node_modules cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.action_path }}/node_modules
+        key: sfci-action-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.deps_hash }}
 
     - name: Install sfci runtime dependencies
       shell: bash
+      env:
+        SFCI_NODE_BIN: ${{ steps.node-check.outputs.node_bin }}
       run: |
+        NODE_BIN="${SFCI_NODE_BIN}"
+        NPM_BIN="$(dirname "$NODE_BIN")/npm"
+        if [ ! -x "$NPM_BIN" ]; then
+          NPM_BIN="npm"
+        fi
         if [ ! -d "${{ github.action_path }}/node_modules/oxc-parser" ]; then
-          npm --prefix "${{ github.action_path }}" ci --omit=dev --no-audit --no-fund
+          "$NPM_BIN" --prefix "${{ github.action_path }}" ci --omit=dev --no-audit --no-fund
         fi
 
     - name: Restore sfci dependency graph cache
@@ -221,13 +336,15 @@ runs:
         SFCI_INPUT_CANARY_RATE: ${{ inputs.canary-rate }}
         SFCI_INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_INPUT_VITEST_CONFIG: ${{ inputs.vitest-config }}
+        SFCI_INPUT_VITEST_ARGS: ${{ inputs.vitest-args }}
         SFCI_INPUT_PYTEST_ARGS: ${{ inputs.pytest-args }}
         SFCI_INPUT_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
         SFCI_INPUT_CARGO_ARGS: ${{ inputs.cargo-args }}
         SFCI_INPUT_CARGO_RUNNER: ${{ inputs.cargo-runner }}
         SFCI_HMAC_KEY: ${{ inputs.hmac-key }}
+        SFCI_NODE_BIN: ${{ steps.node-check.outputs.node_bin }}
       run: |
-        node "${{ github.action_path }}/src/action-entry.ts"
+        "${SFCI_NODE_BIN}" "${{ github.action_path }}/src/action-entry.ts"
 
     - name: Save sfci dependency graph cache (passing default-branch pushes only)
       if: steps.sfci.outputs.should-save-cache == 'true'

@@ -243,6 +243,7 @@ export function resolveCurrentRuntimeValue(key: string): string {
   if (key === "runtime:rustc") return getCurrentRustToolVersion("rustc");
   if (key === "runtime:cargo") return getCurrentRustToolVersion("cargo");
   if (key === "config:pytest") return (process.env["SFCI_INPUT_PYTEST_ARGS"] ?? "").trim();
+  if (key === "config:vitest-args") return (process.env["SFCI_INPUT_VITEST_ARGS"] ?? "").trim();
   if (key === "config:node-test") return (process.env["SFCI_INPUT_NODE_TEST_ARGS"] ?? "").trim();
   if (key === "config:cargo") {
     const args = (process.env["SFCI_INPUT_CARGO_ARGS"] ?? "").trim();

@@ -81,7 +81,36 @@ function parseMetadata(value: unknown): GraphMetadata {
   return { os, runtimeVersion, adapterVersion, scope, arch };
 }
 
-function parseTestRecords(value: unknown): TestRecord[] {
+function parseStringOrInternedArray(
+  value: unknown,
+  stringTable: readonly string[] | undefined,
+): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string") {
+      out.push(item);
+    } else if (
+      stringTable !== undefined &&
+      typeof item === "number" &&
+      Number.isInteger(item) &&
+      item >= 0 &&
+      item < stringTable.length
+    ) {
+      const resolved = stringTable[item];
+      if (resolved === undefined) return undefined;
+      out.push(resolved);
+    } else {
+      return undefined;
+    }
+  }
+  return out;
+}
+
+function parseTestRecords(
+  value: unknown,
+  stringTable: readonly string[] | undefined,
+): TestRecord[] {
   if (!Array.isArray(value)) throw new Error("Invalid tests: expected array");
   const out: TestRecord[] = [];
   for (let i = 0; i < value.length; i++) {
@@ -91,22 +120,22 @@ function parseTestRecords(value: unknown): TestRecord[] {
     const file = item["file"];
     const name = item["name"];
     const durationMs = item["durationMs"];
-    const modules = item["modules"];
-    const functions = item["functions"];
-    const assets = item["assets"];
-    const envKeys = item["envKeys"];
-    const dirReads = item["dirReads"];
+    const modules = parseStringOrInternedArray(item["modules"], stringTable);
+    const functions = parseStringOrInternedArray(item["functions"], stringTable);
+    const assets = parseStringOrInternedArray(item["assets"], stringTable);
+    const envKeys = parseStringOrInternedArray(item["envKeys"], stringTable);
+    const dirReads = parseStringOrInternedArray(item["dirReads"], stringTable);
     const unskippable = item["unskippable"];
     if (
       typeof id !== "string" ||
       typeof file !== "string" ||
       typeof name !== "string" ||
       typeof durationMs !== "number" ||
-      !isStringArray(modules) ||
-      !isStringArray(functions) ||
-      !isStringArray(assets) ||
-      !isStringArray(envKeys) ||
-      !isStringArray(dirReads) ||
+      modules === undefined ||
+      functions === undefined ||
+      assets === undefined ||
+      envKeys === undefined ||
+      dirReads === undefined ||
       typeof unskippable !== "boolean"
     ) {
       throw new Error(`Invalid tests[${i}]: malformed test record`);
@@ -125,6 +154,17 @@ function parseTestRecords(value: unknown): TestRecord[] {
     });
   }
   return out;
+}
+
+/**
+ * True when `ref` is `<hashed file>::<symbol>`. Rust symbols contain `::` themselves
+ * (`src/lib.rs::Calc::add`), so any separator whose prefix is a hashed file is accepted.
+ */
+function isHashedFunctionRef(ref: string, fileHashes: Record<string, FileHashes>): boolean {
+  for (let sep = ref.lastIndexOf("::"); sep > 0; sep = ref.lastIndexOf("::", sep - 1)) {
+    if (sep + 2 < ref.length && Object.hasOwn(fileHashes, ref.slice(0, sep))) return true;
+  }
+  return false;
 }
 
 export function validateDependencyGraph(raw: unknown): DependencyGraph {
@@ -148,6 +188,14 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
     throw new Error("Invalid sfci graph: missing hmacKeyFingerprint");
   }
 
+  let stringTable: string[] | undefined;
+  if (raw["stringTable"] !== undefined) {
+    if (!isStringArray(raw["stringTable"])) {
+      throw new Error("Invalid sfci graph: stringTable must be a string array");
+    }
+    stringTable = raw["stringTable"];
+  }
+
   const meta = parseMetadata(raw["meta"]);
   const globalHashes = parseStringRecord(raw["globalHashes"], "globalHashes");
   const envSnapshot = parseEnvSnapshot(raw["envSnapshot"]);
@@ -155,7 +203,7 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
   const fileHashes = parseFileHashesRecord(raw["fileHashes"]);
   const assetHashes = parseStringRecord(raw["assetHashes"], "assetHashes");
   const testFileHashes = parseStringRecord(raw["testFileHashes"], "testFileHashes");
-  const tests = parseTestRecords(raw["tests"]);
+  const tests = parseTestRecords(raw["tests"], stringTable);
 
   // Enforce cross-reference integrity so stripped or tampered graphs fail open
   for (const t of tests) {
@@ -181,6 +229,13 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
     for (const m of t.modules) {
       if (!Object.hasOwn(fileHashes, m) && !Object.hasOwn(assetHashes, m)) {
         throw new Error(`Graph integrity error: module "${m}" on ${t.id} missing from fileHashes`);
+      }
+    }
+    for (const fn of t.functions) {
+      if (!isHashedFunctionRef(fn, fileHashes)) {
+        throw new Error(
+          `Graph integrity error: function "${fn}" on ${t.id} does not resolve to a file in fileHashes`,
+        );
       }
     }
   }
@@ -306,6 +361,46 @@ function findLeakedSecretInJson(
   return undefined;
 }
 
+function encodeInternedGraph(graph: DependencyGraph): Record<string, unknown> {
+  const stringTable: string[] = [];
+  const indexMap = new Map<string, number>();
+  const intern = (s: string): number => {
+    const existing = indexMap.get(s);
+    if (existing !== undefined) return existing;
+    const idx = stringTable.length;
+    stringTable.push(s);
+    indexMap.set(s, idx);
+    return idx;
+  };
+  const encodedTests = graph.tests.map((t) => ({
+    id: t.id,
+    file: t.file,
+    name: t.name,
+    durationMs: t.durationMs,
+    modules: t.modules.map(intern),
+    functions: t.functions.map(intern),
+    assets: t.assets.map(intern),
+    envKeys: t.envKeys.map(intern),
+    dirReads: t.dirReads.map(intern),
+    unskippable: t.unskippable,
+  }));
+  return {
+    version: graph.version,
+    language: graph.language,
+    baseCommit: graph.baseCommit,
+    hmacKeyFingerprint: graph.hmacKeyFingerprint,
+    meta: graph.meta,
+    globalHashes: graph.globalHashes,
+    envSnapshot: graph.envSnapshot,
+    dirHashes: graph.dirHashes,
+    fileHashes: graph.fileHashes,
+    assetHashes: graph.assetHashes,
+    testFileHashes: graph.testFileHashes,
+    stringTable,
+    tests: encodedTests,
+  };
+}
+
 export class JsonGraphStore implements GraphStorePort {
   load(path: string): DependencyGraph | undefined {
     if (!NodeFS.existsSync(path)) return undefined;
@@ -317,7 +412,7 @@ export class JsonGraphStore implements GraphStorePort {
   save(path: string, graph: DependencyGraph): void {
     const validated = validateDependencyGraph(graph);
     const { graph: safeGraph, needles } = scrubSecretValues(validated);
-    const payload = `${JSON.stringify(safeGraph, null, 2)}\n`;
+    const payload = `${JSON.stringify(encodeInternedGraph(safeGraph))}\n`;
     const leakedKey = findLeakedSecretInJson(payload, needles);
     if (leakedKey !== undefined) {
       process.stderr.write(

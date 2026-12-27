@@ -11,6 +11,7 @@ export interface SignatureSnapshot {
   current?: string | undefined;
   previous?: string | undefined;
   parseError?: boolean | undefined;
+  hasAmbientDeclaration?: boolean | undefined;
 }
 
 export interface LintSelectionInput {
@@ -231,6 +232,23 @@ export function selectAffectedLintFiles(input: LintSelectionInput): LintSelectio
     }
   }
 
+  if (input.mode === "type-aware" && input.tool === "tsc") {
+    for (const file of changed) {
+      if (file.toLowerCase().endsWith(".d.ts")) {
+        return runAllPlan(allLintableFiles, `ambient declaration changed: ${file}`);
+      }
+    }
+  }
+
+  if (input.mode === "type-aware") {
+    for (const file of changed) {
+      const snap = Object.hasOwn(input.signatures, file) ? input.signatures[file] : undefined;
+      if (snap?.hasAmbientDeclaration) {
+        return runAllPlan(allLintableFiles, `ambient declaration changed: ${file}`);
+      }
+    }
+  }
+
   if (input.mode === "type-aware" && input.importGraphUnresolvable) {
     return runAllPlan(
       allLintableFiles,
@@ -252,6 +270,16 @@ export function selectAffectedLintFiles(input: LintSelectionInput): LintSelectio
   for (const file of changedLintable) {
     if (existing.has(file)) selected.add(file);
     if (!signatureChanged(file, input.signatures)) continue;
+    for (const importer of collectTransitiveImporters([file], input.importers)) {
+      if (existing.has(importer) && isLintableFile(importer, input.tool)) {
+        selected.add(importer);
+      }
+    }
+  }
+
+  for (const file of changed) {
+    if (!file.toLowerCase().endsWith(".json")) continue;
+    if (isLintConfigFile(file)) continue;
     for (const importer of collectTransitiveImporters([file], input.importers)) {
       if (existing.has(importer) && isLintableFile(importer, input.tool)) {
         selected.add(importer);

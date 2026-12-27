@@ -202,6 +202,54 @@ describe("selectAffectedLintFiles soundness invariants", () => {
     assert.match(graphPlan.runAllReason ?? "", /dynamic import cycle/);
   });
 
+  it("fails open for type-aware tsc when a declaration file changes", () => {
+    const plan = selectAffectedLintFiles(
+      baseInput({
+        tool: "tsc",
+        mode: "type-aware",
+        changedFiles: ["src/global.d.ts"],
+        allLintableFiles: ["src/a.ts", "src/global.d.ts"],
+      }),
+    );
+    assert.equal(plan.runAll, true);
+    assert.equal(plan.runAllReason, "ambient declaration changed: src/global.d.ts");
+    assert.deepEqual(plan.files, ["src/a.ts", "src/global.d.ts"]);
+  });
+
+  it("fails open when a snapshot marks an ambient declaration", () => {
+    const plan = selectAffectedLintFiles(
+      baseInput({
+        tool: "tsc",
+        mode: "type-aware",
+        changedFiles: ["src/a.ts"],
+        signatures: {
+          "src/a.ts": { current: "sig_v2", previous: "sig_v1", hasAmbientDeclaration: true },
+        },
+        importers: { "src/a.ts": ["src/b.ts"] },
+      }),
+    );
+    assert.equal(plan.runAll, true);
+    assert.equal(plan.runAllReason, "ambient declaration changed: src/a.ts");
+  });
+
+  it("propagates a changed imported json file to transitive TS importers in type-aware mode", () => {
+    const plan = selectAffectedLintFiles(
+      baseInput({
+        tool: "tsc",
+        mode: "type-aware",
+        changedFiles: ["src/data.json"],
+        allLintableFiles: ["src/app.ts", "src/main.ts", "src/other.ts"],
+        signatures: {},
+        importers: {
+          "src/data.json": ["src/app.ts"],
+          "src/app.ts": ["src/main.ts"],
+        },
+      }),
+    );
+    assert.equal(plan.runAll, false);
+    assert.deepEqual(plan.files, ["src/app.ts", "src/main.ts"]);
+  });
+
   it("classifies tools, extensions, and config basenames", () => {
     assert.equal(lintModeForTool("tsc"), "type-aware");
     assert.equal(lintModeForTool("biome"), "single-file");

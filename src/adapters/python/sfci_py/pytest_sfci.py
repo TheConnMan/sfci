@@ -17,6 +17,8 @@ import json
 import math
 import os
 import random
+import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -27,8 +29,10 @@ from .runner import (
     PythonTracer,
     _emit_strace_scope,
     compute_transitive_imports,
+    find_leaked_secret_in_json,
     get_git_root,
     safe_write_graph_json,
+    scrub_secret_values_in_graph,
     select_via_cli,
 )
 
@@ -79,6 +83,147 @@ def _validate_graph_shape(raw: Any) -> bool:
     return True
 
 
+def _xdist_shard_dir(base_path: Path) -> Path:
+    return Path(f"{base_path}.shards")
+
+
+def _scrub_marker_test_ids(markers: dict[str, Any]) -> dict[str, Any]:
+    """Redact secrets from test IDs in a strace marker map, matching the IDs scrubbed in the graph."""
+    nids = sorted(set(markers["tests"].values()) | set(markers["testFixtures"]))
+    probes = [{"id": nid, "name": "", "unskippable": False} for nid in nids]
+    scrub_secret_values_in_graph({"tests": probes})
+    safe_ids = {nid: probe["id"] for nid, probe in zip(nids, probes)}
+    fixtures: dict[str, set[str]] = {}
+    for nid, fkeys in markers["testFixtures"].items():
+        fixtures.setdefault(safe_ids[nid], set()).update(fkeys)
+    return {
+        **markers,
+        "tests": {mkey: safe_ids[nid] for mkey, nid in markers["tests"].items()},
+        "testFixtures": {nid: sorted(fkeys) for nid, fkeys in fixtures.items()},
+    }
+
+
+def _write_worker_shard(shard_dir: Path, worker_id: str, shard: dict[str, Any]) -> bool:
+    """Scrub and write a worker shard; on a residual leak write nothing so its tests rerun."""
+    scrub_secret_values_in_graph({"tests": shard["recordedTests"]})
+    shard["straceMarkers"] = _scrub_marker_test_ids(shard["straceMarkers"])
+    payload = json.dumps(shard, indent=2) + "\n"
+    final_shard = shard_dir / f"worker-{worker_id}.json"
+    tmp_shard = shard_dir / f"worker-{worker_id}.json.tmp"
+    leaked_key = find_leaked_secret_in_json(payload)
+    if leaked_key is not None:
+        sys.stderr.write(
+            f"sfci: warning: xdist worker shard matched secret-like env value ({leaked_key}); "
+            "skipping shard write to prevent secret leakage.\n"
+        )
+        final_shard.unlink(missing_ok=True)
+        tmp_shard.unlink(missing_ok=True)
+        return False
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    tmp_shard.write_text(payload, encoding="utf-8")
+    tmp_shard.replace(final_shard)
+    return True
+
+
+def _detect_xdist_role(config: Any) -> tuple[bool, bool, str | None]:
+    """Return (is_worker, is_controller, worker_id) for pytest-xdist."""
+    worker_id = os.environ.get("PYTEST_XDIST_WORKER")
+    if not worker_id and hasattr(config, "workerinput"):
+        wi = getattr(config, "workerinput", None)
+        if isinstance(wi, dict) and wi.get("workerid"):
+            worker_id = str(wi["workerid"])
+        else:
+            worker_id = f"pid-{os.getpid()}"
+    if worker_id:
+        return True, False, worker_id
+    opt = getattr(config, "option", None)
+    numproc = getattr(opt, "numprocesses", None) if opt is not None else None
+    is_controller = numproc not in (None, 0, "0", False, "")
+    return False, is_controller, None
+
+
+def merge_xdist_shards(
+    shard_dir: Path,
+    record_path: Path,
+    scope_root: Path,
+    git_root: Path,
+    marker_map_path: Path | None = None,
+) -> dict:
+    """Merge per-worker xdist shard JSONs into canonical graph.json and strace marker map."""
+    recorded_tests: list[dict] = []
+    ref_sources: set[str] = set()
+    ref_assets: set[str] = set()
+    ref_dirs: set[str] = set()
+    ref_env: set[str] = set()
+    ref_test_files: set[str] = set()
+
+    merged_tests_markers: dict[str, str] = {}
+    merged_file_markers: dict[str, str] = {}
+    merged_mod_markers: dict[str, str] = {}
+    merged_conftest_markers: list[str] = []
+    merged_test_fixtures: dict[str, set[str]] = {}
+
+    if shard_dir.is_dir():
+        for shard_file in sorted(shard_dir.glob("worker-*.json")):
+            try:
+                shard = json.loads(shard_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(shard, dict):
+                continue
+            recorded_tests.extend(shard.get("recordedTests", []))
+            ref_sources.update(shard.get("refSources", []))
+            ref_assets.update(shard.get("refAssets", []))
+            ref_dirs.update(shard.get("refDirs", []))
+            ref_env.update(shard.get("refEnv", []))
+            ref_test_files.update(shard.get("refTestFiles", []))
+
+            sm = shard.get("straceMarkers")
+            if isinstance(sm, dict):
+                if isinstance(sm.get("tests"), dict):
+                    merged_tests_markers.update(sm["tests"])
+                if isinstance(sm.get("files"), dict):
+                    merged_file_markers.update(sm["files"])
+                if isinstance(sm.get("modules"), dict):
+                    merged_mod_markers.update(sm["modules"])
+                if isinstance(sm.get("conftestMarkers"), list):
+                    merged_conftest_markers.extend(sm["conftestMarkers"])
+                if isinstance(sm.get("testFixtures"), dict):
+                    for nid, fkeys in sm["testFixtures"].items():
+                        if isinstance(fkeys, list):
+                            merged_test_fixtures.setdefault(nid, set()).update(fkeys)
+
+    recorded_tests.sort(key=lambda t: str(t.get("id", "")))
+    builder = PythonTracer(scope_root, git_root=git_root)
+    graph = builder.build_graph(
+        recorded_tests=recorded_tests,
+        referenced_sources=ref_sources,
+        referenced_assets=ref_assets,
+        referenced_dirs=ref_dirs,
+        referenced_env=ref_env,
+        referenced_test_files=ref_test_files,
+    )
+    if marker_map_path is not None:
+        marker_map_path.parent.mkdir(parents=True, exist_ok=True)
+        marker_map_path.write_text(
+            json.dumps(
+                {
+                    "tests": merged_tests_markers,
+                    "files": merged_file_markers,
+                    "modules": merged_mod_markers,
+                    "conftestMarkers": merged_conftest_markers,
+                    "testFixtures": {
+                        nid: sorted(fkeys) for nid, fkeys in merged_test_fixtures.items() if fkeys
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+    safe_write_graph_json(record_path, graph)
+    shutil.rmtree(shard_dir, ignore_errors=True)
+    return graph
+
+
 class SfciPytestPlugin:
     def __init__(
         self,
@@ -87,6 +232,8 @@ class SfciPytestPlugin:
         select_path: str | None,
         canary_rate: float = 0.0,
         stats_out: str | None = None,
+        xdist_worker_id: str | None = None,
+        is_xdist_controller: bool = False,
     ):
         self.scope_root = scope_root.resolve()
         env_git = os.environ.get("SFCI_GIT_ROOT")
@@ -95,8 +242,21 @@ class SfciPytestPlugin:
         self.select_path = Path(select_path) if select_path else None
         self.canary_rate = max(0.0, min(1.0, canary_rate))
         self.stats_out = Path(stats_out) if stats_out else None
+        self._xdist_worker_id = xdist_worker_id
+        self._is_xdist_worker = xdist_worker_id is not None
+        self._is_xdist_controller = is_xdist_controller
+        self._marker_prefix = f"{xdist_worker_id}:" if xdist_worker_id else ""
+
+        if self._is_xdist_controller:
+            if self.record_path is not None:
+                shutil.rmtree(_xdist_shard_dir(self.record_path), ignore_errors=True)
+            if self.stats_out is not None:
+                shutil.rmtree(_xdist_shard_dir(self.stats_out), ignore_errors=True)
+
         self.tracer: PythonTracer | None = (
-            PythonTracer(self.scope_root, git_root=self.git_root) if self.record_path else None
+            PythonTracer(self.scope_root, git_root=self.git_root, marker_prefix=self._marker_prefix)
+            if (self.record_path and not self._is_xdist_controller)
+            else None
         )
 
         self._conftest_frame: dict[str, Any] = {
@@ -223,7 +383,7 @@ class SfciPytestPlugin:
             rel_file = self._rel_item_file(collector)
             frame = self.tracer.push_dep_frame()
             self._active_collect_frames[str(collector.nodeid)] = (rel_file, frame)
-            fmkey = f"file:{self._file_marker_idx}"
+            fmkey = f"{self._marker_prefix}file:{self._file_marker_idx}"
             self._file_marker_idx += 1
             self._file_strace_markers[fmkey] = rel_file
             self._active_file_marker[str(collector.nodeid)] = fmkey
@@ -297,12 +457,15 @@ class SfciPytestPlugin:
 
         selected_ids = {s["testId"] for s in plan.get("selected", [])}
 
-        # Apply optional canary audit
+        # Apply optional canary audit (seeded deterministically so xdist workers agree)
         if self.canary_rate > 0:
-            skipped_ids = [self._canonical_id(it) for it in items if self._canonical_id(it) not in selected_ids]
+            skipped_ids = sorted(
+                self._canonical_id(it) for it in items if self._canonical_id(it) not in selected_ids
+            )
             if skipped_ids:
                 canary_n = min(len(skipped_ids), max(1, math.ceil(len(skipped_ids) * self.canary_rate)))
-                for cid in random.sample(skipped_ids, canary_n):
+                rng = random.Random(f"{raw_graph.get('baseCommit', '')}:{len(items)}")
+                for cid in rng.sample(skipped_ids, canary_n):
                     selected_ids.add(cid)
 
         kept = []
@@ -334,7 +497,7 @@ class SfciPytestPlugin:
             return
         param = getattr(request, "param", _NO_PARAM)
         fkey = (id(fixturedef), repr(param))
-        fix_mkey = f"fix:{self._fix_marker_idx}"
+        fix_mkey = f"{self._marker_prefix}fix:{self._fix_marker_idx}"
         self._fix_marker_idx += 1
         frame = self.tracer.push_dep_frame()
         _emit_strace_scope("push", fix_mkey)
@@ -361,7 +524,7 @@ class SfciPytestPlugin:
         self.tracer.reset_current()
         self._item_own_frames[nid] = self.tracer.push_dep_frame()
 
-        tmkey = f"test:{self._test_marker_idx}"
+        tmkey = f"{self._marker_prefix}test:{self._test_marker_idx}"
         self._test_marker_idx += 1
         self._test_strace_markers[tmkey] = nid
         self._active_test_marker[nid] = tmkey
@@ -552,13 +715,90 @@ class SfciPytestPlugin:
 
     def pytest_sessionfinish(self, session: Any, exitstatus: int) -> None:
         if self.stats_out is not None:
-            self.stats_out.parent.mkdir(parents=True, exist_ok=True)
-            self.stats_out.write_text(json.dumps(self._stats, indent=2) + "\n", encoding="utf-8")
+            if self._is_xdist_worker:
+                stats_shards = _xdist_shard_dir(self.stats_out)
+                stats_shards.mkdir(parents=True, exist_ok=True)
+                (stats_shards / f"worker-{self._xdist_worker_id}.json").write_text(
+                    json.dumps(self._stats, indent=2) + "\n", encoding="utf-8"
+                )
+            elif self._is_xdist_controller:
+                stats_shards = _xdist_shard_dir(self.stats_out)
+                merged_stats = dict(self._stats)
+                if stats_shards.is_dir():
+                    worker_files = sorted(stats_shards.glob("worker-*.json"))
+                    if worker_files:
+                        first = True
+                        exec_sum = 0
+                        skip_rt_sum = 0
+                        for wf in worker_files:
+                            try:
+                                ws = json.loads(wf.read_text(encoding="utf-8"))
+                            except (OSError, json.JSONDecodeError):
+                                continue
+                            if not isinstance(ws, dict):
+                                continue
+                            if first:
+                                for k in ("totalTests", "selectedTests", "skippedTests", "runAll", "runAllReason"):
+                                    if k in ws:
+                                        merged_stats[k] = ws[k]
+                                first = False
+                            exec_sum += int(ws.get("executedCount", 0))
+                            skip_rt_sum += int(ws.get("skippedRuntimeCount", 0))
+                        merged_stats["executedCount"] = exec_sum
+                        merged_stats["skippedRuntimeCount"] = skip_rt_sum
+                    shutil.rmtree(stats_shards, ignore_errors=True)
+                self.stats_out.parent.mkdir(parents=True, exist_ok=True)
+                self.stats_out.write_text(json.dumps(merged_stats, indent=2) + "\n", encoding="utf-8")
+            else:
+                self.stats_out.parent.mkdir(parents=True, exist_ok=True)
+                self.stats_out.write_text(json.dumps(self._stats, indent=2) + "\n", encoding="utf-8")
+
+        if self._is_xdist_controller:
+            if self.record_path is not None:
+                shard_dir = _xdist_shard_dir(self.record_path)
+                if exitstatus == 0 and shard_dir.is_dir():
+                    mm = os.environ.get("SFCI_STRACE_MARKER_MAP")
+                    merge_xdist_shards(
+                        shard_dir,
+                        self.record_path,
+                        self.scope_root,
+                        self.git_root,
+                        marker_map_path=Path(mm) if mm else None,
+                    )
+                else:
+                    shutil.rmtree(shard_dir, ignore_errors=True)
+            return
 
         if self.tracer is None:
             return
         try:
             if self.record_path and exitstatus == 0:
+                strace_markers = {
+                    "tests": self._test_strace_markers,
+                    "files": self._file_strace_markers,
+                    "modules": self.tracer._mod_strace_markers,
+                    "conftestMarkers": self.tracer._conftest_strace_markers,
+                    "testFixtures": {
+                        nid: sorted(fkeys) for nid, fkeys in self._item_strace_fixtures.items() if fkeys
+                    },
+                }
+                if self._is_xdist_worker:
+                    _write_worker_shard(
+                        _xdist_shard_dir(self.record_path),
+                        str(self._xdist_worker_id),
+                        {
+                            "workerId": self._xdist_worker_id,
+                            "recordedTests": self._recorded_tests,
+                            "refSources": sorted(self._ref_sources),
+                            "refAssets": sorted(self._ref_assets),
+                            "refDirs": sorted(self._ref_dirs),
+                            "refEnv": sorted(self._ref_env),
+                            "refTestFiles": sorted(self._ref_test_files),
+                            "straceMarkers": strace_markers,
+                        },
+                    )
+                    return
+
                 graph = self.tracer.build_graph(
                     recorded_tests=self._recorded_tests,
                     referenced_sources=self._ref_sources,
@@ -570,20 +810,7 @@ class SfciPytestPlugin:
                 marker_map_path = os.environ.get("SFCI_STRACE_MARKER_MAP")
                 if marker_map_path:
                     Path(marker_map_path).write_text(
-                        json.dumps(
-                            {
-                                "tests": self._test_strace_markers,
-                                "files": self._file_strace_markers,
-                                "modules": self.tracer._mod_strace_markers,
-                                "conftestMarkers": self.tracer._conftest_strace_markers,
-                                "testFixtures": {
-                                    nid: sorted(fkeys)
-                                    for nid, fkeys in self._item_strace_fixtures.items()
-                                    if fkeys
-                                },
-                            }
-                        ),
-                        encoding="utf-8",
+                        json.dumps(_scrub_marker_test_ids(strace_markers)), encoding="utf-8"
                     )
                 safe_write_graph_json(self.record_path, graph)
         finally:
@@ -621,12 +848,23 @@ def _register_plugin_once(config: Any, raw_args: list[str] | None = None) -> Non
     if record_path or select_path:
         env_scope = os.environ.get("SFCI_SCOPE_ROOT")
         scope_root = Path(env_scope).resolve() if env_scope else Path(str(config.rootpath))
+        _, is_xdist_controller, xdist_worker_id = _detect_xdist_role(config)
+        if raw_args is not None and not xdist_worker_id and not is_xdist_controller:
+            n_val = _parse_arg_value(raw_args, "-n") or _parse_arg_value(raw_args, "--numprocesses")
+            has_short_n = any(
+                a.startswith("-n") and len(a) > 2 and not a.startswith("--") and a != "-n0"
+                for a in raw_args
+            )
+            if n_val not in (None, "0", "") or has_short_n:
+                is_xdist_controller = True
         plugin = SfciPytestPlugin(
             scope_root,
             record_path,
             select_path,
             canary_rate=float(canary_rate),
             stats_out=stats_out,
+            xdist_worker_id=xdist_worker_id,
+            is_xdist_controller=is_xdist_controller,
         )
         config.pluginmanager.register(plugin, name="sfci_plugin")
 

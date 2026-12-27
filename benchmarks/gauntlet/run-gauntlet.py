@@ -1806,6 +1806,7 @@ def run_standalone_python_subprocess_cases() -> int:
     with (
         tempfile.TemporaryDirectory(prefix="sfci-py-sp-86-") as td,
         tempfile.TemporaryDirectory(prefix="sfci-py-sp-ext-") as ext_td,
+        tempfile.TemporaryDirectory(prefix="sfci-py-sp-path-") as path_td,
     ):
         r = Path(td)
         ext_cfg = Path(ext_td) / "external.cfg"
@@ -1828,18 +1829,29 @@ def run_standalone_python_subprocess_cases() -> int:
             "    assert cat(str(tmp_path / 'f')) == 'mine'\n"
         )
         _init_git(r)
-        rc_rec, _, out_rec = run_action_entry(r, "record")
+        # Non-system PATH prefixes like GitHub Actions ubuntu-latest must not taint a skippable child.
+        path_env = {"PATH": path_td + os.pathsep + os.environ.get("PATH", "")}
+        rc_rec, _, out_rec = run_action_entry(r, "record", env_overrides=path_env)
         flags = {n: t["unskippable"] for n, t in records(r).items()}
         want = {"test_read": True, "test_read_via_link": True, "test_absent": True, "test_scratch": False}
         ext_cfg.write_text("v2")
         ext_flag.write_text("x")
         ok, detail = catches(
-            r, {"test_ext.py::test_read", "test_ext.py::test_read_via_link", "test_ext.py::test_absent"}
+            r,
+            {"test_ext.py::test_read", "test_ext.py::test_read_via_link", "test_ext.py::test_absent"},
+            path_env,
         )
+        ext_cfg.write_text("v1")
+        ext_flag.unlink()
+        shadow = Path(path_td) / "cat"
+        shadow.write_text("#!/bin/sh\nexec /usr/bin/cat \"$@\"\n")
+        shadow.chmod(0o755)
+        rc_shadow, out_shadow, log_shadow = run_action_entry(r, "select", env_overrides=path_env)
+        shadow_ok = rc_shadow == 0 and out_shadow.get("run-all") == "false" and out_shadow.get("selected-tests") == "4"
         report(
-            rc_rec == 0 and flags == want and ok,
+            rc_rec == 0 and flags == want and ok and shadow_ok,
             "86. Child reading a pre-existing outside file stays unskippable; tmp_path children do not",
-            f"flags={flags}\n{out_rec}\n{detail}",
+            f"flags={flags}\n{out_rec}\n{detail}\nshadow={out_shadow}\n{log_shadow}",
         )
 
     # Case 87: a child left running by one test serves a later one over a pipe, with no new syscalls
@@ -2472,19 +2484,21 @@ def run_standalone_python_review2_cases() -> int:
             ]
             return parse_strace_per_scope("\n".join(lines), r, r)["test:0"]["unskippable"]
 
-        probes = {
-            p: probe(p, ret)
+        probes = [
+            (p, ret, probe(p, ret))
             for p, ret in (
                 ("/etc/app.conf", "3</etc/app.conf>"),
                 ("/etc/app.conf.d/x", "3</etc/app.conf.d/x>"),
                 ("/etc/hosts.app", "-1 ENOENT (No such file or directory)"),
                 ("/etc/hosts", "3</etc/hosts>"),
                 ("/etc/ssl/openssl.cnf", "3</etc/ssl/openssl.cnf>"),
+                ("/etc/selinux/config", "-1 ENOENT (No such file or directory)"),
+                ("/etc/selinux/config", "3</etc/selinux/config>"),
             )
-        }
+        ]
         steps = [
             ("record", rc == 0 and got == {"test_app_conf": True, "test_hosts": False, "test_git": False}, f"{got}\n{log}"),
-            ("probes", list(probes.values()) == [True, True, True, False, False], str(probes)),
+            ("probes", [tainted for _, _, tainted in probes] == [True, True, True, False, False, False, False], str(probes)),
         ]
         Path(edited.name).write_text(original + "edited\n", encoding="utf-8")
         prefix = ("unshare", "-Urm", "sh", "-c", 'mount --bind "$0" "$1" && shift && exec "$@"', edited.name, etc_file)

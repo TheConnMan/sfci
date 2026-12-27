@@ -15,8 +15,8 @@ from pathlib import Path
 
 from .path_resolver import PathResolver
 
-# Lookup data that libc, DNS, TLS, fonts, git, and terminfo read in almost every process. The rest
-# of /etc holds application config that can change behavior, so it is never exempt.
+# Lookup data that libc, DNS, TLS, fonts, git, SELinux, and terminfo read in almost every process.
+# The rest of /etc holds application config that can change behavior, so it is never exempt.
 _ETC_LOOKUPS = (
     "/etc/alternatives",
     "/etc/ca-certificates",
@@ -41,6 +41,7 @@ _ETC_LOOKUPS = (
     "/etc/pki",
     "/etc/protocols",
     "/etc/resolv.conf",
+    "/etc/selinux",
     "/etc/services",
     "/etc/ssl",
     "/etc/terminfo",

@@ -35,7 +35,7 @@ Pushes to `main` record a compact string-interned dependency graph into `actions
 
 ## Live results
 
-All runs used stock `ubuntu-latest` runners or `src/action-entry.ts` with exact per-test failing-ID verification (`gt_failed <= sel_failed`). Across the hardened 6-repo corpus (60 TypeScript and Python commits reproducing 301/301 runtime test-assertion failures plus 4 Rust compile-error replays on `ratatui/ratatui`), the 10-repo MIT OSS sweep (105 commits, 729/729 failing test IDs), and 149 adversarial gauntlet cases, `sfci` recorded 0 escapes. Modular suites see large skip rates and speedups; tightly coupled core-hub edits safely run near-full without missing failures.
+All runs used stock `ubuntu-latest` runners or `src/action-entry.ts` with exact per-test failing-ID verification (`gt_failed <= sel_failed`). Across the hardened 6-repo corpus (60 TypeScript and Python commits reproducing 301/301 runtime test-assertion failures plus 4 Rust compile-error replays on `ratatui/ratatui`), the 10-repo MIT OSS sweep (105 commits, 729/729 failing test IDs), and 153 adversarial gauntlet cases, `sfci` recorded 0 escapes. Modular suites see large skip rates and speedups; tightly coupled core-hub edits safely run near-full without missing failures.
 
 | Repo / Suite | What ran | Before | With `sfci` | Escapes / Status | Proof |
 | --- | --- | ---: | ---: | --- | --- |
@@ -52,7 +52,7 @@ All runs used stock `ubuntu-latest` runners or `src/action-entry.ts` with exact 
 | `ratatui/ratatui` (Rust workspace) | 4 compile-error replays (89 workspace targets) | 2.75s avg full | **0.75x** agg (up to **1.81x** on macro crate; 5.9% avg skip) | 0 escapes (4 / 4 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | `pytest-dev/pytest` (self-hosting) | 6 core commits (625 tests) | 18.6s avg full | **0.99x** agg (5.5% avg skip, up to 32.3% / 1.16x) | 0 escapes (24 / 24 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | 10-repo MIT OSS sweep (total) | 105 bug commits (`t3code`, `vueuse`, `hono`, `svelte`, `typer`, `anyio`, `attrs`, `loguru`, `poetry-core`, `pydantic-settings`) | Full suite | Selective or fail-open | 0 escapes (729 / 729 caught) | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
-| Adversarial gauntlet | 80 Python (`strace`) + 52 TS/Node + 17 Rust | 149 cases | **149 / 149** pass | 0 escapes | [gauntlet](benchmarks/gauntlet/run-gauntlet.py) |
+| Adversarial gauntlet | 84 Python (`strace`) + 52 TS/Node + 17 Rust | 153 cases | **153 / 153** pass | 0 escapes | [gauntlet](benchmarks/gauntlet/run-gauntlet.py) |
 
 ## How it works
 

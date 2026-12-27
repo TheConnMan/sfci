@@ -1513,6 +1513,188 @@ def run_standalone_python_council4_cases() -> int:
             f"{p0.stdout}{p0.stderr}\n{p1.stdout}{p1.stderr}\n{pm.stderr}",
         )
 
+    # Case 81: in-process loopback server is hermetic (skippable) but its
+    # repo asset is still tracked, so a data change is caught.
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-81-") as td:
+        r = Path(td)
+        (r / "app").mkdir()
+        (r / "app" / "__init__.py").write_text("")
+        (r / "app" / "data.txt").write_text("v1")
+        (r / "app" / "pure.py").write_text("def add(a, b):\n    return a + b\n")
+        (r / "test_local.py").write_text(
+            "import http.server, threading, urllib.request\n"
+            "from pathlib import Path\n"
+            "import pytest\n"
+            "from app.pure import add\n"
+            "DATA = Path(__file__).resolve().parent / 'app' / 'data.txt'\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        body = DATA.read_text().encode()\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Length', str(len(body)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "    def log_message(self, *args):\n"
+            "        pass\n"
+            "@pytest.fixture(scope='module')\n"
+            "def srv():\n"
+            "    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)\n"
+            "    t = threading.Thread(target=server.serve_forever, daemon=True)\n"
+            "    t.start()\n"
+            "    yield server.server_address[1]\n"
+            "    server.shutdown()\n"
+            "def test_local(srv):\n"
+            "    body = urllib.request.urlopen(f'http://127.0.0.1:{srv}/', timeout=5).read().decode()\n"
+            "    assert body == 'v1'\n"
+            "def test_pure():\n"
+            "    assert add(1, 1) == 2\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        graph81 = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+        by_id81 = {t["id"]: t for t in graph81["tests"]}
+        local_rec = by_id81.get("test_local.py::test_local", {})
+        hermetic_ok = rc_rec == 0 and local_rec.get("unskippable") is False
+        (r / "app" / "pure.py").write_text("def add(a, b):\n    # benign comment\n    return a + b\n")
+        rc_gt0, gt0 = run_pytest_ground_truth(r)
+        rc_sel0, out0, out_sel0 = run_action_entry(r, "select")
+        skip_ok = rc_gt0 == 0 and rc_sel0 == 0 and out0.get("selected-tests") == "0"
+        (r / "app" / "pure.py").write_text("def add(a, b):\n    return a + b\n")
+        (r / "app" / "data.txt").write_text("v2")
+        rc_gt, gt = run_pytest_ground_truth(r)
+        rc_sel, out1, out_sel1 = run_action_entry(r, "select")
+        sel_f = set(parse_pytest_failed(out_sel1))
+        catch_ok = rc_gt != 0 and bool(gt) and rc_sel != 0 and set(gt) <= sel_f
+        report(
+            hermetic_ok and skip_ok and catch_ok,
+            "81. In-process loopback server test is skippable yet its repo asset change is caught",
+            f"hermetic={hermetic_ok} rec={local_rec} skip_ok={skip_ok} out0={out0} gt={gt} sel={sel_f}\n"
+            f"{out_rec}\n{out_sel0}\n{out_sel1}",
+        )
+
+    # Case 82: a loopback server bound OUTSIDE the traced process (here by
+    # this gauntlet process) is external and must stay unskippable.
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-82-") as td:
+        r = Path(td)
+        state82 = {"body": b"ext-v1"}
+        class H82(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = state82["body"]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *args):
+                pass
+        srv82 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H82)
+        threading.Thread(target=srv82.serve_forever, daemon=True).start()
+        port82 = srv82.server_address[1]
+        try:
+            (r / "test_ext.py").write_text(
+                "import urllib.request\n"
+                f"URL = 'http://127.0.0.1:{port82}/'\n"
+                "def test_ext():\n"
+                "    assert urllib.request.urlopen(URL, timeout=5).read().decode() == 'ext-v1'\n"
+            )
+            _init_git(r)
+            rc_rec, _, out_rec = run_action_entry(r, "record")
+            graph82 = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+            rec82 = graph82["tests"][0] if graph82["tests"] else {}
+            flagged_ok = rc_rec == 0 and rec82.get("unskippable") is True
+            state82["body"] = b"ext-v2"
+            rc_gt, gt = run_pytest_ground_truth(r)
+            rc_sel, _, out_sel = run_action_entry(r, "select")
+            sel_f = set(parse_pytest_failed(out_sel))
+            catch_ok = rc_gt != 0 and bool(gt) and rc_sel != 0 and set(gt) <= sel_f
+            report(
+                flagged_ok and catch_ok,
+                "82. External loopback server (bound outside the trace) stays unskippable and is caught",
+                f"flagged={flagged_ok} rec={rec82} gt={gt} sel={sel_f}\n{out_rec}\n{out_sel}",
+            )
+        finally:
+            srv82.shutdown()
+
+    # Case 83: one directory's conftest full-env import taints only its own
+    # tests, never a sibling directory's tests.
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-83-") as td:
+        r = Path(td)
+        (r / "app").mkdir()
+        (r / "app" / "__init__.py").write_text("")
+        (r / "app" / "util.py").write_text("def fn():\n    return 10\n")
+        (r / "a").mkdir()
+        (r / "a" / "conftest.py").write_text(
+            "import os\n"
+            "import pytest\n"
+            "_SNAPSHOT = dict(os.environ)\n"
+            "@pytest.fixture\n"
+            "def aval():\n"
+            "    from app.util import fn\n"
+            "    return fn()\n"
+        )
+        (r / "a" / "test_a.py").write_text("def test_a(aval):\n    assert aval == 10\n")
+        (r / "b").mkdir()
+        (r / "b" / "conftest.py").write_text(
+            "import pytest\n"
+            "@pytest.fixture\n"
+            "def bval():\n"
+            "    from app.util import fn\n"
+            "    return fn()\n"
+        )
+        (r / "b" / "test_b.py").write_text("def test_b(bval):\n    assert bval == 10\n")
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        graph83 = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+        by_id83 = {t["id"]: t for t in graph83["tests"]}
+        a_rec = by_id83.get("a/test_a.py::test_a", {})
+        b_rec = by_id83.get("b/test_b.py::test_b", {})
+        flags_ok = rc_rec == 0 and a_rec.get("unskippable") is True and b_rec.get("unskippable") is False
+        (r / "app" / "util.py").write_text("def fn():\n    # benign comment\n    return 10\n")
+        rc_gt, gt = run_pytest_ground_truth(r)
+        rc_sel, out83, out_sel = run_action_entry(r, "select")
+        select_ok = rc_gt == 0 and rc_sel == 0 and out83.get("selected-tests") == "1"
+        report(
+            flags_ok and select_ok,
+            "83. Directory conftest full-env taint stays in its directory (sibling test skippable)",
+            f"flags_ok={flags_ok} a={a_rec} b={b_rec} out={out83}\n{out_rec}\n{out_sel}",
+        )
+
+    # Case 84: benign runtime env reads (HOME) become fail-open globals, so
+    # a missing HMAC key no longer blocks skipping, while a HOME change
+    # still runs everything.
+    with tempfile.TemporaryDirectory(prefix="sfci-py-c4-84-") as td:
+        r = Path(td)
+        (r / "app").mkdir()
+        (r / "app" / "__init__.py").write_text("")
+        (r / "app" / "util.py").write_text("def fn():\n    return 10\n")
+        (r / "test_env.py").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "from app.util import fn\n"
+            "def test_home():\n"
+            "    assert Path.home().name != ''\n"
+            "    assert os.environ.get('LC_ALL') is not None or True\n"
+            "def test_util():\n"
+            "    assert fn() == 10\n"
+        )
+        _init_git(r)
+        rc_rec, _, out_rec = run_action_entry(r, "record")
+        graph84 = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+        globals_ok = rc_rec == 0 and "env:HOME" in graph84.get("globalHashes", {})
+        envsnap_ok = "HOME" not in graph84.get("envSnapshot", {})
+        (r / "app" / "util.py").write_text("def fn():\n    # benign comment\n    return 10\n")
+        rc_sel0, out0, out_sel0 = run_action_entry(r, "select", hmac_key=None)
+        skip_ok = rc_sel0 == 0 and out0.get("selected-tests") == "0"
+        rc_sel1, out1, out_sel1 = run_action_entry(
+            r, "select", env_overrides={"LC_ALL": "sfci-gauntlet-lc-v2"}, hmac_key=None
+        )
+        runall_ok = out1.get("run-all") == "true"
+        report(
+            globals_ok and envsnap_ok and skip_ok and runall_ok,
+            "84. Runtime env (HOME) is a fail-open global, not a per-test HMAC blocker",
+            f"globals_ok={globals_ok} envsnap_ok={envsnap_ok} skip_ok={skip_ok} runall_ok={runall_ok} "
+            f"out0={out0} out1={out1}\n{out_rec}\n{out_sel0}\n{out_sel1}",
+        )
+
     return failures
 
 
@@ -1760,7 +1942,7 @@ def main() -> int:
             failed_cases += run_standalone_python_council3_cases()
             failed_cases += run_standalone_python_council4_cases()
 
-            total_py = len(cases) + 7 + 23
+            total_py = len(cases) + 7 + 27
             print(
                 f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "

@@ -113,6 +113,10 @@ function isRiskyUnrecognizedFile(
   addedOrDeletedSet: Set<string>,
 ): boolean {
   if (hasher.canHash(relPath)) return true;
+  // sfci's own derived cache lives in .sfci/ inside the repo by default.
+  // Its contents are outputs, never test inputs (recorders exclude it), so
+  // a change there alone must not fail open to run-all.
+  if (relPath.split("/").includes(".sfci")) return false;
   const base = relPath.split("/").pop()?.toLowerCase() ?? "";
   if (CONFIG_BASENAMES.has(base) || base.startsWith(".env")) return true;
   if (base.endsWith(".md") || SAFE_IGNORE_BASENAMES.has(base)) return false;

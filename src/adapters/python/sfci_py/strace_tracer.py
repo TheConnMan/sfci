@@ -26,13 +26,19 @@ from pathlib import Path
 
 SYSCALL_SPEC = (
     "openat,open,stat,lstat,newfstatat,statx,readlink,readlinkat,"
-    "getdents,getdents64,chdir,fchdir,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3"
+    "getdents,getdents64,chdir,fchdir,connect,sendto,recvfrom,execve,fork,vfork,clone,clone3,"
+    "bind,getsockname,accept,accept4"
 )
 
 _LINE_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+(\w+)\((.*)\)\s+=\s+(.+)$")
 _UNFINISHED_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+(\w+)\((.*)\s+<unfinished \.\.\.>$")
 _RESUMED_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+<\.\.\.\s+(\w+)\s+resumed>(.*)\)\s+=\s+(.+)$")
 _QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_INET_ADDR_RE = re.compile(r'inet_addr\("([^"]+)"\)')
+_ISSIX_ADDR_RE = re.compile(r'inet_pton\(AF_INET6,\s*"([^"]+)"\)')
+_HTONS_RE = re.compile(r"htons\((\d+)\)")
+_SUN_PATH_RE = re.compile(r'sun_path="((?:[^"\\]|\\.)*)"')
+_FD_RE = re.compile(r"^\s*(\d+)")
 _FD_PATH_RE = re.compile(r"^\s*(\d+)<([^>]+)>")
 _RET_FD_RE = re.compile(r"^\s*(\d+)")
 _SPAWN_SYSCALLS = ("fork", "vfork", "clone", "clone3")
@@ -103,6 +109,31 @@ def _empty_bucket() -> dict:
     return {"assets": set(), "dirReads": set(), "unskippable": False}
 
 
+def _parse_sockaddr(args_str: str) -> tuple | None:
+    """Normalize a strace sockaddr to (family, address, port-or-path), or None.
+
+    AF_INET port 0 is kept as 0 here; callers needing a concrete bound
+    endpoint use getsockname lines, where the kernel reports the real port.
+    """
+    sun = _SUN_PATH_RE.search(args_str)
+    if "AF_UNIX" in args_str and sun:
+        return ("unix", sun.group(1))
+    port_m = _HTONS_RE.search(args_str)
+    port = int(port_m.group(1)) if port_m else 0
+    inet6 = _ISSIX_ADDR_RE.search(args_str)
+    if inet6:
+        return ("inet6", inet6.group(1).lower(), port)
+    inet = _INET_ADDR_RE.search(args_str)
+    if inet:
+        return ("inet", inet.group(1), port)
+    return None
+
+
+def _first_fd(args_str: str) -> str | None:
+    m = _FD_RE.match(args_str)
+    return m.group(1) if m else None
+
+
 def _resolve_dirfd_cwd(args_str: str, pid: str, pid_cwd: dict[str, Path], base_cwd: Path, fd_to_abs: dict[tuple[str, str], Path]) -> Path:
     m = _FD_PATH_RE.match(args_str)
     if m:
@@ -167,6 +198,7 @@ def _apply_syscall_line(
     pid_cwd: dict[str, Path],
     fd_to_abs: dict[tuple[str, str], Path],
     bucket: dict,
+    sock_state: dict | None = None,
 ) -> None:
     if syscall == "execve":
         bucket["unskippable"] = True
@@ -181,14 +213,68 @@ def _apply_syscall_line(
             bucket["unskippable"] = True
         return
 
+    if syscall in ("bind", "getsockname"):
+        if sock_state is not None and not ret_str.startswith("-1"):
+            fd = _first_fd(args_str)
+            addr = _parse_sockaddr(args_str)
+            if fd is not None and addr is not None:
+                sock_state["fd_bound"][(pid, fd)] = addr
+                if addr[0] == "unix" or addr[2] != 0:
+                    sock_state["bound_addrs"].add(addr)
+        return
+
+    if syscall in ("accept", "accept4"):
+        if sock_state is not None:
+            listener_fd = _first_fd(args_str)
+            m_ret = _RET_FD_RE.match(ret_str)
+            new_fd = m_ret.group(1) if m_ret else None
+            if (
+                listener_fd is not None
+                and new_fd is not None
+                and (pid, listener_fd) in sock_state["fd_bound"]
+            ):
+                sock_state["fd_hermetic"].add((pid, new_fd))
+        return
+
     if syscall == "connect":
         if "AF_INET" in args_str or "AF_INET6" in args_str or "AF_UNIX" in args_str:
-            if "/var/run/nscd" not in args_str and "/run/systemd/" not in args_str:
+            if "/var/run/nscd" in args_str or "/run/systemd/" in args_str:
+                return
+            fd = _first_fd(args_str)
+            addr = _parse_sockaddr(args_str)
+            if (
+                sock_state is not None
+                and fd is not None
+                and addr is not None
+                and addr in sock_state["bound_addrs"]
+            ):
+                # Endpoint bound inside the traced tree (in-process test
+                # server, or a local server child the test spawned). A
+                # loopback endpoint never bound in the trace is external.
+                sock_state["fd_hermetic"].add((pid, fd))
+                sock_state["fd_external"].discard((pid, fd))
+            else:
                 bucket["unskippable"] = True
+                if sock_state is not None and fd is not None:
+                    sock_state["fd_external"].add((pid, fd))
+                    sock_state["fd_hermetic"].discard((pid, fd))
         return
 
     if syscall in ("sendto", "recvfrom"):
-        if "AF_INET" in args_str or "AF_INET6" in args_str:
+        if sock_state is not None:
+            fd = _first_fd(args_str)
+            if fd is not None and (pid, fd) in sock_state["fd_hermetic"]:
+                return
+            if fd is not None and (pid, fd) in sock_state["fd_external"]:
+                bucket["unskippable"] = True
+                return
+        if "AF_INET" in args_str or "AF_INET6" in args_str or "AF_UNIX" in args_str:
+            addr = _parse_sockaddr(args_str)
+            if sock_state is not None and addr is not None and addr in sock_state["bound_addrs"]:
+                fd = _first_fd(args_str)
+                if fd is not None:
+                    sock_state["fd_hermetic"].add((pid, fd))
+                return
             bucket["unskippable"] = True
         return
 
@@ -324,6 +410,22 @@ def parse_strace_per_scope(log_text: str, repo_root: Path, cwd: Path | None = No
     lines = _reassemble_strace_lines(log_text)
     tree = _ProcessTree(lines)
 
+    # Pre-build bound endpoints from the whole trace before attribution.
+    # A server bound by a session fixture, or by a child the test spawned,
+    # may log its bind after a client line in a multi-threaded log; a
+    # loopback endpoint bound outside the traced tree never appears here.
+    sock_state: dict = {"bound_addrs": set(), "fd_bound": {}, "fd_hermetic": set(), "fd_external": set()}
+    for pid0, syscall0, args0, ret0 in lines:
+        if syscall0 not in ("bind", "getsockname") or ret0.startswith("-1"):
+            continue
+        fd0 = _first_fd(args0)
+        addr0 = _parse_sockaddr(args0)
+        if fd0 is None or addr0 is None:
+            continue
+        sock_state["fd_bound"][(tree.resolve_tgid(pid0), fd0)] = addr0
+        if addr0[0] == "unix" or addr0[2] != 0:
+            sock_state["bound_addrs"].add(addr0)
+
     def active_scopes(tgid: str) -> list[str]:
         """Live scope of tgid, or for a forked child its fork-time scope plus the ancestor's live one.
 
@@ -400,6 +502,7 @@ def parse_strace_per_scope(log_text: str, repo_root: Path, cwd: Path | None = No
                 tgid_cwd,
                 fd_to_abs,
                 per_scope[active_key],
+                sock_state,
             )
 
     return {
@@ -466,7 +569,32 @@ def merge_strace_into_graph(
         if mkey in per_scope:
             mod_to_io.setdefault(rel_mod, []).append(per_scope[mkey])
 
-    conftest_ios = [per_scope[mkey] for mkey in conftest_markers if mkey in per_scope]
+    # A conftest marker only taints tests under that conftest's directory.
+    # Markers whose module rel is unknown (older marker maps) fail open to
+    # every test, matching the previous behavior for those entries only.
+    conftest_rel_by_marker = {
+        mkey: rel
+        for mkey, rel in mod_markers.items()
+        if rel.rsplit("/", 1)[-1] == "conftest.py"
+    }
+    conftest_ios_global = [
+        per_scope[mkey]
+        for mkey in conftest_markers
+        if mkey in per_scope and mkey not in conftest_rel_by_marker
+    ]
+    conftest_ios_by_rel = {
+        rel: per_scope[mkey]
+        for mkey, rel in conftest_rel_by_marker.items()
+        if mkey in per_scope
+    }
+
+    def _conftest_ios_for(test_file: str) -> list[dict]:
+        ios = list(conftest_ios_global)
+        for rel, io_data in conftest_ios_by_rel.items():
+            cdir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            if cdir == "" or test_file.startswith(cdir + "/"):
+                ios.append(io_data)
+        return ios
 
     new_assets: set[str] = set()
     new_dirs: set[str] = set()
@@ -479,7 +607,7 @@ def merge_strace_into_graph(
         for mod in t.get("modules", ()):
             for io_data in mod_to_io.get(mod, ()):
                 _merge_io_into_test(t, io_data, new_assets, new_dirs)
-        for io_data in conftest_ios:
+        for io_data in _conftest_ios_for(t.get("file", "")):
             _merge_io_into_test(t, io_data, new_assets, new_dirs)
         for fix_mkey in test_fixtures.get(nid, ()):
             if fix_mkey in per_scope:

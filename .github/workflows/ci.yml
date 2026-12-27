@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -207,3 +207,131 @@ jobs:
             exit 1
           fi
           echo "Corrupt cache fail-open verified (exit $RC2)."
+
+      - name: Scaffold audit and diverged-branch fixtures
+        shell: bash
+        run: |
+          mkdir -p /tmp/sfci-ci-audit/src /tmp/sfci-ci-diverged/src
+          cat <<'EOF' > /tmp/sfci-ci-audit/package.json
+          {"name":"audit-target","type":"module"}
+          EOF
+          cat <<'EOF' > /tmp/sfci-ci-audit/src/add.ts
+          export function add(a: number, b: number) { return a + b; }
+          EOF
+          cat <<'EOF' > /tmp/sfci-ci-audit/src/mul.ts
+          export function mul(a: number, b: number) { return a * b; }
+          EOF
+          cat <<'EOF' > /tmp/sfci-ci-audit/src/add.test.ts
+          import { expect, test } from "vitest";
+          import { add } from "./add.ts";
+          test("adds", () => { expect(add(2, 3)).toBe(5); });
+          EOF
+          cat <<'EOF' > /tmp/sfci-ci-audit/src/mul.test.ts
+          import { expect, test } from "vitest";
+          import { mul } from "./mul.ts";
+          test("muls", () => { expect(mul(2, 3)).toBe(6); });
+          EOF
+          (cd /tmp/sfci-ci-audit && git init -q && git config user.email ci@example.com && git config user.name ci && git add . && git commit -q -m init)
+
+          cat <<'EOF' > /tmp/sfci-ci-diverged/package.json
+          {"name":"diverged-target","type":"module"}
+          EOF
+          cat <<'EOF' > /tmp/sfci-ci-diverged/src/math.ts
+          export function add(a: number, b: number) { return a + b; }
+          EOF
+          cat <<'EOF' > /tmp/sfci-ci-diverged/src/math.test.ts
+          import { expect, test } from "vitest";
+          import { add } from "./math.ts";
+          test("adds", () => { expect(add(2, 3)).toBe(5); });
+          EOF
+          (cd /tmp/sfci-ci-diverged && git init -q -b main && git config user.email ci@example.com && git config user.name ci && git add . && git commit -q -m init)
+
+      - name: Record audit fixture graph
+        uses: ./
+        with:
+          mode: record
+          language: vitest
+          scope: /tmp/sfci-ci-audit
+
+      - name: Audit catches a selected failure with zero escapes
+        shell: bash
+        run: |
+          cp /tmp/sfci-ci-audit/src/add.ts /tmp/sfci-ci-audit/src/add.ts.orig
+          sed -i 's/a + b/a + b + 999/' /tmp/sfci-ci-audit/src/add.ts
+          set +e
+          SFCI_INPUT_MODE=audit SFCI_INPUT_LANGUAGE=vitest SFCI_INPUT_SCOPE=/tmp/sfci-ci-audit \
+            GITHUB_OUTPUT=/tmp/sfci-audit-caught.out \
+            node src/action-entry.ts
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "::error::Audit full suite failed to catch the planted add() bug"
+            exit 1
+          fi
+          ESCAPES="$(grep '^audit-escapes=' /tmp/sfci-audit-caught.out | tail -n1 | cut -d= -f2)"
+          PASSED="$(grep '^audit-passed=' /tmp/sfci-audit-caught.out | tail -n1 | cut -d= -f2)"
+          echo "Caught-failure audit: escapes=$ESCAPES passed=$PASSED exit=$RC"
+          test "$ESCAPES" = "0"
+          test "$PASSED" = "true"
+          mv /tmp/sfci-ci-audit/src/add.ts.orig /tmp/sfci-ci-audit/src/add.ts
+
+      - name: Audit detects a stale-graph selection escape
+        shell: bash
+        run: |
+          sed -i 's/a \* b/a * b + 999/' /tmp/sfci-ci-audit/src/mul.ts
+          node src/cli.ts hash --repo /tmp/sfci-ci-audit src/mul.ts > /tmp/sfci-mul-hash.json
+          python3 - <<'PY'
+          import json
+          graph_path = "/tmp/sfci-ci-audit/.sfci/graph.json"
+          hashed = json.load(open("/tmp/sfci-mul-hash.json"))
+          graph = json.load(open(graph_path))
+          graph["fileHashes"]["src/mul.ts"] = hashed["src/mul.ts"]
+          json.dump(graph, open(graph_path, "w"))
+          PY
+          set +e
+          SFCI_INPUT_MODE=audit SFCI_INPUT_LANGUAGE=vitest SFCI_INPUT_SCOPE=/tmp/sfci-ci-audit \
+            GITHUB_OUTPUT=/tmp/sfci-audit-escape.out \
+            node src/action-entry.ts
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "::error::Stale-graph audit full suite unexpectedly passed"
+            exit 1
+          fi
+          ESCAPES="$(grep '^audit-escapes=' /tmp/sfci-audit-escape.out | tail -n1 | cut -d= -f2)"
+          PASSED="$(grep '^audit-passed=' /tmp/sfci-audit-escape.out | tail -n1 | cut -d= -f2)"
+          echo "Stale-graph audit: escapes=$ESCAPES passed=$PASSED exit=$RC"
+          test "$ESCAPES" -ge 1
+          test "$PASSED" = "false"
+
+      - name: Diverged-branch selection uses shared history instead of failing open
+        shell: bash
+        run: |
+          SFCI_INPUT_MODE=record SFCI_INPUT_LANGUAGE=vitest SFCI_INPUT_SCOPE=/tmp/sfci-ci-diverged node src/action-entry.ts
+          cd /tmp/sfci-ci-diverged
+          git checkout -q -b pr
+          git checkout -q main
+          printf '\n// main advanced\n' >> src/math.ts
+          git add src/math.ts
+          git commit -q -m "main comment"
+          # Re-record on the advanced main tip so baseCommit is ahead of the PR branch.
+          SFCI_INPUT_MODE=record SFCI_INPUT_LANGUAGE=vitest SFCI_INPUT_SCOPE=/tmp/sfci-ci-diverged node "$GITHUB_WORKSPACE/src/action-entry.ts"
+          git checkout -q pr
+          printf '\n// pr edit\n' >> src/math.ts
+          git add src/math.ts
+          git commit -q -m "pr comment"
+          set +e
+          SFCI_INPUT_MODE=select SFCI_INPUT_LANGUAGE=vitest SFCI_INPUT_SCOPE=/tmp/sfci-ci-diverged \
+            GITHUB_OUTPUT=/tmp/sfci-diverged.out \
+            node "$GITHUB_WORKSPACE/src/action-entry.ts"
+          RC=$?
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::Diverged-branch select failed unexpectedly (exit $RC)"
+            exit 1
+          fi
+          SELECTED="$(grep '^selected-tests=' /tmp/sfci-diverged.out | tail -n1 | cut -d= -f2)"
+          RUN_ALL="$(grep '^run-all=' /tmp/sfci-diverged.out | tail -n1 | cut -d= -f2)"
+          echo "Diverged select: selected=$SELECTED run-all=$RUN_ALL"
+          test "$RUN_ALL" = "false"
+          test "$SELECTED" = "0"

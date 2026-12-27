@@ -2,7 +2,7 @@ name: "sfci"
 description: "Stupid fast and simple CI. Test only what changed."
 inputs:
   mode:
-    description: "auto (record on default branch, select on PR), record, select, or audit"
+    description: "auto (record on default branch, select on PR, audit on merge_group), record, select, or audit"
     required: false
     default: "auto"
   language:
@@ -321,7 +321,7 @@ runs:
       uses: actions/cache/restore@v4
       with:
         path: ${{ steps.meta.outputs.cache_path }}
-        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ github.event.pull_request.base.sha || github.sha }}
+        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
         restore-keys: |
           ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-
 

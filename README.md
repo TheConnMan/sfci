@@ -27,11 +27,10 @@ jobs:
       - uses: TheConnMan/sfci@v1
         with:
           language: auto
-          mode: ${{ github.event_name == 'merge_group' && 'audit' || 'auto' }}
           hmac-key: ${{ secrets.SFCI_HMAC_KEY }}
 ```
 
-Pushes to `main` record a compact string-interned dependency graph into `actions/cache`. PRs run only tests whose AST, file, directory, or env inputs changed, including on diverged branches and blobless (`fetch-depth: 0`, `filter: blob:none`) clones. `merge_group` with `mode: audit` runs the full suite and alerts if PR selection would have skipped any failing test. Pure Python and Rust workflows can omit `actions/setup-node` because the action provisions a private Node 22 for its own steps without changing the job `PATH` or the project's Node version, and caches its own runtime dependencies. `node --test` suites still need Node 22.18+ on the project runtime. Anything unrecognized, corrupt, or unparseable fails open to the full suite. `hmac-key` is optional (any random string in repo secrets); omit it to run zero-secret, or set it to let non-secret env-reading tests skip safely via keyed digests.
+Pushes to `main` record a compact string-interned dependency graph into `actions/cache`. PRs run only tests whose AST, file, directory, or env inputs changed, including on diverged branches and blobless (`fetch-depth: 0`, `filter: blob:none`) clones. `merge_group` automatically runs in `audit` mode (full suite, alerting if PR selection would have skipped any failing test). Pure Python and Rust workflows can omit `actions/setup-node` because the action provisions a private Node 22 for its own steps without changing the job `PATH` or the project's Node version, and caches its own runtime dependencies. `node --test` suites still need Node 22.18+ on the project runtime. Anything unrecognized, corrupt, or unparseable fails open to the full suite. `hmac-key` is optional (any random string in repo secrets); omit it to run zero-secret, or set it to let non-secret env-reading tests skip safely via keyed digests.
 
 ## Live results
 

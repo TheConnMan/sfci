@@ -253,6 +253,9 @@ function resolveMode(requested: string): "record" | "select" | "audit" {
   if (eventName === "pull_request" || eventName === "pull_request_target") {
     return "select";
   }
+  if (eventName === "merge_group") {
+    return "audit";
+  }
   return "record";
 }
 

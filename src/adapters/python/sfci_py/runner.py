@@ -387,6 +387,7 @@ def find_leaked_secret_in_json(serialized: str) -> str | None:
 
 
 _INTERNED_FIELDS = ("modules", "functions", "assets", "envKeys", "dirReads")
+_OPTIONAL_INTERNED_FIELDS = ("dbReads", "dbWrites", "mutates")
 
 
 def decode_graph_string_table(graph: dict) -> dict:
@@ -395,10 +396,10 @@ def decode_graph_string_table(graph: dict) -> dict:
     if not isinstance(table, list):
         return graph
     for t in graph.get("tests", []):
-        for record in (t, t.get("mutates")) if isinstance(t, dict) else ():
+        for record in (t, t.get("mutatorEdges")) if isinstance(t, dict) else ():
             if not isinstance(record, dict):
                 continue
-            for field in _INTERNED_FIELDS:
+            for field in (*_INTERNED_FIELDS, *_OPTIONAL_INTERNED_FIELDS):
                 vals = record.get(field)
                 if isinstance(vals, list):
                     record[field] = [
@@ -437,8 +438,15 @@ def encode_graph_string_table(graph: dict) -> dict:
             **encode_edges(t),
             "unskippable": t["unskippable"],
         }
-        if "mutates" in t:
-            encoded["mutates"] = {**t["mutates"], **encode_edges(t["mutates"])}
+        for opt_field in _OPTIONAL_INTERNED_FIELDS:
+            if opt_field in t and isinstance(t[opt_field], list):
+                encoded[opt_field] = [
+                    intern(s) if isinstance(s, str) else s for s in t[opt_field]
+                ]
+        if "unskippableReason" in t:
+            encoded["unskippableReason"] = t["unskippableReason"]
+        if "mutatorEdges" in t:
+            encoded["mutatorEdges"] = {**t["mutatorEdges"], **encode_edges(t["mutatorEdges"])}
         encoded_tests.append(encoded)
 
     out = dict(graph)
@@ -2027,7 +2035,7 @@ class PythonTracer:
             pass
 
         graph = {
-            "version": 2,
+            "version": 3,
             "language": "python",
             "baseCommit": get_git_head(self.repo_root),
             "hmacKeyFingerprint": key_fp,

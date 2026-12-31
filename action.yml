@@ -24,7 +24,7 @@ inputs:
   cache-key-prefix:
     description: "Cache key prefix for the function-dependency graph"
     required: false
-    default: "sfci-v3"
+    default: "sfci-v4"
   canary-rate:
     description: "Optional fraction (0.0 to 1.0) of skipped tests to run as canary audits"
     required: false
@@ -33,6 +33,14 @@ inputs:
     description: "Optional HMAC key for digesting non-secret env vars (never written to cache). Without it, tests that read env vars or spawn subprocesses always run"
     required: false
     default: ""
+  hmac-tracked-env-keys:
+    description: "Optional comma-separated secret-like env variable names to track via keyed HMAC digests instead of marking tests unskippable (requires hmac-key >= 32 bytes)"
+    required: false
+    default: ""
+  e2e:
+    description: "Enable E2E distributed tracing mode: auto (default), true, or false"
+    required: false
+    default: "auto"
   python-bin:
     description: "Optional path to Python interpreter (auto-detects .venv/bin/python when omitted)"
     required: false
@@ -219,6 +227,7 @@ runs:
         SFCI_VITEST_ARGS: ${{ inputs.vitest-args }}
         SFCI_PYTEST_ARGS: ${{ inputs.pytest-args }}
         SFCI_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
+        SFCI_INPUT_E2E: ${{ inputs.e2e }}
         SFCI_NODE_BIN: ${{ steps.node-check.outputs.node_bin }}
       run: |
         NODE_BIN="${SFCI_NODE_BIN}"
@@ -313,8 +322,9 @@ runs:
           const vitestArgs = (process.env.SFCI_VITEST_ARGS || "").trim();
           const pytestArgs = (process.env.SFCI_PYTEST_ARGS || "").trim();
           const nodeTestArgs = (process.env.SFCI_NODE_TEST_ARGS || "").trim();
+          const e2eMode = (process.env.SFCI_INPUT_E2E || "auto").trim();
           const scopeHash = crypto.createHash("sha256").update(process.env.SFCI_SCOPE || ".").digest("hex").slice(0, 12);
-          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${vitestArgs}:${pytestArgs}:${nodeTestArgs}`).digest("hex").slice(0, 12);
+          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${vitestArgs}:${pytestArgs}:${nodeTestArgs}:${e2eMode}`).digest("hex").slice(0, 12);
           const cachePath = path.relative(cwd, graphAbs) || graphAbs;
           console.log(JSON.stringify({ pyVer, scopeHash, configHash, cachePath }));
         ')"
@@ -378,6 +388,8 @@ runs:
         SFCI_INPUT_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
         SFCI_INPUT_CARGO_ARGS: ${{ inputs.cargo-args }}
         SFCI_INPUT_CARGO_RUNNER: ${{ inputs.cargo-runner }}
+        SFCI_INPUT_HMAC_TRACKED_ENV_KEYS: ${{ inputs.hmac-tracked-env-keys }}
+        SFCI_INPUT_E2E: ${{ inputs.e2e }}
         SFCI_HMAC_KEY: ${{ inputs.hmac-key }}
         SFCI_NODE_BIN: ${{ steps.node-check.outputs.node_bin }}
       run: |

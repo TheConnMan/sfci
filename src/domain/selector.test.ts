@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { isSecretEnvKey, selectAffectedTests } from "./selector.ts";
+import { isSecretEnvKey, mergeDuplicateTestRecords, selectAffectedTests } from "./selector.ts";
 import type { AstHasherPort, DependencyGraph, FileHashes, WorkspaceSnapshot } from "./types.ts";
 
 class FakeAstHasher implements AstHasherPort {
@@ -21,7 +21,7 @@ class FakeAstHasher implements AstHasherPort {
 
 function baseGraph(): DependencyGraph {
   return {
-    version: 2,
+    version: 3,
     language: "ts",
     baseCommit: "abc1234",
     hmacKeyFingerprint: "fp_0123456789ab",
@@ -567,5 +567,117 @@ describe("selectAffectedTests soundness invariants", () => {
       new FakeAstHasher({}),
     );
     assert.equal(rustPlan.runAll, true);
+  });
+
+  it("fails open on new framework/ORM config basenames", async () => {
+    const configFiles = [
+      "playwright.config.ts",
+      "next.config.mjs",
+      "nuxt.config.ts",
+      "svelte.config.js",
+      "astro.config.mjs",
+      "webpack.config.js",
+      "rspack.config.mjs",
+      "tailwind.config.ts",
+      "postcss.config.cjs",
+      "prisma/schema.prisma",
+      "drizzle.config.ts",
+      "alembic.ini",
+    ];
+    for (const file of configFiles) {
+      const plan = await selectAffectedTests(
+        baseGraph(),
+        baseSnapshot({
+          changedFiles: [file],
+          addedOrDeletedFiles: [],
+          plainModifiedRegularFiles: [file],
+        }),
+        new FakeAstHasher({}),
+      );
+      assert.equal(plan.runAll, true, `Expected fail-open for config file ${file}`);
+    }
+  });
+
+  it("disables unreferenced non-test file skip relaxation when meta.e2eMode is true while allowing proven sibling test files", async () => {
+    const e2ePyGraph: DependencyGraph = {
+      ...baseGraph(),
+      language: "python",
+      meta: { ...baseGraph().meta, e2eMode: true },
+      observedRepoPaths: [],
+    };
+
+    // Untraced seed, migration, build-constant, and shell script files MUST fail open in E2E mode
+    for (const file of [
+      "scripts/seed.py",
+      "migrations/0001_init.py",
+      "app/constants.py",
+      "deploy/setup.sh",
+    ]) {
+      const plan = await selectAffectedTests(
+        e2ePyGraph,
+        baseSnapshot({
+          changedFiles: [file],
+          addedOrDeletedFiles: [],
+          plainModifiedRegularFiles: [file],
+        }),
+        new FakeAstHasher({}),
+      );
+      assert.equal(plan.runAll, true, `Expected E2E fail-open for untraced non-test file ${file}`);
+    }
+
+    // Proven sibling test file never observed during recording stays skippable
+    const siblingPlan = await selectAffectedTests(
+      e2ePyGraph,
+      baseSnapshot({
+        changedFiles: ["tests/test_other_suite.py"],
+        addedOrDeletedFiles: [],
+        plainModifiedRegularFiles: ["tests/test_other_suite.py"],
+      }),
+      new FakeAstHasher({}),
+    );
+    assert.equal(siblingPlan.runAll, false);
+  });
+
+  it("preserves dbReads, dbWrites, mutates, and unskippableReason in mergeDuplicateTestRecords", () => {
+    const merged = mergeDuplicateTestRecords([
+      {
+        id: "t1",
+        file: "tests/a.spec.ts",
+        name: "a",
+        durationMs: 10,
+        modules: ["src/a.ts"],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        dbReads: ["pg:1::users"],
+        dbWrites: ["pg:1::sessions"],
+        mutates: ["ctx:1"],
+        unskippable: false,
+      },
+      {
+        id: "t1",
+        file: "tests/a.spec.ts",
+        name: "a",
+        durationMs: 15,
+        modules: ["src/b.ts"],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        dbReads: ["pg:1::orders"],
+        mutates: ["cache:a"],
+        unskippable: true,
+        unskippableReason: "incomplete-server-trace",
+      },
+    ]);
+    const rec = merged.get("t1");
+    assert.ok(rec);
+    assert.equal(rec.durationMs, 25);
+    assert.deepEqual(rec.dbReads, ["pg:1::orders", "pg:1::users"]);
+    assert.deepEqual(rec.dbWrites, ["pg:1::sessions"]);
+    assert.deepEqual(rec.mutates, ["cache:a", "ctx:1"]);
+    assert.equal(rec.unskippable, true);
+    assert.equal(rec.unskippableReason, "incomplete-server-trace");
   });
 });

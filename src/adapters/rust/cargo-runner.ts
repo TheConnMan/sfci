@@ -903,7 +903,7 @@ export async function recordRustGraph(
   }
 
   const graph: DependencyGraph = {
-    version: 2,
+    version: 3,
     language: "rust",
     baseCommit: vcs.getHeadCommit(gitRoot) ?? "",
     hmacKeyFingerprint: hmacKeyFingerprint(hmacKey),

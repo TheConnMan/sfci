@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, it } from "node:test";
-import { OxcAstHasher } from "./oxc-hasher.ts";
+import { OxcAstHasher, utf8ToUtf16Offset, utf16ToUtf8Offset } from "./oxc-hasher.ts";
 
 function makeTempRepo(tsconfig?: Record<string, unknown>): string {
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-oxc-test-"));
@@ -129,6 +129,83 @@ describe("OxcAstHasher post-transform JS soundness", () => {
     const hasher = new OxcAstHasher(repo);
     await assert.rejects(() =>
       hasher.hashSource("src/bad.ts", "export function broken( { return 1;"),
+    );
+  });
+
+  it("emits a 'default' key in functions for anonymous export default arrow and function expressions", async () => {
+    const repo = makeTempRepo();
+    const hasher = new OxcAstHasher(repo);
+
+    const arrowA = "export default () => 1;";
+    const arrowB = "export default () => 2;";
+    const hArrowA = await hasher.hashSource("src/arrow.ts", arrowA);
+    const hArrowB = await hasher.hashSource("src/arrow.ts", arrowB);
+    assert.ok(hArrowA.functions["default"]);
+    assert.notEqual(hArrowA.functions["default"], hArrowB.functions["default"]);
+    assert.equal(hArrowA.module, hArrowB.module);
+
+    const fnA = "export default function() { return 'a'; }";
+    const fnB = "export default function() { return 'b'; }";
+    const hFnA = await hasher.hashSource("src/fn.ts", fnA);
+    const hFnB = await hasher.hashSource("src/fn.ts", fnB);
+    assert.ok(hFnA.functions["default"]);
+    assert.notEqual(hFnA.functions["default"], hFnB.functions["default"]);
+    assert.equal(hFnA.module, hFnB.module);
+  });
+
+  it("resolves UTF-16 spans accurately across multi-byte UTF-8 and surrogate pairs", () => {
+    const repo = makeTempRepo();
+    const hasher = new OxcAstHasher(repo);
+    const code = `const banner = "😀héllo 世界";\nexport function targetFn() { return 42; }\nexport default () => 99;\n`;
+
+    const fnStart = code.indexOf("function targetFn");
+    const fnEnd = code.indexOf("42; }") + "42; }".length;
+    assert.equal(hasher.resolveSymbolAtRange(code, fnStart, fnEnd), "targetFn");
+
+    const defStart = code.indexOf("() => 99");
+    const defEnd = defStart + "() => 99".length;
+    assert.equal(hasher.resolveSymbolAtRange(code, defStart, defEnd), "default");
+
+    // Verify UTF-16 <-> UTF-8 offset round-trip across emoji (2 UTF-16 units = 4 UTF-8 bytes)
+    const utf8Start = utf16ToUtf8Offset(code, fnStart);
+    assert.ok(utf8Start > fnStart);
+    assert.equal(utf8ToUtf16Offset(code, utf8Start), fnStart);
+  });
+
+  it("maps V8 <instance_members_initializer> spans to class constructor or <module>", () => {
+    const repo = makeTempRepo();
+    const hasher = new OxcAstHasher(repo);
+
+    const withCtor = `export class Service {\n  count = 1;\n  constructor() { this.count = 2; }\n}\n`;
+    const fieldStart = withCtor.indexOf("count = 1");
+    const fieldEnd = fieldStart + "count = 1".length;
+    assert.equal(
+      hasher.resolveSymbolAtRange(
+        withCtor,
+        fieldStart,
+        fieldEnd,
+        "service.js",
+        "<instance_members_initializer>",
+      ),
+      "Service.constructor",
+    );
+    assert.equal(
+      hasher.resolveSymbolAtRange(withCtor, fieldStart, fieldEnd),
+      "Service.constructor",
+    );
+
+    const withoutCtor = `export class Config {\n  retries = 3;\n}\n`;
+    const cfgStart = withoutCtor.indexOf("retries = 3");
+    const cfgEnd = cfgStart + "retries = 3".length;
+    assert.equal(
+      hasher.resolveSymbolAtRange(
+        withoutCtor,
+        cfgStart,
+        cfgEnd,
+        "config.js",
+        "<instance_members_initializer>",
+      ),
+      "<module>",
     );
   });
 });

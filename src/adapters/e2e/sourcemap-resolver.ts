@@ -215,6 +215,38 @@ function findSegment(map: ParsedSourceMap, line: number, col: number): MapSegmen
   return undefined;
 }
 
+interface LineCol {
+  line: number;
+  col: number;
+}
+
+function comparePos(a: LineCol, b: LineCol): number {
+  if (a.line !== b.line) return a.line - b.line;
+  return a.col - b.col;
+}
+
+/**
+ * All segments governing an executed range: the segment active at the range
+ * start plus every segment starting strictly inside `(start, end)`. The end
+ * offset is exclusive, so a segment starting exactly at `end` belongs to the
+ * next function and is not attributed to this range.
+ */
+function segmentsInRange(map: ParsedSourceMap, start: LineCol, end: LineCol): MapSegment[] {
+  const out: MapSegment[] = [];
+  const governing = findSegment(map, start.line, start.col);
+  if (governing !== undefined) out.push(governing);
+  const lastLine = Math.min(end.line, map.lines.length - 1);
+  for (let line = start.line; line <= lastLine; line++) {
+    for (const seg of map.lines[line] ?? []) {
+      const pos: LineCol = { line, col: seg.genCol };
+      if (comparePos(pos, start) > 0 && comparePos(pos, end) < 0 && !out.includes(seg)) {
+        out.push(seg);
+      }
+    }
+  }
+  return out;
+}
+
 /** Extract the last `sourceMappingURL` reference (line or block comment form). */
 export function extractSourceMappingUrl(bundleCode: string): string | undefined {
   const patterns = [
@@ -260,12 +292,22 @@ function toPosixRelative(repoAbs: string, absPath: string): string {
   return NodePath.relative(repoAbs, absPath).replaceAll("\\", "/");
 }
 
-function isUsableRepoRel(rel: string): boolean {
+function hasNodeModulesSegment(path: string): boolean {
+  return path.replaceAll("\\", "/").split("/").includes("node_modules");
+}
+
+function isInsideRepoRel(rel: string): boolean {
   if (rel === "" || rel === "." || rel.startsWith("../") || rel === "..") return false;
   if (NodePath.isAbsolute(rel) || rel.startsWith("/")) return false;
-  if (rel.split("/").includes("node_modules")) return false;
   return true;
 }
+
+function isUsableRepoRel(rel: string): boolean {
+  return isInsideRepoRel(rel) && !hasNodeModulesSegment(rel);
+}
+
+type SourceClassification =
+  { kind: "repo"; rel: string } | { kind: "external" } | { kind: "unprovable" };
 
 function sha256Hex(text: string): string {
   return NodeCrypto.createHash("sha256").update(text, "utf-8").digest("hex");
@@ -326,11 +368,17 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     return text;
   }
 
-  private normalizeSource(
+  /**
+   * Classify a bundle source or chunk input as a repository file, a recognizably
+   * external file (node_modules, webpack externals, virtual modules), or
+   * unprovable. Unprovable entries must fail open instead of being dropped or
+   * fabricated into a wrong repository path.
+   */
+  private classifySource(
     rawSource: string,
     sourceRoot: string | undefined,
     mapDirAbs: string,
-  ): string | undefined {
+  ): SourceClassification {
     let s = rawSource.trim();
     const queryIdx = s.indexOf("?");
     if (queryIdx > 0) s = s.slice(0, queryIdx);
@@ -340,13 +388,24 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     } catch {
       // keep the raw form
     }
+    if (s === "") return { kind: "unprovable" };
+    if (
+      s.includes('"') ||
+      s.startsWith("<") ||
+      s.charCodeAt(0) === 0 ||
+      s.toLowerCase().startsWith("external")
+    ) {
+      return { kind: "external" };
+    }
     if (sourceRoot !== undefined && s.length > 0 && !s.startsWith("/") && !s.startsWith(".")) {
       const root = stripSchemeAuthority(sourceRoot).replace(/\/+$/, "");
-      if (root.length > 0 && !root.startsWith("..")) {
+      if (root.length > 0) {
         s = `${root}/${s}`;
       }
     }
-    if (s === "" || s.includes(" ")) return undefined;
+
+    const resolvedAbs = NodePath.resolve(mapDirAbs, s);
+    const sawNodeModules = hasNodeModulesSegment(resolvedAbs) || hasNodeModulesSegment(s);
 
     const candidates: string[] = [];
     const pushCandidate = (cand: string): void => {
@@ -356,29 +415,24 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     if (NodePath.isAbsolute(s)) {
       pushCandidate(toPosixRelative(this.repoAbs, s));
     }
-    pushCandidate(toPosixRelative(this.repoAbs, NodePath.resolve(mapDirAbs, s)));
+    pushCandidate(toPosixRelative(this.repoAbs, resolvedAbs));
+    if (s.startsWith("/")) {
+      pushCandidate(NodePath.posix.normalize(s.replace(/^\/+/, "")));
+    }
     if (!NodePath.isAbsolute(s)) {
       pushCandidate(NodePath.posix.normalize(s));
     }
 
     const usable = candidates.filter((c) => isUsableRepoRel(c));
-    if (usable.length === 0) return undefined;
-    for (const cand of usable) {
-      if (this.readOriginal(cand) !== undefined) return cand;
+    if (usable.length > 0) {
+      for (const cand of usable) {
+        if (this.readOriginal(cand) !== undefined) return { kind: "repo", rel: cand };
+      }
+      const first = usable[0];
+      if (first !== undefined) return { kind: "repo", rel: first };
     }
-    return usable[0];
-  }
-
-  private normalizeRepoRelInput(input: string): string | undefined {
-    let s = input.trim();
-    const queryIdx = s.indexOf("?");
-    if (queryIdx > 0) s = s.slice(0, queryIdx);
-    if (s.includes("://")) s = stripSchemeAuthority(s);
-    while (s.startsWith("/")) s = s.slice(1);
-    while (s.startsWith("./")) s = s.slice(2);
-    if (s === "") return undefined;
-    const normalized = NodePath.posix.normalize(s);
-    return isUsableRepoRel(normalized) ? normalized : undefined;
+    if (sawNodeModules) return { kind: "external" };
+    return { kind: "unprovable" };
   }
 
   private resolveOnDiskPath(pathValue: string): string {
@@ -468,12 +522,26 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     mapDirAbs: string,
     diagnostics: string[],
   ): SourceMapResolution {
-    const sourceRels: Array<string | undefined> = map.sources.map((raw) =>
-      this.normalizeSource(raw, map.sourceRoot, mapDirAbs),
+    const classified = map.sources.map((raw) =>
+      this.classifySource(raw, map.sourceRoot, mapDirAbs),
+    );
+    const sourceRels: Array<string | undefined> = classified.map((c) =>
+      c.kind === "repo" ? c.rel : undefined,
     );
     const modules = sortUnique(sourceRels.filter((r): r is string => r !== undefined));
     const functions = new Set<string>();
     let missingSourcemap = false;
+    if (map.sources.length === 0) {
+      missingSourcemap = true;
+      diagnostics.push("source map lists no sources; inputs unproven");
+    }
+    if (classified.some((c) => c.kind === "unprovable")) {
+      missingSourcemap = true;
+      diagnostics.push("source map lists a source that cannot be proven inside the repository");
+    }
+    const mapHasSourceSegments = map.lines.some((line) =>
+      line.some((seg) => seg.sourceIdx !== undefined),
+    );
 
     const bundleStarts = computeLineStarts(req.bundleCode);
     const origStarts = new Map<string, number[]>();
@@ -486,58 +554,61 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       return starts;
     };
 
-    for (const range of req.executedRanges ?? []) {
-      const startPos = offsetToLineCol(bundleStarts, req.bundleCode.length, range.startOffset);
-      const segStart = findSegment(map, startPos.line, startPos.col);
-      if (segStart?.sourceIdx === undefined) {
-        missingSourcemap = true;
-        diagnostics.push("executed range has no source map segment");
-        continue;
-      }
-      const rel = sourceRels[segStart.sourceIdx];
-      if (rel === undefined) {
-        missingSourcemap = true;
-        diagnostics.push("executed range maps to a non-repository source");
-        continue;
-      }
-      const origCode = this.readOriginal(rel);
-      if (origCode === undefined) {
-        functions.add(`${rel}::${UNMAPPED_SYMBOL}`);
-        diagnostics.push(`${rel}: original source unreadable; failing open per file`);
-        continue;
-      }
-      const starts = startsFor(rel, origCode);
-      const origStart = lineColToOffset(
-        starts,
-        origCode,
-        segStart.origLine ?? 0,
-        segStart.origCol ?? 0,
-      );
+    const resolvePoint = (
+      origCode: string,
+      offset: number,
+      rel: string,
+      v8FunctionName: string | undefined,
+    ): string => {
+      const clamped = Math.max(0, Math.min(offset, origCode.length));
+      const forwardEnd = Math.min(clamped + 1, origCode.length);
+      const forward =
+        forwardEnd > clamped
+          ? this.hasher.resolveSymbolAtRange(origCode, clamped, forwardEnd, rel, v8FunctionName)
+          : "<module>";
+      if (forward !== "<module>" || v8FunctionName !== undefined || clamped === 0) return forward;
+      return this.hasher.resolveSymbolAtRange(origCode, clamped - 1, clamped, rel, undefined);
+    };
 
-      let origEnd = origStart + 1;
-      const endPos = offsetToLineCol(bundleStarts, req.bundleCode.length, range.endOffset);
-      const segEnd = findSegment(map, endPos.line, endPos.col);
+    const ranges = req.executedRanges ?? [];
+    let anyMappedSegment = false;
+    for (const range of ranges) {
       if (
-        segEnd?.sourceIdx !== undefined &&
-        segEnd.sourceIdx === segStart.sourceIdx &&
-        segEnd.origLine !== undefined &&
-        segEnd.origCol !== undefined
+        range.startOffset < 0 ||
+        range.endOffset < range.startOffset ||
+        range.startOffset > req.bundleCode.length
       ) {
-        origEnd = lineColToOffset(starts, origCode, segEnd.origLine, segEnd.origCol);
+        missingSourcemap = true;
+        diagnostics.push("executed range lies outside the bundle; inputs unproven");
+        continue;
       }
-      const clampedEnd = Math.max(origStart, Math.min(origEnd, origCode.length));
-      const effectiveEnd =
-        clampedEnd > origStart ? clampedEnd : Math.min(origStart + 1, origCode.length);
-      const symbol = this.hasher.resolveSymbolAtRange(
-        origCode,
-        origStart,
-        effectiveEnd,
-        rel,
-        range.functionName,
-      );
-      if (symbol !== "<module>") {
-        functions.add(`${rel}::${symbol}`);
+      const startPos = offsetToLineCol(bundleStarts, req.bundleCode.length, range.startOffset);
+      const endPos = offsetToLineCol(bundleStarts, req.bundleCode.length, range.endOffset);
+      // Unmapped wrapper ranges and ranges into external (node_modules)
+      // sources prove nothing about repository code and never force fail-open
+      // on their own; repository segments inside real ranges still resolve.
+      for (const seg of segmentsInRange(map, startPos, endPos)) {
+        if (seg.sourceIdx === undefined) continue;
+        anyMappedSegment = true;
+        const rel = sourceRels[seg.sourceIdx];
+        if (rel === undefined) continue;
+        const origCode = this.readOriginal(rel);
+        if (origCode === undefined) {
+          functions.add(`${rel}::${UNMAPPED_SYMBOL}`);
+          diagnostics.push(`${rel}: original source unreadable; failing open per file`);
+          continue;
+        }
+        const starts = startsFor(rel, origCode);
+        const origOffset = lineColToOffset(starts, origCode, seg.origLine ?? 0, seg.origCol ?? 0);
+        const symbol = resolvePoint(origCode, origOffset, rel, range.functionName);
+        if (symbol !== "<module>") {
+          functions.add(`${rel}::${symbol}`);
+        }
       }
+    }
+    if (ranges.length > 0 && !anyMappedSegment && !mapHasSourceSegments) {
+      missingSourcemap = true;
+      diagnostics.push("source map has no source segments; executed ranges unprovable");
     }
 
     return {
@@ -565,12 +636,22 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     }
     const outputs = parsed["outputs"];
     const bundleBytes = Buffer.byteLength(req.bundleCode, "utf-8");
-    const wantedName =
-      req.outputPath !== undefined
-        ? req.outputPath
-        : req.bundlePath !== undefined
-          ? NodePath.posix.basename(req.bundlePath.replaceAll("\\", "/"))
-          : undefined;
+    const toRepoKey = (value: string): string => {
+      const posix = value.replaceAll("\\", "/");
+      if (NodePath.isAbsolute(value)) {
+        const rel = toPosixRelative(this.repoAbs, value);
+        return isInsideRepoRel(rel) ? rel : posix;
+      }
+      return NodePath.posix.normalize(posix.replace(/^\.\//, ""));
+    };
+    const rawWanted = req.outputPath ?? req.bundlePath;
+    const wantedKey = rawWanted !== undefined ? toRepoKey(rawWanted) : undefined;
+    const wantedBase = wantedKey !== undefined ? NodePath.posix.basename(wantedKey) : undefined;
+    const wantedIsRel =
+      wantedKey !== undefined &&
+      isInsideRepoRel(wantedKey) &&
+      !wantedKey.startsWith("/") &&
+      wantedKey.includes("/");
 
     type OutputEntry = { key: string; bytes: number; inputs: string[] };
     const entries: OutputEntry[] = [];
@@ -579,38 +660,53 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       const bytes = value["bytes"];
       const inputsRaw = value["inputs"];
       const inputs = isRecord(inputsRaw) ? Object.keys(inputsRaw) : [];
-      entries.push({ key, bytes: typeof bytes === "number" ? bytes : -1, inputs });
+      entries.push({ key: toRepoKey(key), bytes: typeof bytes === "number" ? bytes : -1, inputs });
     }
 
-    let bound: OutputEntry | undefined;
-    if (req.outputPath !== undefined) {
-      bound = entries.find((e) => e.key === req.outputPath && e.bytes === bundleBytes);
-    } else if (wantedName !== undefined) {
-      bound = entries.find(
-        (e) =>
-          NodePath.posix.basename(e.key.replaceAll("\\", "/")) === wantedName &&
-          e.bytes === bundleBytes,
+    // Bind by normalized repository-relative output path first. Basename-only
+    // matching is accepted solely when the wanted path itself has no usable
+    // relative form, and only when it is unambiguous.
+    let pool: OutputEntry[];
+    if (wantedIsRel && wantedKey !== undefined) {
+      pool = entries.filter((e) => e.key === wantedKey && e.bytes === bundleBytes);
+    } else if (wantedBase !== undefined) {
+      pool = entries.filter(
+        (e) => NodePath.posix.basename(e.key) === wantedBase && e.bytes === bundleBytes,
       );
     } else {
-      const byBytes = entries.filter((e) => e.bytes === bundleBytes);
-      if (byBytes.length === 1) bound = byBytes[0];
+      pool = entries.filter((e) => e.bytes === bundleBytes);
     }
-    if (bound === undefined) {
-      diagnostics.push("esbuild metafile does not bind to the served chunk bytes");
+    if (pool.length !== 1) {
+      diagnostics.push(
+        pool.length === 0
+          ? "esbuild metafile does not bind to the served chunk bytes"
+          : "esbuild metafile binding is ambiguous for the served chunk",
+      );
       return undefined;
+    }
+    const bound = pool[0];
+    if (bound === undefined) return undefined;
+    if (bound.inputs.length === 0) {
+      diagnostics.push("esbuild metafile chunk lists no inputs; inputs unproven");
+      return { modules: [], functions: [], missingSourcemap: true, diagnostics };
     }
 
     const modules: string[] = [];
+    let missingSourcemap = false;
     for (const input of bound.inputs) {
-      const rel =
-        this.normalizeRepoRelInput(input) ?? this.normalizeSource(input, undefined, this.repoAbs);
-      if (rel !== undefined && !modules.includes(rel)) modules.push(rel);
+      const classified = this.classifySource(input, undefined, this.repoAbs);
+      if (classified.kind === "repo") {
+        if (!modules.includes(classified.rel)) modules.push(classified.rel);
+      } else if (classified.kind === "unprovable") {
+        missingSourcemap = true;
+        diagnostics.push("esbuild metafile lists an input outside the repository");
+      }
     }
     modules.sort();
     return {
       modules,
       functions: modules.map((rel) => `${rel}::${UNMAPPED_SYMBOL}`),
-      missingSourcemap: false,
+      missingSourcemap,
       diagnostics,
     };
   }
@@ -632,7 +728,7 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     }
     interface GraphEntry {
       servedSha256: string | undefined;
-      imports: string[];
+      imports: string[] | undefined;
     }
     const readEntry = (value: unknown): GraphEntry | undefined => {
       if (!isRecord(value)) return undefined;
@@ -643,7 +739,7 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
         imports:
           Array.isArray(importsRaw) && importsRaw.every((i) => typeof i === "string")
             ? [...importsRaw]
-            : [],
+            : undefined,
       };
     };
     let entry: GraphEntry | undefined;
@@ -667,17 +763,35 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       return undefined;
     }
 
+    if (entry.imports === undefined) {
+      diagnostics.push("Vite moduleGraph entry has no valid imports list");
+      return undefined;
+    }
+
     const modules: string[] = [];
+    let missingSourcemap = false;
+    const servedClassified = this.classifySource(req.servedUrl, undefined, this.repoAbs);
+    if (servedClassified.kind === "repo") {
+      modules.push(servedClassified.rel);
+    } else if (servedClassified.kind === "unprovable") {
+      missingSourcemap = true;
+      diagnostics.push("Vite served module cannot be proven inside the repository");
+    }
     for (const input of entry.imports) {
-      const rel =
-        this.normalizeRepoRelInput(input) ?? this.normalizeSource(input, undefined, this.repoAbs);
-      if (rel !== undefined && !modules.includes(rel)) modules.push(rel);
+      const classified = this.classifySource(input, undefined, this.repoAbs);
+      if (classified.kind === "repo") {
+        if (!modules.includes(classified.rel)) modules.push(classified.rel);
+      } else if (classified.kind === "unprovable") {
+        missingSourcemap = true;
+        diagnostics.push("Vite moduleGraph lists an import outside the repository");
+      }
     }
     modules.sort();
+    if (modules.length === 0) missingSourcemap = true;
     return {
       modules,
       functions: modules.map((rel) => `${rel}::${UNMAPPED_SYMBOL}`),
-      missingSourcemap: false,
+      missingSourcemap,
       diagnostics,
     };
   }

@@ -429,7 +429,9 @@ describe("SourceMapResolverPort contract: VlqSourceMapResolver", () => {
       });
       assert.deepEqual(res.modules, ["src/calc.ts", "src/ghost.ts"]);
       assert.deepEqual(res.functions, [`src/ghost.ts::${UNMAPPED_SYMBOL}`]);
-      assert.equal(res.missingSourcemap, false);
+      // "../../outside.ts" cannot be proven inside the repository, so the
+      // resolution fails open even though repo edges were collected.
+      assert.equal(res.missingSourcemap, true);
     } finally {
       repo.cleanup();
     }
@@ -491,7 +493,7 @@ describe("SourceMapResolverPort contract: VlqSourceMapResolver", () => {
         }),
         servedUrl: "/src/main.ts",
       });
-      assert.deepEqual(objectForm.modules, ["src/calc.ts", "src/constants.ts"]);
+      assert.deepEqual(objectForm.modules, ["src/calc.ts", "src/constants.ts", "src/main.ts"]);
       assert.equal(objectForm.missingSourcemap, false);
 
       const arrayForm = resolver.resolve({
@@ -501,7 +503,7 @@ describe("SourceMapResolverPort contract: VlqSourceMapResolver", () => {
         }),
         servedUrl: "/src/main.ts",
       });
-      assert.deepEqual(arrayForm.modules, ["src/widget.ts"]);
+      assert.deepEqual(arrayForm.modules, ["src/main.ts", "src/widget.ts"]);
 
       const wrongHash = resolver.resolve({
         bundleCode,
@@ -512,6 +514,282 @@ describe("SourceMapResolverPort contract: VlqSourceMapResolver", () => {
       });
       assert.equal(wrongHash.missingSourcemap, true);
       assert.deepEqual(wrongHash.modules, []);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("walks interior VLQ segments so one range spanning two functions emits both", () => {
+    const repo = makeRepo();
+    try {
+      const utilCode =
+        "export function add(a: number, b: number): number { return a + b; }\n" +
+        "export function sub(a: number, b: number): number { return a - b; }\n";
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/util.ts"), utilCode);
+      const bundleCode = "function add(a,b){return a+b};function sub(a,b){return a-b};";
+      const addPos = posOf(utilCode, "return a + b");
+      const subPos = posOf(utilCode, "return a - b");
+      const mappings = buildMappings([
+        [
+          {
+            genCol: genColOf(bundleCode, "return a+b"),
+            src: 0,
+            origLine: addPos.line,
+            origCol: addPos.col,
+          },
+          {
+            genCol: genColOf(bundleCode, "return a-b"),
+            src: 0,
+            origLine: subPos.line,
+            origCol: subPos.col,
+          },
+        ],
+      ]);
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["../src/util.ts"],
+        names: [],
+        mappings,
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const spanning = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ startOffset: 0, endOffset: 59 }],
+      });
+      assert.deepEqual(spanning.modules, ["src/util.ts"]);
+      assert.deepEqual(spanning.functions, ["src/util.ts::add", "src/util.ts::sub"]);
+      assert.equal(spanning.missingSourcemap, false);
+
+      // Exclusive end at the next function's segment attributes only the first.
+      const firstStart = bundleCode.indexOf("return a+b");
+      const secondStart = bundleCode.indexOf("return a-b");
+      assert.ok(firstStart >= 0 && secondStart > firstStart);
+      const firstOnly = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ startOffset: 0, endOffset: secondStart }],
+      });
+      assert.deepEqual(firstOnly.functions, ["src/util.ts::add"]);
+      assert.equal(firstOnly.missingSourcemap, false);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("does not force missing-sourcemap for IIFE wrapper or node_modules ranges", () => {
+    const repo = makeRepo();
+    try {
+      const wrapperBundle = "(() => { function add(a,b){return a+b} return add(1,2); })();\n";
+      const addPos = posOf(CALC_CODE, "return a + b");
+      const wrapperMap = JSON.stringify({
+        version: 3,
+        sources: ["../src/calc.ts"],
+        names: [],
+        mappings: buildMappings([
+          [
+            {
+              genCol: genColOf(wrapperBundle, "return a+b"),
+              src: 0,
+              origLine: addPos.line,
+              origCol: addPos.col,
+            },
+          ],
+        ]),
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const addStart = wrapperBundle.indexOf("return a+b");
+      assert.ok(addStart >= 0);
+      const wrapped = resolver.resolve({
+        bundleCode: wrapperBundle,
+        bundlePath: "dist/app.js",
+        sourceMapText: wrapperMap,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [
+          { startOffset: 0, endOffset: wrapperBundle.length },
+          { startOffset: addStart, endOffset: addStart + "return a+b".length },
+        ],
+      });
+      assert.equal(wrapped.missingSourcemap, false);
+      assert.deepEqual(wrapped.functions, ["src/calc.ts::add"]);
+
+      const depBundle = "dep();add(1,2);\n";
+      const depMap = JSON.stringify({
+        version: 3,
+        sources: ["../node_modules/dep/index.js", "../src/calc.ts"],
+        names: [],
+        mappings: buildMappings([
+          [
+            { genCol: 0, src: 0, origLine: 0, origCol: 0 },
+            {
+              genCol: genColOf(depBundle, "add(1,2)"),
+              src: 1,
+              origLine: addPos.line,
+              origCol: addPos.col,
+            },
+          ],
+        ]),
+      });
+      const withDep = resolver.resolve({
+        bundleCode: depBundle,
+        bundlePath: "dist/app.js",
+        sourceMapText: depMap,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [
+          { startOffset: 0, endOffset: 5 },
+          {
+            startOffset: depBundle.indexOf("add(1,2)"),
+            endOffset: depBundle.indexOf("add(1,2)") + "add(1,2)".length,
+          },
+        ],
+      });
+      assert.equal(withDep.missingSourcemap, false);
+      assert.deepEqual(withDep.modules, ["src/calc.ts"]);
+      assert.deepEqual(withDep.functions, ["src/calc.ts::add"]);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("honors tsc sourceRoot and leading-slash or spaced source paths", () => {
+    const repo = makeRepo();
+    try {
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/my file.ts"), "export const Z = 1;\n");
+      const bundleCode = "z();\n";
+      const mappings = buildMappings([[{ genCol: 0, src: 0, origLine: 0, origCol: 0 }]]);
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const rooted = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: JSON.stringify({
+          version: 3,
+          sourceRoot: "../src/",
+          sources: ["calc.ts"],
+          names: [],
+          mappings,
+        }),
+        sourceMapPath: "dist/app.js.map",
+      });
+      assert.deepEqual(rooted.modules, ["src/calc.ts"]);
+      assert.equal(rooted.missingSourcemap, false);
+
+      const leadingSlash = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: JSON.stringify({
+          version: 3,
+          sources: ["/src/b.ts", "../src/my file.ts"],
+          names: [],
+          mappings: buildMappings([[{ genCol: 0, src: 1, origLine: 0, origCol: 0 }]]),
+        }),
+        sourceMapPath: "dist/app.js.map",
+      });
+      assert.deepEqual(leadingSlash.modules, ["src/b.ts", "src/my file.ts"]);
+      assert.equal(leadingSlash.missingSourcemap, false);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("binds metafiles by exact relative output path and fails open when ambiguous", () => {
+    const repo = makeRepo();
+    try {
+      const bundleCode = "x".repeat(24);
+      const metafileText = JSON.stringify({
+        outputs: {
+          "dist/a/index.js": { bytes: 24, inputs: { "src/wrong.ts": {} } },
+          "dist/b/index.js": { bytes: 24, inputs: { "src/app.ts": {} } },
+        },
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const exact = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/b/index.js",
+        metafileText,
+      });
+      assert.deepEqual(exact.modules, ["src/app.ts"]);
+      assert.equal(exact.missingSourcemap, false);
+
+      const absolute = resolver.resolve({
+        bundleCode,
+        bundlePath: NodePath.join(repo.dir, "dist/b/index.js"),
+        metafileText,
+      });
+      assert.deepEqual(absolute.modules, ["src/app.ts"]);
+
+      const ambiguousText = JSON.stringify({
+        outputs: {
+          "dist/public/index.js": { bytes: 24, inputs: { "src/public.ts": {} } },
+          "dist/admin/index.js": { bytes: 24, inputs: { "src/admin.ts": {} } },
+        },
+      });
+      const outsideBundle = resolver.resolve({
+        bundleCode,
+        bundlePath: "/outside/repo/dist/admin/index.js",
+        metafileText: ambiguousText,
+      });
+      assert.equal(outsideBundle.missingSourcemap, true);
+      assert.deepEqual(outsideBundle.modules, []);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("fails open for empty metafile inputs, escaping inputs, and malformed moduleGraph imports", () => {
+    const repo = makeRepo();
+    try {
+      const bundleCode = "function a(){return 1}\n";
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const emptyInputs = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        metafileText: JSON.stringify({
+          outputs: {
+            "dist/app.js": { bytes: Buffer.byteLength(bundleCode, "utf-8"), inputs: {} },
+          },
+        }),
+      });
+      assert.equal(emptyInputs.missingSourcemap, true);
+
+      const escaping = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        metafileText: JSON.stringify({
+          outputs: {
+            "dist/app.js": {
+              bytes: Buffer.byteLength(bundleCode, "utf-8"),
+              inputs: { "../packages/shared/x.ts": {}, "src/calc.ts": {} },
+            },
+          },
+        }),
+      });
+      assert.equal(escaping.missingSourcemap, true);
+      assert.deepEqual(escaping.modules, ["src/calc.ts"]);
+
+      const hash = sha256(bundleCode);
+      const missingImports = resolver.resolve({
+        bundleCode,
+        moduleGraphText: JSON.stringify({
+          "/src/app.ts": { servedSha256: hash },
+        }),
+        servedUrl: "/src/app.ts",
+      });
+      assert.equal(missingImports.missingSourcemap, true);
+      assert.deepEqual(missingImports.modules, []);
+
+      const emptyImports = resolver.resolve({
+        bundleCode,
+        moduleGraphText: JSON.stringify({
+          "/src/app.ts": { servedSha256: hash, imports: [] },
+        }),
+        servedUrl: "/src/app.ts",
+      });
+      assert.deepEqual(emptyImports.modules, ["src/app.ts"]);
+      assert.equal(emptyImports.missingSourcemap, false);
     } finally {
       repo.cleanup();
     }
@@ -603,6 +881,52 @@ describe("cli.ts resolve-sourcemap bridge", () => {
     const run = spawnSync(process.execPath, [cliPath, "resolve-sourcemap"], { encoding: "utf-8" });
     assert.equal(run.status, 2);
     assert.ok((run.stderr ?? "").includes("resolve-sourcemap"));
+  });
+
+  it("accepts raw V8 precise-coverage range entries", () => {
+    const repo = makeRepo();
+    try {
+      const fixture = unminifiedFixture();
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "dist/app.js.map"), fixture.mapText);
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "dist/app.js"),
+        `${fixture.bundleCode}//# sourceMappingURL=app.js.map\n`,
+      );
+      const firstRange = fixture.ranges[0];
+      assert.ok(firstRange !== undefined);
+      const rangesPath = NodePath.join(repo.dir, "ranges.json");
+      NodeFS.writeFileSync(
+        rangesPath,
+        JSON.stringify([
+          {
+            functionName: "add",
+            ranges: [{ startOffset: firstRange.startOffset, endOffset: firstRange.endOffset }],
+          },
+        ]),
+      );
+      const cliPath = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [
+          cliPath,
+          "resolve-sourcemap",
+          "--repo",
+          repo.dir,
+          "--bundle",
+          NodePath.join(repo.dir, "dist/app.js"),
+          "--ranges",
+          rangesPath,
+        ],
+        { encoding: "utf-8" },
+      );
+      assert.equal(run.status, 0, run.stderr);
+      const payload: unknown = JSON.parse(run.stdout ?? "");
+      assert.ok(isRecord(payload));
+      assert.deepEqual(payload["functions"], ["src/calc.ts::add"]);
+      assert.equal(payload["missingSourcemap"], false);
+    } finally {
+      repo.cleanup();
+    }
   });
 });
 

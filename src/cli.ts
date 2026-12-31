@@ -56,11 +56,6 @@ function parseDiscoveredTests(raw: unknown): DiscoveredTest[] {
   return out;
 }
 
-function stringList(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === "string");
-}
-
 function numberOrUndefined(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
@@ -73,113 +68,194 @@ function parseUnskippableReason(value: unknown): UnskippableReason | undefined {
   return undefined;
 }
 
-function parseTestRecord(raw: unknown): TestRecord | undefined {
-  if (!isRecord(raw)) return undefined;
+function checkedStringList(value: unknown, label: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    throw new Error(`Invalid merge-e2e input: ${label} must be a string array`);
+  }
+  return [...value];
+}
+
+function checkedNumber(value: unknown, label: string): number {
+  const num = numberOrUndefined(value);
+  if (num === undefined) throw new Error(`Invalid merge-e2e input: ${label} must be a number`);
+  return num;
+}
+
+function parseTestRecord(raw: unknown, label: string): TestRecord {
+  if (!isRecord(raw)) throw new Error(`Invalid merge-e2e input: ${label} must be an object`);
   const id = raw["id"];
   const file = raw["file"];
   const name = raw["name"];
   if (typeof id !== "string" || typeof file !== "string" || typeof name !== "string") {
-    return undefined;
+    throw new Error(`Invalid merge-e2e input: ${label} needs string id, file, and name`);
+  }
+  if (raw["durationMs"] !== undefined && numberOrUndefined(raw["durationMs"]) === undefined) {
+    throw new Error(`Invalid merge-e2e input: ${label}.durationMs must be a number`);
+  }
+  if (raw["unskippable"] !== undefined && typeof raw["unskippable"] !== "boolean") {
+    throw new Error(`Invalid merge-e2e input: ${label}.unskippable must be a boolean`);
   }
   const record: TestRecord = {
     id,
     file,
     name,
     durationMs: numberOrUndefined(raw["durationMs"]) ?? 0,
-    modules: stringList(raw["modules"]),
-    functions: stringList(raw["functions"]),
-    assets: stringList(raw["assets"]),
-    envKeys: stringList(raw["envKeys"]),
-    dirReads: stringList(raw["dirReads"]),
+    modules: checkedStringList(raw["modules"], `${label}.modules`),
+    functions: checkedStringList(raw["functions"], `${label}.functions`),
+    assets: checkedStringList(raw["assets"], `${label}.assets`),
+    envKeys: checkedStringList(raw["envKeys"], `${label}.envKeys`),
+    dirReads: checkedStringList(raw["dirReads"], `${label}.dirReads`),
     unskippable: raw["unskippable"] === true,
   };
-  if (Array.isArray(raw["dbReads"])) record.dbReads = stringList(raw["dbReads"]);
-  if (Array.isArray(raw["dbWrites"])) record.dbWrites = stringList(raw["dbWrites"]);
-  if (Array.isArray(raw["mutates"])) record.mutates = stringList(raw["mutates"]);
-  const reason = parseUnskippableReason(raw["unskippableReason"]);
-  if (reason !== undefined) record.unskippableReason = reason;
+  if (raw["dbReads"] !== undefined) {
+    record.dbReads = checkedStringList(raw["dbReads"], `${label}.dbReads`);
+  }
+  if (raw["dbWrites"] !== undefined) {
+    record.dbWrites = checkedStringList(raw["dbWrites"], `${label}.dbWrites`);
+  }
+  if (raw["mutates"] !== undefined) {
+    record.mutates = checkedStringList(raw["mutates"], `${label}.mutates`);
+  }
+  if (raw["unskippableReason"] !== undefined) {
+    const reason = parseUnskippableReason(raw["unskippableReason"]);
+    if (reason === undefined) {
+      throw new Error(`Invalid merge-e2e input: ${label}.unskippableReason is unsupported`);
+    }
+    record.unskippableReason = reason;
+  }
   return record;
 }
 
 function parseTestRecords(raw: unknown): TestRecord[] {
   if (!Array.isArray(raw)) throw new Error("Invalid tests JSON: expected a test array or object");
-  const out: TestRecord[] = [];
-  for (const item of raw) {
-    const record = parseTestRecord(item);
-    if (record !== undefined) out.push(record);
-  }
-  return out;
+  return raw.map((item, index) => parseTestRecord(item, `tests[${index}]`));
 }
 
-function parseClientRequest(raw: unknown): ClientRequestRecord | undefined {
-  if (!isRecord(raw)) return undefined;
+function parseClientRequest(raw: unknown, label: string): ClientRequestRecord {
+  if (!isRecord(raw)) throw new Error(`Invalid merge-e2e input: ${label} must be an object`);
   const testToken = raw["testToken"];
   const reqId = raw["reqId"];
   const host = raw["host"];
-  const port = numberOrUndefined(raw["port"]);
-  if (
-    typeof testToken !== "string" ||
-    typeof reqId !== "string" ||
-    typeof host !== "string" ||
-    port === undefined
-  ) {
-    return undefined;
+  if (typeof testToken !== "string" || typeof reqId !== "string" || typeof host !== "string") {
+    throw new Error(`Invalid merge-e2e input: ${label} needs string testToken, reqId, and host`);
   }
+  const port = checkedNumber(raw["port"], `${label}.port`);
   const record: ClientRequestRecord = { testToken, reqId, host, port };
-  if (raw["finished"] === true || raw["finished"] === false) record.finished = raw["finished"];
-  if (typeof raw["serverId"] === "string") record.serverId = raw["serverId"];
-  const startedAtMs = numberOrUndefined(raw["startedAtMs"]);
-  const endedAtMs = numberOrUndefined(raw["endedAtMs"]);
-  if (startedAtMs !== undefined) record.startedAtMs = startedAtMs;
-  if (endedAtMs !== undefined) record.endedAtMs = endedAtMs;
+  if (raw["finished"] !== undefined) {
+    if (typeof raw["finished"] !== "boolean") {
+      throw new Error(`Invalid merge-e2e input: ${label}.finished must be a boolean`);
+    }
+    record.finished = raw["finished"];
+  }
+  if (raw["serverId"] !== undefined) {
+    if (typeof raw["serverId"] !== "string") {
+      throw new Error(`Invalid merge-e2e input: ${label}.serverId must be a string`);
+    }
+    record.serverId = raw["serverId"];
+  }
+  if (raw["startedAtMs"] !== undefined) {
+    record.startedAtMs = checkedNumber(raw["startedAtMs"], `${label}.startedAtMs`);
+  }
+  if (raw["endedAtMs"] !== undefined) {
+    record.endedAtMs = checkedNumber(raw["endedAtMs"], `${label}.endedAtMs`);
+  }
   return record;
 }
 
 function parseClientRequests(raw: unknown): ClientRequestRecord[] {
+  if (raw === undefined) return [];
   const list = Array.isArray(raw) ? raw : isRecord(raw) ? raw["clientRequests"] : undefined;
-  if (!Array.isArray(list)) return [];
-  const out: ClientRequestRecord[] = [];
-  for (const item of list) {
-    const record = parseClientRequest(item);
-    if (record !== undefined) out.push(record);
+  if (!Array.isArray(list)) {
+    throw new Error("Invalid merge-e2e input: clientRequests must be an array");
   }
-  return out;
+  return list.map((item, index) => parseClientRequest(item, `clientRequests[${index}]`));
 }
 
 function parseTokenMap(raw: unknown): TokenMap {
   const out: TokenMap = {};
-  if (!isRecord(raw)) return out;
+  if (raw === undefined) return out;
+  if (!isRecord(raw)) throw new Error("Invalid merge-e2e input: tokenMap must be an object");
   for (const [token, entry] of Object.entries(raw)) {
     if (typeof entry === "string") {
       out[token] = entry;
       continue;
     }
-    if (!isRecord(entry) || typeof entry["testId"] !== "string") continue;
+    if (!isRecord(entry) || typeof entry["testId"] !== "string") {
+      throw new Error(`Invalid merge-e2e input: tokenMap[${JSON.stringify(token)}] is malformed`);
+    }
     const meta: TestTokenMeta = { testId: entry["testId"] };
-    if (typeof entry["workerId"] === "string") meta.workerId = entry["workerId"];
-    const order = numberOrUndefined(entry["order"]);
-    const startedAtMs = numberOrUndefined(entry["startedAtMs"]);
-    const endedAtMs = numberOrUndefined(entry["endedAtMs"]);
-    if (order !== undefined) meta.order = order;
-    if (startedAtMs !== undefined) meta.startedAtMs = startedAtMs;
-    if (endedAtMs !== undefined) meta.endedAtMs = endedAtMs;
+    if (entry["workerId"] !== undefined) {
+      if (typeof entry["workerId"] !== "string") {
+        throw new Error(`Invalid merge-e2e input: tokenMap[${JSON.stringify(token)}].workerId`);
+      }
+      meta.workerId = entry["workerId"];
+    }
+    if (entry["order"] !== undefined) {
+      meta.order = checkedNumber(entry["order"], `tokenMap[${JSON.stringify(token)}].order`);
+    }
+    if (entry["startedAtMs"] !== undefined) {
+      meta.startedAtMs = checkedNumber(
+        entry["startedAtMs"],
+        `tokenMap[${JSON.stringify(token)}].startedAtMs`,
+      );
+    }
+    if (entry["endedAtMs"] !== undefined) {
+      meta.endedAtMs = checkedNumber(
+        entry["endedAtMs"],
+        `tokenMap[${JSON.stringify(token)}].endedAtMs`,
+      );
+    }
     out[token] = meta;
   }
   return out;
 }
 
-function parseExecutedRanges(raw: unknown): ExecutedRange[] {
-  if (!Array.isArray(raw)) return [];
-  const out: ExecutedRange[] = [];
-  for (const item of raw) {
-    if (!isRecord(item)) continue;
-    const startOffset = numberOrUndefined(item["startOffset"]) ?? numberOrUndefined(item["start"]);
-    const endOffset = numberOrUndefined(item["endOffset"]) ?? numberOrUndefined(item["end"]);
-    if (startOffset === undefined || endOffset === undefined) continue;
-    const range: ExecutedRange = { startOffset, endOffset };
-    if (typeof item["functionName"] === "string") range.functionName = item["functionName"];
-    out.push(range);
+function parseExecutedRange(
+  raw: unknown,
+  label: string,
+  inheritedName: string | undefined,
+): ExecutedRange {
+  if (!isRecord(raw))
+    throw new Error(`Invalid resolve-sourcemap input: ${label} must be an object`);
+  const startOffset = numberOrUndefined(raw["startOffset"]) ?? numberOrUndefined(raw["start"]);
+  const endOffset = numberOrUndefined(raw["endOffset"]) ?? numberOrUndefined(raw["end"]);
+  if (startOffset === undefined || endOffset === undefined) {
+    throw new Error(
+      `Invalid resolve-sourcemap input: ${label} needs numeric start and end offsets`,
+    );
   }
+  const range: ExecutedRange = { startOffset, endOffset };
+  const functionName =
+    typeof raw["functionName"] === "string" ? raw["functionName"] : inheritedName;
+  if (functionName !== undefined) range.functionName = functionName;
+  return range;
+}
+
+function parseExecutedRanges(raw: unknown): ExecutedRange[] {
+  if (!Array.isArray(raw)) {
+    throw new Error("Invalid resolve-sourcemap input: ranges must be an array");
+  }
+  const out: ExecutedRange[] = [];
+  raw.forEach((item, index) => {
+    const label = `ranges[${index}]`;
+    if (!isRecord(item))
+      throw new Error(`Invalid resolve-sourcemap input: ${label} must be an object`);
+    // Accept both flat {startOffset,endOffset} entries and raw V8 precise
+    // coverage entries {functionName, ranges:[...]}.
+    if (Array.isArray(item["ranges"])) {
+      const inheritedName =
+        typeof item["functionName"] === "string" ? item["functionName"] : undefined;
+      item["ranges"].forEach((sub, subIndex) => {
+        out.push(parseExecutedRange(sub, `${label}.ranges[${subIndex}]`, inheritedName));
+      });
+      return;
+    }
+    if (item["ranges"] !== undefined) {
+      throw new Error(`Invalid resolve-sourcemap input: ${label}.ranges must be an array`);
+    }
+    out.push(parseExecutedRange(item, label, undefined));
+  });
   return out;
 }
 
@@ -400,16 +476,17 @@ async function cmdMergeE2e(args: string[]): Promise<number> {
   }
 
   const collection = new NdjsonTraceCollector().load(spansDirAbs);
-  const merged = mergeDistributedTraces(tests, collection.spans, clientRequests, tokenMap);
   const contacts = buildServerTestContacts(collection.spans, clientRequests, tokenMap);
 
+  // Taint the input records BEFORE merging so incomplete-trace and redaction
+  // propagate through DB and browser-context causal edges in the merger.
   if (collection.unknownIncomplete) {
-    applyTaint(merged, undefined, "incomplete-server-trace");
+    applyTaint(tests, undefined, "incomplete-server-trace");
   }
   for (const serverId of collection.incompleteServerIds) {
     const contacted = contacts.get(serverId);
     applyTaint(
-      merged,
+      tests,
       contacted !== undefined && contacted.size > 0 ? contacted : undefined,
       "incomplete-server-trace",
     );
@@ -419,13 +496,18 @@ async function cmdMergeE2e(args: string[]): Promise<number> {
     const testId = resolveTokenTestId(tokenMap, token);
     if (testId !== undefined) scrubbedTestIds.add(testId);
   }
-  if (scrubbedTestIds.size > 0) applyTaint(merged, scrubbedTestIds, "redacted-secret");
+  if (scrubbedTestIds.size > 0) applyTaint(tests, scrubbedTestIds, "redacted-secret");
   for (const serverId of collection.scrubbedServerIds) {
     const contacted = contacts.get(serverId);
     if (contacted !== undefined && contacted.size > 0) {
-      applyTaint(merged, contacted, "redacted-secret");
+      applyTaint(tests, contacted, "redacted-secret");
     }
   }
+  if (collection.scrubbedUnattributed) {
+    applyTaint(tests, undefined, "redacted-secret");
+  }
+
+  const merged = mergeDistributedTraces(tests, collection.spans, clientRequests, tokenMap);
 
   const payload = {
     tests: merged,
@@ -433,6 +515,7 @@ async function cmdMergeE2e(args: string[]): Promise<number> {
     truncatedFiles: collection.truncatedFiles,
     unknownIncomplete: collection.unknownIncomplete,
     scrubbed: collection.scrubbed,
+    scrubbedUnattributed: collection.scrubbedUnattributed,
     diagnostics: collection.diagnostics,
   };
   const text = `${JSON.stringify(payload, null, 2)}\n`;

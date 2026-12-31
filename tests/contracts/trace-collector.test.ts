@@ -268,6 +268,70 @@ describe("TraceCollectorPort contract: NdjsonTraceCollector", () => {
       harness.cleanup();
     }
   });
+
+  it("never stores plaintext secrets from redacted server or token identities", () => {
+    const saved = process.env["DATABASE_PASSWORD"];
+    try {
+      process.env["DATABASE_PASSWORD"] = "MY_SUPER_SECRET_TOKEN_9876";
+      const span: TraceSpan = {
+        kind: "server_request",
+        serverId: "srv-MY_SUPER_SECRET_TOKEN_9876",
+        testToken: "tok-MY_SUPER_SECRET_TOKEN_9876",
+        completed: true,
+        modules: ["src/a.ts"],
+      };
+      const harness = ndjsonHarness({ "7001.ndjson": `${JSON.stringify(span)}\n` });
+      try {
+        const col = harness.collector.load(harness.dir);
+        const serialized = JSON.stringify(col);
+        assert.ok(!serialized.includes("MY_SUPER_SECRET_TOKEN_9876"));
+        assert.equal(col.scrubbed, true);
+        assert.equal(col.scrubbedUnattributed, true);
+        assert.ok(col.scrubbedServerIds.every((id) => id.includes("<redacted:")));
+        assert.ok(col.scrubbedTestTokens.every((t) => t.includes("<redacted:")));
+      } finally {
+        harness.cleanup();
+      }
+    } finally {
+      if (saved === undefined) delete process.env["DATABASE_PASSWORD"];
+      else process.env["DATABASE_PASSWORD"] = saved;
+    }
+  });
+
+  it("defaults a missing hasRepoCode to true so background frames are not dropped", () => {
+    const spans = sampleSpans();
+    const bgLine = '{"kind":"background_frame","serverId":"srv-1","modules":["src/bg.ts"]}';
+    const content = `${JSON.stringify(spans[0])}\n${JSON.stringify(spans[1])}\n${bgLine}\n`;
+    const harness = ndjsonHarness({ "8001.ndjson": content });
+    try {
+      const col = harness.collector.load(harness.dir);
+      assert.equal(col.corruptLines, 0);
+      const bg = col.spans.find((s) => s.kind === "background_frame");
+      assert.ok(bg?.kind === "background_frame");
+      assert.equal(bg.hasRepoCode, true);
+      const test: TestRecord = {
+        id: "t1",
+        file: "tests/a.spec.ts",
+        name: "a",
+        durationMs: 10,
+        modules: [],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+      };
+      const merged = mergeDistributedTraces(
+        [test],
+        col.spans,
+        [{ testToken: "tok-1", reqId: "r1", host: "127.0.0.1", port: 5000 }],
+        { "tok-1": "t1" },
+      );
+      assert.ok((merged[0]?.modules ?? []).includes("src/bg.ts"));
+    } finally {
+      harness.cleanup();
+    }
+  });
 });
 
 describe("TraceCollectorPort contract: InMemoryTraceCollector", () => {
@@ -354,6 +418,198 @@ describe("cli.ts merge-e2e bridge", () => {
     const run = spawnSync(process.execPath, [cliPath, "merge-e2e"], { encoding: "utf-8" });
     assert.equal(run.status, 2);
     assert.ok((run.stderr ?? "").includes("merge-e2e"));
+  });
+
+  it("taints all tests when a scrubbed span cannot be attributed", () => {
+    const dir = makeTmpDir("sfci-merge-e2e-scrub-");
+    try {
+      const spansDir = NodePath.join(dir, "spans");
+      NodeFS.mkdirSync(spansDir, { recursive: true });
+      const dbSpan = {
+        kind: "db_event",
+        dbInstanceId: "postgres://admin:pw12345@127.0.0.1:5432/app",
+        operation: "read",
+        tables: ["users"],
+      };
+      NodeFS.writeFileSync(
+        NodePath.join(spansDir, "9001.ndjson"),
+        `${JSON.stringify(dbSpan)}\n`,
+        "utf-8",
+      );
+      const testsPath = NodePath.join(dir, "tests.json");
+      const outPath = NodePath.join(dir, "merged.json");
+      NodeFS.writeFileSync(
+        testsPath,
+        JSON.stringify({
+          tests: [
+            {
+              id: "t1",
+              file: "tests/a.spec.ts",
+              name: "a",
+              durationMs: 10,
+              modules: [],
+              functions: [],
+              assets: [],
+              envKeys: [],
+              dirReads: [],
+              unskippable: false,
+            },
+          ],
+          clientRequests: [],
+          tokenMap: {},
+        }),
+        "utf-8",
+      );
+      const cliPath = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [cliPath, "merge-e2e", "--tests", testsPath, "--spans-dir", spansDir, "--out", outPath],
+        { encoding: "utf-8" },
+      );
+      assert.equal(run.status, 0, run.stderr);
+      const rawOut = NodeFS.readFileSync(outPath, "utf-8");
+      assert.ok(!rawOut.includes("pw12345"));
+      const payload: unknown = JSON.parse(rawOut);
+      assert.ok(isRecord(payload));
+      assert.equal(payload["scrubbed"], true);
+      assert.equal(payload["scrubbedUnattributed"], true);
+      const mergedTests = payload["tests"];
+      assert.ok(Array.isArray(mergedTests));
+      const t1 = mergedTests.find((t) => isRecord(t) && t["id"] === "t1");
+      assert.ok(isRecord(t1));
+      assert.equal(t1["unskippable"], true);
+      assert.equal(t1["unskippableReason"], "redacted-secret");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates incomplete-trace taint through DB causal edges", () => {
+    const dir = makeTmpDir("sfci-merge-e2e-causal-");
+    try {
+      const spansDir = NodePath.join(dir, "spans");
+      NodeFS.mkdirSync(spansDir, { recursive: true });
+      const lines = [
+        JSON.stringify({
+          kind: "server_boot",
+          serverId: "srv-1",
+          host: "127.0.0.1",
+          port: 5000,
+        }),
+        JSON.stringify({
+          kind: "server_request",
+          serverId: "srv-1",
+          reqId: "r1",
+          testToken: "tok-1",
+          completed: true,
+        }),
+        JSON.stringify({
+          kind: "db_event",
+          dbInstanceId: "pg:127.0.0.1:5432/app",
+          serverId: "srv-1",
+          testToken: "tok-1",
+          operation: "write",
+          tables: ["users"],
+        }),
+        JSON.stringify({
+          kind: "db_event",
+          dbInstanceId: "pg:127.0.0.1:5432/app",
+          serverId: "srv-1",
+          testToken: "tok-2",
+          operation: "read",
+          tables: ["users"],
+        }),
+      ];
+      NodeFS.writeFileSync(
+        NodePath.join(spansDir, "4242.ndjson"),
+        `${lines.join("\n")}\n{"kind":"server_request","ser`,
+        "utf-8",
+      );
+      const makeTest = (id: string): TestRecord => ({
+        id,
+        file: `tests/${id}.spec.ts`,
+        name: id,
+        durationMs: 10,
+        modules: [],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+      });
+      const testsPath = NodePath.join(dir, "tests.json");
+      const outPath = NodePath.join(dir, "merged.json");
+      NodeFS.writeFileSync(
+        testsPath,
+        JSON.stringify({
+          tests: [makeTest("t1"), makeTest("t2")],
+          clientRequests: [{ testToken: "tok-1", reqId: "r1", host: "127.0.0.1", port: 5000 }],
+          tokenMap: { "tok-1": "t1", "tok-2": "t2" },
+        }),
+        "utf-8",
+      );
+      const cliPath = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [cliPath, "merge-e2e", "--tests", testsPath, "--spans-dir", spansDir, "--out", outPath],
+        { encoding: "utf-8" },
+      );
+      assert.equal(run.status, 0, run.stderr);
+      const payload: unknown = JSON.parse(NodeFS.readFileSync(outPath, "utf-8"));
+      assert.ok(isRecord(payload));
+      const mergedTests = payload["tests"];
+      assert.ok(Array.isArray(mergedTests));
+      const t1 = mergedTests.find((t) => isRecord(t) && t["id"] === "t1");
+      const t2 = mergedTests.find((t) => isRecord(t) && t["id"] === "t2");
+      assert.ok(isRecord(t1) && isRecord(t2));
+      assert.equal(t1["unskippable"], true);
+      assert.equal(t1["unskippableReason"], "incomplete-server-trace");
+      assert.equal(t2["unskippable"], true);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("errors on a malformed client request instead of silently discarding it", () => {
+    const dir = makeTmpDir("sfci-merge-e2e-bad-req-");
+    try {
+      const spansDir = NodePath.join(dir, "spans");
+      NodeFS.mkdirSync(spansDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(spansDir, "1001.ndjson"), "", "utf-8");
+      const testsPath = NodePath.join(dir, "tests.json");
+      NodeFS.writeFileSync(
+        testsPath,
+        JSON.stringify({
+          tests: [
+            {
+              id: "t1",
+              file: "tests/a.spec.ts",
+              name: "a",
+              durationMs: 10,
+              modules: [],
+              functions: [],
+              assets: [],
+              envKeys: [],
+              dirReads: [],
+              unskippable: false,
+            },
+          ],
+          clientRequests: [{ testToken: "tok-1", reqId: "r1", host: "127.0.0.1", port: "5000" }],
+          tokenMap: { "tok-1": "t1" },
+        }),
+        "utf-8",
+      );
+      const cliPath = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [cliPath, "merge-e2e", "--tests", testsPath, "--spans-dir", spansDir],
+        { encoding: "utf-8" },
+      );
+      assert.notEqual(run.status, 0);
+      assert.ok((run.stderr ?? "").includes("clientRequests[0].port"));
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

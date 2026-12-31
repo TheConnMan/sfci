@@ -32,6 +32,12 @@ export interface TraceCollection {
   scrubbed: boolean;
   scrubbedServerIds: string[];
   scrubbedTestTokens: string[];
+  /**
+   * True when a scrubbed span's serverId or testToken was itself redacted, or
+   * when a scrubbed span carries neither identity. Such payloads cannot be
+   * attributed safely, so callers must fail open (`redacted-secret` on all tests).
+   */
+  scrubbedUnattributed: boolean;
   diagnostics: string[];
 }
 
@@ -488,7 +494,9 @@ export function parseTraceValue(raw: unknown): TraceSpan | undefined {
         ...edges,
         kind: "background_frame",
         serverId: serverId.value,
-        hasRepoCode: hasRepoCode.value ?? false,
+        // Fail open: a missing flag must not let the merger silently drop a
+        // background frame that may carry repo code.
+        hasRepoCode: hasRepoCode.value ?? true,
       };
       if (startedAtMs.value !== undefined) span.startedAtMs = startedAtMs.value;
       if (endedAtMs.value !== undefined) span.endedAtMs = endedAtMs.value;
@@ -540,6 +548,7 @@ function emptyCollection(): TraceCollection {
     scrubbed: false,
     scrubbedServerIds: [],
     scrubbedTestTokens: [],
+    scrubbedUnattributed: false,
     diagnostics: [],
   };
 }
@@ -558,10 +567,16 @@ function finalizeCollection(col: TraceCollection): TraceCollection {
 
 function absorbScrubbed(col: TraceCollection, original: TraceSpan, scrubbedSpan: TraceSpan): void {
   col.scrubbed = true;
-  const serverId = spanServerId(original) ?? spanServerId(scrubbedSpan);
+  // Only scrubbed identities may be stored: the original serverId or testToken
+  // can itself contain the secret that triggered redaction.
+  const serverId = spanServerId(scrubbedSpan);
   if (serverId !== undefined) col.scrubbedServerIds.push(serverId);
-  const token = spanTestToken(original) ?? spanTestToken(scrubbedSpan);
+  const token = spanTestToken(scrubbedSpan);
   if (token !== undefined) col.scrubbedTestTokens.push(token);
+  const identityRedacted = spanServerId(original) !== serverId || spanTestToken(original) !== token;
+  if (identityRedacted || (serverId === undefined && token === undefined)) {
+    col.scrubbedUnattributed = true;
+  }
 }
 
 /**

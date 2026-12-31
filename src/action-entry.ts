@@ -489,16 +489,31 @@ function runInstrumentedPytest(
   gitRoot: string,
   graphPath: string,
   pytestArgs: string[],
-): { exitCode: number; graphSaved: boolean } {
+): { exitCode: number; graphSaved: boolean; stats?: PythonStats | undefined } {
   const baseEnv = pythonAdapterEnv(pythonBin, scopeRoot, gitRoot);
   const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-record-"));
   const tmpGraph = NodePath.join(tmpDir, "graph.json");
+  let existingStatsPath: string | undefined;
+  for (let i = 0; i < pytestArgs.length; i++) {
+    const a = pytestArgs[i] ?? "";
+    if (a.startsWith("--sfci-stats-out=")) {
+      existingStatsPath = a.slice("--sfci-stats-out=".length);
+      break;
+    }
+    if (a === "--sfci-stats-out" && i + 1 < pytestArgs.length) {
+      existingStatsPath = pytestArgs[i + 1];
+      break;
+    }
+  }
+  const ownStatsPath = existingStatsPath ? undefined : NodePath.join(tmpDir, "stats.json");
+  const statsPath = existingStatsPath ?? ownStatsPath;
   const args = [
     "-m",
     "pytest",
     "-p",
     "sfci_py.pytest_sfci",
     `--sfci-record=${tmpGraph}`,
+    ...(ownStatsPath ? [`--sfci-stats-out=${ownStatsPath}`] : []),
     ...pytestArgs,
   ];
   try {
@@ -554,15 +569,16 @@ function runInstrumentedPytest(
       const proc = spawnSync(pythonBin, args, { cwd: scopeRoot, env: baseEnv, stdio: "inherit" });
       exitCode = proc.status ?? 1;
     }
-    if (exitCode !== 0) return { exitCode, graphSaved: false };
+    const stats = statsPath ? readPythonStats(statsPath) : undefined;
+    if (exitCode !== 0) return { exitCode, graphSaved: false, stats };
     if (!NodeFS.existsSync(tmpGraph)) {
       // A passing run that yields no trustworthy graph also invalidates the previous one
       NodeFS.rmSync(graphPath, { force: true });
-      return { exitCode, graphSaved: false };
+      return { exitCode, graphSaved: false, stats };
     }
     NodeFS.mkdirSync(NodePath.dirname(graphPath), { recursive: true });
     NodeFS.copyFileSync(tmpGraph, graphPath);
-    return { exitCode, graphSaved: true };
+    return { exitCode, graphSaved: true, stats };
   } finally {
     NodeFS.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -574,7 +590,7 @@ function runPythonRecord(
   gitRoot: string,
   graphPath: string,
   extraPytestArgs: string[],
-): { exitCode: number; graphSaved: boolean } {
+): { exitCode: number; graphSaved: boolean; stats?: PythonStats | undefined } {
   const runPlain = (reason: string): { exitCode: number; graphSaved: boolean } => {
     process.stderr.write(`sfci: ${reason}; failing open to plain pytest run (no cache save).\n`);
     const plain = spawnSync(pythonBin, ["-m", "pytest", ...extraPytestArgs], {
@@ -1497,6 +1513,8 @@ async function main(): Promise<void> {
         } else if (rc === 0 && graphSaved && NodeFS.existsSync(graphPath)) {
           const loaded = new JsonGraphStore().load(graphPath);
           totalTests = loaded ? loaded.tests.length : 0;
+        } else if ("stats" in rec && rec.stats && rec.stats.totalTests > 0) {
+          totalTests = rec.stats.totalTests;
         }
       } else if (lang === "vitest") {
         try {

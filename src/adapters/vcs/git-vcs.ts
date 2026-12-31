@@ -178,15 +178,16 @@ export class GitVcsAdapter implements VcsPort {
       "--no-renames",
       baseCommit,
     ]);
-    if (diff.ok) {
-      const tokens = diff.stdout.split("\0");
-      for (let i = 0; i + 1 < tokens.length; i += 2) {
-        const status = tokens[i] ?? "";
-        const rel = (tokens[i + 1] ?? "").replaceAll("\\", "/");
-        if (!rel || isIgnoredTransientPath(rel)) continue;
-        if (status === "A" || status === "D") {
-          result.add(rel);
-        }
+    if (!diff.ok) {
+      throw new Error(`git diff --name-status failed for baseCommit ${baseCommit}: ${diff.stderr}`);
+    }
+    const tokens = diff.stdout.split("\0");
+    for (let i = 0; i + 1 < tokens.length; i += 2) {
+      const status = tokens[i] ?? "";
+      const rel = (tokens[i + 1] ?? "").replaceAll("\\", "/");
+      if (!rel || isIgnoredTransientPath(rel)) continue;
+      if (status === "A" || status === "D") {
+        result.add(rel);
       }
     }
 
@@ -198,14 +199,53 @@ export class GitVcsAdapter implements VcsPort {
       "--exclude-standard",
       "-z",
     ]);
-    if (untracked.ok) {
-      const venvCache = new Map<string, boolean>();
-      for (const entry of untracked.stdout.split("\0")) {
-        const norm = entry.replaceAll("\\", "/");
-        if (norm && !isIgnoredUntrackedPath(gitRoot, norm, venvCache)) result.add(norm);
-      }
+    if (!untracked.ok) {
+      throw new Error(`git ls-files failed in ${gitRoot}: ${untracked.stderr}`);
+    }
+    const venvCache = new Map<string, boolean>();
+    for (const entry of untracked.stdout.split("\0")) {
+      const norm = entry.replaceAll("\\", "/");
+      if (norm && !isIgnoredUntrackedPath(gitRoot, norm, venvCache)) result.add(norm);
     }
 
+    return [...result].sort();
+  }
+
+  /**
+   * Returns files proven via `git diff --raw --no-renames` to be content-only modifications
+   * (`status === "M"`) of existing regular files with identical mode (`100644` or `100755`).
+   * Excludes symlinks (`120000`), typechanges (`T`), mode changes (`chmod +x`), additions,
+   * deletions, renames, submodules, and untracked files.
+   */
+  getPlainModifiedRegularFilesSince(repoRoot: string, baseCommit: string): string[] {
+    const gitRoot = this.getRepoRoot(repoRoot) ?? repoRoot;
+    const diff = runGit(gitRoot, [
+      "-c",
+      "core.quotePath=false",
+      "diff",
+      "--raw",
+      "-z",
+      "--no-renames",
+      baseCommit,
+    ]);
+    if (!diff.ok) {
+      throw new Error(`git diff --raw failed for baseCommit ${baseCommit}: ${diff.stderr}`);
+    }
+    const result = new Set<string>();
+    const tokens = diff.stdout.split("\0");
+    for (let i = 0; i + 1 < tokens.length; i += 2) {
+      const meta = tokens[i] ?? "";
+      const rel = (tokens[i + 1] ?? "").replaceAll("\\", "/");
+      if (!meta || !rel || isIgnoredTransientPath(rel)) continue;
+      const m = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ (\S+)$/.exec(meta);
+      if (!m) continue;
+      const oldMode = m[1];
+      const newMode = m[2];
+      const status = m[3];
+      if (status === "M" && oldMode === newMode && (oldMode === "100644" || oldMode === "100755")) {
+        result.add(rel);
+      }
+    }
     return [...result].sort();
   }
 

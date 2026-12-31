@@ -42,7 +42,7 @@ from sfci_py.runner import is_secret_env_key  # noqa: E402
 ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
 RUST_GAUNTLET = Path(__file__).resolve().parent / "run-rust-gauntlet.ts"
-EXPECTED_PY_CASES = 102
+EXPECTED_PY_CASES = 111
 EXPECTED_TS_CASES = 52
 EXPECTED_RUST_CASES = 17
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
@@ -2608,9 +2608,612 @@ def run_standalone_python_review2_cases() -> int:
     return failures
 
 
+def run_standalone_python_split_job_cases() -> int:
+    """Adversarial end-to-end cases for split CI jobs, negative imports, and failing record stats."""
+    failures = 0
+
+    def finish(name: str, checks: list[tuple[str, bool, str]]) -> None:
+        nonlocal failures
+        bad = [(label, detail) for label, ok, detail in checks if not ok]
+        if bad:
+            failures += 1
+            print(f"FAIL       | split-job        | {name}")
+            for label, detail in bad:
+                print(f"  {label}: {detail[:600]}")
+        else:
+            print(f"PASS       | split-job        | {name}")
+
+    def gt_pytest(r: Path, *extra: str) -> tuple[int, list[str]]:
+        proc = subprocess.run(
+            [PY_BIN, "-m", "pytest", "-q", "--tb=no", *extra],
+            cwd=r,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode, parse_pytest_failed((proc.stdout or "") + "\n" + (proc.stderr or ""))
+
+    # Case 103: split CI jobs skip modified unreferenced sibling tests/scripts without fail-open,
+    # while imported sibling tests and executed scripts still catch real regressions.
+    with tempfile.TemporaryDirectory(prefix="sfci-py-split-103-") as td:
+        r = Path(td)
+        (r / "app").mkdir()
+        (r / "tests").mkdir()
+        (r / "deploy").mkdir()
+        (r / "app" / "__init__.py").write_text("")
+        (r / "app" / "ui.py").write_text("def label():\n    return 'ok'\n")
+        (r / "tests" / "__init__.py").write_text("")
+        (r / "tests" / "test_imported_sibling.py").write_text(
+            "def shared_helper():\n    return 'v1'\n\ndef test_helper_unit():\n    assert shared_helper() == 'v1'\n"
+        )
+        (r / "tests" / "test_fast.py").write_text(
+            "import subprocess\n"
+            "def test_try_script():\n"
+            "    out = subprocess.check_output(['bash', 'deploy/try.sh'], text=True).strip()\n"
+            "    assert out == 'try-v1'\n"
+        )
+        (r / "tests" / "test_browser.py").write_text(
+            "from app.ui import label\n"
+            "from tests.test_imported_sibling import shared_helper\n"
+            "def test_ui_only():\n    assert label() == 'ok'\n"
+            "def test_uses_sibling():\n    assert shared_helper() == 'v1'\n"
+        )
+        (r / "deploy" / "check-boundaries.py").write_text("VALUE = 1\n")
+        (r / "deploy" / "try.sh").write_text("#!/usr/bin/env bash\necho try-v1\n")
+        _init_git(r)
+
+        fast_env = {"SFCI_INPUT_GRAPH_PATH": ".sfci/graph-fast.json"}
+        browser_env = {"SFCI_INPUT_GRAPH_PATH": ".sfci/graph-browser.json"}
+        fast_args = "-q --tb=no --ignore=tests/test_browser.py"
+        browser_args = "-q --tb=no tests/test_browser.py"
+
+        rc_f, _, log_f = run_action_entry(r, "record", env_overrides=fast_env, pytest_args=fast_args)
+        rc_b, _, log_b = run_action_entry(r, "record", env_overrides=browser_env, pytest_args=browser_args)
+        fast_graph = json.loads((r / ".sfci" / "graph-fast.json").read_text(encoding="utf-8"))
+        try_rec = next(
+            (t for t in fast_graph.get("tests", []) if t.get("id") == "tests/test_fast.py::test_try_script"),
+            {},
+        )
+
+        # Edit existing sibling test, unimported .py script, and .sh script not touched by browser-tests
+        (r / "tests" / "test_fast.py").write_text(
+            "import subprocess\n"
+            "def test_try_script():\n"
+            "    # comment edit\n"
+            "    out = subprocess.check_output(['bash', 'deploy/try.sh'], text=True).strip()\n"
+            "    assert out == 'try-v1'\n"
+        )
+        (r / "deploy" / "check-boundaries.py").write_text("VALUE = 2\n")
+        (r / "deploy" / "try.sh").write_text("#!/usr/bin/env bash\necho try-broken\n")
+
+        rc_b_sel, out_b_sel, log_b_sel = run_action_entry(
+            r, "select", env_overrides=browser_env, pytest_args=browser_args
+        )
+        gt_f_rc, gt_f = gt_pytest(r, "--ignore=tests/test_browser.py")
+        rc_f_sel, out_f_sel, log_f_sel = run_action_entry(
+            r, "select", env_overrides=fast_env, pytest_args=fast_args
+        )
+        f_failed = parse_pytest_failed(log_f_sel)
+
+        # Reset and break the sibling test file that browser-tests DOES import
+        subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+        (r / "tests" / "test_imported_sibling.py").write_text(
+            "def shared_helper():\n    return 'v2-broken'\n\ndef test_helper_unit():\n    assert shared_helper() == 'v1'\n"
+        )
+        gt_b_rc, gt_b = gt_pytest(r, "tests/test_browser.py")
+        rc_b_imp, out_b_imp, log_b_imp = run_action_entry(
+            r, "select", env_overrides=browser_env, pytest_args=browser_args
+        )
+        b_imp_failed = parse_pytest_failed(log_b_imp)
+
+        finish(
+            "103. Split-job modified sibling test/scripts skip cleanly while imported sibling and executed script still catch failures",
+            [
+                ("record", rc_f == 0 and rc_b == 0, f"fast={rc_f} browser={rc_b}\n{log_f}\n{log_b}"),
+                (
+                    "browser skips unreferenced edits",
+                    rc_b_sel == 0
+                    and out_b_sel.get("run-all") == "false"
+                    and out_b_sel.get("selected-tests") == "0"
+                    and out_b_sel.get("skipped-tests") == "2",
+                    f"{out_b_sel}\n{log_b_sel}",
+                ),
+                (
+                    "fast catches broken try.sh via assetHashes (not run-all or unskippable)",
+                    gt_f_rc != 0
+                    and gt_f == ["tests/test_fast.py::test_try_script"]
+                    and try_rec.get("unskippable") is False
+                    and "deploy/try.sh" in fast_graph.get("assetHashes", {})
+                    and rc_f_sel != 0
+                    and out_f_sel.get("run-all") == "false"
+                    and set(gt_f) <= set(f_failed),
+                    f"gt={gt_f} sel={f_failed} rec={try_rec} out={out_f_sel}\n{log_f_sel}",
+                ),
+                (
+                    "browser catches broken imported sibling",
+                    gt_b_rc != 0
+                    and gt_b == ["tests/test_browser.py::test_uses_sibling"]
+                    and rc_b_imp != 0
+                    and out_b_imp.get("run-all") == "false"
+                    and set(gt_b) <= set(b_imp_failed),
+                    f"gt={gt_b} sel={b_imp_failed} out={out_b_imp}\n{log_b_imp}",
+                ),
+            ],
+        )
+
+    # Case 104: newly added unreferenced .py file (negative-import / shadowing) still fails open
+    with tempfile.TemporaryDirectory(prefix="sfci-py-split-104-") as td:
+        r = Path(td)
+        (r / "tests").mkdir()
+        (r / "tests" / "test_browser.py").write_text(
+            "def test_negative_import():\n"
+            "    try:\n"
+            "        import sfci_shadow_opt  # type: ignore\n"
+            "        val = sfci_shadow_opt.VAL\n"
+            "    except ImportError:\n"
+            "        val = 'fallback'\n"
+            "    assert val == 'fallback'\n"
+        )
+        _init_git(r)
+        rc_rec, _, log_rec = run_action_entry(r, "record", pytest_args="-q --tb=no tests/test_browser.py")
+        (r / "sfci_shadow_opt.py").write_text("VAL = 'shadowed'\n")
+        gt_rc, gt = gt_pytest(r, "tests/test_browser.py")
+        rc_sel, out_sel, log_sel = run_action_entry(r, "select", pytest_args="-q --tb=no tests/test_browser.py")
+        sel_failed = parse_pytest_failed(log_sel)
+        finish(
+            "104. Newly added unreferenced .py file (negative import) still fails open and catches regression",
+            [
+                ("record", rc_rec == 0, log_rec),
+                (
+                    "ground truth fails and sfci fails open",
+                    gt_rc != 0
+                    and gt == ["tests/test_browser.py::test_negative_import"]
+                    and rc_sel != 0
+                    and out_sel.get("run-all") == "true"
+                    and set(gt) <= set(sel_failed),
+                    f"gt={gt} sel={sel_failed} out={out_sel}\n{log_sel}",
+                ),
+            ],
+        )
+
+    # Case 105: modified startup/config .py (sitecustomize.py) and unknown non-code (.css) fail open
+    # with real non-vacuous ground-truth failures
+    with tempfile.TemporaryDirectory(prefix="sfci-py-split-105-") as td:
+        r = Path(td)
+        (r / "web").mkdir()
+        (r / "web" / "app.css").write_text("body { color: black; }\n")
+        (r / "sitecustomize.py").write_text("import sys\nsys._sfci_boot_val = 'v1'\n")
+        (r / "test_ok.py").write_text(
+            "import sys\n"
+            "def test_boot_hook():\n"
+            "    assert getattr(sys, '_sfci_boot_val', 'missing') == 'v1'\n"
+        )
+        _init_git(r)
+        sc_env = {"PYTHONPATH": str(r)}
+        rc_rec, _, log_rec = run_action_entry(r, "record", env_overrides=sc_env)
+        (r / "web" / "app.css").write_text("body { color: red; }\n")
+        rc_css, out_css, log_css = run_action_entry(r, "select", env_overrides=sc_env)
+        subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+        (r / "sitecustomize.py").write_text("import sys\nsys._sfci_boot_val = 'v2'\n")
+        gt_proc = subprocess.run(
+            [PY_BIN, "-m", "pytest", "-q", "--tb=no"],
+            cwd=r,
+            env={**os.environ, **sc_env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        gt_sc = parse_pytest_failed((gt_proc.stdout or "") + "\n" + (gt_proc.stderr or ""))
+        rc_sc, out_sc, log_sc = run_action_entry(r, "select", env_overrides=sc_env)
+        sc_failed = parse_pytest_failed(log_sc)
+        finish(
+            "105. Modified unknown non-code (.css) and startup hook (sitecustomize.py) still fail open and catch failure",
+            [
+                ("record", rc_rec == 0, log_rec),
+                ("css fails open", rc_css == 0 and out_css.get("run-all") == "true", f"{out_css}\n{log_css}"),
+                (
+                    "sitecustomize fails open and catches failure",
+                    gt_proc.returncode != 0
+                    and gt_sc == ["test_ok.py::test_boot_hook"]
+                    and rc_sc != 0
+                    and out_sc.get("run-all") == "true"
+                    and set(gt_sc) <= set(sc_failed),
+                    f"gt={gt_sc} sel={sc_failed} out={out_sc}\n{log_sc}",
+                ),
+            ],
+        )
+
+    # Case 106: failing full Python record reports actual collected test count (not 0 / 0 / 0)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-split-106-") as td:
+        r = Path(td)
+        (r / "test_fail_rec.py").write_text(
+            "def test_one():\n    assert True\n"
+            "def test_two():\n    assert True\n"
+            "def test_three():\n    assert 1 == 2\n"
+        )
+        _init_git(r)
+        gt_rc, gt = gt_pytest(r)
+        rc_rec, out_rec, log_rec = run_action_entry(
+            r,
+            "record",
+            env_overrides={"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"},
+        )
+        finish(
+            "106. Failing full Python record reports real test counts (not 0/0/0) and blocks cache save",
+            [
+                (
+                    "counts and no cache save",
+                    gt_rc != 0
+                    and gt == ["test_fail_rec.py::test_three"]
+                    and rc_rec != 0
+                    and out_rec.get("total-tests") == "3"
+                    and out_rec.get("selected-tests") == "3"
+                    and out_rec.get("skipped-tests") == "0"
+                    and out_rec.get("should-save-cache") == "false"
+                    and "| record | python | 3 | 3 | 0 (0.0%) |" in log_rec,
+                    f"gt={gt} out={out_rec}\n{log_rec}",
+                ),
+            ],
+        )
+
+    # Case 107: symlink retarget, symlink typechange, and chmod +x on .py/.sh fail open (non-vacuous)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-split-107-") as td:
+        r = Path(td)
+        (r / "app").mkdir()
+        (r / "app" / "v1.py").write_text("VAL = 'v1'\n")
+        (r / "app" / "v2.py").write_text("VAL = 'v2'\n")
+        (r / "app" / "impl.py").symlink_to("v1.py")
+        (r / "deploy").mkdir()
+        (r / "deploy" / "try.sh").write_text("#!/usr/bin/env bash\necho ok\n")
+        os.chmod(r / "deploy" / "try.sh", 0o644)
+        (r / "test_meta.py").write_text(
+            "import os\n"
+            "from app import impl\n"
+            "def test_impl():\n    assert impl.VAL == 'v1'\n"
+            "def test_exec_bit():\n    assert not os.access('deploy/try.sh', os.X_OK)\n"
+        )
+        _init_git(r)
+        rc_rec, _, log_rec = run_action_entry(r, "record")
+
+        # 1) Symlink retarget app/impl.py -> v2.py (git raw mode 120000 -> fails open)
+        (r / "app" / "impl.py").unlink()
+        (r / "app" / "impl.py").symlink_to("v2.py")
+        gt1_rc, gt1 = gt_pytest(r)
+        rc1, out1, log1 = run_action_entry(r, "select")
+        f1 = parse_pytest_failed(log1)
+
+        # 2) Symlink typechange app/impl.py -> regular file (git raw status T -> fails open)
+        subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+        (r / "app" / "impl.py").unlink()
+        (r / "app" / "impl.py").write_text("VAL = 'regular'\n")
+        gt2_rc, gt2 = gt_pytest(r)
+        rc2, out2, log2 = run_action_entry(r, "select")
+        f2 = parse_pytest_failed(log2)
+
+        # 3) Mode change chmod +x deploy/try.sh (git raw 100644 -> 100755 -> fails open)
+        subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+        os.chmod(r / "deploy" / "try.sh", 0o755)
+        gt3_rc, gt3 = gt_pytest(r)
+        rc3, out3, log3 = run_action_entry(r, "select")
+        f3 = parse_pytest_failed(log3)
+
+        finish(
+            "107. Symlink retarget, symlink typechange, and chmod +x fail open and catch regressions",
+            [
+                ("record", rc_rec == 0, log_rec),
+                (
+                    "symlink retarget caught",
+                    gt1_rc != 0 and gt1 == ["test_meta.py::test_impl"] and rc1 != 0 and set(gt1) <= set(f1),
+                    f"gt={gt1} sel={f1} out={out1}\n{log1}",
+                ),
+                (
+                    "symlink typechange caught",
+                    gt2_rc != 0 and gt2 == ["test_meta.py::test_impl"] and rc2 != 0 and set(gt2) <= set(f2),
+                    f"gt={gt2} sel={f2} out={out2}\n{log2}",
+                ),
+                (
+                    "chmod +x caught",
+                    gt3_rc != 0 and gt3 == ["test_meta.py::test_exec_bit"] and rc3 != 0 and set(gt3) <= set(f3),
+                    f"gt={gt3} sel={f3} out={out3}\n{log3}",
+                ),
+            ],
+        )
+
+    # Case 108: unattributed .py reads (pkgutil, ThreadPoolExecutor, linecache, stat size) and
+    # pre-loaded pytest plugin (-p myplug) all land in observedUnattributedPaths and catch regressions
+    with tempfile.TemporaryDirectory(prefix="sfci-py-split-108-") as td:
+        r = Path(td)
+        (r / "pkg").mkdir()
+        (r / "pkg" / "__init__.py").write_text("")
+        (r / "pkg" / "data_mod.py").write_text("X = 1\n")
+        (r / "pool_mod.py").write_text("P = 'ok'\n")
+        (r / "lc_mod.py").write_text("L = 'line1'\n")
+        (r / "sized_mod.py").write_text("S = 1\n")
+        (r / "myplug.py").write_text("import decimal\ndecimal.getcontext().prec = 12\n")
+        (r / "test_obs.py").write_text(
+            "import decimal, linecache, os, pkgutil\n"
+            "from concurrent.futures import ThreadPoolExecutor\n"
+            "from pathlib import Path\n"
+            "def test_pkgutil():\n"
+            "    raw = pkgutil.get_data('pkg', 'data_mod.py')\n"
+            "    assert raw is not None and b'X = 1' in raw\n"
+            "def test_threadpool():\n"
+            "    with ThreadPoolExecutor(max_workers=1) as ex:\n"
+            "        txt = list(ex.map(Path.read_text, [Path('pool_mod.py')]))[0]\n"
+            "    assert 'ok' in txt\n"
+            "def test_linecache():\n"
+            "    linecache.clearcache()\n"
+            "    assert 'line1' in linecache.getline('lc_mod.py', 1)\n"
+            "def test_stat_size():\n"
+            "    assert os.path.getsize('sized_mod.py') == 6\n"
+            "def test_preloaded_plugin():\n"
+            "    assert decimal.getcontext().prec == 12\n"
+        )
+        _init_git(r)
+        pargs = "-q --tb=no -p myplug"
+        rc_rec, _, log_rec = run_action_entry(r, "record", pytest_args=pargs)
+        checks: list[tuple[str, bool, str]] = [("record", rc_rec == 0, log_rec)]
+        for rel, new_text, expect_id in (
+            ("pkg/data_mod.py", "X = 2\n", "test_obs.py::test_pkgutil"),
+            ("pool_mod.py", "P = 'bad'\n", "test_obs.py::test_threadpool"),
+            ("lc_mod.py", "L = 'line2'\n", "test_obs.py::test_linecache"),
+            ("sized_mod.py", "S = 123456\n", "test_obs.py::test_stat_size"),
+            ("myplug.py", "import decimal\ndecimal.getcontext().prec = 28\n", "test_obs.py::test_preloaded_plugin"),
+        ):
+            subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+            (r / rel).write_text(new_text)
+            gt_rc, gt = gt_pytest(r, "-p", "myplug")
+            rc_s, out_s, log_s = run_action_entry(r, "select", pytest_args=pargs)
+            sf = parse_pytest_failed(log_s)
+            checks.append(
+                (
+                    f"catches {rel}",
+                    gt_rc != 0 and expect_id in gt and rc_s != 0 and expect_id in sf,
+                    f"gt={gt} sel={sf} out={out_s}\n{log_s}",
+                )
+            )
+        finish(
+            "108. Unattributed .py reads (pkgutil, ThreadPoolExecutor, linecache, stat) and pre-loaded plugin catch regressions",
+            checks,
+        )
+
+    # Case 109: kernel-level whole-strace observedRepoPaths catches pytest-hook children,
+    # inactive-tracer hooks, pre-loaded plugin file reads, symlink stat targets, scandir
+    # DirEntry.stat(), and stays fail-open when strace is disabled.
+    with tempfile.TemporaryDirectory(prefix="sfci-py-split-109-") as td:
+        r = Path(td)
+        (r / "deploy").mkdir()
+        (r / "tools").mkdir()
+        (r / "scripts").mkdir()
+        (r / "deploy" / "setup.sh").write_text("#!/usr/bin/env bash\necho setup-v1\n")
+        (r / "deploy" / "v.sh").write_text("v1\n")
+        (r / "deploy" / "plug_cfg.sh").write_text("plug-v1\n")
+        (r / "tools" / "gen.py").write_text("print('gen-v1')\n")
+        (r / "boot.py").write_text("BOOT_VAL = 'boot-v1'\n")
+        (r / "target.py").write_text("T = 1\n")
+        (r / "link.py").symlink_to("target.py")
+        (r / "scripts" / "x.py").write_text("X = 1\n")
+        (r / "myplug.py").write_text(
+            "from pathlib import Path\n"
+            "PLUG_DATA = Path('deploy/plug_cfg.sh').read_text().strip()\n"
+        )
+        (r / "conftest.py").write_text(
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            "def pytest_configure(config):\n"
+            "    sys._sfci_setup = subprocess.check_output(['bash', 'deploy/setup.sh'], text=True).strip()\n"
+            "def pytest_sessionstart(session):\n"
+            "    sys._sfci_gen = subprocess.check_output([sys.executable, 'tools/gen.py'], text=True).strip()\n"
+            "def pytest_runtestloop(session):\n"
+            "    import boot\n"
+            "    sys._sfci_loop_v = Path('deploy/v.sh').read_text().strip()\n"
+            "    sys._sfci_boot = boot.BOOT_VAL\n"
+        )
+        (r / "test_kernel.py").write_text(
+            "import os, sys, myplug\n"
+            "def test_setup_hook():\n    assert sys._sfci_setup == 'setup-v1'\n"
+            "def test_gen_hook():\n    assert sys._sfci_gen == 'gen-v1'\n"
+            "def test_loop_v():\n    assert sys._sfci_loop_v == 'v1'\n"
+            "def test_loop_boot():\n    assert sys._sfci_boot == 'boot-v1'\n"
+            "def test_plug_data():\n    assert myplug.PLUG_DATA == 'plug-v1'\n"
+            "def test_symlink_stat():\n    assert os.path.getsize('link.py') == 6\n"
+            "def test_scandir_stat():\n    sizes = [e.stat().st_size for e in os.scandir('scripts') if e.name == 'x.py']\n    assert sizes == [6]\n"
+        )
+        _init_git(r)
+        pargs = "-q --tb=no -p myplug"
+        rc_rec, _, log_rec = run_action_entry(r, "record", pytest_args=pargs)
+        checks109: list[tuple[str, bool, str]] = [("record", rc_rec == 0, log_rec)]
+        for rel, new_text, expect_id in (
+            ("deploy/setup.sh", "#!/usr/bin/env bash\necho setup-v2\n", "test_kernel.py::test_setup_hook"),
+            ("tools/gen.py", "print('gen-v2')\n", "test_kernel.py::test_gen_hook"),
+            ("deploy/v.sh", "v2\n", "test_kernel.py::test_loop_v"),
+            ("boot.py", "BOOT_VAL = 'boot-v2'\n", "test_kernel.py::test_loop_boot"),
+            ("deploy/plug_cfg.sh", "plug-v2\n", "test_kernel.py::test_plug_data"),
+            ("target.py", "T = 123456\n", "test_kernel.py::test_symlink_stat"),
+            ("scripts/x.py", "X = 123456\n", "test_kernel.py::test_scandir_stat"),
+        ):
+            subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+            (r / rel).write_text(new_text)
+            gt_rc, gt = gt_pytest(r, "-p", "myplug")
+            rc_s, out_s, log_s = run_action_entry(r, "select", pytest_args=pargs)
+            sf = parse_pytest_failed(log_s)
+            checks109.append(
+                (
+                    f"catches {rel}",
+                    gt_rc != 0 and expect_id in gt and rc_s != 0 and expect_id in sf,
+                    f"gt={gt} sel={sf} out={out_s}\n{log_s}",
+                )
+            )
+        # Without strace, a fresh record must not emit observedRepoPaths -> stays fail-open
+        subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+        (r / ".sfci" / "graph.json").unlink(missing_ok=True)
+        rc_nostr, _, log_nostr = run_action_entry(r, "record", pytest_args=pargs, disable_strace=True)
+        g_nostr = (
+            json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+            if (r / ".sfci" / "graph.json").exists()
+            else None
+        )
+        checks109.append(
+            (
+                "no-strace omits observedRepoPaths",
+                rc_nostr == 0 and g_nostr is not None and "observedRepoPaths" not in g_nostr,
+                log_nostr,
+            )
+        )
+        finish(
+            "109. Whole-strace observedRepoPaths catches hook children, inactive hooks, plugin reads, symlink/scandir stats, and omits without strace",
+            checks109,
+        )
+
+    # Case 110: incremental record never prunes observedRepoPaths when one test drops an import
+    with tempfile.TemporaryDirectory(prefix="sfci-py-split-110-") as td:
+        r = Path(td)
+        (r / "pkg").mkdir()
+        (r / "pkg" / "__init__.py").write_text("")
+        (r / "pkg" / "x.py").write_text("X = 1\n")
+        (r / "test_1.py").write_text("import pkg.x\ndef test_one():\n    assert pkg.x.X == 1\n")
+        (r / "test_2.py").write_text(
+            "import pkgutil\n"
+            "def test_two():\n"
+            "    raw = pkgutil.get_data('pkg', 'x.py')\n"
+            "    assert raw is not None and b'X = 1' in raw\n"
+        )
+        _init_git(r)
+        push_main = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+        rc0, _, log0 = run_action_entry(r, "auto", env_overrides=push_main)
+        # Remove import from test_1 and incrementally record on main
+        (r / "test_1.py").write_text("def test_one():\n    assert True\n")
+        subprocess.run(["git", "add", "-A"], cwd=r, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "drop import from test_1"], cwd=r, check=True)
+        rc1, out1, log1 = run_action_entry(r, "auto", env_overrides=push_main)
+        # Now edit pkg/x.py: test_2 MUST still be caught (observedRepoPaths was never pruned)
+        (r / "pkg" / "x.py").write_text("X = 2\n")
+        gt_rc, gt = gt_pytest(r)
+        rc2, out2, log2 = run_action_entry(r, "select")
+        f2 = parse_pytest_failed(log2)
+        finish(
+            "110. Incremental record preserves unpruned observedRepoPaths when a test drops an import",
+            [
+                ("base record", rc0 == 0, log0),
+                ("incremental record", rc1 == 0 and out1.get("run-all") == "false", f"{out1}\n{log1}"),
+                (
+                    "pkg/x.py edit still catches test_2",
+                    gt_rc != 0 and gt == ["test_2.py::test_two"] and rc2 != 0 and "test_2.py::test_two" in f2,
+                    f"gt={gt} sel={f2} out={out2}\n{log2}",
+                ),
+            ],
+        )
+
+    # Case 111: warm .pyc (including external PYTHONPYCACHEPREFIX), hook stat of .py, and
+    # hook import of a non-editable site-packages copy of a repo package all catch regressions
+    with (
+        tempfile.TemporaryDirectory(prefix="sfci-py-split-111-") as td,
+        tempfile.TemporaryDirectory(prefix="sfci-py-split-111-cache-") as cache_td,
+        tempfile.TemporaryDirectory(prefix="sfci-py-split-111-sp-") as sp_td,
+    ):
+        r = Path(td)
+        (r / "tools").mkdir()
+        (r / "cfgmod.py").write_text("CFG = 'v1'\n")
+        (r / "tools" / "x.py").write_text("X = 1\n")
+        (r / "myplug.py").write_text("import cfgmod\nPLUG_CFG = cfgmod.CFG\n")
+        (r / "conftest.py").write_text(
+            "import os, sys\n"
+            "def pytest_sessionstart(session):\n"
+            "    sys._sfci_tool_size = os.path.getsize('tools/x.py')\n"
+        )
+        (r / "test_warm.py").write_text(
+            "import sys, myplug\n"
+            "def test_warm_pyc_plug():\n    assert myplug.PLUG_CFG == 'v1'\n"
+            "def test_hook_stat_py():\n    assert sys._sfci_tool_size == 6\n"
+        )
+        _init_git(r)
+        pargs = "-q --tb=no -p myplug"
+        warm_env = {"PYTHONPYCACHEPREFIX": cache_td}
+        # Pre-warm bytecode cache in external PYTHONPYCACHEPREFIX before recording
+        subprocess.run(
+            [PY_BIN, "-m", "pytest", "-q", "-p", "myplug"],
+            cwd=r,
+            env={**os.environ, **warm_env},
+            check=True,
+            capture_output=True,
+        )
+        rc_rec, _, log_rec = run_action_entry(r, "record", env_overrides=warm_env, pytest_args=pargs)
+        checks111: list[tuple[str, bool, str]] = [("warm record", rc_rec == 0, log_rec)]
+        for rel, new_text, expect_id in (
+            ("cfgmod.py", "CFG = 'v2'\n", "test_warm.py::test_warm_pyc_plug"),
+            ("tools/x.py", "X = 123456\n", "test_warm.py::test_hook_stat_py"),
+        ):
+            subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+            (r / rel).write_text(new_text)
+            gt_proc = subprocess.run(
+                [PY_BIN, "-m", "pytest", "-q", "--tb=no", "-p", "myplug"],
+                cwd=r,
+                env={**os.environ, **warm_env},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            gt = parse_pytest_failed((gt_proc.stdout or "") + "\n" + (gt_proc.stderr or ""))
+            rc_s, out_s, log_s = run_action_entry(r, "select", env_overrides=warm_env, pytest_args=pargs)
+            sf = parse_pytest_failed(log_s)
+            checks111.append(
+                (
+                    f"catches {rel}",
+                    gt_proc.returncode != 0 and expect_id in gt and rc_s != 0 and expect_id in sf,
+                    f"gt={gt} sel={sf} out={out_s}\n{log_s}",
+                )
+            )
+
+        # Non-editable site-packages shadow imported from pytest_configure must omit observedRepoPaths
+        r2 = Path(td) / "shadow_repo"
+        sp = Path(sp_td) / "site-packages"
+        (r2 / "src" / "instpkg").mkdir(parents=True)
+        (r2 / "src" / "instpkg" / "__init__.py").write_text("")
+        (r2 / "src" / "instpkg" / "core.py").write_text("VAL = 'v1'\n")
+        (sp / "instpkg").mkdir(parents=True)
+        (sp / "instpkg" / "__init__.py").write_text("")
+        (sp / "instpkg" / "core.py").write_text("VAL = 'v1'\n")
+        (r2 / "conftest.py").write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(sp)!r})\n"
+            "def pytest_configure(config):\n"
+            "    import instpkg.core\n"
+            "    sys._sfci_inst_val = instpkg.core.VAL\n"
+        )
+        (r2 / "test_shadow.py").write_text(
+            "import sys\n"
+            "def test_inst_hook():\n    assert sys._sfci_inst_val == 'v1'\n"
+        )
+        _init_git(r2)
+        rc_s_rec, _, log_s_rec = run_action_entry(r2, "record")
+        (r2 / "src" / "instpkg" / "core.py").write_text("VAL = 'v2'\n")
+        (sp / "instpkg" / "core.py").write_text("VAL = 'v2'\n")
+        gt_sh_rc, gt_sh = gt_pytest(r2)
+        rc_sh_sel, out_sh_sel, log_sh_sel = run_action_entry(r2, "select")
+        sh_f = parse_pytest_failed(log_sh_sel)
+        checks111.append(
+            (
+                "hook site-packages shadow fails open and catches edit",
+                rc_s_rec == 0
+                and gt_sh_rc != 0
+                and gt_sh == ["test_shadow.py::test_inst_hook"]
+                and rc_sh_sel != 0
+                and out_sh_sel.get("run-all") == "true"
+                and set(gt_sh) <= set(sh_f),
+                f"gt={gt_sh} sel={sh_f} out={out_sh_sel}\n{log_sh_sel}",
+            )
+        )
+        finish(
+            "111. Warm .pyc (PYTHONPYCACHEPREFIX), hook .py stat, and hook site-packages shadow all catch regressions",
+            checks111,
+        )
+
+    return failures
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the full sfci adversarial gauntlet (Python 102 + TypeScript 52 + Rust 17 = 171 cases)."
+        description="Run the full sfci adversarial gauntlet (Python 111 + TypeScript 52 + Rust 17 = 180 cases)."
     )
     parser.add_argument(
         "--skip-rust",
@@ -2872,8 +3475,9 @@ def main(argv: list[str] | None = None) -> int:
                 failed_cases += run_standalone_python_subprocess_cases()
                 failed_cases += run_standalone_python_incremental_cases()
                 failed_cases += run_standalone_python_review2_cases()
+                failed_cases += run_standalone_python_split_job_cases()
 
-            total_py = len(cases) + 7 + 27 + 6 + 5 + 7
+            total_py = len(cases) + 7 + 27 + 6 + 5 + 7 + 9
             print(
                 f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "

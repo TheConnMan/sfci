@@ -239,18 +239,54 @@ def hash_raw_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
-def _is_excluded_rel(rel: str) -> bool:
+import stat as _stat_mod
+_ORIG_OS_STAT = os.stat
+_VENV_DIR_CACHE: dict[tuple[str, str], bool] = {}
+
+
+def _is_inside_venv_dir(repo_root: Path | str, rel: str) -> bool:
+    root_str = str(repo_root)
+    parts = rel.split("/")
+    for i in range(1, len(parts) + 1):
+        if parts[i - 1] not in (".venv", "venv"):
+            continue
+        prefix = "/".join(parts[:i])
+        key = (root_str, prefix)
+        cached = _VENV_DIR_CACHE.get(key)
+        if cached is None:
+            cand_dir = os.path.join(root_str, *parts[:i])
+            cached = False
+            try:
+                st = _ORIG_OS_STAT(os.path.join(cand_dir, "pyvenv.cfg"))
+                cached = _stat_mod.S_ISREG(st.st_mode)
+            except OSError:
+                pass
+            if not cached:
+                try:
+                    st_c = _ORIG_OS_STAT(os.path.join(cand_dir, "conda-meta"))
+                    cached = _stat_mod.S_ISDIR(st_c.st_mode)
+                except OSError:
+                    pass
+            _VENV_DIR_CACHE[key] = cached
+        if cached:
+            return True
+    return False
+
+
+def _is_excluded_rel(rel: str, repo_root: Path | str | None = None) -> bool:
     wrapped = f"/{rel}/"
-    return (
+    if (
         "/__pycache__/" in wrapped
         or "/.git/" in wrapped
         or "/.sfci/" in wrapped
         or "/.pytest_cache/" in wrapped
-        or "/.venv/" in wrapped
-        or "/venv/" in wrapped
         or "/site-packages/" in wrapped
         or "/node_modules/" in wrapped
-    )
+    ):
+        return True
+    if repo_root is not None:
+        return _is_inside_venv_dir(repo_root, rel)
+    return "/.venv/" in wrapped or "/venv/" in wrapped
 
 
 def _normalized_arch() -> str:
@@ -572,7 +608,7 @@ def _sys_path_roots_in_repo(git_root: Path) -> list[Path]:
             p_str = str(p)
             if (p_str == root_str or p_str.startswith(root_str + os.sep)) and p.is_dir():
                 rel = p_str[len(root_str) + 1 :].replace("\\", "/") if p_str != root_str else ""
-                if rel and _is_excluded_rel(rel):
+                if rel and _is_excluded_rel(rel, git_root):
                     continue
                 if p not in roots:
                     roots.append(p)
@@ -613,7 +649,7 @@ def compute_transitive_imports(git_root: Path, start_rel: str) -> set[str]:
                 if c.is_file():
                     try:
                         rel_found = str(c.resolve().relative_to(git_root)).replace("\\", "/")
-                        if not _is_excluded_rel(rel_found) and rel_found not in found:
+                        if not _is_excluded_rel(rel_found, git_root) and rel_found not in found:
                             found.append(rel_found)
                     except ValueError:
                         pass
@@ -921,9 +957,15 @@ class PythonTracer:
 
     def _is_loader_or_harness_open(self) -> bool:
         try:
-            f = sys._getframe(2)
+            f = sys._getframe(1)
         except ValueError:
             return True
+        while f is not None and (
+            f.f_code.co_filename == __file__
+            and f.f_code.co_name
+            in ("_is_loader_or_harness_open", "_on_audit_inner", "_on_audit", "_global_audit_hook")
+        ):
+            f = f.f_back
         depth = 0
         while f is not None and depth < 14:
             fn = f.f_code.co_filename
@@ -1066,7 +1108,7 @@ class PythonTracer:
                 return "."
             if t_str.startswith(self.root_str + os.sep):
                 rel = t_str[len(self.root_str) + 1 :].replace("\\", "/")
-                if _is_excluded_rel(rel):
+                if _is_excluded_rel(rel, self.repo_root):
                     return None
                 return rel
         except OSError:
@@ -1085,7 +1127,7 @@ class PythonTracer:
                     rel = "."
                 elif t_str.startswith(self.root_str + os.sep):
                     cand = t_str[len(self.root_str) + 1 :].replace("\\", "/")
-                    if not _is_excluded_rel(cand):
+                    if not _is_excluded_rel(cand, self.repo_root):
                         rel = cand
             except OSError:
                 rel = None

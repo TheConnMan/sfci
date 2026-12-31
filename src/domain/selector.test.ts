@@ -420,4 +420,152 @@ describe("selectAffectedTests soundness invariants", () => {
     assert.equal(isSecretEnvKey("GITHUB_ACTIONS"), false);
     assert.equal(isSecretEnvKey("GITHUB_REPOSITORY"), false);
   });
+
+  it("does not fail open on plain-modified unreferenced sibling tests or scripts in split Python jobs when observedRepoPaths is present", async () => {
+    const pyGraph: DependencyGraph = {
+      ...baseGraph(),
+      language: "python",
+      observedRepoPaths: ["app/preloaded_plugin.py"],
+    };
+    for (const file of [
+      "tests/test_engine.py",
+      "tests/test_browser.py",
+      "deploy/check-boundaries.py",
+      "deploy/try.sh",
+    ]) {
+      const plan = await selectAffectedTests(
+        pyGraph,
+        baseSnapshot({
+          changedFiles: [file],
+          addedOrDeletedFiles: [],
+          plainModifiedRegularFiles: [file],
+        }),
+        new FakeAstHasher({}),
+      );
+      assert.equal(plan.runAll, false, `Expected no fail-open for plain-modified ${file}`);
+      assert.deepEqual(
+        plan.selected.map((s) => s.testId),
+        ["tE2E"],
+      );
+    }
+
+    // If the path WAS observed unattributed (e.g. pre-loaded plugin, stat, pkgutil), fail open!
+    const observedPlan = await selectAffectedTests(
+      pyGraph,
+      baseSnapshot({
+        changedFiles: ["app/preloaded_plugin.py"],
+        addedOrDeletedFiles: [],
+        plainModifiedRegularFiles: ["app/preloaded_plugin.py"],
+      }),
+      new FakeAstHasher({}),
+    );
+    assert.equal(observedPlan.runAll, true);
+  });
+
+  it("still fails open on symlinks/mode changes, missing observedRepoPaths, newly added files, config/startup files, TS/Rust unrecorded files", async () => {
+    const pyGraph: DependencyGraph = {
+      ...baseGraph(),
+      language: "python",
+      observedRepoPaths: [],
+    };
+
+    // Symlink retarget / typechange / chmod +x -> NOT in plainModifiedRegularFiles -> fails open
+    for (const file of ["app/impl.py", "deploy/try.sh"]) {
+      const plan = await selectAffectedTests(
+        pyGraph,
+        baseSnapshot({
+          changedFiles: [file],
+          addedOrDeletedFiles: [],
+          plainModifiedRegularFiles: [],
+        }),
+        new FakeAstHasher({}),
+      );
+      assert.equal(plan.runAll, true, `Expected fail-open when ${file} is not plain-modified`);
+    }
+
+    // Missing observedUnattributedPaths (legacy graph or Vitest/Node/Rust) -> fails open
+    const legacyPyGraph: DependencyGraph = { ...baseGraph(), language: "python" };
+    const legacyPlan = await selectAffectedTests(
+      legacyPyGraph,
+      baseSnapshot({
+        changedFiles: ["tests/test_engine.py"],
+        addedOrDeletedFiles: [],
+        plainModifiedRegularFiles: ["tests/test_engine.py"],
+      }),
+      new FakeAstHasher({}),
+    );
+    assert.equal(legacyPlan.runAll, true);
+
+    // TS/Node without observedUnattributedPaths still fails open
+    const tsPlan = await selectAffectedTests(
+      baseGraph(),
+      baseSnapshot({
+        changedFiles: ["src/other.test.ts"],
+        addedOrDeletedFiles: [],
+        plainModifiedRegularFiles: ["src/other.test.ts"],
+      }),
+      new FakeAstHasher({}),
+    );
+    assert.equal(tsPlan.runAll, true);
+
+    // Newly added unreferenced .py or .sh still fails open
+    for (const file of ["app/optional_mod.py", "deploy/new_hook.sh"]) {
+      const plan = await selectAffectedTests(
+        pyGraph,
+        baseSnapshot({
+          changedFiles: [file],
+          addedOrDeletedFiles: [file],
+          plainModifiedRegularFiles: [],
+        }),
+        new FakeAstHasher({}),
+      );
+      assert.equal(plan.runAll, true, `Expected fail-open for newly added ${file}`);
+    }
+
+    // Config/startup files fail open even when plain-modified
+    for (const file of [
+      "sitecustomize.py",
+      "usercustomize.py",
+      "playwright.config.ts",
+      "vitest.workspace.ts",
+      "tsconfig.test.json",
+    ]) {
+      const graph = file.endsWith(".py") ? pyGraph : baseGraph();
+      const plan = await selectAffectedTests(
+        graph,
+        baseSnapshot({
+          changedFiles: [file],
+          addedOrDeletedFiles: [],
+          plainModifiedRegularFiles: [file],
+        }),
+        new FakeAstHasher({}),
+      );
+      assert.equal(plan.runAll, true, `Expected fail-open for config/startup file ${file}`);
+    }
+
+    // Cross-language unreferenced file (.js in python job) fails open
+    const crossLang = await selectAffectedTests(
+      pyGraph,
+      baseSnapshot({
+        changedFiles: ["web/static/app.js"],
+        addedOrDeletedFiles: [],
+        plainModifiedRegularFiles: ["web/static/app.js"],
+      }),
+      new FakeAstHasher({}),
+    );
+    assert.equal(crossLang.runAll, true);
+
+    // Rust unrecorded .rs file still fails open (proc-macro crates rely on this)
+    const rustGraph: DependencyGraph = { ...baseGraph(), language: "rust" };
+    const rustPlan = await selectAffectedTests(
+      rustGraph,
+      baseSnapshot({
+        changedFiles: ["crates/macros/src/lib.rs"],
+        addedOrDeletedFiles: [],
+        plainModifiedRegularFiles: ["crates/macros/src/lib.rs"],
+      }),
+      new FakeAstHasher({}),
+    );
+    assert.equal(rustPlan.runAll, true);
+  });
 });

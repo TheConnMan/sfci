@@ -96,11 +96,13 @@ export function buildWorkspaceSnapshot(
     : `baseCommit ${graph.baseCommit} is stale, unreachable, or not an ancestor of HEAD`;
   let changedFiles: string[] = [];
   let addedOrDeletedFiles: string[] = [];
+  let plainModifiedRegularFiles: string[] = [];
 
   if (baseCommitValid) {
     try {
       changedFiles = vcs.getChangedFilesSince(gitRoot, graph.baseCommit);
       addedOrDeletedFiles = vcs.getAddedOrDeletedFilesSince(gitRoot, graph.baseCommit);
+      plainModifiedRegularFiles = vcs.getPlainModifiedRegularFilesSince(gitRoot, graph.baseCommit);
 
       // Unconditionally include any recorded fileHashes/testFileHashes that are gitignored
       // or untracked by git (e.g. monorepo core/dist/i.js or generated fixtures) so they are
@@ -119,6 +121,7 @@ export function buildWorkspaceSnapshot(
       baseCommitError = err instanceof Error ? err.message : String(err);
       changedFiles = [];
       addedOrDeletedFiles = [];
+      plainModifiedRegularFiles = [];
     }
   }
 
@@ -165,6 +168,7 @@ export function buildWorkspaceSnapshot(
     baseCommitError,
     changedFiles,
     addedOrDeletedFiles,
+    plainModifiedRegularFiles,
     globalHashes,
     envHmacValid,
     currentEnv,

@@ -59,6 +59,13 @@ export interface DependencyGraph {
   assetHashes: Record<string, string>;
   /** relPath -> content SHA-256 for recorded test files. */
   testFileHashes: Record<string, string>;
+  /**
+   * Optional sorted, unpruned repo-relative paths observed by kernel-level strace across the
+   * entire recording (every process, scoped or unscoped, named and symlink-resolved).
+   * Emitted only when strace succeeded; enables safe split-job skipping of plain-modified
+   * unreferenced code/scripts strictly absent from this set.
+   */
+  observedRepoPaths?: string[] | undefined;
   tests: TestRecord[];
 }
 
@@ -70,6 +77,12 @@ export interface WorkspaceSnapshot {
   changedFiles: string[];
   /** Subset of changedFiles proven to be added or deleted (never modified existing files). */
   addedOrDeletedFiles?: string[] | undefined;
+  /**
+   * Subset of changedFiles proven via git raw diff to be content-only modifications (status M)
+   * of existing regular files with unchanged mode (100644/100755; never symlinks, typechanges,
+   * mode changes, additions, deletions, or untracked files).
+   */
+  plainModifiedRegularFiles?: string[] | undefined;
   globalHashes: Record<string, string>;
   /** True when the active HMAC key matches graph.hmacKeyFingerprint (false marks env-reading tests affected). */
   envHmacValid?: boolean | undefined;

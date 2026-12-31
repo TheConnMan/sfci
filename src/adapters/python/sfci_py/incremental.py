@@ -115,7 +115,9 @@ def merge_incremental(
     # Kept tests carry env keys only when selection verified their digests against the active
     # HMAC key, so prior and fresh digests always share one key.
     env_snapshot = carry("envSnapshot", kept_env)
-    return {
+    asset_hashes = carry("assetHashes", kept_assets)
+    test_file_hashes = carry("testFileHashes", {t["file"] for t in kept})
+    merged_graph: dict[str, Any] = {
         **prior,
         "baseCommit": get_git_head(git_root),
         "hmacKeyFingerprint": (
@@ -125,11 +127,20 @@ def merge_incremental(
         "globalHashes": {**prior["globalHashes"], **fresh.get("globalHashes", {})},
         "envSnapshot": env_snapshot,
         "fileHashes": file_hashes,
-        "assetHashes": carry("assetHashes", kept_assets),
+        "assetHashes": asset_hashes,
         "dirHashes": carry("dirHashes", kept_dirs),
-        "testFileHashes": carry("testFileHashes", {t["file"] for t in kept}),
+        "testFileHashes": test_file_hashes,
         "tests": tests,
     }
+    if "observedRepoPaths" in prior and (subset is None or "observedRepoPaths" in fresh):
+        # Never prune observedRepoPaths: keeping the full union guarantees a path dropped by
+        # one re-recorded test remains observed for any other kept test that touched it.
+        merged_graph["observedRepoPaths"] = sorted(
+            set(prior.get("observedRepoPaths", [])) | set(fresh.get("observedRepoPaths", []))
+        )
+    else:
+        merged_graph.pop("observedRepoPaths", None)
+    return merged_graph
 
 
 def main(plan_path: Path, git_root: Path) -> int:

@@ -240,6 +240,11 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
     }
   }
 
+  const rawObserved = raw["observedRepoPaths"];
+  if (rawObserved !== undefined && !isStringArray(rawObserved)) {
+    throw new Error("Invalid observedRepoPaths: expected string[]");
+  }
+
   return {
     version: 2,
     language,
@@ -252,6 +257,7 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
     fileHashes,
     assetHashes,
     testFileHashes,
+    ...(rawObserved !== undefined ? { observedRepoPaths: rawObserved } : {}),
     tests,
   };
 }

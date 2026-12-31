@@ -32,6 +32,8 @@ const SAFE_IGNORE_BASENAMES = new Set([
 
 const CONFIG_BASENAMES = new Set([
   "conftest.py",
+  "sitecustomize.py",
+  "usercustomize.py",
   "pyproject.toml",
   "setup.py",
   "setup.cfg",
@@ -42,9 +44,15 @@ const CONFIG_BASENAMES = new Set([
   "vitest.config.ts",
   "vitest.config.js",
   "vitest.config.mts",
+  "vitest.config.mjs",
+  "vitest.config.cts",
+  "vitest.config.cjs",
   "vite.config.ts",
   "vite.config.js",
   "vite.config.mts",
+  "vite.config.mjs",
+  "vite.config.cts",
+  "vite.config.cjs",
   "dockerfile",
   "makefile",
   "cargo.toml",
@@ -53,6 +61,17 @@ const CONFIG_BASENAMES = new Set([
   "rust-toolchain.toml",
   "rust-toolchain",
 ]);
+
+const CONFIG_FILENAME_RE =
+  /^(?:vitest|vite|playwright|jest|babel|postcss|webpack|rollup|next|nuxt|svelte|astro|tsup|esbuild|tailwind)\.config\.[cm]?[jt]sx?$|^vitest\.workspace\.[cm]?[jt]s$|^tsconfig\..*\.json$/i;
+
+const PYTHON_CODE_EXTENSIONS = new Set([".py"]);
+const SHELL_SCRIPT_EXTENSIONS = new Set([".sh", ".bash", ".zsh"]);
+
+function isConfigOrStartupFile(relPath: string): boolean {
+  const base = relPath.split("/").pop()?.toLowerCase() ?? "";
+  return CONFIG_BASENAMES.has(base) || base.startsWith(".env") || CONFIG_FILENAME_RE.test(base);
+}
 
 const SAFE_TRACKED_DIR_EXTENSIONS = new Set([
   ".sql",
@@ -100,27 +119,71 @@ function isCoveredByTrackedParentDir(
 }
 
 /**
+ * Inverted-proof exemption for split CI jobs (e.g. fast-tests / browser-tests / self-host-tests).
+ * Exempts a changed unreferenced code or shell-script file ONLY when ALL of the following hold:
+ * 1. Kernel-level strace emitted `observedRepoPaths` (unpruned set of every repo path opened,
+ *    statted, readlinked, accessed, or executed by any process during recording).
+ * 2. The file was NEVER observed during recording (`!observedRepoSet.has(relPath)`).
+ * 3. Git raw diff proved it is a content-only modification of an existing regular file with
+ *    unchanged mode (`plainModifiedRegularFiles` — never a symlink, typechange, mode change,
+ *    addition, deletion, rename, or untracked file).
+ * 4. It is not a config/startup file (`isConfigOrStartupFile`) and matches a supported language.
+ */
+function isUnreferencedModifiedCodeOrScript(
+  relPath: string,
+  graph: DependencyGraph,
+  observedRepoSet: Set<string>,
+  plainModifiedRegularFiles: string[] | undefined,
+  plainModifiedRegularSet: Set<string>,
+): boolean {
+  if (graph.observedRepoPaths === undefined) return false;
+  if (observedRepoSet.has(relPath)) return false;
+  if (plainModifiedRegularFiles === undefined) return false;
+  if (!plainModifiedRegularSet.has(relPath)) return false;
+  const ext = fileExtensionLower(relPath);
+  if (graph.language === "python") {
+    return PYTHON_CODE_EXTENSIONS.has(ext) || SHELL_SCRIPT_EXTENSIONS.has(ext);
+  }
+  return false;
+}
+
+/**
  * Inverted unknown-file rule: ANY unrecognized changed file fails open (runAll),
  * with ONLY a tiny explicit safe-ignore allowlist (*.md, LICENSE, .gitignore, .editorconfig)
- * that no test was seen reading, or a proven addition/deletion directly inside a tracked
- * non-root directory whose listing hash changed.
+ * that no test was seen reading, a proven addition/deletion directly inside a tracked
+ * non-root directory whose listing hash changed, or a proven plain-modified regular
+ * code/script file that was never observed during recording.
  */
 function isRiskyUnrecognizedFile(
   relPath: string,
+  graph: DependencyGraph,
   hasher: AstHasherPort,
-  graphDirHashes: Record<string, string>,
+  observedRepoSet: Set<string>,
+  plainModifiedRegularFiles: string[] | undefined,
+  plainModifiedRegularSet: Set<string>,
   currentDirHashes: Record<string, string>,
   addedOrDeletedSet: Set<string>,
 ): boolean {
-  if (hasher.canHash(relPath)) return true;
   // sfci's own derived cache lives in .sfci/ inside the repo by default.
   // Its contents are outputs, never test inputs (recorders exclude it), so
   // a change there alone must not fail open to run-all.
   if (relPath.split("/").includes(".sfci")) return false;
+  if (isConfigOrStartupFile(relPath)) return true;
+  if (
+    isUnreferencedModifiedCodeOrScript(
+      relPath,
+      graph,
+      observedRepoSet,
+      plainModifiedRegularFiles,
+      plainModifiedRegularSet,
+    )
+  ) {
+    return false;
+  }
+  if (hasher.canHash(relPath)) return true;
   const base = relPath.split("/").pop()?.toLowerCase() ?? "";
-  if (CONFIG_BASENAMES.has(base) || base.startsWith(".env")) return true;
   if (base.endsWith(".md") || SAFE_IGNORE_BASENAMES.has(base)) return false;
-  if (isCoveredByTrackedParentDir(relPath, graphDirHashes, currentDirHashes, addedOrDeletedSet)) {
+  if (isCoveredByTrackedParentDir(relPath, graph.dirHashes, currentDirHashes, addedOrDeletedSet)) {
     return false;
   }
   return true;
@@ -188,6 +251,8 @@ export async function selectAffectedTests(
   const discoveredFiles = new Set((liveTests ?? []).map((t) => t.file));
   const changedFilesSet = new Set(snapshot.changedFiles);
   const addedOrDeletedSet = new Set(snapshot.addedOrDeletedFiles ?? []);
+  const plainModifiedRegularSet = new Set(snapshot.plainModifiedRegularFiles ?? []);
+  const observedRepoSet = new Set(graph.observedRepoPaths ?? []);
   const changedSymbols = new Set<string>();
   const changedAssets = new Set<string>();
   const changedTestFiles = new Set<string>();
@@ -213,7 +278,7 @@ export async function selectAffectedTests(
     if (baseName === "conftest.py") {
       return runAllPlan(graph, `pytest conftest changed: ${rel}`, liveTests);
     }
-    if (CONFIG_BASENAMES.has(baseName) || baseName.startsWith(".env")) {
+    if (isConfigOrStartupFile(rel)) {
       return runAllPlan(graph, `config or env file changed: ${rel}`, liveTests);
     }
     const isKnownTestFile = Object.hasOwn(graph.testFileHashes, rel) || discoveredFiles.has(rel);
@@ -236,8 +301,11 @@ export async function selectAffectedTests(
         !isKnownAsset &&
         isRiskyUnrecognizedFile(
           rel,
+          graph,
           hasher,
-          graph.dirHashes,
+          observedRepoSet,
+          snapshot.plainModifiedRegularFiles,
+          plainModifiedRegularSet,
           snapshot.currentDirHashes,
           addedOrDeletedSet,
         )

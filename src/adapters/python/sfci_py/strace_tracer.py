@@ -177,7 +177,7 @@ def _rels_in_repo(raw_path: str, repo_root: Path, cwd: Path, resolver: PathResol
             rels.append(".")
         elif path.startswith(root_str + os.sep):
             rel = path[len(root_str) + 1 :]
-            if not _is_excluded_rel(rel):
+            if not _is_excluded_rel(rel, root_str):
                 rels.append(rel)
     return rels
 
@@ -548,6 +548,9 @@ class _TracedFiles:
         self._policy = policy
         self._created: set[str] = set()
         self._known_dirs = set(policy.known_dirs)
+        # Repo-relative .py paths that pytest's harness just probed for <path>/pyvenv.cfg (ENOTDIR)
+        # during collection, so pytest's own collector stat does not pollute observedRepoPaths.
+        self._pytest_venv_probed: set[str] = set()
 
     def _paths(
         self, syscall: str, args_str: str, tgid: str, tgid_cwd: dict[str, Path], fds: dict[tuple[str, str], Path]
@@ -622,6 +625,69 @@ class _TracedFiles:
                     self._mark_created(paths[1])
                 self._resolver.move_link(self._entry(paths[0]), self._entry(paths[1]))
 
+    def record_observed_repo_paths(
+        self,
+        syscall: str,
+        args_str: str,
+        ret_str: str,
+        observed: set[str],
+        in_scope_or_child: bool,
+        *ctx: Any,
+    ) -> bool:
+        """Record every repo-relative path (named and symlink-resolved) touched by any syscall.
+
+        Returns True if observedRepoPaths cannot be trusted (io_uring_setup succeeded or any
+        process accessed an installed site-packages shadow of a repo package).
+        """
+        if syscall == "io_uring_setup":
+            return not ret_str.startswith("-1")
+        if syscall not in _CHILD_INPUT_SYSCALLS:
+            return False
+        if syscall in _OPEN_SYSCALLS and "O_DIRECTORY" in args_str:
+            return False
+        missing = (
+            "ENOENT" in ret_str
+            or "ENOTDIR" in ret_str
+            or (syscall in _EXEC_SYSCALLS and ret_str.startswith("-1"))
+        )
+        paths = self._paths(syscall, args_str, *ctx)
+        if syscall in _OPEN_SYSCALLS:
+            m_ret = _RET_PATH_RE.match(ret_str)
+            if m_ret and not m_ret.group(1).startswith(("/memfd:", "/proc/")):
+                paths.append(os.path.normpath(_unescape(m_ret.group(1))))
+        for path in dict.fromkeys(paths):
+            if path.startswith(("/__sfci_scope_", "/__sfci_test_")):
+                continue
+            for p in self._resolver.spellings(path):
+                if not p.startswith(self._root + os.sep):
+                    if not missing and self._policy.shadows_repo_package(p):
+                        return True
+                    continue
+                rel = p[len(self._root) + 1 :]
+                if _is_excluded_rel(rel, self._root):
+                    continue
+                if missing and (
+                    rel == "pyvenv.cfg"
+                    or rel.endswith("/pyvenv.cfg")
+                    or rel == "conda-meta"
+                    or rel.endswith("/conda-meta")
+                    or rel.endswith("/conda-meta/history")
+                ):
+                    if not in_scope_or_child and rel.endswith(".py/pyvenv.cfg"):
+                        self._pytest_venv_probed.add(rel[: -len("/pyvenv.cfg")])
+                    continue
+                # Pytest's own collector probes <path>/pyvenv.cfg (ENOTDIR) right before statting
+                # sibling .py files in tests/. Only skip unscoped harness stats for those exact
+                # collector-probed paths; all hook/plugin/import stats (including warm .pyc) stay recorded.
+                if (
+                    not in_scope_or_child
+                    and syscall in _STAT_SYSCALLS
+                    and rel in self._pytest_venv_probed
+                ):
+                    continue
+                observed.add(rel)
+        return False
+
     def record_child(self, syscall: str, args_str: str, ret_str: str, bucket: dict, *ctx: Any) -> None:
         """Record one filesystem syscall of an exec'd child as an input of its scope."""
         if syscall in _DIR_LIST_SYSCALLS:
@@ -682,7 +748,14 @@ class _TracedFiles:
                 continue
             in_repo = p.startswith(self._root + os.sep)
             rel = p[len(self._root) + 1 :] if in_repo else ""
-            if in_repo and not _is_excluded_rel(rel):
+            if in_repo and not _is_excluded_rel(rel, self._root):
+                if missing and (
+                    rel == "pyvenv.cfg"
+                    or rel.endswith("/pyvenv.cfg")
+                    or rel == "conda-meta"
+                    or rel.endswith("/conda-meta")
+                ):
+                    continue
                 if listing or dir_open:
                     bucket["dirReads"].add(rel)
                     if os.path.islink(p):
@@ -806,6 +879,8 @@ def parse_strace_per_scope(
     repo_root: Path,
     cwd: Path | None = None,
     policy: ChildPathPolicy | None = None,
+    observed_repo_paths: set[str] | None = None,
+    io_uring_flag: list[bool] | None = None,
 ) -> dict[str, dict]:
     """Parse a scope-marker-delimited strace log into per-scope IO summaries.
 
@@ -889,6 +964,19 @@ def parse_strace_per_scope(
         files.track(syscall, args_str, ret_str, tgid, tgid_cwd, fd_to_abs)
         exec_traced = tree.is_exec_traced(tgid)
         scopes = active_scopes(tgid)
+        if observed_repo_paths is not None:
+            if files.record_observed_repo_paths(
+                syscall,
+                args_str,
+                ret_str,
+                observed_repo_paths,
+                bool(scopes or exec_traced),
+                tgid,
+                tgid_cwd,
+                fd_to_abs,
+            ):
+                if io_uring_flag is not None:
+                    io_uring_flag[0] = True
         child_io = _empty_bucket()
         if exec_traced:
             children.see(tgid, scopes)
@@ -1048,7 +1136,16 @@ def merge_strace_into_graph(
     policy = ChildPathPolicy(
         git_root.resolve(), PythonTracer(scope_root, git_root=git_root).repo_package_names
     )
-    per_scope = parse_strace_per_scope(log_text, git_root, scope_root, policy)
+    observed_repo_paths: set[str] = set()
+    io_uring_flag = [False]
+    per_scope = parse_strace_per_scope(
+        log_text,
+        git_root,
+        scope_root,
+        policy,
+        observed_repo_paths=observed_repo_paths,
+        io_uring_flag=io_uring_flag,
+    )
     graph = decode_graph_string_table(json.loads(graph_path.read_text(encoding="utf-8")))
 
     test_markers: dict[str, str] = marker_meta.get("tests", {})
@@ -1131,6 +1228,13 @@ def merge_strace_into_graph(
     for rel in sorted(new_dirs):
         if rel not in dir_hashes:
             dir_hashes[rel] = hash_dir_listing(git_root / rel)
+
+    # Emit the complete, unpruned kernel-observed repo path set only when strace succeeded
+    # without io_uring. Without this field, selection stays fail-open on unreferenced files.
+    if not io_uring_flag[0]:
+        graph["observedRepoPaths"] = sorted(observed_repo_paths)
+    else:
+        graph.pop("observedRepoPaths", None)
 
     safe_write_graph_json(graph_path, graph)
 

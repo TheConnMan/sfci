@@ -170,6 +170,54 @@ describe("action-entry merge_group behavior", () => {
       /github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \|\| github\.sha/,
     );
   });
+
+  it("action.yml checks existing Node before restoring private Node cache with actions/cache/restore@v4", () => {
+    const yml = NodeFS.readFileSync(ACTION_YML, "utf-8");
+    const probeIdx = yml.indexOf("id: node-probe");
+    const restoreIdx = yml.indexOf("id: node-cache");
+    assert.ok(probeIdx > 0 && restoreIdx > probeIdx, "node-probe must precede node-cache");
+    const cacheBlock = yml.slice(restoreIdx, yml.indexOf("id: node-check"));
+    assert.match(cacheBlock, /if: steps\.node-probe\.outputs\.need_private_node == 'true'/);
+    assert.match(cacheBlock, /uses: actions\/cache\/restore@v4/);
+    assert.doesNotMatch(cacheBlock, /uses: actions\/cache@v4/);
+  });
+
+  it("reports collected test counts (not 0 / 0 / 0) when a full Python record run fails", () => {
+    const pyBin = NodeFS.existsSync(NodePath.join(REPO_ROOT, ".venv/bin/python"))
+      ? NodePath.join(REPO_ROOT, ".venv/bin/python")
+      : "python3";
+    const probe = spawnSync(pyBin, ["-m", "pytest", "--version"], { stdio: "ignore" });
+    if (probe.status !== 0) return;
+
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-py-fail-rec-"));
+    try {
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+      execFileSync("git", ["config", "user.email", "ci@example.com"], { cwd: dir });
+      execFileSync("git", ["config", "user.name", "ci"], { cwd: dir });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "test_sample.py"),
+        "def test_ok_1():\n    assert 1 == 1\n\ndef test_ok_2():\n    assert 2 == 2\n\ndef test_boom():\n    assert 1 == 2\n",
+      );
+      execFileSync("git", ["add", "."], { cwd: dir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+
+      const res = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "python",
+        SFCI_INPUT_PYTHON_BIN: pyBin,
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.notEqual(res.status, 0);
+      assert.equal(res.outputs["total-tests"], "3");
+      assert.equal(res.outputs["selected-tests"], "3");
+      assert.equal(res.outputs["skipped-tests"], "0");
+      assert.equal(res.outputs["should-save-cache"], "false");
+      assert.match(res.stdout, /\| record \| python \| 3 \| 3 \| 0 \(0\.0%\) \|/);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Python adapter contracts shared with TypeScript", () => {

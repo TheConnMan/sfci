@@ -3034,6 +3034,9 @@ def run_standalone_python_split_job_cases() -> int:
         ):
             subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
             (r / rel).write_text(new_text)
+            # Avoid same-second .pyc mtime+size staleness when restoring/rewriting equal-size modules (e.g. boot.py)
+            for pyc_dir in r.rglob("__pycache__"):
+                shutil.rmtree(pyc_dir, ignore_errors=True)
             gt_rc, gt = gt_pytest(r, "-p", "myplug")
             rc_s, out_s, log_s = run_action_entry(r, "select", pytest_args=pargs)
             sf = parse_pytest_failed(log_s)

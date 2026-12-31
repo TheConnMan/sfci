@@ -21,6 +21,7 @@ fd tables belong to the thread group, so reused pool threads always see the live
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -183,7 +184,271 @@ def _rels_in_repo(raw_path: str, repo_root: Path, cwd: Path, resolver: PathResol
 
 
 def _empty_bucket() -> dict:
-    return {"assets": set(), "dirReads": set(), "unskippable": False, "execs": False}
+    return {
+        "assets": set(),
+        "dirReads": set(),
+        "unskippable": False,
+        "execs": False,
+        "deferredLoopbackConnects": [],
+    }
+
+
+def _is_loopback_addr(addr: tuple | None) -> bool:
+    if addr is None:
+        return False
+    if addr[0] == "inet" and isinstance(addr[1], str) and addr[1].startswith("127."):
+        return True
+    if addr[0] == "inet6" and addr[1] == "::1":
+        return True
+    return False
+
+
+def _normalize_exempt_addrs(exempt_driver_addrs: set[tuple] | None) -> set[tuple]:
+    """Normalize exempt driver addresses to ('inet'|'inet6', host, port) tuples."""
+    if not exempt_driver_addrs:
+        return set()
+    out: set[tuple] = set()
+    for entry in exempt_driver_addrs:
+        if len(entry) == 3:
+            out.add((str(entry[0]), str(entry[1]).lower() if entry[0] == "inet6" else str(entry[1]), int(entry[2])))
+        elif len(entry) == 2:
+            host, port = str(entry[0]), int(entry[1])
+            if host == "localhost":
+                out.add(("inet", "127.0.0.1", port))
+                out.add(("inet6", "::1", port))
+            elif ":" in host:
+                out.add(("inet6", host.lower(), port))
+            else:
+                out.add(("inet", host, port))
+    return out
+
+
+def load_verified_server_pids(trace_collector_dir: Path, expected_nonce: str) -> set[str]:
+    """Return child PIDs that emitted a verified server_boot NDJSON span matching PID + nonce.
+
+    Files that are truncated (no trailing newline) or contain corrupt JSON lines are rejected
+    so incomplete traces never release strace taints.
+    """
+    if not expected_nonce or not trace_collector_dir.is_dir():
+        return set()
+    verified: set[str] = set()
+    for entry in sorted(trace_collector_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        lower = entry.name.lower()
+        if not (lower.endswith(".ndjson") or lower.endswith(".jsonl")):
+            continue
+        try:
+            text = entry.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if not text or not text.endswith("\n"):
+            continue
+        file_pids: set[str] = set()
+        corrupt = False
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                corrupt = True
+                break
+            if not isinstance(obj, dict):
+                corrupt = True
+                break
+            if obj.get("kind") == "server_boot":
+                pid_val = obj.get("pid")
+                nonce_val = obj.get("nonce")
+                if (
+                    isinstance(nonce_val, str)
+                    and nonce_val
+                    and hmac.compare_digest(nonce_val, expected_nonce)
+                    and (isinstance(pid_val, int) or (isinstance(pid_val, str) and pid_val.isdigit()))
+                    and (not entry.stem.isdigit() or entry.stem == str(pid_val))
+                ):
+                    file_pids.add(str(pid_val))
+        if not corrupt:
+            verified.update(file_pids)
+    return verified
+
+
+def load_complete_server_pids(
+    trace_collector_dir: Path,
+    expected_nonce: str,
+    expected_req_ids: set[str] | None = None,
+) -> set[str]:
+    """Return verified server PIDs that also pass per-request completeness.
+
+    A PID is complete only when:
+      1. Its PID-scoped `<pid>.ndjson` file is intact (trailing newline, zero corrupt lines)
+         and contains a verified `server_boot` span matching `pid` and `nonce`.
+      2. Every `server_request` span in that file has `completed is True` (zero incomplete
+         requests) and at least one completed `server_request` was recorded.
+      3. If `expected_req_ids` is provided, every expected request ID appears as a completed
+         `server_request` span.
+    """
+    if not expected_nonce or not trace_collector_dir.is_dir():
+        return set()
+    complete_pids: set[str] = set()
+    all_completed_req_ids: set[str] = set()
+    for entry in sorted(trace_collector_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        lower = entry.name.lower()
+        if not (lower.endswith(".ndjson") or lower.endswith(".jsonl")):
+            continue
+        try:
+            text = entry.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if not text or not text.endswith("\n"):
+            continue
+        boot_pid: str | None = None
+        req_count = 0
+        has_incomplete_req = False
+        corrupt = False
+        file_req_ids: set[str] = set()
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                corrupt = True
+                break
+            if not isinstance(obj, dict):
+                corrupt = True
+                break
+            kind = obj.get("kind")
+            if kind == "server_boot":
+                pid_val = obj.get("pid")
+                nonce_val = obj.get("nonce")
+                if (
+                    isinstance(nonce_val, str)
+                    and nonce_val
+                    and hmac.compare_digest(nonce_val, expected_nonce)
+                    and (isinstance(pid_val, int) or (isinstance(pid_val, str) and pid_val.isdigit()))
+                    and (not entry.stem.isdigit() or entry.stem == str(pid_val))
+                ):
+                    boot_pid = str(pid_val)
+            elif kind == "server_request":
+                req_count += 1
+                if obj.get("completed") is not True:
+                    has_incomplete_req = True
+                else:
+                    rid = obj.get("reqId")
+                    if isinstance(rid, str) and rid:
+                        file_req_ids.add(rid)
+        if not corrupt and boot_pid is not None and req_count > 0 and not has_incomplete_req:
+            complete_pids.add(boot_pid)
+            all_completed_req_ids.update(file_req_ids)
+    if expected_req_ids is not None and not expected_req_ids.issubset(all_completed_req_ids):
+        return set()
+    return complete_pids
+
+
+def _norm_loopback_host(host: str) -> str:
+    h = host.strip().lower().strip("[]")
+    if h == "localhost":
+        return "127.0.0.1"
+    return h
+
+
+def reconcile_loopback_sockets(
+    deferred_connects: list[tuple[str, str, int]] | set[tuple[str, str, int]],
+    trace_collector_dir: Path | None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Check whether 100% of strace-observed loopback connects are covered by hooked DB drivers.
+
+    Matches per exact `(pid, host, port)` preserving connection multiplicity. An endpoint is
+    released ONLY if every strace connect from that PID to `(host, port)` is matched 1-for-1
+    by a `hookedDbDriver=True` `socket_event` from that same PID and zero `hookedDbDriver=False`
+    spans exist for that `(pid, host, port)` (or globally on that `(host, port)`).
+    """
+    if not deferred_connects:
+        return True, []
+
+    hooked_counts: dict[tuple[str, str, int], int] = {}
+    unhooked_endpoints: set[tuple[str, int]] = set()
+
+    if trace_collector_dir is not None and trace_collector_dir.is_dir():
+        for entry in sorted(trace_collector_dir.iterdir()):
+            if not entry.is_file():
+                continue
+            lower = entry.name.lower()
+            if not (lower.endswith(".ndjson") or lower.endswith(".jsonl")):
+                continue
+            try:
+                text = entry.read_text(encoding="utf-8")
+            except OSError:
+                return False, [
+                    {"kind": "socket_event", "host": h, "port": int(p), "hookedDbDriver": False}
+                    for _, h, p in deferred_connects
+                ]
+            if text and not text.endswith("\n"):
+                return False, [
+                    {"kind": "socket_event", "host": h, "port": int(p), "hookedDbDriver": False}
+                    for _, h, p in deferred_connects
+                ]
+            file_pid = entry.stem if entry.stem.isdigit() else ""
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    return False, [
+                        {"kind": "socket_event", "host": h, "port": int(p), "hookedDbDriver": False}
+                        for _, h, p in deferred_connects
+                    ]
+                if not isinstance(obj, dict) or obj.get("kind") != "socket_event":
+                    continue
+                host = _norm_loopback_host(str(obj.get("host", "")))
+                port = obj.get("port")
+                if not isinstance(port, int):
+                    continue
+                is_lb = host in ("127.0.0.1", "::1") or host.startswith("127.")
+                if not is_lb:
+                    continue
+                pid_raw = obj.get("pid")
+                ev_pid = str(pid_raw) if (isinstance(pid_raw, int) or (isinstance(pid_raw, str) and pid_raw.isdigit())) else file_pid
+                if obj.get("hookedDbDriver") is True and ev_pid:
+                    key = (ev_pid, host, port)
+                    hooked_counts[key] = hooked_counts.get(key, 0) + 1
+                else:
+                    unhooked_endpoints.add((host, port))
+
+    strace_counts: dict[tuple[str, str, int], int] = {}
+    for pid, host, port in deferred_connects:
+        key = (str(pid), _norm_loopback_host(host), int(port))
+        strace_counts[key] = strace_counts.get(key, 0) + 1
+
+    # Endpoint-wide taint: if ANY caller to (host, port) has an uncovered raw connect
+    # or an unhooked socket_event, NEVER release external-socket for ANY caller on (host, port).
+    tainted_endpoints: set[tuple[str, int]] = set(unhooked_endpoints)
+    for (pid, host, port), count in strace_counts.items():
+        if hooked_counts.get((pid, host, port), 0) < count:
+            tainted_endpoints.add((host, port))
+
+    unhooked_events: list[dict[str, Any]] = []
+    for (pid, host, port), count in sorted(strace_counts.items()):
+        if (host, port) in tainted_endpoints:
+            emit_count = max(1, count - hooked_counts.get((pid, host, port), 0))
+            for _ in range(emit_count):
+                unhooked_events.append(
+                    {
+                        "kind": "socket_event",
+                        "pid": int(pid) if pid.isdigit() else pid,
+                        "host": host,
+                        "port": port,
+                        "hookedDbDriver": False,
+                    }
+                )
+    return len(unhooked_events) == 0, unhooked_events
 
 
 def _parse_sockaddr(args_str: str) -> tuple | None:
@@ -332,16 +597,31 @@ def _apply_syscall_line(
                 return
             fd = _first_fd(args_str)
             addr = _parse_sockaddr(args_str)
+            exempt_addrs = sock_state.get("exempt_driver_addrs") or set()
             if (
                 fd is not None
                 and addr is not None
-                and _bound_match(addr, sock_state["bound_addrs"]) is not None
+                and (
+                    _bound_match(addr, sock_state["bound_addrs"]) is not None
+                    or _bound_match(addr, exempt_addrs) is not None
+                )
             ):
-                # Endpoint bound inside the traced tree (in-process test
-                # server, or a local server child the test spawned). A
-                # loopback endpoint never bound in the trace is external.
+                # Endpoint bound inside the traced tree or explicitly exempted
+                # as the managed playwright run-server driver socket.
                 sock_state["fd_hermetic"].add((pid, fd))
                 sock_state["fd_external"].discard((pid, fd))
+            elif (
+                sock_state.get("defer_loopback_sockets")
+                and addr is not None
+                and _is_loopback_addr(addr)
+            ):
+                # Defer loopback DB/service connect taint until mergeDistributedTraces
+                # proves 100% of connections to (host, port) came from hooked DB drivers.
+                # Append to list (not set) to preserve exact per-PID connection multiplicity.
+                bucket["deferredLoopbackConnects"].append((pid, addr[1], addr[2]))
+                if fd is not None:
+                    sock_state["fd_deferred_loopback"].add((pid, fd))
+                    sock_state["fd_external"].discard((pid, fd))
             else:
                 _taint(bucket, f"{syscall} peer {addr}")
                 if fd is not None:
@@ -352,7 +632,16 @@ def _apply_syscall_line(
     if syscall in ("sendto", "recvfrom", "sendmsg", "sendmmsg"):
         fd = _first_fd(args_str)
         peers = _peer_addrs(args_str)
-        external = [p for p in peers if p is None or _bound_match(p, sock_state["bound_addrs"]) is None]
+        exempt_addrs = sock_state.get("exempt_driver_addrs") or set()
+        external = [
+            p
+            for p in peers
+            if p is None
+            or (
+                _bound_match(p, sock_state["bound_addrs"]) is None
+                and _bound_match(p, exempt_addrs) is None
+            )
+        ]
         if external:
             # A datagram socket can address any endpoint per call, so an explicit peer is always
             # checked, whatever this fd talked to before.
@@ -688,12 +977,25 @@ class _TracedFiles:
                 observed.add(rel)
         return False
 
-    def record_child(self, syscall: str, args_str: str, ret_str: str, bucket: dict, *ctx: Any) -> None:
+    def record_child(
+        self,
+        syscall: str,
+        args_str: str,
+        ret_str: str,
+        bucket: dict,
+        *ctx: Any,
+        exempt_exact_paths: set[str] | None = None,
+    ) -> None:
         """Record one filesystem syscall of an exec'd child as an input of its scope."""
         if syscall in _DIR_LIST_SYSCALLS:
             m = _FD_PATH_RE.match(args_str)
             if m:
-                self._access(os.path.normpath(_unescape(m.group(2))), bucket, listing=True)
+                self._access(
+                    os.path.normpath(_unescape(m.group(2))),
+                    bucket,
+                    listing=True,
+                    exempt_exact_paths=exempt_exact_paths,
+                )
             else:
                 _taint(bucket, f"{syscall} on unresolved fd")
             return
@@ -728,7 +1030,14 @@ class _TracedFiles:
         if m_ret and not m_ret.group(1).startswith(("/memfd:", "/proc/")):
             paths.append(os.path.normpath(_unescape(m_ret.group(1))))
         for path in dict.fromkeys(paths):
-            self._access(path, bucket, missing=missing, dir_open=is_dir_open, write_only=write_only)
+            self._access(
+                path,
+                bucket,
+                missing=missing,
+                dir_open=is_dir_open,
+                write_only=write_only,
+                exempt_exact_paths=exempt_exact_paths,
+            )
 
     def _access(
         self,
@@ -739,6 +1048,7 @@ class _TracedFiles:
         listing: bool = False,
         dir_open: bool = False,
         write_only: bool = False,
+        exempt_exact_paths: set[str] | None = None,
     ) -> None:
         """Record or taint one path, along with every symlink it crosses and the file it reaches."""
         for p in self._resolver.spellings(path):
@@ -767,6 +1077,8 @@ class _TracedFiles:
             elif in_repo and {"__pycache__", ".pytest_cache"}.intersection(rel.split("/")):
                 continue
             elif not write_only:
+                if exempt_exact_paths and not in_repo and p in exempt_exact_paths:
+                    continue
                 self._access_untracked(p, bucket, in_repo, missing, listing)
 
     def _access_untracked(self, p: str, bucket: dict, in_repo: bool, missing: bool, listing: bool) -> None:
@@ -797,8 +1109,9 @@ class _LongLivedChildren:
     fixture or module, whose scope pytest_sfci already attributes to them.
     """
 
-    def __init__(self, tree: _ProcessTree):
+    def __init__(self, tree: _ProcessTree, complete_server_pids: set[str] | None = None):
         self._tree = tree
+        self._complete_server_pids: set[str] = complete_server_pids or set()
         self._origin: dict[str, list[str]] = {}
         self._running: dict[str, set[str]] = {}
         self._exited: set[str] = set()
@@ -840,12 +1153,24 @@ class _LongLivedChildren:
         return {self.key(r) for r, live in self._running.items() if live and self._tree.harness_of(r) == harness}
 
     def record(self, tgid: str, open_scopes: list[str], io: dict) -> None:
-        bucket = self.buckets.get(self.key(self._root(tgid) or ""))
+        root = self._root(tgid) or ""
+        bucket = self.buckets.get(self.key(root))
         if bucket is None:
             return
-        if set(self._origin[self._root(tgid) or ""]).intersection(open_scopes):
-            _merge_bucket(bucket, io)
-        else:
+        # Release .py smearing ONLY for the exact PID that emitted a verified complete trace
+        # (never inherited by uninstrumented descendants via root).
+        is_complete = tgid in self._complete_server_pids
+        if set(self._origin[root]).intersection(open_scopes):
+            if is_complete:
+                # Keep non-.py repo reads as a backstop; suppress whole-server .py smearing
+                bucket["assets"].update(a for a in io["assets"] if not a.endswith(".py"))
+                bucket["dirReads"] |= io["dirReads"]
+                bucket["unskippable"] |= io["unskippable"]
+                bucket["execs"] |= io["execs"]
+                bucket["deferredLoopbackConnects"].extend(io["deferredLoopbackConnects"])
+            else:
+                _merge_bucket(bucket, io)
+        elif not is_complete:
             bucket["assets"].update(a for a in io["assets"] if a.endswith(".py"))
 
 
@@ -854,6 +1179,7 @@ def _merge_bucket(dst: dict, src: dict) -> None:
     dst["dirReads"] |= src["dirReads"]
     dst["unskippable"] |= src["unskippable"]
     dst["execs"] |= src["execs"]
+    dst["deferredLoopbackConnects"].extend(src["deferredLoopbackConnects"])
 
 
 def _close_over_links(per_scope: dict[str, dict], links: dict[str, set[str]]) -> dict[str, dict]:
@@ -881,6 +1207,11 @@ def parse_strace_per_scope(
     policy: ChildPathPolicy | None = None,
     observed_repo_paths: set[str] | None = None,
     io_uring_flag: list[bool] | None = None,
+    verified_server_pids: set[str] | None = None,
+    complete_server_pids: set[str] | None = None,
+    exempt_driver_addrs: set[tuple] | None = None,
+    defer_loopback_sockets: bool = False,
+    trace_collector_dir: Path | None = None,
 ) -> dict[str, dict]:
     """Parse a scope-marker-delimited strace log into per-scope IO summaries.
 
@@ -900,15 +1231,41 @@ def parse_strace_per_scope(
 
     lines = _reassemble_strace_lines(log_text)
     tree = _ProcessTree(lines)
-    children = _LongLivedChildren(tree)
+    verified_pids: set[str] = verified_server_pids or set()
+    complete_pids: set[str] = complete_server_pids or set()
+    children = _LongLivedChildren(tree, complete_server_pids=complete_pids)
     resolver = PathResolver()
     files = _TracedFiles(repo_root, base_cwd, policy or ChildPathPolicy(repo_root), resolver)
+    collector_dir_spellings: set[str] = (
+        set(resolver.spellings(str(trace_collector_dir))) if trace_collector_dir is not None else set()
+    )
+    verified_exempt_cache: dict[str, set[str]] = {}
+
+    def _verified_self_paths(pid_str: str) -> set[str] | None:
+        if trace_collector_dir is None:
+            return None
+        cached = verified_exempt_cache.get(pid_str)
+        if cached is not None:
+            return cached
+        allowed = set(collector_dir_spellings)
+        for fname in (f"{pid_str}.ndjson", f"{pid_str}.client_requests.ndjson"):
+            allowed.update(resolver.spellings(str(trace_collector_dir / fname)))
+        verified_exempt_cache[pid_str] = allowed
+        return allowed
 
     # Pre-build bound endpoints from the whole trace before attribution.
     # A server bound by a session fixture, or by a child the test spawned,
     # may log its bind after a client line in a multi-threaded log; a
     # loopback endpoint bound outside the traced tree never appears here.
-    sock_state: dict = {"bound_addrs": set(), "fd_bound": {}, "fd_hermetic": set(), "fd_external": set()}
+    sock_state: dict = {
+        "bound_addrs": set(),
+        "fd_bound": {},
+        "fd_hermetic": set(),
+        "fd_external": set(),
+        "fd_deferred_loopback": set(),
+        "exempt_driver_addrs": _normalize_exempt_addrs(exempt_driver_addrs),
+        "defer_loopback_sockets": defer_loopback_sockets,
+    }
     addr_scopes: dict[tuple, set[str]] = {}
     for pid0, syscall0, args0, ret0 in lines:
         if syscall0 not in ("bind", "getsockname") or ret0.startswith("-1"):
@@ -980,10 +1337,27 @@ def parse_strace_per_scope(
         child_io = _empty_bucket()
         if exec_traced:
             children.see(tgid, scopes)
+            # Release ONLY for the exact PID that emitted the matching span (never inherited by descendants).
+            is_verified_boot = tgid in verified_pids
+            is_verified_complete = tgid in complete_pids
             # Before the cwd update, so a relative chdir resolves against the old directory
             if scopes:
-                files.record_child(syscall, args_str, ret_str, child_io, tgid, tgid_cwd, fd_to_abs)
-            child_io["execs"] = _is_exec_success(syscall, ret_str)
+                files.record_child(
+                    syscall,
+                    args_str,
+                    ret_str,
+                    child_io,
+                    tgid,
+                    tgid_cwd,
+                    fd_to_abs,
+                    exempt_exact_paths=_verified_self_paths(tgid) if is_verified_boot else None,
+                )
+                if is_verified_complete:
+                    # Verified complete server PIDs attribute .py files per-request via
+                    # sys.monitoring; keep non-.py repo reads as a backstop.
+                    child_io["assets"] = {a for a in child_io["assets"] if not a.endswith(".py")}
+            # Release coarse ambient-env exec seal ONLY for the exact verified server PID.
+            child_io["execs"] = _is_exec_success(syscall, ret_str) and not is_verified_boot
         _update_cwd_and_fds(tgid, syscall, args_str, ret_str, base_cwd, tgid_cwd, fd_to_abs, resolver)
 
         child_pid = _spawned_child_pid(syscall, ret_str)
@@ -1036,9 +1410,13 @@ def parse_strace_per_scope(
                 tgid, syscall, args_str, ret_str, repo_root, base_cwd, tgid_cwd, fd_to_abs, sock_io, sock_state,
                 resolver,
             )  # fmt: skip
-            if not exec_traced and sock_io["unskippable"]:
-                for key in scopes:
-                    per_scope[key]["unskippable"] = True
+            if not exec_traced:
+                if sock_io["unskippable"]:
+                    for key in scopes:
+                        per_scope[key]["unskippable"] = True
+                if sock_io["deferredLoopbackConnects"]:
+                    for key in scopes:
+                        per_scope[key]["deferredLoopbackConnects"].extend(sock_io["deferredLoopbackConnects"])
             for addr in _peer_addrs(args_str):
                 bound = _bound_match(addr, sock_state["bound_addrs"]) if addr is not None else None
                 if bound is None:
@@ -1080,6 +1458,11 @@ def parse_strace_per_scope(
             "dirReads": sorted(v["dirReads"]),
             "unskippable": v["unskippable"],
             "execs": v["execs"],
+            **(
+                {"deferredLoopbackConnects": sorted(v["deferredLoopbackConnects"])}
+                if defer_loopback_sockets
+                else {}
+            ),
         }
         for k, v in _close_over_links({**children.buckets, **per_scope}, links).items()
         if k in per_scope
@@ -1127,6 +1510,10 @@ def merge_strace_into_graph(
     graph_path: Path,
     git_root: Path,
     scope_root: Path,
+    trace_collector_dir: Path | None = None,
+    expected_nonce: str | None = None,
+    exempt_driver_addrs: set[tuple] | None = None,
+    defer_loopback_sockets: bool = False,
 ) -> None:
     """Merge per-test, per-fixture, per-file, and per-module OS-boundary strace IO into graph.json."""
     # Under strace the pytest plugin leaves subprocess taint to this merge, so a missing input
@@ -1135,6 +1522,22 @@ def merge_strace_into_graph(
     marker_meta: dict = json.loads(marker_map_path.read_text(encoding="utf-8"))
     policy = ChildPathPolicy(
         git_root.resolve(), PythonTracer(scope_root, git_root=git_root).repo_package_names
+    )
+    eff_collector_dir = trace_collector_dir
+    if eff_collector_dir is None:
+        env_cdir = os.environ.get("SFCI_TRACE_COLLECTOR_DIR")
+        if env_cdir:
+            eff_collector_dir = Path(env_cdir)
+    eff_nonce = expected_nonce if expected_nonce is not None else os.environ.get("SFCI_TRACE_NONCE", "")
+    verified_pids = (
+        load_verified_server_pids(eff_collector_dir, eff_nonce)
+        if eff_collector_dir is not None and eff_nonce
+        else set()
+    )
+    complete_pids = (
+        load_complete_server_pids(eff_collector_dir, eff_nonce)
+        if eff_collector_dir is not None and eff_nonce
+        else set()
     )
     observed_repo_paths: set[str] = set()
     io_uring_flag = [False]
@@ -1145,7 +1548,25 @@ def merge_strace_into_graph(
         policy,
         observed_repo_paths=observed_repo_paths,
         io_uring_flag=io_uring_flag,
+        verified_server_pids=verified_pids,
+        complete_server_pids=complete_pids,
+        exempt_driver_addrs=exempt_driver_addrs,
+        defer_loopback_sockets=defer_loopback_sockets,
+        trace_collector_dir=eff_collector_dir,
     )
+    if defer_loopback_sockets:
+        all_deferred: list[tuple[str, str, int]] = []
+        for io_data in per_scope.values():
+            all_deferred.extend(io_data.get("deferredLoopbackConnects") or ())
+        if all_deferred:
+            all_covered, unhooked_evs = reconcile_loopback_sockets(all_deferred, eff_collector_dir)
+            if not all_covered:
+                tainted_eps = {(_norm_loopback_host(str(e["host"])), int(e["port"])) for e in unhooked_evs}
+                for io_data in per_scope.values():
+                    for _, h, p in io_data.get("deferredLoopbackConnects") or ():
+                        if (_norm_loopback_host(h), int(p)) in tainted_eps:
+                            io_data["unskippable"] = True
+                            break
     graph = decode_graph_string_table(json.loads(graph_path.read_text(encoding="utf-8")))
 
     test_markers: dict[str, str] = marker_meta.get("tests", {})

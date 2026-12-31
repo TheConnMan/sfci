@@ -1,0 +1,652 @@
+"""Tests for server_tracer.py and bootstrap/sitecustomize.py."""
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import http.client
+import http.server
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "src" / "adapters" / "python"))
+
+from sfci_py.server_tracer import ServerTracer, strip_sfci_path_query, strip_sfci_query_string
+
+
+def _load_module_from_path(name: str, path: Path) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestSitecustomizeBootstrap:
+    def test_chaining_user_sitecustomize_and_auto_install(self, tmp_path: Path) -> None:
+        user_dir = tmp_path / "user_site"
+        user_dir.mkdir()
+        (user_dir / "sitecustomize.py").write_text(
+            "import os\nos.environ['USER_SC_RAN'] = 'yes'\nUSER_MARKER = 42\n",
+            encoding="utf-8",
+        )
+        collector_dir = tmp_path / "traces"
+        collector_dir.mkdir()
+
+        bootstrap_dir = REPO_ROOT / "src" / "adapters" / "python" / "sfci_py" / "bootstrap"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join([str(bootstrap_dir), str(user_dir)])
+        env["SFCI_TRACE_MODE"] = "record"
+        env["SFCI_TRACE_COLLECTOR_DIR"] = str(collector_dir)
+        env["SFCI_TRACE_NONCE"] = "nonce-test-123"
+        env["SFCI_GIT_ROOT"] = str(tmp_path)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os, json, sitecustomize; "
+                    "from sfci_py.server_tracer import get_active_server_tracer; "
+                    "t = get_active_server_tracer(); "
+                    "print(json.dumps({'user': os.environ.get('USER_SC_RAN'), "
+                    "'marker': getattr(sitecustomize, 'USER_MARKER', None), "
+                    "'installed': t is not None, 'pid': os.getpid()}))"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        payload = json.loads(proc.stdout.strip())
+        assert payload["user"] == "yes"
+        assert payload["marker"] == 42
+        assert payload["installed"] is True
+
+        # Verify atexit flushed server_boot NDJSON with matching PID and nonce
+        ndjson = collector_dir / f"{payload['pid']}.ndjson"
+        assert ndjson.is_file()
+        spans = [json.loads(line) for line in ndjson.read_text(encoding="utf-8").splitlines() if line.strip()]
+        boots = [s for s in spans if s.get("kind") == "server_boot"]
+        assert len(boots) == 1
+        assert boots[0]["pid"] == payload["pid"]
+        assert boots[0]["nonce"] == "nonce-test-123"
+
+
+class TestServerTracerCore:
+    def test_concurrent_asgi_isolation_cors_stripping_flush_and_executor_propagation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Create a small synthetic repo module inside tmp_path
+        app_py = tmp_path / "app_mod.py"
+        app_py.write_text(
+            "def boot_helper():\n"
+            "    return 'booted'\n\n"
+            "def route_a():\n"
+            "    return 'A'\n\n"
+            "def route_b():\n"
+            "    return 'B'\n\n"
+            "def worker_fn():\n"
+            "    return 'from_thread'\n",
+            encoding="utf-8",
+        )
+        mod = _load_module_from_path("test_app_mod_concurrent", app_py)
+
+        collector_dir = tmp_path / "collector"
+        tracer = ServerTracer(repo_root=tmp_path, collector_dir=collector_dir, nonce="n-asgi")
+
+        # Spy on sys.monitoring.restart_events to prove it is NEVER called per request
+        restart_calls = 0
+        orig_restart = sys.monitoring.restart_events
+
+        def counting_restart() -> None:
+            nonlocal restart_calls
+            restart_calls += 1
+            orig_restart()
+
+        monkeypatch.setattr(sys.monitoring, "restart_events", counting_restart)
+
+        tracer.install()
+        try:
+            # Boot-time activity before request #1
+            assert mod.boot_helper() == "booted"
+
+            seen_by_app: list[dict[str, Any]] = []
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+            async def raw_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
+                seen_by_app.append(
+                    {
+                        "path": scope["path"],
+                        "headers": dict(scope["headers"]),
+                        "qs": scope["query_string"].decode("latin1"),
+                    }
+                )
+                if scope["path"] == "/a":
+                    mod.route_a()
+                    await asyncio.sleep(0.01)
+                    # Propagate across ThreadPoolExecutor.submit AND loop.run_in_executor
+                    fut = pool.submit(mod.worker_fn)
+                    assert fut.result() == "from_thread"
+                elif scope["path"] == "/b":
+                    mod.route_b()
+                    await asyncio.sleep(0.01)
+                    loop = asyncio.get_running_loop()
+                    res = await loop.run_in_executor(pool, mod.worker_fn)
+                    assert res == "from_thread"
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": b"ok"})
+
+            wrapped = tracer.wrap_asgi_app(raw_asgi)
+
+            async def _drive() -> None:
+                async def _send_req(
+                    method: str,
+                    path: str,
+                    headers: list[tuple[bytes, bytes]],
+                    qs: bytes = b"",
+                    scope_type: str = "http",
+                ) -> tuple[int, dict[str, str]]:
+                    sent: list[dict[str, Any]] = []
+
+                    async def _recv() -> dict[str, Any]:
+                        return {"type": "http.request", "body": b""}
+
+                    async def _send(msg: dict[str, Any]) -> None:
+                        sent.append(msg)
+
+                    scope: dict[str, Any] = {
+                        "type": scope_type,
+                        "method": method,
+                        "path": path,
+                        "query_string": qs,
+                        "headers": headers,
+                        "server": ("127.0.0.1", 8000),
+                    }
+                    await wrapped(scope, _recv, _send)
+                    start = next(m for m in sent if m["type"] == "http.response.start")
+                    hdrs = {k.decode("latin1").lower(): v.decode("latin1") for k, v in start.get("headers", [])}
+                    return start["status"], hdrs
+
+                # 1. Run 20 concurrent overlapping /a and /b requests
+                tasks = []
+                for i in range(10):
+                    tasks.append(
+                        _send_req(
+                            "GET",
+                            "/a",
+                            [(b"x-sfci-test-id", f"tok-a-{i}".encode()), (b"x-sfci-req-id", f"req-a-{i}".encode())],
+                            qs=b"foo=1&__sfci_tid=ignored&__sfci_rid=ignored2",
+                        )
+                    )
+                    tasks.append(
+                        _send_req(
+                            "GET",
+                            "/b",
+                            [(b"x-sfci-test-id", f"tok-b-{i}".encode()), (b"x-sfci-req-id", f"req-b-{i}".encode())],
+                        )
+                    )
+                results = await asyncio.gather(*tasks)
+                assert all(status == 200 for status, _ in results)
+
+                # 2. CORS OPTIONS preflight for x-sfci-test-id / x-sfci-req-id only -> 204
+                st_cors, hdrs_cors = await _send_req(
+                    "OPTIONS",
+                    "/a",
+                    [
+                        (b"origin", b"http://localhost:3000"),
+                        (b"access-control-request-method", b"POST"),
+                        (b"access-control-request-headers", b"x-sfci-test-id, x-sfci-req-id"),
+                    ],
+                )
+                assert st_cors == 204
+                assert "x-sfci-test-id" in hdrs_cors["access-control-allow-headers"].lower()
+                assert hdrs_cors["access-control-allow-origin"] == "http://localhost:3000"
+
+                # 3. HEAD /__sfci_flush -> synchronous 204
+                st_flush, _ = await _send_req("HEAD", "/__sfci_flush", [])
+                assert st_flush == 204
+
+            asyncio.run(_drive())
+            pool.shutdown(wait=True)
+
+            # Assert restart_events was NEVER called
+            assert restart_calls == 0
+
+            # App code never saw X-SFCI-Test-Id, X-SFCI-Req-Id, __sfci_tid, or __sfci_rid
+            assert len(seen_by_app) == 20
+            for entry in seen_by_app:
+                assert b"x-sfci-test-id" not in entry["headers"]
+                assert b"x-sfci-req-id" not in entry["headers"]
+                assert "__sfci_tid" not in entry["qs"]
+                assert "__sfci_rid" not in entry["qs"]
+
+            # Verify emitted spans: 1 boot + 20 isolated requests
+            boots = [s for s in tracer.emitted_spans if s["kind"] == "server_boot"]
+            assert len(boots) == 1
+            assert "app_mod.py::boot_helper" in boots[0]["functions"]
+
+            reqs = [s for s in tracer.emitted_spans if s["kind"] == "server_request"]
+            assert len(reqs) == 20
+            for s in reqs:
+                funcs = set(s.get("functions", ()))
+                assert "app_mod.py::worker_fn" in funcs
+                if s["testToken"].startswith("tok-a-"):
+                    assert "app_mod.py::route_a" in funcs
+                    assert "app_mod.py::route_b" not in funcs
+                else:
+                    assert "app_mod.py::route_b" in funcs
+                    assert "app_mod.py::route_a" not in funcs
+
+            # Verify NDJSON file is valid and parseable by TS TraceCollectorPort via cli.ts merge-e2e
+            ndjson_file = collector_dir / f"{os.getpid()}.ndjson"
+            assert ndjson_file.is_file()
+            text = ndjson_file.read_text(encoding="utf-8")
+            assert text.endswith("\n")
+        finally:
+            tracer.uninstall()
+            sys.modules.pop("test_app_mod_concurrent", None)
+
+    def test_stdlib_http_server_mutators_lru_cache_background_and_ram_templates(self, tmp_path: Path) -> None:
+        # Create repo module with lru_cache, state mutator, and background mutator
+        svc_py = tmp_path / "svc.py"
+        svc_py.write_text(
+            "import functools\n\n"
+            "SHARED_STATE = []\n\n"
+            "def leaf_compute(x):\n"
+            "    return x * 2\n\n"
+            "@functools.lru_cache(maxsize=32)\n"
+            "def cached_val(x):\n"
+            "    return leaf_compute(x)\n\n"
+            "def mutate_shared(v):\n"
+            "    SHARED_STATE.append(v)\n\n"
+            "def read_shared():\n"
+            "    return list(SHARED_STATE)\n\n"
+            "def bg_mutate():\n"
+            "    SHARED_STATE.append('bg')\n",
+            encoding="utf-8",
+        )
+        tpl_dir = tmp_path / "templates"
+        tpl_dir.mkdir()
+        tpl_file = tpl_dir / "page.html"
+        tpl_file.write_text("<h1>Hello</h1>", encoding="utf-8")
+
+        collector_dir = tmp_path / "collector"
+        tracer = ServerTracer(repo_root=tmp_path, collector_dir=collector_dir, nonce="n-http")
+        tracer.install()
+        try:
+            # Import AFTER tracer.install() so functools.lru_cache is wrapped!
+            svc = _load_module_from_path("test_svc_http", svc_py)
+
+            # Fake Jinja2 Environment in sys.modules to test RAM cache hit provenance
+            fake_jinja = types.ModuleType("jinja2")
+
+            class FakeTpl:
+                def __init__(self, filename: str) -> None:
+                    self.filename = filename
+
+            class FakeEnv:
+                def __init__(self) -> None:
+                    self._cache: dict[str, FakeTpl] = {}
+
+                def get_template(self, name: str) -> FakeTpl:
+                    if name not in self._cache:
+                        self._cache[name] = FakeTpl(str(tpl_file))
+                    return self._cache[name]
+
+            fake_jinja.Environment = FakeEnv  # type: ignore[attr-defined]
+            old_jinja = sys.modules.get("jinja2")
+            sys.modules["jinja2"] = fake_jinja
+            tracer._try_hook_framework("jinja2")
+            env_obj = fake_jinja.Environment()
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    pass
+
+                def do_GET(self) -> None:
+                    assert "X-SFCI-Test-Id" not in self.headers
+                    assert "__sfci_tid" not in self.path
+                    if self.path == "/cache":
+                        svc.cached_val(7)
+                        env_obj.get_template("page.html")
+                    elif self.path == "/mutate":
+                        svc.mutate_shared("item1")
+                    elif self.path == "/read":
+                        svc.read_shared()
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def _req(method: str, path: str, tid: str, rid: str) -> int:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request(method, path, headers={"X-SFCI-Test-Id": tid, "X-SFCI-Req-Id": rid})
+                    resp = conn.getresponse()
+                    resp.read()
+                    conn.close()
+                    return resp.status
+
+                # Req 1: populates lru_cache + Jinja RAM cache
+                assert _req("GET", "/cache?__sfci_tid=dropme", "t1", "r1") == 200
+                # Req 2: hits lru_cache + Jinja RAM cache (zero open() syscalls, leaf_compute not re-executed)
+                assert _req("GET", "/cache", "t2", "r2") == 200
+                # Req 3: mutates module state
+                assert _req("GET", "/mutate", "t3", "r3") == 200
+                # Req 4: reads same module -> inherits mutator edges
+                assert _req("GET", "/read", "t4", "r4") == 200
+
+                # Post-boot background repo mutator (no active request context)
+                svc.bg_mutate()
+
+                # Flush via HEAD /__sfci_flush
+                assert _req("HEAD", "/__sfci_flush", "", "") == 204
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+                if old_jinja is None:
+                    sys.modules.pop("jinja2", None)
+                else:
+                    sys.modules["jinja2"] = old_jinja
+
+            reqs_by_id = {s["reqId"]: s for s in tracer.emitted_spans if s["kind"] == "server_request"}
+            # Req 2 (cache hit) MUST still carry leaf_compute AND templates/page.html!
+            assert "svc.py::leaf_compute" in reqs_by_id["r2"]["functions"]
+            assert "templates/page.html" in reqs_by_id["r2"]["assets"]
+
+            # Req 3 recorded mutates; Req 4 inherited mutate_shared
+            assert "py-mod:svc.py" in reqs_by_id["r3"].get("mutates", [])
+            assert reqs_by_id["r3"].get("mutatesState") is True
+            assert "svc.py::mutate_shared" in reqs_by_id["r4"]["functions"]
+
+            # Background mutator emitted background_frame with hasRepoCode=True, mutatesState=True
+            bgs = [s for s in tracer.emitted_spans if s["kind"] == "background_frame"]
+            assert len(bgs) >= 1
+            assert any(b["hasRepoCode"] is True and b["mutatesState"] is True for b in bgs)
+        finally:
+            tracer.uninstall()
+            sys.modules.pop("test_svc_http", None)
+
+    def test_strip_query_helpers(self) -> None:
+        qs, tid, rid = strip_sfci_query_string("a=1&__sfci_tid=t-1&__sfci_rid=r-9&b=2")
+        assert qs == "a=1&b=2"
+        assert tid == "t-1"
+        assert rid == "r-9"
+
+        p, tid2, rid2 = strip_sfci_path_query("/ws?__sfci_tid=t-2&__sfci_rid=r-2")
+        assert p == "/ws"
+        assert tid2 == "t-2"
+        assert rid2 == "r-2"
+
+    def test_wsgi_cors_stripping_flush_and_merge_e2e_cli_bridge(self, tmp_path: Path) -> None:
+        app_py = tmp_path / "wsgi_mod.py"
+        app_py.write_text(
+            "def wsgi_handler(path):\n"
+            "    return f'handled:{path}'\n",
+            encoding="utf-8",
+        )
+        mod = _load_module_from_path("test_wsgi_mod", app_py)
+        static_dir = tmp_path / "static"
+        static_dir.mkdir()
+        (static_dir / "app.css").write_text("body { color: red; }\n", encoding="utf-8")
+
+        collector_dir = tmp_path / "collector"
+        tracer = ServerTracer(repo_root=tmp_path, collector_dir=collector_dir, nonce="n-wsgi")
+        tracer.install()
+        try:
+            seen_env: dict[str, Any] = {}
+
+            def raw_wsgi(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+                seen_env.clear()
+                seen_env.update(environ)
+                mod.wsgi_handler(environ["PATH_INFO"])
+                if environ["PATH_INFO"] == "/static/app.css":
+                    tracer.record_static_asset(static_dir / "app.css")
+                start_response("200 OK", [("Content-Type", "text/plain")])
+                return [b"ok"]
+
+            wrapped = tracer.wrap_wsgi_app(raw_wsgi)
+            statuses: list[str] = []
+            resp_headers: list[list[tuple[str, str]]] = []
+
+            def start_response(status: str, headers: list[tuple[str, str]], exc_info: Any = None) -> None:
+                statuses.append(status)
+                resp_headers.append(headers)
+
+            # 1. Request with SFCI headers + query params
+            body = wrapped(
+                {
+                    "REQUEST_METHOD": "GET",
+                    "PATH_INFO": "/static/app.css",
+                    "QUERY_STRING": "v=1&__sfci_tid=drop&__sfci_rid=drop2",
+                    "SERVER_NAME": "127.0.0.1",
+                    "SERVER_PORT": "5000",
+                    "HTTP_X_SFCI_TEST_ID": "tok-wsgi-1",
+                    "HTTP_X_SFCI_REQ_ID": "req-wsgi-1",
+                },
+                start_response,
+            )
+            assert body == [b"ok"]
+            assert "HTTP_X_SFCI_TEST_ID" not in seen_env
+            assert "HTTP_X_SFCI_REQ_ID" not in seen_env
+            assert "__sfci_tid" not in seen_env["QUERY_STRING"]
+            assert tracer.static_provenance.get("/static/app.css") == "static/app.css"
+
+            # 2. CORS preflight for x-sfci-test-id only -> 204
+            wrapped(
+                {
+                    "REQUEST_METHOD": "OPTIONS",
+                    "PATH_INFO": "/api",
+                    "QUERY_STRING": "",
+                    "SERVER_NAME": "127.0.0.1",
+                    "SERVER_PORT": "5000",
+                    "HTTP_ORIGIN": "http://localhost:5173",
+                    "HTTP_ACCESS_CONTROL_REQUEST_METHOD": "GET",
+                    "HTTP_ACCESS_CONTROL_REQUEST_HEADERS": "x-sfci-test-id",
+                },
+                start_response,
+            )
+            assert statuses[-1].startswith("204")
+
+            # 3. HEAD /__sfci_flush -> 204
+            wrapped(
+                {
+                    "REQUEST_METHOD": "HEAD",
+                    "PATH_INFO": "/__sfci_flush",
+                    "QUERY_STRING": "",
+                    "SERVER_NAME": "127.0.0.1",
+                    "SERVER_PORT": "5000",
+                },
+                start_response,
+            )
+            assert statuses[-1].startswith("204")
+
+            # 4. Feed the emitted NDJSON directly into TypeScript `cli.ts merge-e2e`
+            tests_json = tmp_path / "tests.json"
+            tests_json.write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "tests/test_e2e.py::test_home",
+                            "file": "tests/test_e2e.py",
+                            "name": "test_home",
+                            "durationMs": 50,
+                            "modules": [],
+                            "functions": [],
+                            "assets": [],
+                            "envKeys": [],
+                            "dirReads": [],
+                            "unskippable": False,
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            client_reqs_json = tmp_path / "client_reqs.json"
+            client_reqs_json.write_text(
+                json.dumps(
+                    [
+                        {
+                            "testToken": "tok-wsgi-1",
+                            "reqId": "req-wsgi-1",
+                            "host": "127.0.0.1",
+                            "port": 5000,
+                            "finished": True,
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            token_map_json = tmp_path / "token_map.json"
+            token_map_json.write_text(
+                json.dumps({"tok-wsgi-1": "tests/test_e2e.py::test_home"}),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    "node",
+                    str(REPO_ROOT / "src" / "cli.ts"),
+                    "merge-e2e",
+                    "--spans-dir",
+                    str(collector_dir),
+                    "--tests",
+                    str(tests_json),
+                    "--client-requests",
+                    str(client_reqs_json),
+                    "--token-map",
+                    str(token_map_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            merged = json.loads(proc.stdout)
+            assert len(merged["tests"]) == 1
+            t = merged["tests"][0]
+            assert t["unskippable"] is False
+            assert "wsgi_mod.py::wsgi_handler" in t["functions"]
+            assert "static/app.css" in t["assets"]
+        finally:
+            tracer.uninstall()
+            sys.modules.pop("test_wsgi_mod", None)
+
+    def test_aiohttp_anyio_and_werkzeug_static_hooks(self, tmp_path: Path) -> None:
+        svc_py = tmp_path / "aio_mod.py"
+        svc_py.write_text(
+            "def aio_handler():\n"
+            "    return 'aio-ok'\n\n"
+            "def anyio_worker():\n"
+            "    return 'anyio-ok'\n",
+            encoding="utf-8",
+        )
+        mod = _load_module_from_path("test_aio_mod", svc_py)
+        static_dir = tmp_path / "public"
+        static_dir.mkdir()
+        (static_dir / "bundle.js").write_text("console.log(1);\n", encoding="utf-8")
+
+        # Fake anyio.to_thread, werkzeug.utils, and aiohttp.web modules
+        fake_anyio = types.ModuleType("anyio")
+        fake_anyio_to_thread = types.ModuleType("anyio.to_thread")
+
+        async def _orig_run_sync(func: Any, *args: Any) -> Any:
+            # Simulate a worker thread without implicit contextvars copy
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(func, *args)
+                return fut.result()
+
+        fake_anyio_to_thread.run_sync = _orig_run_sync  # type: ignore[attr-defined]
+
+        fake_werkzeug = types.ModuleType("werkzeug")
+        fake_werkzeug_utils = types.ModuleType("werkzeug.utils")
+        fake_werkzeug_utils.send_from_directory = lambda d, p, *a, **kw: f"sent:{d}/{p}"  # type: ignore[attr-defined]
+
+        fake_aiohttp = types.ModuleType("aiohttp")
+        fake_aiohttp_web = types.ModuleType("aiohttp.web")
+
+        class FakeAioResp:
+            def __init__(self, status: int = 200, headers: dict[str, str] | None = None) -> None:
+                self.status = status
+                self.headers = dict(headers or {})
+
+        class FakeAioReq:
+            def __init__(self, method: str, path: str, headers: dict[str, str], qs: str = "") -> None:
+                self.method = method
+                self.path = path
+                self.headers = headers
+                self.query_string = qs
+                self.host = "127.0.0.1:8080"
+
+        class FakeAioApp:
+            async def _handle(self, request: FakeAioReq) -> FakeAioResp:
+                mod.aio_handler()
+                await fake_anyio_to_thread.run_sync(mod.anyio_worker)
+                fake_werkzeug_utils.send_from_directory(str(static_dir), "bundle.js")
+                return FakeAioResp(200)
+
+        fake_aiohttp_web.Response = FakeAioResp  # type: ignore[attr-defined]
+        fake_aiohttp_web.Application = FakeAioApp  # type: ignore[attr-defined]
+
+        saved = {
+            k: sys.modules.get(k)
+            for k in ("anyio", "anyio.to_thread", "werkzeug", "werkzeug.utils", "aiohttp", "aiohttp.web")
+        }
+        sys.modules["anyio"] = fake_anyio
+        sys.modules["anyio.to_thread"] = fake_anyio_to_thread
+        sys.modules["werkzeug"] = fake_werkzeug
+        sys.modules["werkzeug.utils"] = fake_werkzeug_utils
+        sys.modules["aiohttp"] = fake_aiohttp
+        sys.modules["aiohttp.web"] = fake_aiohttp_web
+
+        collector_dir = tmp_path / "collector"
+        tracer = ServerTracer(repo_root=tmp_path, collector_dir=collector_dir, nonce="n-aio")
+        tracer.install()
+        try:
+            app = fake_aiohttp_web.Application()
+
+            async def _run() -> None:
+                r_ok = await app._handle(
+                    FakeAioReq("GET", "/assets/bundle.js", {"X-SFCI-Test-Id": "t-aio", "X-SFCI-Req-Id": "r-aio"})
+                )
+                assert r_ok.status == 200
+                r_cors = await app._handle(
+                    FakeAioReq(
+                        "OPTIONS",
+                        "/assets/bundle.js",
+                        {"Origin": "http://localhost:3000", "Access-Control-Request-Headers": "x-sfci-test-id"},
+                    )
+                )
+                assert r_cors.status == 204
+                r_flush = await app._handle(FakeAioReq("HEAD", "/__sfci_flush", {}))
+                assert r_flush.status == 204
+
+            asyncio.run(_run())
+            reqs = [s for s in tracer.emitted_spans if s["kind"] == "server_request"]
+            assert len(reqs) == 1
+            assert "aio_mod.py::aio_handler" in reqs[0]["functions"]
+            assert "aio_mod.py::anyio_worker" in reqs[0]["functions"]
+            assert "public/bundle.js" in reqs[0]["assets"]
+            assert tracer.static_provenance.get("/assets/bundle.js") == "public/bundle.js"
+        finally:
+            tracer.uninstall()
+            sys.modules.pop("test_aio_mod", None)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v

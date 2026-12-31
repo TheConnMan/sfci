@@ -36,6 +36,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 import types
 import weakref
 from pathlib import Path
@@ -86,6 +87,7 @@ IGNORED_ENV_KEYS = {
     "PY_IGNORE_IMPORTMISMATCH",
     "PYREPL_TRACE",
     "SFCI_HMAC_KEY",
+    "SFCI_HMAC_TRACKED_ENV_KEYS",
     "SFCI_GIT_ROOT",
     "SFCI_REPO_ROOT",
     "SFCI_SCOPE_ROOT",
@@ -138,6 +140,115 @@ RUNTIME_ENV_PREFIXES = (
 
 def is_secret_env_key(name: str) -> bool:
     return any(p.search(name) for p in SECRET_ENV_PATTERNS)
+
+
+_MIN_HMAC_KEY_BYTES = 32
+
+
+def parse_hmac_tracked_env_keys(raw: str | None = None) -> set[str]:
+    """Parse opt-in hmac-tracked-env-keys from SFCI_HMAC_TRACKED_ENV_KEYS."""
+    val = os.environ.get("SFCI_HMAC_TRACKED_ENV_KEYS", "") if raw is None else raw
+    val = val.strip()
+    if not val:
+        return set()
+    if val.startswith("["):
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list):
+                return {str(k).strip() for k in parsed if isinstance(k, str) and k.strip()}
+        except json.JSONDecodeError:
+            pass
+    return {part.strip() for part in val.split(",") if part.strip()}
+
+
+class SecretEnvProvenance:
+    """Enforces strict secret-env provenance:
+    - Never exempts any value equal to or containing any ambient env value.
+    - Unknown provenance fails open (`secret-env`).
+    - Supports opt-in `hmac-tracked-env-keys` requiring >= 32-byte `SFCI_HMAC_KEY`.
+    - Full-env reads always stay unskippable (`full-env`).
+    """
+
+    def __init__(self, ambient_env: dict[str, str] | None = None) -> None:
+        self._ambient: dict[str, str] = dict(_AMBIENT_ENV if ambient_env is None else ambient_env)
+        self._synthesized: dict[str, str] = {}
+        self._lock = threading.Lock()
+        self._ambient_secret_values: list[str] = []
+        self._ambient_nonsecret_needles: list[str] = []
+        self._rebuild_ambient_needles()
+
+    def _rebuild_ambient_needles(self) -> None:
+        secret_vals: set[str] = set()
+        nonsecret_needles: set[str] = set()
+        for k, v in self._ambient.items():
+            if not v:
+                continue
+            if k == "SFCI_HMAC_KEY" or is_secret_env_key(k):
+                secret_vals.add(v)
+            elif len(v) >= 6:
+                nonsecret_needles.add(v)
+        self._ambient_secret_values = sorted(secret_vals, key=len, reverse=True)
+        self._ambient_nonsecret_needles = sorted(nonsecret_needles, key=len, reverse=True)
+
+    def record_write(self, key: str, value: str, from_tracked_repo_file: bool) -> None:
+        with self._lock:
+            if from_tracked_repo_file:
+                self._synthesized[key] = value
+            else:
+                self._synthesized.pop(key, None)
+
+    def record_delete(self, key: str) -> None:
+        with self._lock:
+            self._synthesized.pop(key, None)
+
+    def _matches_or_contains_ambient(self, key: str, value: str) -> bool:
+        if not value:
+            return False
+        amb_same = self._ambient.get(key)
+        if amb_same and (value == amb_same or (len(amb_same) >= 4 and amb_same in value)):
+            return True
+        for sv in self._ambient_secret_values:
+            if value == sv:
+                return True
+            if len(sv) >= 4 and sv in value:
+                return True
+        for nv in self._ambient_nonsecret_needles:
+            if value == nv or nv in value:
+                return True
+        return False
+
+    def classify_secret_read(
+        self,
+        key: str,
+        current_value: str | None,
+        hmac_key: str | None = None,
+        tracked_keys: set[str] | None = None,
+    ) -> str:
+        """Classify a repo read of a secret-matching env key.
+
+        Returns one of:
+          - "exempt": synthesized inside a tracked repo file and does not equal/contain any ambient value
+          - "hmac_tracked": opt-in hmac-tracked-env-keys with >= 32-byte SFCI_HMAC_KEY
+          - "unskippable": fail open (`secret-env`)
+        """
+        t_keys = parse_hmac_tracked_env_keys() if tracked_keys is None else tracked_keys
+        h_key = os.environ.get("SFCI_HMAC_KEY", "") if hmac_key is None else hmac_key
+        if key in t_keys and len(h_key.encode("utf-8")) >= _MIN_HMAC_KEY_BYTES:
+            return "hmac_tracked"
+
+        if current_value is None:
+            return "unskippable"
+
+        with self._lock:
+            synth_val = self._synthesized.get(key)
+
+        if synth_val is None or synth_val != current_value:
+            return "unskippable"
+
+        if self._matches_or_contains_ambient(key, current_value):
+            return "unskippable"
+
+        return "exempt"
 
 
 # Synthetic envKeys entry carried by every test that ran an exec'd child process. Its digest
@@ -308,6 +419,8 @@ def _collect_secret_needles() -> list[tuple[str, str]]:
     needles: dict[str, str] = {}
     for k, v in os.environ.items():
         if not v:
+            continue
+        if k == "SFCI_HMAC_TRACKED_ENV_KEYS":
             continue
         is_hmac = k == "SFCI_HMAC_KEY"
         if not is_hmac and not is_secret_env_key(k):
@@ -800,6 +913,7 @@ class PythonTracer:
         # build_graph turns them into fail-open globalHashes; they never affect
         # per-test envKeys or the HMAC env check.
         self._runtime_env_keys: set[str] = set()
+        self._secret_provenance = SecretEnvProvenance()
         # Sockets bound by this process (normalized) and socket ids proven to
         # talk only to such local endpoints. A loopback/unix peer that was
         # never bound in-process stays unskippable (external daemon).
@@ -1205,7 +1319,7 @@ class PythonTracer:
             return self._rel_code_filename(fn) is not None
         return False
 
-    def _record_env_key(self, key: Any) -> None:
+    def _record_env_key(self, key: Any, current_value: str | None = None) -> None:
         if not self._active:
             return
         if isinstance(key, bytes):
@@ -1215,11 +1329,17 @@ class PythonTracer:
         if key in IGNORED_ENV_KEYS or key.startswith(IGNORED_ENV_PREFIXES):
             return
         if is_secret_env_key(key):
-            # Repo reads of a secret env value are untrackable inputs, so the
-            # test stays unskippable. Library-internal secret reads (for
-            # example a client library loading its own credential) do not
-            # taint the test; the external IO that follows still does.
+            # Repo reads of a secret env value enforce strict provenance:
+            # exempt only when synthesized in a tracked repo file without
+            # matching/containing any ambient value; opt-in hmac-tracked-env-keys
+            # requires >= 32-byte SFCI_HMAC_KEY; everything else fails open.
             if self._direct_caller_is_repo_code():
+                decision = self._secret_provenance.classify_secret_read(key, current_value)
+                if decision == "exempt":
+                    return
+                if decision == "hmac_tracked":
+                    self._add_env(key)
+                    return
                 self._mark_unskippable()
             return
         if key in RUNTIME_ENV_KEYS or key.startswith(RUNTIME_ENV_PREFIXES):
@@ -1448,6 +1568,8 @@ class PythonTracer:
         orig_getenv = os.getenv
         orig_getenvb = getattr(os, "getenvb", None)
         orig_env_getitem = os.environ.__class__.__getitem__
+        orig_env_setitem = os.environ.__class__.__setitem__
+        orig_env_delitem = os.environ.__class__.__delitem__
         orig_env_get = os.environ.__class__.get
         orig_env_contains = os.environ.__class__.__contains__
         orig_env_iter = os.environ.__class__.__iter__
@@ -1477,6 +1599,8 @@ class PythonTracer:
             "getenv": orig_getenv,
             "getenvb": orig_getenvb,
             "env_getitem": orig_env_getitem,
+            "env_setitem": orig_env_setitem,
+            "env_delitem": orig_env_delitem,
             "env_get": orig_env_get,
             "env_contains": orig_env_contains,
             "env_iter": orig_env_iter,
@@ -1591,24 +1715,57 @@ class PythonTracer:
             return mod
 
         def hooked_getenv(key, default=None):
-            tracer._record_env_key(key)
-            return orig_getenv(key, default)
+            val = orig_getenv(key, None)
+            tracer._record_env_key(key, val)
+            return default if val is None else val
 
         def hooked_getenvb(key, default=None):
-            tracer._record_env_key(key)
-            return orig_getenvb(key, default)
+            val = orig_getenvb(key, None)
+            val_s = val.decode("utf-8", "surrogateescape") if isinstance(val, bytes) else None
+            tracer._record_env_key(key, val_s)
+            return default if val is None else val
 
         def hooked_env_getitem(env_self, key):
-            tracer._record_env_key(key)
-            return orig_env_getitem(env_self, key)
+            try:
+                val = orig_env_getitem(env_self, key)
+            except KeyError:
+                tracer._record_env_key(key, None)
+                raise
+            val_s = val.decode("utf-8", "surrogateescape") if isinstance(val, bytes) else str(val)
+            tracer._record_env_key(key, val_s)
+            return val
+
+        def hooked_env_setitem(env_self, key, value):
+            key_s = key.decode("utf-8", "surrogateescape") if isinstance(key, bytes) else str(key)
+            val_s = value.decode("utf-8", "surrogateescape") if isinstance(value, bytes) else str(value)
+            tracer._secret_provenance.record_write(key_s, val_s, tracer._direct_caller_is_repo_code())
+            return orig_env_setitem(env_self, key, value)
+
+        def hooked_env_delitem(env_self, key):
+            key_s = key.decode("utf-8", "surrogateescape") if isinstance(key, bytes) else str(key)
+            tracer._secret_provenance.record_delete(key_s)
+            return orig_env_delitem(env_self, key)
 
         def hooked_env_get(env_self, key, default=None):
-            tracer._record_env_key(key)
-            return orig_env_get(env_self, key, default)
+            sentinel = object()
+            val = orig_env_get(env_self, key, sentinel)
+            if val is sentinel:
+                tracer._record_env_key(key, None)
+                return default
+            val_s = val.decode("utf-8", "surrogateescape") if isinstance(val, bytes) else str(val)
+            tracer._record_env_key(key, val_s)
+            return val
 
         def hooked_env_contains(env_self, key):
-            tracer._record_env_key(key)
-            return orig_env_contains(env_self, key)
+            present = orig_env_contains(env_self, key)
+            val = orig_env_get(env_self, key, None) if present else None
+            val_s = (
+                val.decode("utf-8", "surrogateescape")
+                if isinstance(val, bytes)
+                else (str(val) if val is not None else None)
+            )
+            tracer._record_env_key(key, val_s)
+            return present
 
         def hooked_env_iter(env_self):
             # Full-env iteration by repo code is an untrackable input. The
@@ -1863,6 +2020,8 @@ class PythonTracer:
             os.getenvb = hooked_getenvb
         # os.environ and os.environb share os._Environ as their class!
         os.environ.__class__.__getitem__ = hooked_env_getitem
+        os.environ.__class__.__setitem__ = hooked_env_setitem
+        os.environ.__class__.__delitem__ = hooked_env_delitem
         os.environ.__class__.get = hooked_env_get
         os.environ.__class__.__contains__ = hooked_env_contains
         os.environ.__class__.__iter__ = hooked_env_iter
@@ -1918,6 +2077,8 @@ class PythonTracer:
         if h["getenvb"] is not None:
             os.getenvb = h["getenvb"]
         os.environ.__class__.__getitem__ = h["env_getitem"]
+        os.environ.__class__.__setitem__ = h["env_setitem"]
+        os.environ.__class__.__delitem__ = h["env_delitem"]
         os.environ.__class__.get = h["env_get"]
         os.environ.__class__.__contains__ = h["env_contains"]
         os.environ.__class__.__iter__ = h["env_iter"]
@@ -1984,8 +2145,16 @@ class PythonTracer:
 
         asset_hashes = {rel: hash_raw_file(self.repo_root / rel) for rel in sorted(referenced_assets)}
         dir_hashes = {rel: hash_dir_listing(self.repo_root / rel) for rel in sorted(referenced_dirs)}
-        env_hmac_key = os.environ.get("SFCI_HMAC_KEY") or secrets.token_hex(16)
-        safe_env_keys = sorted(k for k in referenced_env if not is_secret_env_key(k))
+        raw_hmac_key = os.environ.get("SFCI_HMAC_KEY") or ""
+        hmac_tracked = (
+            parse_hmac_tracked_env_keys()
+            if len(raw_hmac_key.encode("utf-8")) >= _MIN_HMAC_KEY_BYTES
+            else set()
+        )
+        env_hmac_key = raw_hmac_key or secrets.token_hex(16)
+        safe_env_keys = sorted(
+            k for k in referenced_env if (not is_secret_env_key(k) or k in hmac_tracked)
+        )
         env_snapshot = {k: hmac_env_value(env_hmac_key, os.environ.get(k)) for k in safe_env_keys}
         key_fp = hmac_key_fingerprint(env_hmac_key) if safe_env_keys else ""
         test_file_hashes = {rel: hash_raw_file(self.repo_root / rel) for rel in sorted(referenced_test_files)}

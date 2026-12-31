@@ -43,8 +43,8 @@ ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
 RUST_GAUNTLET = Path(__file__).resolve().parent / "run-rust-gauntlet.ts"
 EXPECTED_PY_CASES = 111
-EXPECTED_TS_CASES = 52
-EXPECTED_RUST_CASES = 17
+EXPECTED_TS_CASES = 58
+EXPECTED_RUST_CASES = 22
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
 
 

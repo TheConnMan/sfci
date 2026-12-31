@@ -7,6 +7,13 @@ export interface FileHashes {
   functions: Record<string, string>;
 }
 
+export interface TestFileBodyHashes {
+  /** Hash of everything in the test file except isolated individual test bodies. */
+  skeleton: string;
+  /** Map of canonical test name/symbol to its normalized AST hash. */
+  bodies: Record<string, string>;
+}
+
 export interface DiscoveredTest {
   id: string;
   file: string;
@@ -66,6 +73,8 @@ export interface DependencyGraph {
    * unreferenced code/scripts strictly absent from this set.
    */
   observedRepoPaths?: string[] | undefined;
+  /** Optional relPath -> per-test body hashes so editing one test body does not re-run sibling tests. */
+  testFileBodies?: Record<string, TestFileBodyHashes> | undefined;
   tests: TestRecord[];
 }
 
@@ -98,6 +107,8 @@ export interface WorkspaceSnapshot {
 export interface AstHasherPort {
   canHash(relPath: string): boolean;
   hashSource(relPath: string, code: string): Promise<FileHashes>;
+  /** Optional per-test body decomposition for test files; returning undefined fails open to whole-file hashing. */
+  hashTestFile?(relPath: string, code: string): Promise<TestFileBodyHashes | undefined>;
 }
 
 export interface VcsPort {
@@ -110,6 +121,32 @@ export interface VcsPort {
 export interface GraphStorePort {
   load(path: string): DependencyGraph | undefined;
   save(path: string, graph: DependencyGraph): void;
+}
+
+export interface ResultCacheEntry {
+  /** Content-addressed SHA-256 digest of the test's complete traced closure. */
+  closureDigest: string;
+  language: string;
+  scope: string;
+  testId: string;
+  file: string;
+  name: string;
+  /** Traced dependency record captured when this test passed (must never be unskippable). */
+  record: TestRecord;
+  /** Non-reversible fingerprint of HMAC key used when record.envKeys is non-empty. */
+  hmacKeyFingerprint: string;
+  meta: GraphMetadata;
+  passedAt: string;
+  durationMs: number;
+}
+
+export interface ResultCachePort {
+  lookup(
+    language: string,
+    scope: string,
+    testIds: readonly string[],
+  ): Promise<Map<string, ResultCacheEntry[]>>;
+  store(entries: readonly ResultCacheEntry[]): Promise<void>;
 }
 
 export interface SelectionReason {

@@ -41,7 +41,7 @@ import weakref
 from pathlib import Path
 from typing import Any
 
-from .hasher import hash_python_source, sha16
+from .hasher import hash_python_source, hash_python_test_file, sha16
 
 # Captured before any hooks are installed. The taint debug path must never
 # be read through hooked os.environ during recording, or the lookup itself
@@ -1981,6 +1981,16 @@ class PythonTracer:
         env_snapshot = {k: hmac_env_value(env_hmac_key, os.environ.get(k)) for k in safe_env_keys}
         key_fp = hmac_key_fingerprint(env_hmac_key) if safe_env_keys else ""
         test_file_hashes = {rel: hash_raw_file(self.repo_root / rel) for rel in sorted(referenced_test_files)}
+        test_file_bodies: dict[str, dict] = {}
+        for rel in sorted(referenced_test_files):
+            full = self.repo_root / rel
+            if rel.endswith(".py") and full.is_file():
+                try:
+                    tb = hash_python_test_file(full.read_text(encoding="utf-8"), rel)
+                    if tb is not None:
+                        test_file_bodies[rel] = tb
+                except (OSError, SyntaxError, UnicodeDecodeError):
+                    pass
 
         arch = _normalized_arch()
         pytest_args_norm = os.environ.get("SFCI_INPUT_PYTEST_ARGS", "").strip()
@@ -2036,7 +2046,7 @@ class PythonTracer:
                 "os": sys.platform,
                 "arch": arch,
                 "runtimeVersion": f"python-{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-                "adapterVersion": "0.5.0",
+                "adapterVersion": "0.6.0",
             },
             "globalHashes": global_hashes,
             "envSnapshot": env_snapshot,
@@ -2044,6 +2054,7 @@ class PythonTracer:
             "fileHashes": file_hashes,
             "assetHashes": asset_hashes,
             "testFileHashes": test_file_hashes,
+            **({"testFileBodies": test_file_bodies} if test_file_bodies else {}),
             "tests": recorded_tests,
         }
         return scrub_secret_values_in_graph(graph)

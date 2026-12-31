@@ -1,14 +1,19 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { isSecretEnvKey } from "../../domain/selector.ts";
 import type {
   DependencyGraph,
   FileHashes,
   GraphMetadata,
   GraphStorePort,
+  TestFileBodyHashes,
   TestRecord,
 } from "../../domain/types.ts";
-import { sha16 } from "../shared/crypto.ts";
+import {
+  collectSecretNeedles,
+  findLeakedSecretInJson,
+  redactTextWithNeedles,
+  type SecretNeedle,
+} from "../shared/secret-scrub.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -54,6 +59,21 @@ function parseFileHashesRecord(value: unknown): Record<string, FileHashes> {
       full: entry["full"],
       functions,
     };
+  }
+  return out;
+}
+
+function parseTestFileBodiesRecord(value: unknown): Record<string, TestFileBodyHashes> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new Error("Invalid testFileBodies: expected object");
+  const out: Record<string, TestFileBodyHashes> = {};
+  for (const [rel, entry] of Object.entries(value)) {
+    if (!isRecord(entry)) throw new Error(`Invalid testFileBodies[${rel}]: expected object`);
+    if (typeof entry["skeleton"] !== "string") {
+      throw new Error(`Invalid testFileBodies[${rel}]: missing skeleton hash`);
+    }
+    const bodies = parseStringRecord(entry["bodies"], `testFileBodies[${rel}].bodies`);
+    out[rel] = { skeleton: entry["skeleton"], bodies };
   }
   return out;
 }
@@ -203,6 +223,7 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
   const fileHashes = parseFileHashesRecord(raw["fileHashes"]);
   const assetHashes = parseStringRecord(raw["assetHashes"], "assetHashes");
   const testFileHashes = parseStringRecord(raw["testFileHashes"], "testFileHashes");
+  const testFileBodies = parseTestFileBodiesRecord(raw["testFileBodies"]);
   const tests = parseTestRecords(raw["tests"], stringTable);
 
   // Enforce cross-reference integrity so stripped or tampered graphs fail open
@@ -258,68 +279,17 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
     assetHashes,
     testFileHashes,
     ...(rawObserved !== undefined ? { observedRepoPaths: rawObserved } : {}),
+    ...(testFileBodies !== undefined ? { testFileBodies } : {}),
     tests,
   };
 }
 
-const URL_CRED_RE = /:\/\/[^/\s@"'\\]+:[^/\s@"'\\]+@/g;
-
-function collectSecretNeedles(): Array<{ needle: string; envKey: string }> {
-  const map = new Map<string, string>();
-  for (const [k, v] of Object.entries(process.env)) {
-    if (!v) continue;
-    const isHmac = k === "SFCI_HMAC_KEY";
-    if (!isHmac && !isSecretEnvKey(k)) continue;
-    const minLen = isHmac ? 1 : 6;
-    if (v.length < minLen) continue;
-
-    const addVariants = (raw: string) => {
-      const jsonEsc = JSON.stringify(raw).slice(1, -1);
-      for (const cand of [raw, jsonEsc]) {
-        if (cand.length >= minLen && !map.has(cand)) {
-          map.set(cand, k);
-        }
-      }
-    };
-
-    addVariants(v);
-    if (v.includes("\n") || v.includes("\r")) {
-      for (const line of v.split(/\r?\n/)) {
-        const stripped = line.trim();
-        if (stripped.length >= 8) {
-          addVariants(stripped);
-        }
-      }
-    }
-  }
-  return [...map.entries()]
-    .map(([needle, envKey]) => ({ needle, envKey }))
-    .sort((a, b) => b.needle.length - a.needle.length);
-}
-
 function scrubSecretValues(graph: DependencyGraph): {
   graph: DependencyGraph;
-  needles: Array<{ needle: string; envKey: string }>;
+  needles: SecretNeedle[];
 } {
   const needles = collectSecretNeedles();
-
-  const redact = (text: string): { value: string; changed: boolean } => {
-    let out = text;
-    let changed = false;
-    for (const { needle } of needles) {
-      if (out.includes(needle)) {
-        out = out.replaceAll(needle, `<redacted:${sha16(needle).slice(0, 8)}>`);
-        changed = true;
-      }
-    }
-    if (URL_CRED_RE.test(out)) {
-      URL_CRED_RE.lastIndex = 0;
-      out = out.replace(URL_CRED_RE, "://<redacted>@");
-      changed = true;
-    }
-    URL_CRED_RE.lastIndex = 0;
-    return { value: out, changed };
-  };
+  const redact = (text: string) => redactTextWithNeedles(text, needles);
 
   const scrubbedTests = graph.tests.map((t) => {
     const rId = redact(t.id);
@@ -350,21 +320,6 @@ function scrubSecretValues(graph: DependencyGraph): {
     },
     needles,
   };
-}
-
-function findLeakedSecretInJson(
-  serialized: string,
-  needles: Array<{ needle: string; envKey: string }>,
-): string | undefined {
-  URL_CRED_RE.lastIndex = 0;
-  if (URL_CRED_RE.test(serialized)) {
-    URL_CRED_RE.lastIndex = 0;
-    return "URL_CREDENTIALS";
-  }
-  for (const { needle, envKey } of needles) {
-    if (serialized.includes(needle)) return envKey;
-  }
-  return undefined;
 }
 
 function encodeInternedGraph(graph: DependencyGraph): Record<string, unknown> {
@@ -402,6 +357,10 @@ function encodeInternedGraph(graph: DependencyGraph): Record<string, unknown> {
     fileHashes: graph.fileHashes,
     assetHashes: graph.assetHashes,
     testFileHashes: graph.testFileHashes,
+    ...(graph.observedRepoPaths !== undefined
+      ? { observedRepoPaths: graph.observedRepoPaths }
+      : {}),
+    ...(graph.testFileBodies !== undefined ? { testFileBodies: graph.testFileBodies } : {}),
     stringTable,
     tests: encodedTests,
   };

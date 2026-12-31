@@ -5,6 +5,7 @@ import type {
   DependencyGraph,
   DiscoveredTest,
   FileHashes,
+  TestFileBodyHashes,
   WorkspaceSnapshot,
 } from "../../domain/types.ts";
 import { PythonAstHasher } from "../python/py-hasher-port.ts";
@@ -22,7 +23,7 @@ import {
   resolveEnvValueForHmac,
 } from "./crypto.ts";
 
-export const CURRENT_ADAPTER_VERSION = "0.5.0";
+export const CURRENT_ADAPTER_VERSION = "0.6.0";
 
 export function validateGraphProvenance(
   graph: DependencyGraph,
@@ -53,8 +54,12 @@ export class CompositeAstHasher implements AstHasherPort {
   private readonly tsHasher: OxcAstHasher;
   private readonly rustHasher: RustAstHasher;
 
-  constructor(repoRoot: string, pyPrecomputed?: Map<string, FileHashes>) {
-    this.pyHasher = new PythonAstHasher(pyPrecomputed);
+  constructor(
+    repoRoot: string,
+    pyPrecomputed?: Map<string, FileHashes>,
+    pyPrecomputedBodies?: Map<string, TestFileBodyHashes | null>,
+  ) {
+    this.pyHasher = new PythonAstHasher(pyPrecomputed, pyPrecomputedBodies);
     this.tsHasher = new OxcAstHasher(repoRoot);
     this.rustHasher = new RustAstHasher();
   }
@@ -72,6 +77,13 @@ export class CompositeAstHasher implements AstHasherPort {
     if (this.tsHasher.canHash(relPath)) return this.tsHasher.hashSource(relPath, code);
     if (this.rustHasher.canHash(relPath)) return this.rustHasher.hashSource(relPath, code);
     throw new Error(`No AST hasher registered for ${relPath}`);
+  }
+
+  async hashTestFile(relPath: string, code: string): Promise<TestFileBodyHashes | undefined> {
+    if (this.pyHasher.canHash(relPath)) return this.pyHasher.hashTestFile(relPath, code);
+    if (this.tsHasher.canHash(relPath)) return this.tsHasher.hashTestFile(relPath, code);
+    if (this.rustHasher.canHash(relPath)) return this.rustHasher.hashTestFile(relPath, code);
+    return undefined;
   }
 }
 

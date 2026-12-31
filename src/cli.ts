@@ -96,14 +96,24 @@ async function cmdSelect(args: string[]): Promise<number> {
 
   const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discoveredTests);
 
-  // Batch-hash all changed known .py source files in one python3 invocation
+  // Batch-hash all changed known .py source files and test files in single python3 invocations
   const changedPyFiles = snapshot.changedFiles.filter(
     (rel) => rel.endsWith(".py") && Object.hasOwn(graph.fileHashes, rel),
   );
   const pyBatch =
     changedPyFiles.length > 0 ? PythonAstHasher.batchHashFiles(gitRoot, changedPyFiles) : undefined;
+  const changedPyTestFiles = snapshot.changedFiles.filter(
+    (rel) =>
+      rel.endsWith(".py") &&
+      graph.testFileBodies !== undefined &&
+      Object.hasOwn(graph.testFileBodies, rel),
+  );
+  const pyBodiesBatch =
+    changedPyTestFiles.length > 0
+      ? PythonAstHasher.batchHashTestFiles(gitRoot, changedPyTestFiles)
+      : undefined;
 
-  const hasher = new CompositeAstHasher(scopeRoot, pyBatch);
+  const hasher = new CompositeAstHasher(scopeRoot, pyBatch, pyBodiesBatch);
   const alwaysRunPrefixes = alwaysRunRaw ? alwaysRunRaw.split(",").filter(Boolean) : undefined;
 
   const plan = await selectAffectedTests(graph, snapshot, hasher, { alwaysRunPrefixes });

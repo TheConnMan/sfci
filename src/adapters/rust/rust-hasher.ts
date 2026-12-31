@@ -1,5 +1,5 @@
 import * as NodeCrypto from "node:crypto";
-import type { AstHasherPort, FileHashes } from "../../domain/types.ts";
+import type { AstHasherPort, FileHashes, TestFileBodyHashes } from "../../domain/types.ts";
 
 type TokenKind = "ident" | "string" | "char" | "number" | "lifetime" | "doc" | "punct" | "delim";
 
@@ -750,8 +750,22 @@ function parseItemBlock(
         if (bodyClose === -1 || bodyClose >= end) {
           throw new Error(`Rust parse error in ${relPath}:${kw.line}: unclosed fn body`);
         }
-        // Signature + attributes + doc comments go into module skeleton
-        ctx.moduleSkeleton.push(`fn_sig:${serializeTokens(tokens, itemStart, bodyOpen)}`);
+        // `const fn` can be evaluated purely at compile time with zero runtime coverage counters,
+        // so include its full body in the module skeleton as well as functions.
+        let isConstFn = false;
+        for (let q = itemStart; q < kwIdx; q++) {
+          const qt = tokens[q];
+          if (qt?.kind === "ident" && qt.value === "const") {
+            isConstFn = true;
+            break;
+          }
+        }
+        if (isConstFn) {
+          ctx.moduleSkeleton.push(`const_fn:${serializeTokens(tokens, itemStart, bodyClose + 1)}`);
+        } else {
+          // Signature + attributes + doc comments go into module skeleton
+          ctx.moduleSkeleton.push(`fn_sig:${serializeTokens(tokens, itemStart, bodyOpen)}`);
+        }
         // Full function (including attributes, doc comments, signature, and body) goes into functions
         const fnHash = sha16(serializeTokens(tokens, itemStart, bodyClose + 1));
         addFnHash(ctx, fnName, fnHash);
@@ -986,5 +1000,167 @@ export class RustAstHasher implements AstHasherPort {
       full: sha16(serializeTokens(tokens)),
       functions,
     };
+  }
+
+  /**
+   * Decompose a Rust integration test file (`tests/*.rs`) into a shared `skeleton` (all imports,
+   * helper functions, structs, constants, macros, and `#[test]` headers) plus per-test normalized
+   * token `bodies` keyed by canonical test path (`test_foo` or `submod::test_foo`).
+   */
+  async hashTestFile(relPath: string, code: string): Promise<TestFileBodyHashes | undefined> {
+    if (!this.canHash(relPath)) return undefined;
+    const tokens = tokenizeRust(relPath, code);
+    validateTokenStructure(relPath, tokens);
+
+    const skeleton: string[] = [];
+    const bodies: Record<string, string> = {};
+    let duplicate = false;
+
+    const hasTestAttribute = (startIdx: number, kwIdx: number): boolean => {
+      for (let p = startIdx; p < kwIdx; p++) {
+        const t = tokens[p];
+        if (t?.kind === "punct" && t.value === "#" && tokens[p + 1]?.value === "[") {
+          const close = findMatchingDelim(tokens, p + 1);
+          if (close !== -1 && close <= kwIdx) {
+            const inner = serializeTokens(tokens, p + 2, close);
+            if (
+              inner === "ident:test" ||
+              inner.endsWith("punct:::\x1fident:test") ||
+              inner.startsWith("ident:rstest")
+            ) {
+              return true;
+            }
+            p = close;
+          }
+        }
+      }
+      return false;
+    };
+
+    const walkTests = (start: number, end: number, prefix: string): void => {
+      let i = start;
+      while (i < end && !duplicate) {
+        const itemStart = i;
+        while (i < end) {
+          const t = tokens[i];
+          if (!t) break;
+          if (t.kind === "doc") {
+            i++;
+            continue;
+          }
+          if (t.kind === "punct" && t.value === "#") {
+            const next = tokens[i + 1];
+            const bracketIdx = next?.kind === "punct" && next.value === "!" ? i + 2 : i + 1;
+            if (tokens[bracketIdx]?.kind === "delim" && tokens[bracketIdx]?.value === "[") {
+              const close = findMatchingDelim(tokens, bracketIdx);
+              if (close === -1 || close >= end) {
+                throw new Error(`Rust parse error in ${relPath}:${t.line}: unclosed attribute`);
+              }
+              i = close + 1;
+              continue;
+            }
+          }
+          break;
+        }
+        if (i >= end) {
+          if (i > itemStart) skeleton.push(serializeTokens(tokens, itemStart, i));
+          break;
+        }
+
+        let kwIdx = i;
+        while (kwIdx < end) {
+          const t = tokens[kwIdx];
+          if (t?.kind !== "ident") break;
+          if (t.value === "pub") {
+            kwIdx++;
+            if (tokens[kwIdx]?.kind === "delim" && tokens[kwIdx]?.value === "(") {
+              const close = findMatchingDelim(tokens, kwIdx);
+              if (close === -1 || close >= end) break;
+              kwIdx = close + 1;
+            }
+            continue;
+          }
+          if (
+            t.value === "default" ||
+            t.value === "const" ||
+            t.value === "async" ||
+            t.value === "unsafe"
+          ) {
+            kwIdx++;
+            continue;
+          }
+          if (t.value === "extern") {
+            kwIdx++;
+            if (tokens[kwIdx]?.kind === "string") kwIdx++;
+            continue;
+          }
+          break;
+        }
+
+        const kw = tokens[kwIdx];
+        if (kw?.kind === "ident" && kw.value === "fn" && hasTestAttribute(itemStart, kwIdx)) {
+          const nameTok = tokens[kwIdx + 1];
+          const fnName = nameTok?.kind === "ident" ? nameTok.value : "";
+          let cursor = kwIdx + 2;
+          let bodyOpen = -1;
+          while (cursor < end) {
+            const t = tokens[cursor];
+            if (!t) break;
+            if (t.kind === "delim" && (t.value === "(" || t.value === "[")) {
+              const close = findMatchingDelim(tokens, cursor);
+              if (close === -1 || close >= end) break;
+              cursor = close + 1;
+              continue;
+            }
+            if (t.kind === "delim" && t.value === "{") {
+              bodyOpen = cursor;
+              break;
+            }
+            if (t.kind === "punct" && t.value === ";") break;
+            cursor++;
+          }
+          if (bodyOpen !== -1 && fnName) {
+            const bodyClose = findMatchingDelim(tokens, bodyOpen);
+            if (bodyClose === -1 || bodyClose >= end) {
+              throw new Error(`Rust parse error in ${relPath}:${kw.line}: unclosed fn body`);
+            }
+            const qualName = prefix ? `${prefix}::${fnName}` : fnName;
+            if (Object.hasOwn(bodies, qualName)) {
+              duplicate = true;
+              return;
+            }
+            skeleton.push(`test_fn_hdr:${serializeTokens(tokens, itemStart, bodyOpen)}`);
+            bodies[qualName] = sha16(serializeTokens(tokens, itemStart, bodyClose + 1));
+            i = bodyClose + 1;
+            continue;
+          }
+        }
+
+        if (kw?.kind === "ident" && kw.value === "mod") {
+          const modName = tokens[kwIdx + 1];
+          const next = tokens[kwIdx + 2];
+          if (modName?.kind === "ident" && next?.kind === "delim" && next.value === "{") {
+            const close = findMatchingDelim(tokens, kwIdx + 2);
+            if (close === -1 || close >= end) {
+              throw new Error(`Rust parse error in ${relPath}:${kw.line}: unclosed mod block`);
+            }
+            skeleton.push(`mod_open:${serializeTokens(tokens, itemStart, kwIdx + 2)}`);
+            const nextPrefix = prefix ? `${prefix}::${modName.value}` : modName.value;
+            walkTests(kwIdx + 3, close, nextPrefix);
+            skeleton.push(`mod_close:${modName.value}`);
+            i = close + 1;
+            continue;
+          }
+        }
+
+        const itemEnd = findItemEnd(tokens, kwIdx, end);
+        skeleton.push(serializeTokens(tokens, itemStart, itemEnd));
+        i = itemEnd > itemStart ? itemEnd : i + 1;
+      }
+    };
+
+    walkTests(0, tokens.length, "");
+    if (duplicate || Object.keys(bodies).length === 0) return undefined;
+    return { skeleton: sha16(skeleton.join("\x1e")), bodies };
   }
 }

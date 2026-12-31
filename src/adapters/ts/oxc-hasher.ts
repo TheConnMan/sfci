@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { parseSync } from "oxc-parser";
 import { transform as oxcTransform } from "oxc-transform";
-import type { AstHasherPort, FileHashes } from "../../domain/types.ts";
+import type { AstHasherPort, FileHashes, TestFileBodyHashes } from "../../domain/types.ts";
 
 interface TsConfigCompilerOptions {
   experimentalDecorators?: boolean | undefined;
@@ -498,6 +498,157 @@ export class OxcAstHasher implements AstHasherPort {
       module: sha16(JSON.stringify(moduleSkeleton)),
       full: sha16(JSON.stringify(canonicalize(program))),
       functions,
+    };
+  }
+
+  /**
+   * Decompose a JS/TS test file into a shared `skeleton` (imports, helpers, hooks, constants,
+   * suite structure, and test-case placeholders) plus per-test normalized AST `bodies`.
+   *
+   * Soundness fail-open: returns `undefined` whenever the file contains top-level or
+   * suite-level mutable `let`/`var` bindings, `beforeAll`/`afterAll` hooks, duplicate test
+   * names, or zero statically-named tests.
+   */
+  async hashTestFile(relPath: string, code: string): Promise<TestFileBodyHashes | undefined> {
+    if (!this.canHash(relPath)) return undefined;
+    const emitted = this.emitRuntimeJs(relPath, code);
+    const parsed = parseSync(emitted.filename, emitted.code);
+    if (parsed.errors && parsed.errors.length > 0) {
+      throw new Error(
+        `oxc-parser failed for ${relPath}: ${parsed.errors.map((e) => e.message).join("; ")}`,
+      );
+    }
+
+    const program: unknown = parsed.program;
+    if (!isRecord(program) || !Array.isArray(program["body"])) {
+      return undefined;
+    }
+
+    const bodies: Record<string, string> = {};
+    let bailOut = false;
+
+    const extractStaticString = (node: unknown): string | undefined => {
+      if (!isRecord(node)) return undefined;
+      if (node["type"] === "Literal" && typeof node["value"] === "string") {
+        return node["value"];
+      }
+      if (
+        node["type"] === "TemplateLiteral" &&
+        Array.isArray(node["expressions"]) &&
+        node["expressions"].length === 0 &&
+        Array.isArray(node["quasis"]) &&
+        node["quasis"].length === 1
+      ) {
+        const q = node["quasis"][0];
+        if (isRecord(q) && isRecord(q["value"]) && typeof q["value"]["cooked"] === "string") {
+          return q["value"]["cooked"];
+        }
+      }
+      return undefined;
+    };
+
+    const walkStatements = (
+      stmts: readonly unknown[],
+      suitePrefix: readonly string[],
+    ): unknown[] => {
+      const skel: unknown[] = [];
+      for (const stmt of stmts) {
+        if (bailOut) return skel;
+        if (!isRecord(stmt) || stmt["type"] === "EmptyStatement") continue;
+
+        if (stmt["type"] === "VariableDeclaration") {
+          const kind = stmt["kind"];
+          if (kind === "let" || kind === "var") {
+            bailOut = true;
+            return skel;
+          }
+          skel.push(canonicalize(stmt));
+          continue;
+        }
+
+        if (stmt["type"] === "ExpressionStatement" && isRecord(stmt["expression"])) {
+          const expr = stmt["expression"];
+          if (
+            expr["type"] === "CallExpression" &&
+            isRecord(expr["callee"]) &&
+            expr["callee"]["type"] === "Identifier" &&
+            Array.isArray(expr["arguments"])
+          ) {
+            const calleeName = expr["callee"]["name"];
+            if (
+              calleeName === "beforeAll" ||
+              calleeName === "afterAll" ||
+              calleeName === "before" ||
+              calleeName === "after"
+            ) {
+              bailOut = true;
+              return skel;
+            }
+            const args = expr["arguments"];
+            if (
+              (calleeName === "describe" || calleeName === "suite") &&
+              args.length >= 2 &&
+              args.length <= 3
+            ) {
+              const title = extractStaticString(args[0]);
+              const fnArg = args[args.length - 1];
+              const optsArg = args.length === 3 ? args[1] : undefined;
+              if (
+                title !== undefined &&
+                isRecord(fnArg) &&
+                isFunctionLike(fnArg) &&
+                isRecord(fnArg["body"]) &&
+                fnArg["body"]["type"] === "BlockStatement" &&
+                Array.isArray(fnArg["body"]["body"])
+              ) {
+                const inner = walkStatements(fnArg["body"]["body"], [...suitePrefix, title]);
+                skel.push({
+                  kind: "suite",
+                  callee: calleeName,
+                  title,
+                  options: optsArg !== undefined ? canonicalize(optsArg) : null,
+                  body: inner,
+                });
+                continue;
+              }
+            }
+            if (
+              (calleeName === "it" || calleeName === "test") &&
+              args.length >= 2 &&
+              args.length <= 3
+            ) {
+              const title = extractStaticString(args[0]);
+              const fnArg = args[args.length - 1];
+              const optsArg = args.length === 3 ? args[1] : undefined;
+              if (title !== undefined && isRecord(fnArg) && isFunctionLike(fnArg)) {
+                const fullName = [...suitePrefix, title].join(" > ");
+                if (Object.hasOwn(bodies, fullName)) {
+                  bailOut = true;
+                  return skel;
+                }
+                bodies[fullName] = sha16(JSON.stringify(canonicalize(fnArg)));
+                skel.push({
+                  kind: "test-case",
+                  callee: calleeName,
+                  fullName,
+                  options: optsArg !== undefined ? canonicalize(optsArg) : null,
+                });
+                continue;
+              }
+            }
+          }
+        }
+
+        skel.push(canonicalize(stmt));
+      }
+      return skel;
+    };
+
+    const skeleton = walkStatements(program["body"], []);
+    if (bailOut || Object.keys(bodies).length === 0) return undefined;
+    return {
+      skeleton: sha16(JSON.stringify(skeleton)),
+      bodies,
     };
   }
 }

@@ -99,6 +99,52 @@ def hash_python_source(source: str, filename: str = "<string>") -> dict:
     }
 
 
+def hash_python_test_file(source: str, filename: str = "<string>") -> dict | None:
+    """Decompose a Python test file into a shared skeleton plus per-test normalized AST bodies.
+
+    Non-test helpers, fixtures, imports, constants, decorators, and test headers/order stay in
+    `skeleton` so editing any shared setup fails open to the file while editing a single test
+    body invalidates only that test. Returns None on duplicate test names or when no static
+    test functions are present.
+    """
+    tree = ast.parse(source, filename=filename)
+    skeleton: list[str] = []
+    bodies: dict[str, str] = {}
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("test"):
+            if stmt.name in bodies:
+                return None
+            skeleton.append(f"test_hdr:{_fn_header(stmt)}")
+            bodies[stmt.name] = sha16(_dump(stmt))
+        elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            bases = [_dump(b) for b in stmt.bases]
+            keywords = [_dump(kw) for kw in stmt.keywords]
+            decs = [_dump(d) for d in stmt.decorator_list]
+            tparams = [_dump(tp) for tp in getattr(stmt, "type_params", ())]
+            doc = ast.get_docstring(stmt, clean=False)
+            member_skel: list[str] = []
+            for member in stmt.body:
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name.startswith("test"):
+                    key = f"{stmt.name}.{member.name}"
+                    if key in bodies:
+                        return None
+                    member_skel.append(f"test_hdr:{_fn_header(member)}")
+                    bodies[key] = sha16(_dump(member))
+                else:
+                    member_skel.append(_dump(member))
+            skeleton.append(
+                f"test_class:{stmt.name}:tparams={tparams}:decs={decs}"
+                f":bases={bases}:kw={keywords}:doc={doc!r}:body={member_skel}"
+            )
+        else:
+            skeleton.append(_dump(stmt))
+
+    if not bodies:
+        return None
+    return {"skeleton": sha16("\n".join(skeleton)), "bodies": bodies}
+
+
 def batch_hash(repo_root: Path, rel_paths: list[str]) -> dict[str, dict | None]:
     out: dict[str, dict | None] = {}
     for rel in rel_paths:
@@ -108,6 +154,20 @@ def batch_hash(repo_root: Path, rel_paths: list[str]) -> dict[str, dict | None]:
             continue
         try:
             out[rel] = hash_python_source(full.read_text(encoding="utf-8"), rel)
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            out[rel] = None
+    return out
+
+
+def batch_hash_test_files(repo_root: Path, rel_paths: list[str]) -> dict[str, dict | None]:
+    out: dict[str, dict | None] = {}
+    for rel in rel_paths:
+        full = repo_root / rel
+        if not full.is_file():
+            out[rel] = None
+            continue
+        try:
+            out[rel] = hash_python_test_file(full.read_text(encoding="utf-8"), rel)
         except (OSError, SyntaxError, UnicodeDecodeError):
             out[rel] = None
     return out
@@ -180,12 +240,37 @@ def self_test() -> None:
     tp_b = "def ident[T: str](x: T) -> T:\n    return x\n"
     assert hash_python_source(tp_a)["module"] != hash_python_source(tp_b)["module"]
 
-    print("sfci python hasher self-test passed (12/12 invariants).")
+    tf_a = (
+        "def _helper(x):\n    return x + 1\n"
+        "def test_one():\n    assert _helper(1) == 2\n"
+        "def test_two():\n    assert _helper(2) == 3\n"
+    )
+    tb0 = hash_python_test_file(tf_a)
+    assert tb0 is not None
+    tb_edit_one = hash_python_test_file(tf_a.replace("== 2", "== 20"))
+    assert tb_edit_one is not None
+    assert tb_edit_one["skeleton"] == tb0["skeleton"]
+    assert tb_edit_one["bodies"]["test_one"] != tb0["bodies"]["test_one"]
+    assert tb_edit_one["bodies"]["test_two"] == tb0["bodies"]["test_two"]
+    tb_edit_helper = hash_python_test_file(tf_a.replace("x + 1", "x + 2"))
+    assert tb_edit_helper is not None
+    assert tb_edit_helper["skeleton"] != tb0["skeleton"]
+
+    print("sfci python hasher self-test passed (13/13 invariants).")
 
 
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
         self_test()
+    elif "--batch-test-bodies" in sys.argv:
+        idx = sys.argv.index("--batch-test-bodies")
+        root = Path(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else Path.cwd()
+        paths = json.loads(sys.stdin.read())
+        print(json.dumps(batch_hash_test_files(root, paths)))
+    elif "--test-bodies" in sys.argv:
+        idx = sys.argv.index("--test-bodies")
+        fname = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else "<stdin>"
+        print(json.dumps(hash_python_test_file(sys.stdin.read(), fname)))
     elif "--batch" in sys.argv:
         idx = sys.argv.index("--batch")
         root = Path(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else Path.cwd()
@@ -199,4 +284,4 @@ if __name__ == "__main__":
         p = Path(sys.argv[1])
         print(json.dumps(hash_python_source(p.read_text(), str(p)), indent=2))
     else:
-        print("Usage: hasher.py --self-test | --batch <repo_root> | --stdin <filename> | <file.py>")
+        print("Usage: hasher.py --self-test | --batch <repo_root> | --stdin <filename> | --test-bodies <filename> | --batch-test-bodies <repo_root> | <file.py>")

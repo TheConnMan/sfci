@@ -14,7 +14,7 @@ import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import { afterAll, afterEach, beforeEach } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach } from "vitest";
 import { isSecretEnvKey } from "../../domain/selector.ts";
 import { ENV_KEYS_SENTINEL } from "../shared/crypto.ts";
 
@@ -587,6 +587,163 @@ function isIgnoredEnvProp(prop: string): boolean {
     prop.startsWith("SFCI_VITEST_") ||
     prop.startsWith("VITEST_")
   );
+}
+
+interface SelectSpec {
+  selectedIds: Set<string>;
+  fullFiles: Set<string>;
+}
+
+const selectSpecPath = process.env["SFCI_VITEST_SELECT_FILE"];
+const matchedOutDir = process.env["SFCI_VITEST_MATCHED_DIR"];
+
+function loadSelectSpec(readFn: typeof NodeFS.readFileSync): SelectSpec | undefined {
+  if (!selectSpecPath) return undefined;
+  try {
+    const raw: unknown = JSON.parse(readFn(selectSpecPath, "utf-8"));
+    if (!isRecord(raw)) return undefined;
+    const selRaw = Array.isArray(raw["selectedIds"]) ? raw["selectedIds"] : [];
+    const fullRaw = Array.isArray(raw["fullFiles"]) ? raw["fullFiles"] : [];
+    return {
+      selectedIds: new Set(selRaw.filter((v): v is string => typeof v === "string")),
+      fullFiles: new Set(fullRaw.filter((v): v is string => typeof v === "string")),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+const activeSelectSpec = loadSelectSpec(NodeFS.readFileSync);
+
+function isSelectedByFilter(testFileRel: string, id: string): boolean {
+  if (!activeSelectSpec) return true;
+  if (activeSelectSpec.fullFiles.has(testFileRel)) return true;
+  return activeSelectSpec.selectedIds.has(id);
+}
+
+function toSelectRepoRel(rawPath: string, realRoot: string): string | undefined {
+  let abs = NodePath.resolve(rawPath);
+  try {
+    if (NodeFS.existsSync(abs)) abs = NodeFS.realpathSync(abs);
+  } catch {
+    // keep lexical path
+  }
+  const rel = NodePath.relative(realRoot, abs).replaceAll("\\", "/");
+  if (!rel || rel.startsWith("..") || NodePath.isAbsolute(rel)) return undefined;
+  return rel;
+}
+
+function registerSelectFilterHook(): void {
+  if (!activeSelectSpec) return;
+  let realRoot = gitRoot;
+  try {
+    if (NodeFS.existsSync(gitRoot)) realRoot = NodeFS.realpathSync(gitRoot);
+  } catch {
+    // keep lexical gitRoot
+  }
+  const origWriteFileSync = NodeFS.writeFileSync;
+  const origMkdirSync = NodeFS.mkdirSync;
+
+  // Vitest 4/5 parses `beforeAll`'s first parameter as a destructured fixture object and passes
+  // the internal Suite task as the 2nd argument, whereas Vitest 3 passes the Suite as the 1st
+  // argument. Using `function ({}, secondArg)` satisfies Vitest 4/5's fixture parser while keeping
+  // `arguments[0]` accessible on Vitest 3.
+  const applySelectFilter = (suiteArg: unknown): void => {
+    if (!isRecord(suiteArg)) return;
+    const rawTasks = suiteArg["tasks"];
+    if (!Array.isArray(rawTasks)) return;
+
+    const suiteFile = isRecord(suiteArg["file"]) ? suiteArg["file"] : undefined;
+    const suiteFilePath =
+      typeof suiteArg["filepath"] === "string"
+        ? suiteArg["filepath"]
+        : typeof suiteFile?.["filepath"] === "string"
+          ? suiteFile["filepath"]
+          : undefined;
+    const defaultFileRel = suiteFilePath ? toSelectRepoRel(suiteFilePath, realRoot) : undefined;
+
+    const matchedRun: string[] = [];
+    const matchedPreSkipped: string[] = [];
+
+    const walkTasks = (tasks: readonly unknown[]): void => {
+      for (const task of tasks) {
+        if (!isRecord(task)) continue;
+        const type = task["type"];
+        if (type === "suite" && Array.isArray(task["tasks"])) {
+          walkTasks(task["tasks"]);
+          continue;
+        }
+        if (type !== "test") continue;
+        const taskFile = isRecord(task["file"]) ? task["file"] : undefined;
+        const taskFilePath =
+          typeof taskFile?.["filepath"] === "string" ? taskFile["filepath"] : suiteFilePath;
+        const fileRel =
+          (taskFilePath ? toSelectRepoRel(taskFilePath, realRoot) : undefined) ??
+          defaultFileRel ??
+          "";
+        const taskName = typeof task["name"] === "string" ? task["name"] : "";
+        const taskSuite = isRecord(task["suite"]) ? task["suite"] : undefined;
+        const suiteParts: string[] = [];
+        let cur: Record<string, unknown> | undefined = taskSuite;
+        while (cur) {
+          if (typeof cur["name"] === "string" && cur["name"].length > 0) {
+            suiteParts.unshift(cur["name"]);
+          }
+          cur = isRecord(cur["suite"]) ? cur["suite"] : undefined;
+        }
+        suiteParts.push(taskName);
+        const fullName = suiteParts.join(" > ");
+        const id = `${fileRel}::${fullName}`;
+        const mode = typeof task["mode"] === "string" ? task["mode"] : "run";
+
+        if (activeSelectSpec.fullFiles.has(fileRel)) {
+          if (mode === "run") matchedRun.push(id);
+          else matchedPreSkipped.push(id);
+          continue;
+        }
+
+        if (activeSelectSpec.selectedIds.has(id)) {
+          if (mode === "run") matchedRun.push(id);
+          else matchedPreSkipped.push(id);
+        } else if (mode === "run") {
+          Reflect.set(task, "mode", "skip");
+        }
+      }
+    };
+
+    walkTasks(rawTasks);
+
+    if (matchedOutDir) {
+      try {
+        origMkdirSync(matchedOutDir, { recursive: true });
+        const outPath = NodePath.join(
+          matchedOutDir,
+          `matched-${process.pid}-${NodeCrypto.randomBytes(4).toString("hex")}.json`,
+        );
+        origWriteFileSync(
+          outPath,
+          JSON.stringify({
+            fileRel: defaultFileRel ?? "",
+            matchedRun,
+            matchedPreSkipped,
+          }),
+          "utf-8",
+        );
+      } catch {
+        // ignore matched write error; runner will fail open on missing verification
+      }
+    }
+  };
+
+  // Vitest 3 passes the Suite task as the 1st argument; Vitest 4/5 inspects `fn.toString()` for an
+  // object-destructured 1st parameter and passes the Suite task as the 2nd argument.
+  const compatHook = (firstArg: unknown, secondArg?: unknown): void => {
+    const suiteArg =
+      isRecord(secondArg) && Array.isArray(secondArg["tasks"]) ? secondArg : firstArg;
+    applySelectFilter(suiteArg);
+  };
+  Object.defineProperty(compatHook, "toString", { value: () => "({}, suiteArg) => {}" });
+  beforeAll(compatHook);
 }
 
 const SFCI_VITEST_RUNTIME_KEY = Symbol.for("sfci.vitest.runtime");
@@ -1170,11 +1327,14 @@ function installVitestRuntime(shardDir: string): VitestRuntime {
     const durationMs = Math.round((performance.now() - activeState.startMs) * 100) / 100;
 
     // Record passed and explicitly skipped tests; never record failed tests
+    // and never overwrite edges for tests that sfci itself skipped in select mode.
     const state = ctx.task.result?.state;
     if (state !== "pass" && state !== "skip") return;
 
     const fullName = buildFullTestName(ctx.task);
     const id = `${testFileRel}::${fullName}`;
+    if (activeSelectSpec && !isSelectedByFilter(testFileRel, id)) return;
+    if (activeSelectSpec && state !== "pass") return;
 
     let staticDeps = transitiveCache.get(testFileRel);
     if (!staticDeps) {
@@ -1294,6 +1454,10 @@ function installVitestRuntime(shardDir: string): VitestRuntime {
   });
 
   return { enterFile, beginTest, endTest, finishFile };
+}
+
+if (activeSelectSpec) {
+  registerSelectFilterHook();
 }
 
 if (shardDir) {

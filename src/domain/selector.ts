@@ -1,3 +1,4 @@
+import { resolveTestBodyKey, splitFunctionEdge } from "./closure.ts";
 import secretPatternSources from "./secret-patterns.json" with { type: "json" };
 import type {
   AstHasherPort,
@@ -6,6 +7,7 @@ import type {
   FileHashes,
   SelectionPlan,
   SelectionReason,
+  TestFileBodyHashes,
   TestRecord,
   WorkspaceSnapshot,
 } from "./types.ts";
@@ -256,6 +258,10 @@ export async function selectAffectedTests(
   const changedSymbols = new Set<string>();
   const changedAssets = new Set<string>();
   const changedTestFiles = new Set<string>();
+  const testFileBodyDiffs = new Map<
+    string,
+    { oldBodies: TestFileBodyHashes; newBodies: TestFileBodyHashes }
+  >();
   const fullAstChangedFiles = new Set<string>();
 
   // Unconditionally re-hash every recorded asset and test file against disk so gitignored
@@ -270,6 +276,27 @@ export async function selectAffectedTests(
     if (snapshot.hashRawFile(rel) !== oldHash) {
       changedTestFiles.add(rel);
       changedFilesSet.add(rel);
+    }
+  }
+
+  // When a recorded test file changed and the graph recorded per-test body hashes,
+  // re-hash its test bodies so editing one test does not re-run unchanged sibling tests.
+  if (hasher.hashTestFile && graph.testFileBodies) {
+    for (const rel of changedTestFiles) {
+      const oldBodies = Object.hasOwn(graph.testFileBodies, rel)
+        ? graph.testFileBodies[rel]
+        : undefined;
+      if (!oldBodies) continue;
+      const code = snapshot.readText(rel);
+      if (code === undefined) continue;
+      try {
+        const newBodies = await hasher.hashTestFile(rel, code);
+        if (newBodies && newBodies.skeleton === oldBodies.skeleton) {
+          testFileBodyDiffs.set(rel, { oldBodies, newBodies });
+        }
+      } catch {
+        // Parse error or unsupported construct: fail open to whole changed test file.
+      }
     }
   }
 
@@ -409,6 +436,7 @@ export async function selectAffectedTests(
       recorded,
       graph,
       changedTestFiles,
+      testFileBodyDiffs,
       changedAssets,
       changedEnvKeys,
       envHmacValid,
@@ -446,6 +474,7 @@ function findTriggerReason(
   t: TestRecord,
   graph: DependencyGraph,
   changedTestFiles: Set<string>,
+  testFileBodyDiffs: Map<string, { oldBodies: TestFileBodyHashes; newBodies: TestFileBodyHashes }>,
   changedAssets: Set<string>,
   changedEnvKeys: Set<string>,
   envHmacValid: boolean,
@@ -454,7 +483,22 @@ function findTriggerReason(
   fullAstChangedFiles: Set<string>,
 ): string | undefined {
   if (t.unskippable) return "unskippable (external IO, secret/full env, or pinned)";
-  if (changedTestFiles.has(t.file)) return `test file changed: ${t.file}`;
+  if (changedTestFiles.has(t.file)) {
+    const bodyDiff = testFileBodyDiffs.get(t.file);
+    if (!bodyDiff) {
+      return `test file changed: ${t.file}`;
+    }
+    const oldKey = resolveTestBodyKey(t, bodyDiff.oldBodies.bodies);
+    const newKey = resolveTestBodyKey(t, bodyDiff.newBodies.bodies);
+    if (
+      oldKey === undefined ||
+      newKey === undefined ||
+      oldKey !== newKey ||
+      bodyDiff.oldBodies.bodies[oldKey] !== bodyDiff.newBodies.bodies[newKey]
+    ) {
+      return `test body changed: ${t.id}`;
+    }
+  }
   for (const asset of t.assets) if (changedAssets.has(asset)) return `asset changed: ${asset}`;
   if (!envHmacValid && t.envKeys.length > 0) {
     return "HMAC key missing or mismatched for env verification";
@@ -467,9 +511,10 @@ function findTriggerReason(
   }
   for (const edge of t.functions) {
     if (changedSymbols.has(edge)) return `function changed: ${edge}`;
-    const sep = edge.lastIndexOf("::");
-    const modRel = edge.slice(0, sep);
-    const fnName = edge.slice(sep + 2);
+    const split = splitFunctionEdge(edge, (rel) => Object.hasOwn(graph.fileHashes, rel));
+    if (!split) continue;
+    const modRel = split.fileRel;
+    const fnName = split.symbol;
     const modHashes = Object.hasOwn(graph.fileHashes, modRel)
       ? graph.fileHashes[modRel]
       : undefined;

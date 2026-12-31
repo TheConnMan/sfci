@@ -410,11 +410,13 @@ function main(): void {
     const parsedGraph = JSON.parse(graphBackup) as {
       tests: Array<{ id: string; unskippable: boolean; envKeys: string[] }>;
     };
-    const secretRec = parsedGraph.tests.find((t) => t.id === "cli::test::secret_env");
-    if (!secretRec || !secretRec.unskippable) {
+    const secretRecs = parsedGraph.tests.filter(
+      (t) => t.id === "cli::test::secret_env" || t.id.startsWith("cli::test::secret_env::"),
+    );
+    if (secretRecs.length === 0 || secretRecs.some((t) => !t.unskippable)) {
       throw new Error("Expected cli::test::secret_env to be marked unskippable=true");
     }
-    if (secretRec.envKeys.includes("SFCI_API_SECRET")) {
+    if (secretRecs.some((t) => t.envKeys.includes("SFCI_API_SECRET"))) {
       throw new Error("Expected SFCI_API_SECRET to be excluded from envKeys");
     }
 
@@ -702,7 +704,223 @@ function main(): void {
       );
     }
 
-    const total = cases.length + 1;
+    // 18-22: Single-crate LLVM function tracing, const fn, test-body hashing, new unit test,
+    // and content-addressed closureDigest result cache reuse + new-edge invalidation.
+    const fnRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-rust-fn-gauntlet-"));
+    let extraTotal = 0;
+    try {
+      const setupSingleCrate = (): void => {
+        write(
+          fnRoot,
+          "Cargo.toml",
+          `[package]\nname = "single_crate"\nversion = "0.1.0"\nedition = "2021"\n`,
+        );
+        write(
+          fnRoot,
+          "src/lib.rs",
+          [
+            "pub const fn magic_size() -> usize { 4 }",
+            "pub const MAGIC_ARR_LEN: usize = magic_size();",
+            "pub fn alpha(x: i32) -> i32 { x + 1 }",
+            "pub fn beta(x: i32) -> i32 { x * 2 }",
+            "pub fn gamma(x: i32) -> i32 { x + 10 }",
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "    #[test] fn test_alpha() { assert_eq!(alpha(2), 3); }",
+            "    #[test] fn test_beta() { assert_eq!(beta(3), 6); }",
+            "    #[test] fn test_magic() { let arr = [0u8; MAGIC_ARR_LEN]; assert_eq!(arr.len(), 4); }",
+            "}",
+            "",
+          ].join("\n"),
+        );
+        write(
+          fnRoot,
+          "tests/multi.rs",
+          [
+            "#[test] fn int_one() { assert_eq!(single_crate::alpha(5), 6); }",
+            "#[test] fn int_two() { assert_eq!(single_crate::beta(5), 10); }",
+            "",
+          ].join("\n"),
+        );
+        write(fnRoot, ".gitignore", "target/\n.sfci/\n");
+        execFileSync("cargo", ["generate-lockfile"], { cwd: fnRoot, stdio: "ignore" });
+        execFileSync("git", ["init", "-q"], { cwd: fnRoot });
+        execFileSync("git", ["config", "user.email", "gauntlet@sfci.local"], { cwd: fnRoot });
+        execFileSync("git", ["config", "user.name", "sfci"], { cwd: fnRoot });
+        execFileSync("git", ["add", "."], { cwd: fnRoot });
+        execFileSync("git", ["commit", "-q", "-m", "baseline"], { cwd: fnRoot });
+      };
+
+      setupSingleCrate();
+      const fnRec = runAction(fnRoot, "record");
+      if (fnRec.exitCode !== 0) {
+        throw new Error(`Single-crate Rust record failed:\n${fnRec.stdout}\n${fnRec.stderr}`);
+      }
+      const fnGraphBackup = NodeFS.readFileSync(NodePath.join(fnRoot, ".sfci/graph.json"), "utf-8");
+      const resetFnRepo = (clearResultCache = true): void => {
+        execFileSync("git", ["checkout", "--", "."], { cwd: fnRoot });
+        execFileSync("git", ["clean", "-fd", "-e", "target", "-e", ".sfci"], { cwd: fnRoot });
+        NodeFS.writeFileSync(NodePath.join(fnRoot, ".sfci/graph.json"), fnGraphBackup, "utf-8");
+        if (clearResultCache) {
+          NodeFS.rmSync(NodePath.join(fnRoot, ".sfci/results.sqlite"), { force: true });
+        }
+      };
+
+      // Case 18: Same-crate function isolation via -C instrument-coverage
+      extraTotal++;
+      resetFnRepo();
+      const libPath = NodePath.join(fnRoot, "src/lib.rs");
+      NodeFS.writeFileSync(
+        libPath,
+        NodeFS.readFileSync(libPath, "utf-8").replace("x * 2", "x * 99"),
+        "utf-8",
+      );
+      const gt18 = runGroundTruthCargo(fnRoot);
+      const sel18 = runAction(fnRoot, "select");
+      const sel18Failed = parseCargoFailed(`${sel18.stdout}\n${sel18.stderr}`);
+      const ok18 =
+        gt18.exitCode !== 0 &&
+        sel18.exitCode !== 0 &&
+        sel18Failed.includes("tests::test_beta") &&
+        sel18Failed.includes("int_two") &&
+        !sel18.stdout.includes("test_alpha") &&
+        !sel18.stdout.includes("int_one") &&
+        Number(sel18.outputs["skipped-tests"] ?? "0") >= 3;
+      if (ok18) {
+        passed++;
+        process.stdout.write(
+          `PASS 18_same_crate_fn_isolation_via_llvm_coverage (sel=${sel18.outputs["selected-tests"]}/${sel18.outputs["total-tests"]}, skip=${sel18.outputs["skip-pct"]}%)\n`,
+        );
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 18_same_crate_fn_isolation_via_llvm_coverage: outputs=${JSON.stringify(sel18.outputs)}\n${sel18.stdout}\n`,
+        );
+      }
+
+      // Case 19: const fn body edit (compile-time evaluated, 0 runtime counters) caught
+      extraTotal++;
+      resetFnRepo();
+      NodeFS.writeFileSync(
+        libPath,
+        NodeFS.readFileSync(libPath, "utf-8").replace("magic_size() -> usize { 4 }", "magic_size() -> usize { 8 }"),
+        "utf-8",
+      );
+      const gt19 = runGroundTruthCargo(fnRoot);
+      const sel19 = runAction(fnRoot, "select");
+      const ok19 =
+        gt19.exitCode !== 0 &&
+        sel19.exitCode !== 0 &&
+        parseCargoFailed(`${sel19.stdout}\n${sel19.stderr}`).includes("tests::test_magic");
+      if (ok19) {
+        passed++;
+        process.stdout.write(`PASS 19_const_fn_body_edit_caught (fail=true)\n`);
+      } else {
+        misses++;
+        process.stderr.write(`FAIL 19_const_fn_body_edit_caught:\n${sel19.stdout}\n`);
+      }
+
+      // Case 20: Integration test-body edit skips sibling #[test] in same tests/multi.rs file
+      extraTotal++;
+      resetFnRepo();
+      const multiPath = NodePath.join(fnRoot, "tests/multi.rs");
+      NodeFS.writeFileSync(
+        multiPath,
+        NodeFS.readFileSync(multiPath, "utf-8").replace("alpha(5), 6", "alpha(5), 999"),
+        "utf-8",
+      );
+      const gt20 = runGroundTruthCargo(fnRoot);
+      const sel20 = runAction(fnRoot, "select");
+      const ok20 =
+        gt20.exitCode !== 0 &&
+        sel20.exitCode !== 0 &&
+        parseCargoFailed(`${sel20.stdout}\n${sel20.stderr}`).includes("int_one") &&
+        !sel20.stdout.includes("int_two") &&
+        sel20.outputs["selected-tests"] === "1";
+      if (ok20) {
+        passed++;
+        process.stdout.write(
+          `PASS 20_integration_test_body_edit_skips_sibling_test (sel=${sel20.outputs["selected-tests"]}/${sel20.outputs["total-tests"]})\n`,
+        );
+      } else {
+        precisionFailures++;
+        process.stderr.write(
+          `FAIL 20_integration_test_body_edit_skips_sibling_test: outputs=${JSON.stringify(sel20.outputs)}\n${sel20.stdout}\n`,
+        );
+      }
+
+      // Case 21: New failing #[test] added inside existing src/lib.rs runs and is caught
+      extraTotal++;
+      resetFnRepo();
+      NodeFS.writeFileSync(
+        libPath,
+        NodeFS.readFileSync(libPath, "utf-8").replace(
+          "#[test] fn test_beta()",
+          "#[test] fn test_brand_new_unit() { assert_eq!(1, 2); }\n    #[test] fn test_beta()",
+        ),
+        "utf-8",
+      );
+      const gt21 = runGroundTruthCargo(fnRoot);
+      const sel21 = runAction(fnRoot, "select");
+      const ok21 =
+        gt21.exitCode !== 0 &&
+        sel21.exitCode !== 0 &&
+        parseCargoFailed(`${sel21.stdout}\n${sel21.stderr}`).includes("tests::test_brand_new_unit");
+      if (ok21) {
+        passed++;
+        process.stdout.write(`PASS 21_new_unit_test_in_existing_lib_caught (fail=true)\n`);
+      } else {
+        misses++;
+        process.stderr.write(`FAIL 21_new_unit_test_in_existing_lib_caught:\n${sel21.stdout}\n`);
+      }
+
+      // Case 22: Content-addressed closureDigest result cache hits on repeat push & misses on new edge
+      extraTotal++;
+      resetFnRepo();
+      // Passing edit to alpha() that adds a new runtime edge to gamma()
+      NodeFS.writeFileSync(
+        libPath,
+        NodeFS.readFileSync(libPath, "utf-8").replace("x + 1", "gamma(x) - 9"),
+        "utf-8",
+      );
+      const push1 = runAction(fnRoot, "select");
+      // Repeat push (unrelated doc change): test_alpha & int_one should be content-addressed cache hits!
+      write(fnRoot, "README.md", "# repeat push\n");
+      const push2 = runAction(fnRoot, "select");
+      // Now break gamma() (the NEW runtime edge added in push1!) -> MUST miss cache and fail!
+      NodeFS.writeFileSync(
+        libPath,
+        NodeFS.readFileSync(libPath, "utf-8").replace("x + 10", "x + 999"),
+        "utf-8",
+      );
+      const push3 = runAction(fnRoot, "select");
+      const push3Failed = parseCargoFailed(`${push3.stdout}\n${push3.stderr}`);
+      const ok22 =
+        push1.exitCode === 0 &&
+        Number(push1.outputs["selected-tests"] ?? "0") >= 2 &&
+        push2.exitCode === 0 &&
+        push2.outputs["selected-tests"] === "0" &&
+        Number(push2.outputs["cache-hit-tests"] ?? "0") >= 2 &&
+        push3.exitCode !== 0 &&
+        push3Failed.includes("tests::test_alpha") &&
+        push3Failed.includes("int_one");
+      if (ok22) {
+        passed++;
+        process.stdout.write(
+          `PASS 22_rust_result_cache_reuses_closure_and_misses_on_new_edge (push2_hits=${push2.outputs["cache-hit-tests"]})\n`,
+        );
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 22_rust_result_cache_reuses_closure_and_misses_on_new_edge:\npush1=${JSON.stringify(push1.outputs)}\npush2=${JSON.stringify(push2.outputs)}\npush3=${JSON.stringify(push3.outputs)}\n${push3.stdout}\n`,
+        );
+      }
+    } finally {
+      NodeFS.rmSync(fnRoot, { recursive: true, force: true });
+    }
+
+    const total = cases.length + 1 + extraTotal;
     process.stdout.write(
       `\nRust Gauntlet Summary: ${passed}/${total} passed, ${misses} misses, ${vacuous} vacuous, ${precisionFailures} precision failures.\n`,
     );

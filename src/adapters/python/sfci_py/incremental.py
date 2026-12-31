@@ -116,7 +116,14 @@ def merge_incremental(
     # HMAC key, so prior and fresh digests always share one key.
     env_snapshot = carry("envSnapshot", kept_env)
     asset_hashes = carry("assetHashes", kept_assets)
-    test_file_hashes = carry("testFileHashes", {t["file"] for t in kept})
+    kept_test_files = {t["file"] for t in kept}
+    test_file_hashes = carry("testFileHashes", kept_test_files)
+    prior_bodies = prior.get("testFileBodies") if isinstance(prior.get("testFileBodies"), dict) else {}
+    fresh_bodies = fresh.get("testFileBodies") if isinstance(fresh.get("testFileBodies"), dict) else {}
+    merged_bodies = {
+        **fresh_bodies,
+        **{k: prior_bodies[k] for k in sorted(kept_test_files) if k in prior_bodies and k not in fresh_bodies},
+    }
     merged_graph: dict[str, Any] = {
         **prior,
         "baseCommit": get_git_head(git_root),
@@ -130,6 +137,7 @@ def merge_incremental(
         "assetHashes": asset_hashes,
         "dirHashes": carry("dirHashes", kept_dirs),
         "testFileHashes": test_file_hashes,
+        **({"testFileBodies": merged_bodies} if merged_bodies else {}),
         "tests": tests,
     }
     if "observedRepoPaths" in prior and (subset is None or "observedRepoPaths" in fresh):

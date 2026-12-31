@@ -223,10 +223,9 @@ describe("TraceCollectorPort contract: NdjsonTraceCollector", () => {
 
   it("scrubs secrets and URL credentials from every loaded span payload", () => {
     withSecretEnv(() => {
-      const content =
-        secretSpans()
-          .map((s) => JSON.stringify(s))
-          .join("\n") + "\n";
+      const content = `${secretSpans()
+        .map((s) => JSON.stringify(s))
+        .join("\n")}\n`;
       const harness = ndjsonHarness({ "5001.ndjson": content });
       try {
         assertScrubbed(harness.collector.load(harness.dir));

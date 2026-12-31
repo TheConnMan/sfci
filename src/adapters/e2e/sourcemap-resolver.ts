@@ -397,6 +397,11 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     ) {
       return { kind: "external" };
     }
+    // Scheme-prefixed virtual modules (virtual:app-config, node:fs, ...) are
+    // not repository files. Windows drive paths (C:/ or C:\) stay absolute.
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(s) && !/^[A-Za-z]:[\\/]/.test(s)) {
+      return { kind: "external" };
+    }
     if (sourceRoot !== undefined && s.length > 0 && !s.startsWith("/") && !s.startsWith(".")) {
       const root = stripSchemeAuthority(sourceRoot).replace(/\/+$/, "");
       if (root.length > 0) {
@@ -473,7 +478,7 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
           : this.repoAbs;
       return { text, mapDirAbs: bundleDirAbs };
     }
-    const external = url.split("?")[0] ?? url;
+    const external = url.split(/[?#]/)[0] ?? url;
     const bundleDirAbs =
       req.bundlePath !== undefined
         ? NodePath.dirname(this.resolveOnDiskPath(req.bundlePath))
@@ -672,6 +677,11 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     }
     const outputs = parsed["outputs"];
     const bundleBytes = Buffer.byteLength(req.bundleCode, "utf-8");
+    const bundleHash = sha256Hex(req.bundleCode);
+    if (req.servedSha256 !== undefined && req.servedSha256 !== bundleHash) {
+      diagnostics.push("esbuild metafile does not bind to the served chunk hash");
+      return undefined;
+    }
     const toRepoKey = (value: string): string => {
       const posix = value.replaceAll("\\", "/");
       if (NodePath.isAbsolute(value)) {
@@ -689,28 +699,42 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       !wantedKey.startsWith("/") &&
       wantedKey.includes("/");
 
-    type OutputEntry = { key: string; bytes: number; inputs: string[] };
+    type OutputEntry = { key: string; bytes: number; inputs: string[]; sha256: string | undefined };
     const entries: OutputEntry[] = [];
     for (const [key, value] of Object.entries(outputs)) {
       if (!isRecord(value)) continue;
       const bytes = value["bytes"];
       const inputsRaw = value["inputs"];
       const inputs = isRecord(inputsRaw) ? Object.keys(inputsRaw) : [];
-      entries.push({ key: toRepoKey(key), bytes: typeof bytes === "number" ? bytes : -1, inputs });
+      const shaRaw = value["sha256"];
+      const sha256 = typeof shaRaw === "string" ? shaRaw : shaRaw === undefined ? undefined : "";
+      entries.push({
+        key: toRepoKey(key),
+        bytes: typeof bytes === "number" ? bytes : -1,
+        inputs,
+        sha256,
+      });
     }
+    const hashMatches = (e: OutputEntry): boolean =>
+      e.sha256 === undefined || e.sha256 === bundleHash;
 
     // Bind by normalized repository-relative output path first. Basename-only
     // matching is accepted solely when the wanted path itself has no usable
     // relative form, and only when it is unambiguous.
     let pool: OutputEntry[];
     if (wantedIsRel && wantedKey !== undefined) {
-      pool = entries.filter((e) => e.key === wantedKey && e.bytes === bundleBytes);
+      pool = entries.filter(
+        (e) => e.key === wantedKey && e.bytes === bundleBytes && hashMatches(e),
+      );
     } else if (wantedBase !== undefined) {
       pool = entries.filter(
-        (e) => NodePath.posix.basename(e.key) === wantedBase && e.bytes === bundleBytes,
+        (e) =>
+          NodePath.posix.basename(e.key) === wantedBase &&
+          e.bytes === bundleBytes &&
+          hashMatches(e),
       );
     } else {
-      pool = entries.filter((e) => e.bytes === bundleBytes);
+      pool = entries.filter((e) => e.bytes === bundleBytes && hashMatches(e));
     }
     if (pool.length !== 1) {
       diagnostics.push(

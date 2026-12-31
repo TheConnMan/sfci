@@ -850,6 +850,96 @@ describe("SourceMapResolverPort contract: VlqSourceMapResolver", () => {
       repo.cleanup();
     }
   });
+
+  it("refuses a same-length tampered bundle whose hash differs from the metafile", () => {
+    const repo = makeRepo();
+    try {
+      const genuine = "console.log(42);\n";
+      const tampered = "console.log(43);\n";
+      assert.equal(Buffer.byteLength(tampered, "utf-8"), 17);
+      const genuineHash = sha256(genuine);
+      const metafileText = JSON.stringify({
+        outputs: {
+          "dist/app.js": {
+            bytes: 17,
+            sha256: genuineHash,
+            inputs: { "src/app.ts": { bytesInOutput: 17 } },
+          },
+        },
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const byServedHash = resolver.resolve({
+        bundleCode: tampered,
+        bundlePath: "dist/app.js",
+        metafileText,
+        servedSha256: genuineHash,
+      });
+      assert.equal(byServedHash.missingSourcemap, true);
+      assert.deepEqual(byServedHash.modules, []);
+
+      const byEntryHash = resolver.resolve({
+        bundleCode: tampered,
+        bundlePath: "dist/app.js",
+        metafileText,
+      });
+      assert.equal(byEntryHash.missingSourcemap, true);
+
+      const genuineBound = resolver.resolve({
+        bundleCode: genuine,
+        bundlePath: "dist/app.js",
+        metafileText,
+        servedSha256: genuineHash,
+      });
+      assert.equal(genuineBound.missingSourcemap, false);
+      assert.deepEqual(genuineBound.modules, ["src/app.ts"]);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("excludes virtual: scheme sources from module edges", () => {
+    const repo = makeRepo();
+    try {
+      const bundleCode = "x();\n";
+      const mappings = buildMappings([[{ genCol: 0, src: 1, origLine: 0, origCol: 0 }]]);
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: JSON.stringify({
+          version: 3,
+          sources: ["virtual:app-config", "../src/calc.ts"],
+          names: [],
+          mappings,
+        }),
+        sourceMapPath: "dist/app.js.map",
+      });
+      assert.deepEqual(res.modules, ["src/calc.ts"]);
+      assert.equal(res.missingSourcemap, false);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("strips a #fragment from an external sourceMappingURL", () => {
+    const repo = makeRepo();
+    try {
+      const fixture = unminifiedFixture();
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "dist/app.js.map"), fixture.mapText);
+      const bundleCode = `${fixture.bundleCode}//# sourceMappingURL=app.js.map#build-123\n`;
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "dist/app.js"), bundleCode);
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        executedRanges: fixture.ranges,
+      });
+      assert.deepEqual(res.modules, [...EXPECTED_MODULES].sort());
+      assert.equal(res.missingSourcemap, false);
+    } finally {
+      repo.cleanup();
+    }
+  });
 });
 
 describe("SourceMapResolverPort contract: FakeSourceMapResolver", () => {
@@ -980,6 +1070,50 @@ describe("cli.ts resolve-sourcemap bridge", () => {
       assert.ok(isRecord(payload));
       assert.deepEqual(payload["functions"], ["src/calc.ts::add"]);
       assert.equal(payload["missingSourcemap"], false);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("refuses a tampered same-length bundle against the metafile hash", () => {
+    const repo = makeRepo();
+    try {
+      const genuineHash = sha256("console.log(42);\n");
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "dist/app.js"), "console.log(43);\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "dist/meta.json"),
+        JSON.stringify({
+          outputs: {
+            "dist/app.js": {
+              bytes: 17,
+              sha256: genuineHash,
+              inputs: { "src/app.ts": { bytesInOutput: 17 } },
+            },
+          },
+        }),
+      );
+      const cliPath = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [
+          cliPath,
+          "resolve-sourcemap",
+          "--repo",
+          repo.dir,
+          "--bundle",
+          NodePath.join(repo.dir, "dist/app.js"),
+          "--metafile",
+          NodePath.join(repo.dir, "dist/meta.json"),
+          "--served-sha256",
+          genuineHash,
+        ],
+        { encoding: "utf-8" },
+      );
+      assert.equal(run.status, 0, run.stderr);
+      const payload: unknown = JSON.parse(run.stdout ?? "");
+      assert.ok(isRecord(payload));
+      assert.equal(payload["missingSourcemap"], true);
+      assert.deepEqual(payload["modules"], []);
     } finally {
       repo.cleanup();
     }

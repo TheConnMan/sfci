@@ -509,7 +509,21 @@ export function mergeDistributedTraces(
 
   // Index server_request spans by reqId
   const serverReqByReqId = new Map<string, ServerRequestSpan[]>();
-  const reqIdToTestId = new Map<string, string>();
+  const reqIdToTestIds = new Map<string, Set<string>>();
+  const recordReqIdTestId = (reqId: string, testId: string): void => {
+    let set = reqIdToTestIds.get(reqId);
+    if (!set) {
+      set = new Set();
+      reqIdToTestIds.set(reqId, set);
+    }
+    set.add(testId);
+  };
+  const resolveUniqueReqIdTestId = (reqId: string): string | undefined => {
+    const set = reqIdToTestIds.get(reqId);
+    if (set?.size !== 1) return undefined;
+    for (const id of set) return id;
+    return undefined;
+  };
 
   for (const sr of requestSpans) {
     if (sr.reqId) {
@@ -609,7 +623,7 @@ export function mergeDistributedTraces(
     const mt = working.get(testId);
     if (!mt) continue;
 
-    reqIdToTestId.set(cr.reqId, testId);
+    recordReqIdTestId(cr.reqId, testId);
     const win = testWindows.get(testId);
     if (win) extendWindow(win, cr.startedAtMs, cr.endedAtMs);
 
@@ -620,9 +634,29 @@ export function mergeDistributedTraces(
     }
 
     const rawMatches = serverReqByReqId.get(cr.reqId) ?? [];
-    const matches = rawMatches.filter((sr) =>
+    const endpointMatches = rawMatches.filter((sr) =>
       serverRequestMatchesClientEndpoint(sr, cr, epKey, knownServerId),
     );
+    const exactTokenMatches: ServerRequestSpan[] = [];
+    const tokenlessMatches: ServerRequestSpan[] = [];
+    const mismatchedTokenMatches: ServerRequestSpan[] = [];
+    for (const sr of endpointMatches) {
+      const srHasValidToken =
+        sr.testToken !== undefined && sr.testToken.length > 0 && tokenToTestId.has(sr.testToken);
+      if (!srHasValidToken) {
+        tokenlessMatches.push(sr);
+      } else if (sr.testToken === cr.testToken) {
+        exactTokenMatches.push(sr);
+      } else {
+        mismatchedTokenMatches.push(sr);
+      }
+    }
+    const matches =
+      exactTokenMatches.length > 0
+        ? [...exactTokenMatches, ...tokenlessMatches]
+        : tokenlessMatches.length > 0
+          ? tokenlessMatches
+          : mismatchedTokenMatches;
     if (matches.length === 0) {
       const isInstrumented = knownServerId !== undefined && knownServerIds.has(knownServerId);
       markUnskippable(mt, isInstrumented ? "incomplete-server-trace" : "uninstrumented-server");
@@ -687,7 +721,7 @@ export function mergeDistributedTraces(
     emitSpanDbRefs(testId, sr.serverId, sr.dbWrites, "write", sr.startedAtMs, sr.endedAtMs);
     const win = testWindows.get(testId);
     if (win) extendWindow(win, sr.startedAtMs, sr.endedAtMs);
-    if (sr.reqId) reqIdToTestId.set(sr.reqId, testId);
+    if (sr.reqId) recordReqIdTestId(sr.reqId, testId);
     if (!sr.completed) {
       markUnskippable(mt, "incomplete-server-trace");
     }
@@ -890,9 +924,16 @@ export function mergeDistributedTraces(
   for (const ev of dbEventSpans) {
     const resolvedTestId =
       (ev.testToken ? tokenToTestId.get(ev.testToken) : undefined) ??
-      (ev.reqId ? reqIdToTestId.get(ev.reqId) : undefined);
+      (ev.reqId ? resolveUniqueReqIdTestId(ev.reqId) : undefined);
     const mt = resolvedTestId ? working.get(resolvedTestId) : undefined;
-    const rawTables = ev.tables && ev.tables.length > 0 ? ev.tables : ["*"];
+    const rawTables =
+      ev.tables && ev.tables.length > 0
+        ? ev.tables
+        : ev.operation === "reset"
+          ? ev.resetKind === "drop_schema_cascade" || ev.resetKind === "fresh_schema"
+            ? ["*"]
+            : []
+          : ["*"];
     const tableSet = new Set(rawTables);
 
     if (mt) {
@@ -1016,13 +1057,53 @@ export function mergeDistributedTraces(
 
   for (const events of eventsByDb.values()) {
     const distinctWorkers = new Set<string>();
+    let hasMissingWorkerOnNonBootEvent = false;
+    let hasUntimedNonBootEvent = false;
+    let hasOverlappingWindows = false;
+    const timedIntervals: Array<{ key: string | undefined; start: number; end: number }> = [];
     for (const ev of events) {
-      if (ev.operation !== "reset" && ev.workerId !== undefined) {
-        distinctWorkers.add(ev.workerId);
+      if (ev.operation === "reset") continue;
+      const isBootOrSetup = ev.testId === undefined && ev.order === -1;
+      if (!isBootOrSetup) {
+        if (ev.workerId !== undefined) {
+          distinctWorkers.add(ev.workerId);
+        } else {
+          hasMissingWorkerOnNonBootEvent = true;
+        }
+      }
+      const tWin = ev.testId !== undefined ? testWindows.get(ev.testId) : undefined;
+      const evStart = ev.startMs ?? ev.endMs;
+      const evEnd = ev.endMs ?? ev.startMs;
+      const start =
+        tWin?.start !== undefined && evStart !== undefined
+          ? Math.min(tWin.start, evStart)
+          : (tWin?.start ?? evStart);
+      const end =
+        tWin?.end !== undefined && evEnd !== undefined
+          ? Math.max(tWin.end, evEnd)
+          : (tWin?.end ?? evEnd);
+      if (start !== undefined && end !== undefined) {
+        for (const prev of timedIntervals) {
+          const sameAttributedTest =
+            ev.testId !== undefined && prev.key !== undefined && prev.key === ev.testId;
+          if (!sameAttributedTest && prev.start <= end && start <= prev.end) {
+            hasOverlappingWindows = true;
+            break;
+          }
+        }
+        timedIntervals.push({ key: ev.testId, start, end });
+      } else if (!isBootOrSetup) {
+        hasUntimedNonBootEvent = true;
       }
     }
 
-    if (distinctWorkers.size <= 1) {
+    const provenSingleWorker = distinctWorkers.size === 1 && !hasMissingWorkerOnNonBootEvent;
+    const provenDisjointTimed =
+      distinctWorkers.size === 0 && !hasUntimedNonBootEvent && !hasOverlappingWindows;
+    const isSingleWorkerSequential =
+      (provenSingleWorker && !hasOverlappingWindows) || provenDisjointTimed;
+
+    if (isSingleWorkerSequential) {
       // Sequential within a single worker: sort by timestamp when both have timestamps, else by order
       events.sort((a, b) => {
         const aTime = a.endMs ?? a.startMs;

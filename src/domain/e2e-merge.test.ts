@@ -967,4 +967,242 @@ describe("mergeDistributedTraces", () => {
     assert.equal(bBg.unskippable, true);
     assert.equal(bBg.unskippableReason, "background-worker");
   });
+
+  it("treats overlapping reader/writer windows without workerId as concurrent instead of silently skipping", () => {
+    const merged = mergeDistributedTraces(
+      [
+        makeTest("writer", { modules: ["src/w.ts"] }),
+        makeTest("reader", { modules: ["src/r.ts"] }),
+      ],
+      [
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "tw",
+          operation: "write",
+          tables: ["users"],
+          startedAtMs: 100,
+          endedAtMs: 300,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "tr",
+          operation: "read",
+          tables: ["users"],
+          startedAtMs: 150,
+          endedAtMs: 250,
+        },
+      ],
+      [],
+      {
+        tw: { testId: "writer", startedAtMs: 100, endedAtMs: 300 },
+        tr: { testId: "reader", startedAtMs: 150, endedAtMs: 250 },
+      },
+    );
+    const reader = merged.find((t) => t.id === "reader");
+    assert.ok(reader);
+    assert.ok(reader.modules.includes("src/w.ts"));
+
+    // Untimed events with no workerId (even if reader is registered before writer) must not assume sequential
+    const mergedUntimed = mergeDistributedTraces(
+      [
+        makeTest("reader", { modules: ["src/r.ts"] }),
+        makeTest("writer", { modules: ["src/w.ts"] }),
+      ],
+      [
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "tw",
+          operation: "write",
+          tables: ["users"],
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "tr",
+          operation: "read",
+          tables: ["users"],
+        },
+      ],
+      [],
+      {
+        tw: { testId: "writer" },
+        tr: { testId: "reader" },
+      },
+    );
+    const readerUntimed = mergedUntimed.find((t) => t.id === "reader");
+    assert.ok(readerUntimed);
+    assert.ok(readerUntimed.modules.includes("src/w.ts"));
+
+    // Unattributed untimed write with no-workerId reader must still taint reader
+    const mergedUnattr = mergeDistributedTraces(
+      [makeTest("reader", { modules: ["src/r.ts"] }), makeTest("other", { modules: ["src/o.ts"] })],
+      [
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "to",
+          operation: "write",
+          tables: ["t1"],
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "to",
+          operation: "write",
+          tables: ["t2"],
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          operation: "write",
+          tables: ["users"],
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "tr",
+          operation: "read",
+          tables: ["users"],
+        },
+      ],
+      [],
+      {
+        to: { testId: "other" },
+        tr: { testId: "reader" },
+      },
+    );
+    const readerUnattr = mergedUnattr.find((t) => t.id === "reader");
+    assert.ok(readerUnattr);
+    assert.equal(readerUnattr.unskippable, true);
+    assert.equal(readerUnattr.unskippableReason, "unattributed-request");
+  });
+
+  it("fails open (no barrier) on truncate reset events missing tables while full schema resets clear", () => {
+    const mergedTruncateNoTables = mergeDistributedTraces(
+      [
+        makeTest("writer", { modules: ["src/w.ts"] }),
+        makeTest("reader", { modules: ["src/r.ts"] }),
+      ],
+      [
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "tw",
+          operation: "write",
+          tables: ["users"],
+          completedAtMs: 10,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          operation: "reset",
+          resetKind: "truncate",
+          completedAtMs: 20,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "tr",
+          operation: "read",
+          tables: ["users"],
+          completedAtMs: 30,
+        },
+      ],
+      [],
+      {
+        tw: { testId: "writer", workerId: "w0", order: 1 },
+        tr: { testId: "reader", workerId: "w0", order: 2 },
+      },
+    );
+    const readerTrunc = mergedTruncateNoTables.find((t) => t.id === "reader");
+    assert.ok(readerTrunc);
+    assert.ok(readerTrunc.modules.includes("src/w.ts"));
+
+    const mergedDropSchema = mergeDistributedTraces(
+      [
+        makeTest("writer", { modules: ["src/w.ts"] }),
+        makeTest("reader", { modules: ["src/r.ts"] }),
+      ],
+      [
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "tw",
+          operation: "write",
+          tables: ["users"],
+          completedAtMs: 10,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          operation: "reset",
+          resetKind: "drop_schema_cascade",
+          completedAtMs: 20,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:local/app",
+          testToken: "tr",
+          operation: "read",
+          tables: ["users"],
+          completedAtMs: 30,
+        },
+      ],
+      [],
+      {
+        tw: { testId: "writer", workerId: "w0", order: 1 },
+        tr: { testId: "reader", workerId: "w0", order: 2 },
+      },
+    );
+    const readerDrop = mergedDropSchema.find((t) => t.id === "reader");
+    assert.ok(readerDrop);
+    assert.ok(!readerDrop.modules.includes("src/w.ts"));
+  });
+
+  it("matches client and server requests by both reqId and testToken so reused reqIds stay skippable", () => {
+    const merged = mergeDistributedTraces(
+      [makeTest("a"), makeTest("b")],
+      [
+        { kind: "server_boot", serverId: "api", host: "127.0.0.1", port: 4500 },
+        {
+          kind: "server_request",
+          serverId: "api",
+          host: "127.0.0.1",
+          port: 4500,
+          reqId: "req-1",
+          testToken: "ta",
+          completed: true,
+          modules: ["srv/a.ts"],
+        },
+        {
+          kind: "server_request",
+          serverId: "api",
+          host: "127.0.0.1",
+          port: 4500,
+          reqId: "req-1",
+          testToken: "tb",
+          completed: true,
+          modules: ["srv/b.ts"],
+        },
+      ],
+      [
+        { testToken: "ta", reqId: "req-1", host: "127.0.0.1", port: 4500 },
+        { testToken: "tb", reqId: "req-1", host: "127.0.0.1", port: 4500 },
+      ],
+      {
+        ta: { testId: "a", workerId: "w0", order: 1 },
+        tb: { testId: "b", workerId: "w1", order: 1 },
+      },
+    );
+    const a = merged.find((t) => t.id === "a");
+    const b = merged.find((t) => t.id === "b");
+    assert.ok(a && b);
+    assert.equal(a.unskippable, false);
+    assert.equal(b.unskippable, false);
+    assert.deepEqual(a.modules, ["srv/a.ts"]);
+    assert.deepEqual(b.modules, ["srv/b.ts"]);
+  });
 });

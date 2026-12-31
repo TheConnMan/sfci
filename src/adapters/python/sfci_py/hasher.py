@@ -161,26 +161,98 @@ def _collect_own_refs(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, i
     return counts
 
 
+_UNSAFE_PY_BUILTINS = frozenset(
+    {"setattr", "delattr", "globals", "vars", "exec", "eval", "__import__"}
+)
+
+
+def _collect_local_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Collect parameter and locally assigned variable names inside a function body."""
+    names: set[str] = set()
+    all_args = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
+    if fn.args.vararg is not None:
+        all_args.append(fn.args.vararg)
+    if fn.args.kwarg is not None:
+        all_args.append(fn.args.kwarg)
+    for a in all_args:
+        names.add(a.arg)
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+            names.add(sub.id)
+        elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub is not fn:
+            names.add(sub.name)
+        elif isinstance(sub, ast.ExceptHandler) and sub.name:
+            names.add(sub.name)
+        elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+            for alias in sub.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+    return names
+
+
+def _root_name(node: ast.AST) -> str | None:
+    cur = node
+    while isinstance(cur, (ast.Attribute, ast.Subscript)):
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        return cur.id
+    return None
+
+
 def _file_has_unsafe_shared_state(tree: ast.Module) -> bool:
     """Return True if any construct in the AST can mutate state across sibling tests."""
+    # Reject imports of builtins or reflective mutation helpers (including aliases)
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Global, ast.Nonlocal)):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "builtins" or alias.name.startswith("builtins."):
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "builtins" or mod.startswith("builtins."):
+                return True
+            for alias in node.names:
+                if alias.name in _UNSAFE_PY_BUILTINS:
+                    return True
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
             return True
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for d in node.args.defaults:
                 if not _is_immutable_py_expr(d):
                     return True
             for d in node.args.kw_defaults:
                 if d is not None and not _is_immutable_py_expr(d):
                     return True
-        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            # Allow instance-local `self.x = ...` on fresh Test* instances; reject module/class/fn
-            # attribute mutations such as `Fake.rows = ...`, `fn.x = 0`, `type(self).n += 1`.
-            if not (isinstance(node.value, ast.Name) and node.value.id == "self"):
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _UNSAFE_PY_BUILTINS:
                 return True
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in ("setattr", "delattr", "globals"):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                if not (isinstance(node.value, ast.Name) and node.value.id == "self"):
+                    return True
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _UNSAFE_PY_BUILTINS:
                 return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _UNSAFE_PY_BUILTINS:
+                return True
+
+    # Check every function/method body for non-local subscript writes or chained mutations on
+    # non-local roots (for example `vars()['x'] = 1` or `some_mod.STATE.append(1)`).
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        locals_set = _collect_local_names(node)
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                root = _root_name(sub.value)
+                if root is None or root not in locals_set:
+                    return True
+            elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                # Calling a method on an attribute/subscript of a non-local root (e.g.
+                # `some_mod.STATE.append(1)`) can mutate shared module state.
+                recv = sub.func.value
+                if isinstance(recv, (ast.Attribute, ast.Subscript)):
+                    root = _root_name(recv)
+                    if root is None or (root not in locals_set and root != "self"):
+                        return True
     return False
 
 
@@ -412,12 +484,16 @@ def self_test() -> None:
     mut_src = "STATE = {}\ndef test_a():\n    STATE['x'] = 1\ndef test_b():\n    assert not STATE\n"
     assert hash_python_test_file(mut_src) is None
 
-    # Non-Test class state, helper global mutation, and mutable default args all bail out
+    # Non-Test class state, helper global mutation, mutable default args, builtins/vars/imported-mod mutations all bail out
     assert hash_python_test_file("class Fake:\n    rows = []\ndef test_a():\n    Fake.rows.append(1)\n") is None
     assert hash_python_test_file("n = 0\ndef bump():\n    global n\n    n += 1\ndef test_a():\n    bump()\n") is None
     assert hash_python_test_file("def h(buf=[]):\n    return buf\ndef test_a():\n    assert h() == []\n") is None
+    assert hash_python_test_file("import builtins\ndef test_a():\n    builtins.setattr(object(), 'x', 1)\n") is None
+    assert hash_python_test_file("from builtins import setattr as sa\ndef test_a():\n    sa(object(), 'x', 1)\n") is None
+    assert hash_python_test_file("import some_mod\ndef test_a():\n    some_mod.STATE.append(1)\n") is None
+    assert hash_python_test_file("def test_a():\n    vars()['x'] = 1\n") is None
 
-    print("sfci python hasher self-test passed (19/19 invariants).")
+    print("sfci python hasher self-test passed (23/23 invariants).")
 
 
 if __name__ == "__main__":

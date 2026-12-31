@@ -131,4 +131,35 @@ describe("OxcAstHasher post-transform JS soundness", () => {
       hasher.hashSource("src/bad.ts", "export function broken( { return 1;"),
     );
   });
+
+  it("bails out of test-body isolation on exported mutable consts and non-local mutations inside tests or helpers", async () => {
+    const repo = makeTempRepo();
+    const hasher = new OxcAstHasher(repo);
+    assert.equal(
+      await hasher.hashTestFile(
+        "a.test.ts",
+        'export const S: number[] = [];\nit("a", () => { S.push(1); });\nit("b", () => {});\n',
+      ),
+      undefined,
+    );
+    assert.equal(
+      await hasher.hashTestFile(
+        "b.test.ts",
+        'function f() {}\nit("a", () => { f.x = 1; });\nit("b", () => {});\n',
+      ),
+      undefined,
+    );
+    assert.equal(
+      await hasher.hashTestFile(
+        "c.test.ts",
+        'function bump() { (globalThis as Record<string, unknown>).S = {}; }\nit("a", () => { bump(); });\nit("b", () => {});\n',
+      ),
+      undefined,
+    );
+    const clean = await hasher.hashTestFile(
+      "clean.test.ts",
+      'import { it, expect } from "vitest";\nit("a", () => { const local = { x: 1 }; local.x = 2; expect(local.x).toBe(2); });\nit("b", () => expect(1).toBe(1));\n',
+    );
+    assert.ok(clean && Object.keys(clean.bodies).length === 2);
+  });
 });

@@ -706,8 +706,181 @@ export class OxcAstHasher implements AstHasherPort {
       return skel;
     };
 
+    const collectPatternNames = (pat: unknown, out: Set<string>): void => {
+      if (!isRecord(pat)) return;
+      const t = pat["type"];
+      if (t === "Identifier" && typeof pat["name"] === "string") {
+        out.add(pat["name"]);
+      } else if (t === "AssignmentPattern") {
+        collectPatternNames(pat["left"], out);
+      } else if (t === "RestElement") {
+        collectPatternNames(pat["argument"], out);
+      } else if (t === "ArrayPattern" && Array.isArray(pat["elements"])) {
+        for (const el of pat["elements"]) collectPatternNames(el, out);
+      } else if (t === "ObjectPattern" && Array.isArray(pat["properties"])) {
+        for (const prop of pat["properties"]) {
+          if (!isRecord(prop)) continue;
+          if (prop["type"] === "RestElement") collectPatternNames(prop["argument"], out);
+          else collectPatternNames(prop["value"], out);
+        }
+      }
+    };
+
+    const getMemberRootName = (node: unknown): string | undefined => {
+      let cur = node;
+      while (isRecord(cur) && cur["type"] === "MemberExpression") {
+        cur = cur["object"];
+      }
+      if (isRecord(cur) && cur["type"] === "Identifier" && typeof cur["name"] === "string") {
+        return cur["name"];
+      }
+      return undefined;
+    };
+
+    const fnHasNonLocalMutation = (fnNode: Record<string, unknown>): boolean => {
+      const locals = new Set<string>();
+      if (Array.isArray(fnNode["params"])) {
+        for (const p of fnNode["params"]) collectPatternNames(p, locals);
+      }
+      const collectDecls = (node: unknown): void => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          for (const item of node) collectDecls(item);
+          return;
+        }
+        if (!isRecord(node)) return;
+        const t = node["type"];
+        if (t === "VariableDeclarator") {
+          collectPatternNames(node["id"], locals);
+        } else if (
+          (t === "FunctionDeclaration" || t === "ClassDeclaration") &&
+          isRecord(node["id"]) &&
+          typeof node["id"]["name"] === "string"
+        ) {
+          locals.add(node["id"]["name"]);
+        } else if (t === "CatchClause") {
+          collectPatternNames(node["param"], locals);
+        }
+        if (isFunctionLike(node) && node !== fnNode) {
+          if (Array.isArray(node["params"])) {
+            for (const p of node["params"]) collectPatternNames(p, locals);
+          }
+        }
+        for (const [k, v] of Object.entries(node)) {
+          if (k === "start" || k === "end" || k === "loc") continue;
+          collectDecls(v);
+        }
+      };
+      collectDecls(fnNode["body"]);
+
+      let unsafe = false;
+      const scan = (node: unknown): void => {
+        if (unsafe || !node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          for (const item of node) scan(item);
+          return;
+        }
+        if (!isRecord(node)) return;
+        const t = node["type"];
+        if (t === "AssignmentExpression") {
+          const left = node["left"];
+          if (isRecord(left)) {
+            if (left["type"] === "MemberExpression") {
+              const root = getMemberRootName(left);
+              if (!root || !locals.has(root)) {
+                unsafe = true;
+                return;
+              }
+            } else if (left["type"] === "Identifier") {
+              const nm = typeof left["name"] === "string" ? left["name"] : "";
+              if (!nm || !locals.has(nm)) {
+                unsafe = true;
+                return;
+              }
+            }
+          }
+        } else if (t === "UpdateExpression") {
+          const arg = node["argument"];
+          if (isRecord(arg)) {
+            const root =
+              arg["type"] === "MemberExpression"
+                ? getMemberRootName(arg)
+                : arg["type"] === "Identifier" && typeof arg["name"] === "string"
+                  ? arg["name"]
+                  : undefined;
+            if (!root || !locals.has(root)) {
+              unsafe = true;
+              return;
+            }
+          }
+        } else if (t === "UnaryExpression" && node["operator"] === "delete") {
+          const arg = node["argument"];
+          const root = isRecord(arg) ? getMemberRootName(arg) : undefined;
+          if (!root || !locals.has(root)) {
+            unsafe = true;
+            return;
+          }
+        } else if (t === "CallExpression" && isRecord(node["callee"])) {
+          const callee = node["callee"];
+          if (
+            callee["type"] === "MemberExpression" &&
+            isRecord(callee["object"]) &&
+            callee["object"]["type"] === "Identifier" &&
+            isRecord(callee["property"]) &&
+            callee["property"]["type"] === "Identifier"
+          ) {
+            const obj = callee["object"]["name"];
+            const prop = callee["property"]["name"];
+            if (
+              (obj === "Reflect" &&
+                (prop === "set" || prop === "defineProperty" || prop === "deleteProperty")) ||
+              (obj === "Object" &&
+                (prop === "assign" ||
+                  prop === "defineProperty" ||
+                  prop === "defineProperties" ||
+                  prop === "setPrototypeOf"))
+            ) {
+              const firstArg = Array.isArray(node["arguments"]) ? node["arguments"][0] : undefined;
+              const root =
+                isRecord(firstArg) &&
+                firstArg["type"] === "Identifier" &&
+                typeof firstArg["name"] === "string"
+                  ? firstArg["name"]
+                  : undefined;
+              if (!root || !locals.has(root)) {
+                unsafe = true;
+                return;
+              }
+            }
+          }
+        }
+        for (const [k, v] of Object.entries(node)) {
+          if (k === "start" || k === "end" || k === "loc") continue;
+          scan(v);
+        }
+      };
+      scan(fnNode["body"]);
+      return unsafe;
+    };
+
     const skeleton = walkStatements(program["body"], []);
     if (bailOut || Object.keys(bodies).length === 0) return undefined;
+
+    // Also verify no helper or test function body mutates non-local state (e.g. `globalThis.S = {}`
+    // or `fn.x = 0` inside a test or helper body).
+    const checkAllFns = (node: unknown): boolean => {
+      if (!node || typeof node !== "object") return false;
+      if (Array.isArray(node)) return node.some(checkAllFns);
+      if (!isRecord(node)) return false;
+      if (isFunctionLike(node) && fnHasNonLocalMutation(node)) return true;
+      for (const [k, v] of Object.entries(node)) {
+        if (k === "start" || k === "end" || k === "loc") continue;
+        if (checkAllFns(v)) return true;
+      }
+      return false;
+    };
+    if (checkAllFns(program["body"])) return undefined;
+
     return {
       skeleton: sha16(JSON.stringify(skeleton)),
       bodies,

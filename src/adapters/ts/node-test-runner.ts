@@ -230,14 +230,7 @@ function traceSingleNodeTestFile(
   NodeFS.mkdirSync(covDir, { recursive: true });
   const fileFull = NodePath.join(gitRoot, fileRel);
 
-  const args = [
-    "--import",
-    preloadUrl,
-    "--test",
-    "--test-concurrency=1",
-    "--test-isolation=none",
-    ...extraFlags,
-  ];
+  const args = ["--import", preloadUrl, "--test", "--test-concurrency=1", ...extraFlags];
   if (pattern) {
     args.push(`--test-name-pattern=${pattern}`);
   }
@@ -258,12 +251,13 @@ function traceSingleNodeTestFile(
     },
   });
 
-  if (proc.status !== 0) {
-    const combined = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
-    if (/\bfail\s+[1-9]\d*/i.test(combined)) {
+  const combined = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
+  const reportedFailure = /\bfail\s+[1-9]\d*/i.test(combined);
+  if (proc.status !== 0 || reportedFailure) {
+    if (reportedFailure) {
       throw new NodeTestFailureError(
         `node --test ${fileRel} failed:\n${combined}`,
-        proc.status ?? 1,
+        proc.status && proc.status !== 0 ? proc.status : 1,
       );
     }
     throw new Error(`node --test ${fileRel} failed:\n${combined}`);
@@ -655,7 +649,6 @@ export function runSelectedNodeTestItems(
         "--import",
         preloadUrl,
         "--test",
-        "--test-isolation=none",
         ...extraFlags,
         ...(pattern ? [`--test-name-pattern=${pattern}`] : []),
         NodePath.join(absGit, fileRel),
@@ -675,7 +668,8 @@ export function runSelectedNodeTestItems(
       if (proc.stderr) process.stderr.write(proc.stderr);
       const combined = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
       const counts = parseNodeTestOutputCounts(combined);
-      const rc = proc.status ?? 1;
+      const reportedFailure = /\bfail\s+[1-9]\d*/i.test(combined);
+      const rc = proc.status !== 0 ? (proc.status ?? 1) : reportedFailure ? 1 : 0;
 
       let verified = false;
       if (rc === 0 && NodeFS.existsSync(verifyOut)) {

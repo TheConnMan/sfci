@@ -117,13 +117,75 @@ def merge_incremental(
     env_snapshot = carry("envSnapshot", kept_env)
     asset_hashes = carry("assetHashes", kept_assets)
     kept_test_files = {t["file"] for t in kept}
-    test_file_hashes = carry("testFileHashes", kept_test_files)
+    prior_tf_hashes = prior.get("testFileHashes") if isinstance(prior.get("testFileHashes"), dict) else {}
+    fresh_tf_hashes = fresh.get("testFileHashes") if isinstance(fresh.get("testFileHashes"), dict) else {}
     prior_bodies = prior.get("testFileBodies") if isinstance(prior.get("testFileBodies"), dict) else {}
     fresh_bodies = fresh.get("testFileBodies") if isinstance(fresh.get("testFileBodies"), dict) else {}
-    merged_bodies = {
-        **fresh_bodies,
-        **{k: prior_bodies[k] for k in sorted(kept_test_files) if k in prior_bodies and k not in fresh_bodies},
-    }
+    selected_set = set(_scrubbed_ids(selected_ids))
+
+    def _resolve_body_key(rec: dict[str, Any], bodies_map: dict[str, Any]) -> str | None:
+        name = str(rec.get("name", ""))
+        if name in bodies_map:
+            return name
+        if "[" in name:
+            base = name[: name.index("[")]
+            if base in bodies_map:
+                return base
+        return None
+
+    kept_by_file: dict[str, list[dict[str, Any]]] = {}
+    for t in kept:
+        kept_by_file.setdefault(str(t["file"]), []).append(t)
+
+    test_file_hashes: dict[str, str] = {}
+    merged_bodies: dict[str, Any] = {}
+    for tf in sorted(kept_test_files | set(fresh_tf_hashes.keys())):
+        prior_h = prior_tf_hashes.get(tf)
+        fresh_h = fresh_tf_hashes.get(tf)
+        prior_b = prior_bodies.get(tf)
+        fresh_b = fresh_bodies.get(tf)
+        kept_in_file = kept_by_file.get(tf, [])
+
+        if not kept_in_file:
+            if fresh_h is not None:
+                test_file_hashes[tf] = fresh_h
+            if isinstance(fresh_b, dict):
+                merged_bodies[tf] = fresh_b
+            continue
+
+        if fresh_h is None or fresh_h == prior_h:
+            if prior_h is not None:
+                test_file_hashes[tf] = prior_h
+            if isinstance(prior_b, dict):
+                merged_bodies[tf] = prior_b
+            elif fresh_h == prior_h and isinstance(fresh_b, dict):
+                merged_bodies[tf] = fresh_b
+            continue
+
+        # Mixed file with changed raw hash: adopt fresh (hash, bodies) ONLY when skeleton and
+        # every kept test's body hash are unchanged and all selected tests in `tf` re-recorded.
+        selected_in_file = [t for t in prior["tests"] if t["file"] == tf and t["id"] in selected_set]
+        all_sel_fresh = all(t["id"] in fresh_ids for t in selected_in_file)
+        can_adopt_fresh = (
+            isinstance(prior_b, dict)
+            and isinstance(fresh_b, dict)
+            and prior_b.get("skeleton") == fresh_b.get("skeleton")
+            and all_sel_fresh
+            and all(
+                (ok := _resolve_body_key(t, prior_b.get("bodies", {}))) is not None
+                and (nk := _resolve_body_key(t, fresh_b.get("bodies", {}))) == ok
+                and prior_b["bodies"][ok] == fresh_b["bodies"][nk]
+                for t in kept_in_file
+            )
+        )
+        if can_adopt_fresh:
+            test_file_hashes[tf] = fresh_h
+            merged_bodies[tf] = fresh_b
+        else:
+            if prior_h is not None:
+                test_file_hashes[tf] = prior_h
+            if isinstance(prior_b, dict):
+                merged_bodies[tf] = prior_b
     merged_graph: dict[str, Any] = {
         **prior,
         "baseCommit": get_git_head(git_root),

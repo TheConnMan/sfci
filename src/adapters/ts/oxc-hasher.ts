@@ -547,6 +547,30 @@ export class OxcAstHasher implements AstHasherPort {
       return undefined;
     };
 
+    const isProvablyImmutableInit = (node: unknown): boolean => {
+      if (!isRecord(node)) return false;
+      const t = node["type"];
+      if (t === "Literal") {
+        // RegExp literals have mutable `.lastIndex` state under /g and /y flags
+        return node["regex"] === undefined;
+      }
+      if (t === "TemplateLiteral") {
+        return Array.isArray(node["expressions"]) && node["expressions"].length === 0;
+      }
+      if (t === "Identifier") {
+        return node["name"] === "undefined";
+      }
+      if (t === "UnaryExpression") {
+        const op = node["operator"];
+        return (
+          (op === "-" || op === "+" || op === "!" || op === "~" || op === "void") &&
+          isProvablyImmutableInit(node["argument"])
+        );
+      }
+      if (isFunctionLike(node)) return true;
+      return false;
+    };
+
     const walkStatements = (
       stmts: readonly unknown[],
       suitePrefix: readonly string[],
@@ -558,9 +582,17 @@ export class OxcAstHasher implements AstHasherPort {
 
         if (stmt["type"] === "VariableDeclaration") {
           const kind = stmt["kind"];
-          if (kind === "let" || kind === "var") {
+          if (kind !== "const" || !Array.isArray(stmt["declarations"])) {
             bailOut = true;
             return skel;
+          }
+          // Even `const` objects, arrays, Maps, Sets, and instances are mutable across sibling tests.
+          // Only allow provably immutable primitive literals and function helpers.
+          for (const decl of stmt["declarations"]) {
+            if (!isRecord(decl) || !isProvablyImmutableInit(decl["init"])) {
+              bailOut = true;
+              return skel;
+            }
           }
           skel.push(canonicalize(stmt));
           continue;

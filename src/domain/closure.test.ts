@@ -163,6 +163,33 @@ describe("closureDigest & partitionByResultCache soundness", () => {
     const hitPart = await partitionByResultCache(selectPlan, candidates, ws, sha256);
     assert.equal(hitPart.cacheHits.length, 1);
     assert.equal(hitPart.toExecute.length, 0);
+
+    // Skipped/ignored records must never produce a closure digest or cache hit
+    const skippedRec: TestRecord = { ...rec, skipped: true };
+    assert.equal(await computeClosureDigest(skippedRec, ws, sha256), undefined);
+    const skippedEntry: ResultCacheEntry = { ...entry, record: skippedRec };
+    const skippedPart = await partitionByResultCache(
+      selectPlan,
+      new Map([[rec.id, [skippedEntry]]]),
+      ws,
+      sha256,
+    );
+    assert.equal(skippedPart.cacheHits.length, 0);
+    assert.equal(skippedPart.toExecute.length, 1);
+
+    // Forged entry whose inner record.id does not match entry.testId must never hit
+    const forgedEntry: ResultCacheEntry = {
+      ...entry,
+      record: { ...rec, id: "src/other.test.ts::other", file: "src/other.test.ts", name: "other" },
+    };
+    const forgedPart = await partitionByResultCache(
+      selectPlan,
+      new Map([[rec.id, [forgedEntry]]]),
+      ws,
+      sha256,
+    );
+    assert.equal(forgedPart.cacheHits.length, 0);
+    assert.equal(forgedPart.toExecute.length, 1);
   });
 });
 

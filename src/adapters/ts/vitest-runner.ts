@@ -546,6 +546,7 @@ function parseShardTests(raw: unknown): TestRecord[] {
         envKeys: envKeys.filter((v): v is string => typeof v === "string"),
         dirReads: dirReads.filter((v): v is string => typeof v === "string"),
         unskippable,
+        ...(item["skipped"] === true ? { skipped: true } : {}),
       });
     }
   }

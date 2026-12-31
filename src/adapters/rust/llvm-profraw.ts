@@ -349,7 +349,7 @@ function parseProfrawLayout(buf: Buffer): ProfrawLayout | undefined {
 
   // LLVM raw profile versions 8, 9, 10, 11:
   // v8:  11 u64 header (88 bytes),  Data record = 56 bytes (NumCounters @ 40)
-  // v9:  13 u64 header (104 bytes), Data record = 64 bytes (NumCounters @ 48)
+  // v9:  14 u64 header (112 bytes), Data record = 64 bytes (NumCounters @ 48)
   // v10: 16 u64 header (128 bytes), Data record = 64 bytes (NumCounters @ 48)
   // v11: 19 u64 header (152 bytes), Data record = 72 bytes (NumCounters @ 56)
   let headerBytes = 0;
@@ -398,8 +398,8 @@ function parseProfrawLayout(buf: Buffer): ProfrawLayout | undefined {
     vNamesSize = Number(buf.readBigUInt64LE(112));
     dataRecordSize = 64;
     numCountersOffsetInData = 48;
-  } else if (version === 9 && buf.length >= 104) {
-    headerBytes = 104;
+  } else if (version === 9 && buf.length >= 112) {
+    headerBytes = 112;
     binaryIdsSize = Number(buf.readBigUInt64LE(16));
     numData = Number(buf.readBigUInt64LE(24));
     paddingBeforeCounters = Number(buf.readBigUInt64LE(32));
@@ -595,6 +595,128 @@ export function parseExecutedRustFunctions(
   return executed;
 }
 
+function skipV0Disambiguator(s: string, pos: number): number | undefined {
+  // `s<base62>_` where `<base62>` can be a 64-bit crate hash (many base62 digits)
+  if (s[pos] !== "s") return pos;
+  let i = pos + 1;
+  while (i < s.length && s[i] !== "_") {
+    const ch = s.charCodeAt(i);
+    const isB62 = (ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90);
+    if (!isB62) return undefined;
+    i++;
+  }
+  return i < s.length && s[i] === "_" ? i + 1 : undefined;
+}
+
+function parseV0Base62(s: string, pos: number): { value: number; next: number } | undefined {
+  if (pos >= s.length) return undefined;
+  if (s[pos] === "_") return { value: 0, next: pos + 1 };
+  let val = 0;
+  let i = pos;
+  while (i < s.length && s[i] !== "_") {
+    const ch = s.charCodeAt(i);
+    let digit = -1;
+    if (ch >= 48 && ch <= 57) digit = ch - 48;
+    else if (ch >= 97 && ch <= 122) digit = ch - 97 + 10;
+    else if (ch >= 65 && ch <= 90) digit = ch - 65 + 36;
+    else return undefined;
+    val = val * 62 + digit;
+    if (val > 1_000_000) return undefined;
+    i++;
+  }
+  if (i >= s.length || s[i] !== "_") return undefined;
+  return { value: val + 1, next: i + 1 };
+}
+
+function parseV0Ident(s: string, pos: number): { ident: string; next: number } | undefined {
+  const afterDisamb = skipV0Disambiguator(s, pos);
+  if (afterDisamb === undefined) return undefined;
+  let i = afterDisamb;
+  // Optional punycode prefix `u` (fail open on punycode identifiers)
+  if (s[i] === "u") return undefined;
+  let lenStr = "";
+  while (i < s.length) {
+    const ch = s[i] ?? "";
+    if (ch < "0" || ch > "9") break;
+    lenStr += ch;
+    i++;
+  }
+  if (!lenStr) return undefined;
+  const len = Number(lenStr);
+  if (!Number.isFinite(len) || len < 0) return undefined;
+  if (s[i] === "_") i++;
+  if (i + len > s.length) return undefined;
+  return { ident: s.slice(i, i + len), next: i + len };
+}
+
+/**
+ * Minimal RFC 2603 Rust v0 `<path>` parser. Strictly stops at generic argument lists (`I <path>
+ * <generic-args> E`) so type/closure arguments are NEVER misattributed as the executed function.
+ * Returns `undefined` on any unhandled construct (`X` trait impls, complex types, punycode) so
+ * callers emit `<unmapped:...>` and fail open on any AST edit to the source file.
+ */
+function parseRustV0Path(
+  mangled: string,
+  baseOffset: number,
+  pos: number,
+  depth = 0,
+): { segments: string[]; isClosure: boolean; next: number } | undefined {
+  if (depth > 32 || pos >= mangled.length) return undefined;
+  const tag = mangled[pos];
+
+  if (tag === "C") {
+    const id = parseV0Ident(mangled, pos + 1);
+    if (!id) return undefined;
+    return { segments: id.ident ? [id.ident] : [], isClosure: false, next: id.next };
+  }
+
+  if (tag === "N") {
+    const ns = mangled[pos + 1];
+    if (!ns) return undefined;
+    const parent = parseRustV0Path(mangled, baseOffset, pos + 2, depth + 1);
+    if (!parent) return undefined;
+    const id = parseV0Ident(mangled, parent.next);
+    if (!id) return undefined;
+    const isClosure = parent.isClosure || ns === "C";
+    const segments = id.ident ? [...parent.segments, id.ident] : [...parent.segments];
+    return { segments, isClosure, next: id.next };
+  }
+
+  if (tag === "I") {
+    // Generic instantiation `I <path> <generic-arg>* E`: extract ONLY the instantiated `<path>`,
+    // never the type/fn/closure generic arguments that follow it.
+    const inner = parseRustV0Path(mangled, baseOffset, pos + 1, depth + 1);
+    if (!inner) return undefined;
+    return { segments: inner.segments, isClosure: inner.isClosure, next: mangled.length };
+  }
+
+  if (tag === "M") {
+    // Inherent impl `M <impl-path> <type>`: skip optional disambiguator + impl-path, then decode
+    // simple non-generic nominal `<type>` paths (`C`/`N`/`B`); fail open on generic/complex types.
+    const cur = skipV0Disambiguator(mangled, pos + 1);
+    if (cur === undefined) return undefined;
+    const implParent = parseRustV0Path(mangled, baseOffset, cur, depth + 1);
+    if (!implParent) return undefined;
+    const typeTag = mangled[implParent.next];
+    if (typeTag === "C" || typeTag === "N" || typeTag === "B") {
+      return parseRustV0Path(mangled, baseOffset, implParent.next, depth + 1);
+    }
+    return undefined;
+  }
+
+  if (tag === "B") {
+    const ref = parseV0Base62(mangled, pos + 1);
+    if (!ref) return undefined;
+    const target = baseOffset + ref.value;
+    if (target >= pos || target < baseOffset) return undefined;
+    const resolved = parseRustV0Path(mangled, baseOffset, target, depth + 1);
+    if (!resolved) return undefined;
+    return { segments: resolved.segments, isClosure: resolved.isClosure, next: ref.next };
+  }
+
+  return undefined;
+}
+
 /**
  * Extract identifier segments from a Rust v0 (`_R...`) or legacy (`_ZN...E`) mangled symbol.
  * Used to match executed runtime symbols to `RustAstHasher`'s `fileHashes[rel].functions` keys.
@@ -629,44 +751,14 @@ export function extractRustSymbolSegments(mangled: string): {
     return { segments, isClosure };
   }
 
-  // Rust v0 mangling: _R...
+  // Rust v0 mangling: _R... (strict RFC 2603 path grammar so generic args never pollute segments)
   if (mangled.startsWith("_R") || mangled.startsWith("R")) {
-    // Detect closure namespace `NC`
-    if (mangled.includes("NC")) isClosure = true;
-    // Walk carefully: in v0 mangling, `<len><ident>` follows namespace tags (`C`, `N<ns>`, `M`, `X`, etc.)
-    let i = mangled.startsWith("_R") ? 2 : 1;
-    while (i < mangled.length) {
-      const ch = mangled[i] ?? "";
-      // Skip disambiguators `s<base62>_`
-      if (ch === "s") {
-        const end = mangled.indexOf("_", i + 1);
-        if (end !== -1) {
-          i = end + 1;
-          continue;
-        }
-      }
-      if (ch >= "1" && ch <= "9") {
-        let j = i;
-        while (j < mangled.length) {
-          const c = mangled[j] ?? "";
-          if (c < "0" || c > "9") break;
-          j++;
-        }
-        const len = Number(mangled.slice(i, j));
-        const hasSep = mangled[j] === "_";
-        const start = hasSep ? j + 1 : j;
-        if (len > 0 && start + len <= mangled.length) {
-          const ident = mangled.slice(start, start + len);
-          if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(ident)) {
-            segments.push(ident);
-            i = start + len;
-            continue;
-          }
-        }
-      }
-      i++;
+    const baseOffset = mangled.startsWith("_R") ? 2 : 1;
+    const parsed = parseRustV0Path(mangled, baseOffset, baseOffset);
+    if (!parsed) {
+      return { segments: [], isClosure: false };
     }
-    return { segments, isClosure };
+    return { segments: parsed.segments, isClosure: parsed.isClosure };
   }
 
   // Plain / unmangled name

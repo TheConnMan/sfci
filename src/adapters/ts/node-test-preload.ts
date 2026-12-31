@@ -658,21 +658,29 @@ if (ioOutPath || traceOutPath) {
       });
     });
 
-    after(async () => {
-      const tail = await takeCoverageDelta();
-      for (const m of tail.modules) fileModules.add(m);
-      for (const f of tail.funcs) fileFuncs.add(f);
-      if (session) {
+    // Finalize coverage in `beforeExit` (NOT `after()`), because preload `after()` hooks run
+    // BEFORE user-registered root `after()` hooks in `node:test`. Running on `beforeExit` ensures
+    // every user teardown hook has completed and its coverage/IO edges merge into every test.
+    let finalizingBeforeExit = false;
+    process.on("beforeExit", () => {
+      if (finalizingBeforeExit || flushed) return;
+      finalizingBeforeExit = true;
+      void (async () => {
         try {
-          await session.post("Profiler.stopPreciseCoverage");
-          await session.post("Profiler.disable");
-          session.disconnect();
+          const tail = await takeCoverageDelta();
+          for (const m of tail.modules) fileModules.add(m);
+          for (const f of tail.funcs) fileFuncs.add(f);
+          if (session) {
+            await session.post("Profiler.stopPreciseCoverage");
+            await session.post("Profiler.disable");
+            session.disconnect();
+            session = undefined;
+          }
         } catch {
           // ignore disconnect error
         }
-        session = undefined;
-      }
-      flushOutputs();
+        flushOutputs();
+      })();
     });
   }
 
@@ -715,7 +723,9 @@ if (ioOutPath || traceOutPath) {
       };
     });
 
-    if (traceOutPath) {
+    const isEmptyCoordinator = recordedTests.length === 0 && executedNames.size === 0;
+
+    if (traceOutPath && !(isEmptyCoordinator && origExistsSync(traceOutPath))) {
       try {
         origMkdirSync(NodePath.dirname(traceOutPath), { recursive: true });
         origWriteFileSync(
@@ -740,7 +750,7 @@ if (ioOutPath || traceOutPath) {
       }
     }
 
-    if (verifyOutPath) {
+    if (verifyOutPath && !(isEmptyCoordinator && origExistsSync(verifyOutPath))) {
       try {
         origMkdirSync(NodePath.dirname(verifyOutPath), { recursive: true });
         origWriteFileSync(
@@ -753,7 +763,7 @@ if (ioOutPath || traceOutPath) {
       }
     }
 
-    if (ioOutPath) {
+    if (ioOutPath && !(isEmptyCoordinator && origExistsSync(ioOutPath))) {
       try {
         origMkdirSync(NodePath.dirname(ioOutPath), { recursive: true });
         origWriteFileSync(

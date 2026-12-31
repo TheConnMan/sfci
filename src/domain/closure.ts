@@ -105,7 +105,7 @@ export async function computeClosureDigest(
   ws: ClosureWorkspaceAccess,
   hashString: HashStringFn,
 ): Promise<string | undefined> {
-  if (record.unskippable) return undefined;
+  if (record.unskippable || record.skipped) return undefined;
 
   if (record.envKeys.length > 0 && !ws.hmacKeyFingerprint) {
     return undefined;
@@ -272,10 +272,19 @@ export async function partitionByResultCache(
 
     let matched: CacheHitReason | undefined;
     for (const entry of candidates) {
-      if (entry.record.unskippable) continue;
+      if (entry.record.unskippable || entry.record.skipped) continue;
       if (entry.language !== ws.language) continue;
       if (!metadataMatches(entry.meta, ws.meta)) continue;
-      if (entry.testId !== sel.testId || entry.file !== sel.file) continue;
+      if (
+        entry.testId !== sel.testId ||
+        entry.file !== sel.file ||
+        entry.name !== sel.name ||
+        entry.record.id !== sel.testId ||
+        entry.record.file !== sel.file ||
+        entry.record.name !== sel.name
+      ) {
+        continue;
+      }
       if (
         entry.record.envKeys.length > 0 &&
         (!ws.hmacKeyFingerprint || entry.hmacKeyFingerprint !== ws.hmacKeyFingerprint)

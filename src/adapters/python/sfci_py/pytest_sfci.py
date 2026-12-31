@@ -738,6 +738,7 @@ class SfciPytestPlugin:
                         "envKeys": sorted(edges["env"]),
                         "dirReads": sorted(edges["dirs"]),
                         "unskippable": edges["unskippable"],
+                        **({"skipped": True} if not passed_full else {}),
                         **({"mutates": mutates} if mutates else {}),
                     }
                 )

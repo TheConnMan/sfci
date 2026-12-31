@@ -146,6 +146,7 @@ function parseTestRecords(
     const envKeys = parseStringOrInternedArray(item["envKeys"], stringTable);
     const dirReads = parseStringOrInternedArray(item["dirReads"], stringTable);
     const unskippable = item["unskippable"];
+    const skipped = item["skipped"];
     if (
       typeof id !== "string" ||
       typeof file !== "string" ||
@@ -156,7 +157,8 @@ function parseTestRecords(
       assets === undefined ||
       envKeys === undefined ||
       dirReads === undefined ||
-      typeof unskippable !== "boolean"
+      typeof unskippable !== "boolean" ||
+      (skipped !== undefined && typeof skipped !== "boolean")
     ) {
       throw new Error(`Invalid tests[${i}]: malformed test record`);
     }
@@ -171,6 +173,7 @@ function parseTestRecords(
       envKeys,
       dirReads,
       unskippable,
+      ...(skipped ? { skipped: true } : {}),
     });
   }
   return out;
@@ -344,6 +347,7 @@ function encodeInternedGraph(graph: DependencyGraph): Record<string, unknown> {
     envKeys: t.envKeys.map(intern),
     dirReads: t.dirReads.map(intern),
     unskippable: t.unskippable,
+    ...(t.skipped ? { skipped: true } : {}),
   }));
   return {
     version: graph.version,

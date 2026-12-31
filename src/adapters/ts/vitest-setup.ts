@@ -59,6 +59,7 @@ interface RecordedShardTest {
   envKeys: string[];
   dirReads: string[];
   unskippable: boolean;
+  skipped?: boolean | undefined;
 }
 
 interface SuiteLike {
@@ -1364,6 +1365,7 @@ function installVitestRuntime(shardDir: string): VitestRuntime {
       envKeys: [...activeState.env].sort(),
       dirReads: [...activeState.dirs].sort(),
       unskippable: activeState.unskippable,
+      ...(state === "skip" ? { skipped: true } : {}),
     });
   };
 

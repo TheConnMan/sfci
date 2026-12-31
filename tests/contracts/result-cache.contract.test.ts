@@ -185,9 +185,68 @@ describe("ResultCachePort contract: HttpResultCache + CompositeResultCache", () 
 
       const backfilled = await l1.lookup("ts", ".", [entry.testId]);
       assert.equal(backfilled.get(entry.testId)?.length, 1);
+
+      // Remote cache without hmacKey refuses lookups and writes
+      const unsignedRemote = new HttpResultCache({ baseUrl, token: "tok" });
+      assert.equal((await unsignedRemote.lookup("ts", ".", [entry.testId])).size, 0);
+
+      // Read-only remote cache (PR mode) refuses writes while allowing verified lookups
+      const roRemote = new HttpResultCache({ baseUrl, token: "tok", hmacKey, allowWrites: false });
+      const roEntry = makeEntry({
+        testId: "src/ro.test.ts::ro",
+        file: "src/ro.test.ts",
+        name: "ro",
+        closureDigest: "d".repeat(64),
+        record: {
+          ...makeEntry().record,
+          id: "src/ro.test.ts::ro",
+          file: "src/ro.test.ts",
+          name: "ro",
+        },
+      });
+      await roRemote.store([roEntry]);
+      assert.equal((await roRemote.lookup("ts", ".", [roEntry.testId])).size, 0);
     } finally {
       server.close();
       NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("never transmits secret-bearing test IDs on remote HTTP lookup", async () => {
+    const seenLookupIds: string[] = [];
+    const server = NodeHttp.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+        if (req.url === "/v1/lookup") {
+          for (const id of body.testIds ?? []) seenLookupIds.push(String(id));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ entries: [] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const prevSecret = process.env["API_SECRET_TOKEN"];
+    try {
+      process.env["API_SECRET_TOKEN"] = "top-secret-lookup-token-xyz";
+      const remote = new HttpResultCache({ baseUrl, hmacKey: "hmac-key" });
+      await remote.lookup("python", ".", [
+        "test_auth.py::test_ok",
+        "test_auth.py::test_param[top-secret-lookup-token-xyz]",
+      ]);
+      assert.deepEqual(seenLookupIds, ["test_auth.py::test_ok"]);
+    } finally {
+      if (prevSecret === undefined) delete process.env["API_SECRET_TOKEN"];
+      else process.env["API_SECRET_TOKEN"] = prevSecret;
+      server.close();
     }
   });
 });

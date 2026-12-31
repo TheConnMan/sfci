@@ -78,6 +78,8 @@ export interface RustWorkspacePackage {
   workspaceDeps: string[];
   targets: RustTestTarget[];
   sourceFiles: string[];
+  /** Non-root `.rs` files under `tests/` (e.g. `tests/common/mod.rs`, `tests/it/sub.rs`). */
+  integrationSupportFiles: string[];
   allRsFiles: string[];
 }
 
@@ -332,6 +334,12 @@ export function loadCargoWorkspace(scopeRoot: string, gitRoot: string): RustWork
       return true;
     });
 
+    const integrationSupportFiles = allRsFiles.filter((rel) => {
+      if (integrationSrcRels.has(rel)) return false;
+      const relToPkg = dirRel === "." ? rel : rel.slice(dirRel.length + 1);
+      return relToPkg.startsWith("tests/");
+    });
+
     const pkg: RustWorkspacePackage = {
       id,
       name,
@@ -347,6 +355,7 @@ export function loadCargoWorkspace(scopeRoot: string, gitRoot: string): RustWork
       workspaceDeps: [...workspaceDeps].sort(),
       targets: targets.sort((a, b) => a.id.localeCompare(b.id)),
       sourceFiles,
+      integrationSupportFiles,
       allRsFiles,
     };
     packages.push(pkg);
@@ -506,10 +515,39 @@ export async function reconcileRustTests(
       }
     }
 
+    // Also detect any changed/added integration test submodule under `tests/` (e.g.
+    // `tests/common/mod.rs` or `tests/it/foo.rs`) whose module skeleton changed, so newly added
+    // `#[test]` functions inside integration submodules are always discovered and executed.
+    let pkgIntegrationSupportSkeletonChanged = false;
+    for (const supRel of pkg.integrationSupportFiles) {
+      if (!changedFiles.has(supRel)) continue;
+      const prev = graph.fileHashes[supRel];
+      const full = NodePath.join(absGit, supRel);
+      if (!prev || !NodeFS.existsSync(full)) {
+        pkgIntegrationSupportSkeletonChanged = true;
+        break;
+      }
+      try {
+        const cur = await hasher.hashSource(supRel, NodeFS.readFileSync(full, "utf-8"));
+        if (cur.module !== prev.module) {
+          pkgIntegrationSupportSkeletonChanged = true;
+          break;
+        }
+      } catch {
+        pkgIntegrationSupportSkeletonChanged = true;
+        break;
+      }
+    }
+
     for (const t of pkg.targets) {
       if (t.kind === "lib" || t.kind === "bin") {
         if (pkgSourceSkeletonChanged) skeletonChangedTargets.add(t.id);
-      } else if (t.kind === "test" && changedFiles.has(t.srcRel)) {
+      } else if (t.kind === "test") {
+        if (pkgIntegrationSupportSkeletonChanged) {
+          skeletonChangedTargets.add(t.id);
+          continue;
+        }
+        if (!changedFiles.has(t.srcRel)) continue;
         const prevBodies = graph.testFileBodies?.[t.srcRel];
         const full = NodePath.join(absGit, t.srcRel);
         if (!prevBodies || !NodeFS.existsSync(full)) {
@@ -740,11 +778,21 @@ function compileRustTestBinaries(
   tmpProfileDir?: string,
 ): CompiledArtifactMap {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  const cargoArgs = ["test", "--workspace", "--no-run", "--message-format=json"];
+
   if (instrumentCoverage) {
-    const existingFlags = (process.env["RUSTFLAGS"] ?? "").trim();
-    env["RUSTFLAGS"] = existingFlags
-      ? `${existingFlags} -C instrument-coverage`
-      : "-C instrument-coverage";
+    // Preserve `.cargo/config.toml` `build.rustflags`, `CARGO_ENCODED_RUSTFLAGS`, and `RUSTFLAGS`:
+    // setting `RUSTFLAGS` in env overrides `.cargo/config.toml` `build.rustflags`, whereas
+    // `--config 'build.rustflags=["-Cinstrument-coverage"]'` appends to config rustflags cleanly.
+    const encoded = process.env["CARGO_ENCODED_RUSTFLAGS"];
+    const plainFlags = (process.env["RUSTFLAGS"] ?? "").trim();
+    if (encoded !== undefined && encoded.length > 0) {
+      env["CARGO_ENCODED_RUSTFLAGS"] = `${encoded}\x1f-Cinstrument-coverage`;
+    } else if (plainFlags.length > 0) {
+      env["RUSTFLAGS"] = `${plainFlags} -C instrument-coverage`;
+    } else {
+      cargoArgs.push("--config", 'build.rustflags=["-Cinstrument-coverage"]');
+    }
     // Isolate coverage-instrumented artifacts under target/sfci-cov so normal `cargo test`
     // build caches are never invalidated or polluted, and keep build-script/proc-macro profraws out of the repo.
     if (!process.env["CARGO_TARGET_DIR"]) {
@@ -754,18 +802,15 @@ function compileRustTestBinaries(
       env["LLVM_PROFILE_FILE"] = NodePath.join(tmpProfileDir, "build_%p_%m.profraw");
     }
   }
+  cargoArgs.push(...extraCargoArgs);
 
-  const proc = spawnSync(
-    "cargo",
-    ["test", "--workspace", "--no-run", "--message-format=json", ...extraCargoArgs],
-    {
-      cwd: scopeRoot,
-      env,
-      encoding: "utf-8",
-      maxBuffer: 128 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
+  const proc = spawnSync("cargo", cargoArgs, {
+    cwd: scopeRoot,
+    env,
+    encoding: "utf-8",
+    maxBuffer: 128 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   if (proc.status !== 0) {
     if (instrumentCoverage) {
       // Fail open: if -C instrument-coverage fails on an unusual toolchain/target, retry plain.
@@ -1076,6 +1121,33 @@ export async function recordRustGraph(
         let targetUnskippable = crateUnskippable;
 
         if (target.kind === "test") {
+          // Include all non-root integration support submodules (`tests/common/mod.rs`,
+          // `tests/it/sub.rs`) so edits to constants, helpers, or macros in shared test modules
+          // always invalidate integration tests in this package.
+          for (const supRel of pkg.integrationSupportFiles) {
+            targetModules.add(supRel);
+            const supFh = fileHashes[supRel];
+            if (supFh) {
+              for (const fnName of Object.keys(supFh.functions)) {
+                targetFunctions.add(`${supRel}::${fnName}`);
+              }
+            }
+            const supSig = staticSignalsByFile.get(supRel);
+            if (supSig) {
+              if (supSig.hasDynamicEnv || supSig.hasDynamicInclude) targetUnskippable = true;
+              const supDirAbs = NodePath.dirname(NodePath.join(gitRoot, supRel));
+              for (const inc of supSig.includePaths) {
+                const targetAbs = NodePath.resolve(supDirAbs, inc);
+                const targetRel = relInside(gitRoot, targetAbs);
+                if (targetRel && NodeFS.existsSync(targetAbs)) targetAssets.add(targetRel);
+                else targetUnskippable = true;
+              }
+              for (const key of supSig.envKeys) {
+                if (isSecretEnvKey(key)) targetUnskippable = true;
+                else targetEnvKeys.add(key);
+              }
+            }
+          }
           const sig = staticSignalsByFile.get(target.srcRel);
           if (sig) {
             if (sig.hasDynamicEnv || sig.hasDynamicInclude) targetUnskippable = true;
@@ -1205,9 +1277,13 @@ export async function recordRustGraph(
             selectedTestNames,
             concurrency,
             async (testName, idx): Promise<TestRecord | undefined> => {
-              const profPath = NodePath.join(tmpDir, `${targetSafe}_${idx}.profraw`);
+              // Include `%p` in `LLVM_PROFILE_FILE` inside a per-test directory so child processes
+              // spawned by the test never overwrite the parent test's `.profraw` file.
+              const profDir = NodePath.join(tmpDir, `${targetSafe}_${idx}_prof`);
+              NodeFS.mkdirSync(profDir, { recursive: true });
+              const profPattern = NodePath.join(profDir, "p_%p.profraw");
               const stracePath = NodePath.join(tmpDir, `${targetSafe}_${idx}.strace`);
-              const runEnv: NodeJS.ProcessEnv = { ...testEnv, LLVM_PROFILE_FILE: profPath };
+              const runEnv: NodeJS.ProcessEnv = { ...testEnv, LLVM_PROFILE_FILE: profPattern };
 
               const t0 = performance.now();
               let res: { status: number; stdout: string; stderr: string };
@@ -1236,41 +1312,57 @@ export async function recordRustGraph(
               }
               const durationMs = Math.round((performance.now() - t0) * 100) / 100;
               if (res.status !== 0) {
+                NodeFS.rmSync(profDir, { recursive: true, force: true });
                 failures.push(
                   `Rust test ${target.id}::${testName} failed:\n${res.stdout}\n${res.stderr}`,
                 );
                 return undefined;
               }
 
-              // Parse per-test LLVM coverage; fail open to full crate functions if unreadable
-              const executedFns = parseExecutedRustFunctions(profPath, covIndex);
-              NodeFS.rmSync(profPath, { force: true });
+              // Parse and union all `.profraw` files produced by this test (and any child processes).
+              // If >1 profile exists, a child process ran; mark unskippable and keep full crate edges.
+              let profFiles: string[] = [];
+              try {
+                profFiles = NodeFS.readdirSync(profDir)
+                  .filter((f) => f.endsWith(".profraw"))
+                  .map((f) => NodePath.join(profDir, f));
+              } catch {
+                profFiles = [];
+              }
+              const spawnedChildProfile = profFiles.length > 1;
+              let parseFailed = profFiles.length === 0;
+              const executedFns: ReturnType<typeof parseExecutedRustFunctions> = [];
+              for (const pf of profFiles) {
+                const parsed = parseExecutedRustFunctions(pf, covIndex);
+                if (!parsed) {
+                  parseFailed = true;
+                  break;
+                }
+                executedFns.push(...parsed);
+              }
+              NodeFS.rmSync(profDir, { recursive: true, force: true });
 
+              const isIgnoredTest = res.stdout.includes("1 ignored");
               const mods = new Set(targetModules);
               let fns: Set<string>;
-              if (executedFns && executedFns.length > 0) {
+              if (parseFailed || spawnedChildProfile) {
+                fns = new Set(targetFunctions);
+              } else if (executedFns.length > 0) {
                 const mapped = mapExecutedFunctionsToEdges(executedFns, fileHashes);
                 for (const m of mapped.modules) mods.add(m);
                 fns = mapped.functions;
-                // Keep target.srcRel's own test symbol linked if integration test
                 if (target.kind === "test") {
                   mods.delete(target.srcRel);
                 }
-              } else if (executedFns && executedFns.length === 0) {
-                // Ignored test (0 executed counters): preserve conservative target functions
-                // if output didn't explicitly mark it ignored, else keep minimal own symbol.
-                if (res.stdout.includes("1 ignored")) {
-                  fns = new Set<string>();
-                } else {
-                  fns = new Set(targetFunctions);
-                }
+              } else if (isIgnoredTest) {
+                fns = new Set<string>();
               } else {
                 fns = new Set(targetFunctions);
               }
 
               const assets = new Set(targetAssets);
               const dirs = new Set<string>();
-              let unskippable = targetUnskippable;
+              let unskippable = targetUnskippable || spawnedChildProfile;
 
               if (needPerTestStrace) {
                 const dyn = parseStraceLog(
@@ -1297,6 +1389,7 @@ export async function recordRustGraph(
                 envKeys: [...targetEnvKeys].sort(),
                 dirReads: [...dirs].sort(),
                 unskippable,
+                ...(isIgnoredTest ? { skipped: true } : {}),
               };
             },
           );

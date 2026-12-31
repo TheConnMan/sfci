@@ -37,6 +37,8 @@ export interface TestRecord {
   dirReads: string[];
   /** True when the test opened an external socket, hit a DB/service, read secrets/full env, spawned a subprocess, or was pinned. */
   unskippable: boolean;
+  /** True when the test was skipped/ignored during recording (never eligible as a passing result-cache hit). */
+  skipped?: boolean | undefined;
 }
 
 export interface GraphMetadata {

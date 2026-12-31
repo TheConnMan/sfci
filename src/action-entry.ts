@@ -1533,10 +1533,19 @@ function createResultCache(
     ""
   ).trim();
   const hmacKey = (process.env["SFCI_HMAC_KEY"] ?? "").trim();
+  if (!hmacKey) {
+    process.stderr.write(
+      "sfci: warning: remote result cache URL set without SFCI_HMAC_KEY; disabling untrusted remote L2 cache.\n",
+    );
+    return { cache: l1, cachePath };
+  }
+  const allowRemoteWrites =
+    isDefaultBranchPush() || process.env["SFCI_RESULT_CACHE_REMOTE_WRITE"] === "1";
   const l2 = new HttpResultCache({
     baseUrl: remoteUrl,
     token: token || undefined,
-    hmacKey: hmacKey || undefined,
+    hmacKey,
+    allowWrites: allowRemoteWrites,
   });
   return { cache: new CompositeResultCache(l1, l2), cachePath };
 }
@@ -2235,10 +2244,10 @@ async function main(): Promise<void> {
     const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discovered, vitestConfig);
     snapshotGlobalHashes = snapshot.globalHashes;
     plan = await selectAffectedTests(graph, snapshot, hasher);
-    plan = applyCanaryAudit(plan, discovered, canaryRate);
   }
 
-  // Content-addressed closureDigest result cache lookup (never bypasses plan.runAll)
+  // Content-addressed closureDigest result cache lookup runs BEFORE canary selection so canaries
+  // are never bypassed by cached passing records (never bypasses plan.runAll).
   let toExecute: SelectionReason[] = plan.selected;
   let cacheHitTests = 0;
   let savedResultCache = false;
@@ -2249,6 +2258,20 @@ async function main(): Promise<void> {
     const part = await filterPlanWithResultCache(plan, resultCacheHandle.cache, closureOpts);
     cacheHitTests = part.cacheHits.length;
     toExecute = part.toExecute;
+  }
+
+  if (graph && !plan.runAll && canaryRate > 0) {
+    const withCanaries = applyCanaryAudit(plan, discovered, canaryRate);
+    if (withCanaries.selected.length > plan.selected.length) {
+      const existingSelectedIds = new Set(plan.selected.map((s) => s.testId));
+      const canaryAdditions = withCanaries.selected.filter(
+        (s) => !existingSelectedIds.has(s.testId),
+      );
+      if (canaryAdditions.length > 0) {
+        toExecute = [...toExecute, ...canaryAdditions];
+      }
+      plan = withCanaries;
+    }
   }
 
   let rc = 0;

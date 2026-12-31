@@ -14,6 +14,7 @@ import type {
   ResultCacheEntry,
   ResultCachePort,
   SelectionPlan,
+  SelectionReason,
   TestFileBodyHashes,
   TestRecord,
 } from "../../domain/types.ts";
@@ -25,6 +26,7 @@ import {
   hmacKeyFingerprint,
   resolveEnvValueForHmac,
 } from "../shared/crypto.ts";
+import { collectSecretNeedles, redactTextWithNeedles } from "../shared/secret-scrub.ts";
 
 function sha256Hex(payload: string): string {
   return NodeCrypto.createHash("sha256").update(payload, "utf-8").digest("hex");
@@ -142,13 +144,40 @@ export async function filterPlanWithResultCache(
     return { cacheHits: [], toExecute: [...plan.selected] };
   }
   const scope = opts.meta.scope ?? ".";
-  const testIds = [...new Set(plan.selected.map((s) => s.testId))];
+  // Never pass secret-bearing test IDs (for example pytest parametrized IDs derived from a secret
+  // env var) into any cache lookup; force them to execute locally instead.
+  const needles = collectSecretNeedles();
+  const safeSelected: SelectionReason[] = [];
+  const forcedLocal: SelectionReason[] = [];
+  for (const sel of plan.selected) {
+    if (
+      redactTextWithNeedles(sel.testId, needles).changed ||
+      redactTextWithNeedles(sel.name, needles).changed
+    ) {
+      forcedLocal.push(sel);
+    } else {
+      safeSelected.push(sel);
+    }
+  }
+  if (safeSelected.length === 0) {
+    return { cacheHits: [], toExecute: [...plan.selected] };
+  }
+  const testIds = [...new Set(safeSelected.map((s) => s.testId))];
   const candidates = await cache.lookup(opts.language, scope, testIds);
   if (candidates.size === 0) {
     return { cacheHits: [], toExecute: [...plan.selected] };
   }
   const ws = createWorkspaceClosureAccess(opts);
-  return partitionByResultCache(plan, candidates, ws, sha256Hex);
+  const part = await partitionByResultCache(
+    { ...plan, selected: safeSelected },
+    candidates,
+    ws,
+    sha256Hex,
+  );
+  if (forcedLocal.length > 0) {
+    part.toExecute.push(...forcedLocal);
+  }
+  return part;
 }
 
 /**
@@ -174,7 +203,7 @@ export async function storeTracedPassingResults(
   const entries: ResultCacheEntry[] = [];
 
   for (const record of records) {
-    if (record.unskippable) continue;
+    if (record.unskippable || record.skipped) continue;
     if ((idCounts.get(record.id) ?? 0) > 1) continue;
     const digest = await computeClosureDigest(record, ws, sha256Hex);
     if (!digest) continue;

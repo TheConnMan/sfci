@@ -1,4 +1,4 @@
-import { splitFunctionEdge } from "./closure.ts";
+import { resolveTestBodyKey, splitFunctionEdge } from "./closure.ts";
 import type { DependencyGraph, FileHashes, TestFileBodyHashes, TestRecord } from "./types.ts";
 
 export interface IncrementalMergeInput {
@@ -126,36 +126,91 @@ export async function mergeIncrementalGraph(
 
   const envSnapshot = carryEnvSnapshot(prior.envSnapshot, subset?.envSnapshot, keptEnv);
   const dirHashes = carryStringMap(prior.dirHashes, subset?.dirHashes, keptDirs);
-  const testFileHashes = carryStringMap(
-    prior.testFileHashes,
-    subset?.testFileHashes,
-    keptTestFiles,
-  );
 
-  let testFileBodies: Record<string, TestFileBodyHashes> | undefined;
+  // Soundness invariant: `testFileHashes[f]` and `testFileBodies[f]` MUST always come from the
+  // exact same verified snapshot. Pairing an older raw hash with newer body hashes lets a revert
+  // match the stale raw hash and silently skip a broken test.
+  const testFileHashes: Record<string, string> = {};
   const mergedBodies: Record<string, TestFileBodyHashes> = {};
-  if (subset?.testFileBodies) {
-    for (const [k, v] of Object.entries(subset.testFileBodies)) mergedBodies[k] = v;
+  const keptByFile = new Map<string, TestRecord[]>();
+  for (const t of kept) {
+    const list = keptByFile.get(t.file) ?? [];
+    list.push(t);
+    keptByFile.set(t.file, list);
   }
-  if (prior.testFileBodies) {
-    for (const k of [...keptTestFiles].sort()) {
-      if (!Object.hasOwn(mergedBodies, k) && Object.hasOwn(prior.testFileBodies, k)) {
-        const prevBody = prior.testFileBodies[k];
-        if (prevBody) mergedBodies[k] = prevBody;
+  const freshIds = new Set(freshTests.map((t) => t.id));
+  const allTestFiles = new Set<string>([
+    ...keptTestFiles,
+    ...Object.keys(subset?.testFileHashes ?? {}),
+  ]);
+
+  for (const tf of [...allTestFiles].sort()) {
+    const priorHash = Object.hasOwn(prior.testFileHashes, tf)
+      ? prior.testFileHashes[tf]
+      : undefined;
+    const freshHash =
+      subset && Object.hasOwn(subset.testFileHashes, tf) ? subset.testFileHashes[tf] : undefined;
+    const priorBody =
+      prior.testFileBodies && Object.hasOwn(prior.testFileBodies, tf)
+        ? prior.testFileBodies[tf]
+        : undefined;
+    const freshBody =
+      subset?.testFileBodies && Object.hasOwn(subset.testFileBodies, tf)
+        ? subset.testFileBodies[tf]
+        : undefined;
+    const keptInFile = keptByFile.get(tf) ?? [];
+
+    if (keptInFile.length === 0) {
+      // Every surviving test in `tf` came from `subset`: use the fresh snapshot atomically.
+      if (freshHash !== undefined) testFileHashes[tf] = freshHash;
+      if (freshBody) mergedBodies[tf] = freshBody;
+      continue;
+    }
+
+    if (freshHash === undefined || freshHash === priorHash) {
+      // No fresh raw change for `tf`: preserve the prior snapshot atomically.
+      if (priorHash !== undefined) testFileHashes[tf] = priorHash;
+      if (priorBody) {
+        mergedBodies[tf] = priorBody;
+      } else if (freshHash === priorHash && freshBody) {
+        mergedBodies[tf] = freshBody;
       }
+      continue;
+    }
+
+    // Mixed file: some tests in `tf` were kept from `prior` and others were freshly recorded in
+    // `subset`, AND the raw hash of `tf` changed. Adopt the fresh (hash, bodies) pair ONLY when
+    // the file skeleton is unchanged, every kept test's own body hash is unchanged, and every
+    // selected test in `tf` was freshly recorded. Otherwise keep the prior pair atomically so the
+    // next selection detects the raw hash change and re-runs `tf`.
+    const selectedInFile = prior.tests.filter((t) => t.file === tf && selectedSet.has(t.id));
+    const allSelectedReRecorded = selectedInFile.every((t) => freshIds.has(t.id));
+    const canAdoptFresh =
+      priorBody !== undefined &&
+      freshBody !== undefined &&
+      priorBody.skeleton === freshBody.skeleton &&
+      allSelectedReRecorded &&
+      keptInFile.every((t) => {
+        const oldKey = resolveTestBodyKey(t, priorBody.bodies);
+        const newKey = resolveTestBodyKey(t, freshBody.bodies);
+        return (
+          oldKey !== undefined &&
+          newKey !== undefined &&
+          oldKey === newKey &&
+          priorBody.bodies[oldKey] === freshBody.bodies[newKey]
+        );
+      });
+
+    if (canAdoptFresh) {
+      testFileHashes[tf] = freshHash;
+      mergedBodies[tf] = freshBody;
+    } else {
+      if (priorHash !== undefined) testFileHashes[tf] = priorHash;
+      if (priorBody) mergedBodies[tf] = priorBody;
     }
   }
-  if (input.hashTestFileBodies) {
-    for (const tf of Object.keys(testFileHashes).sort()) {
-      if (!Object.hasOwn(mergedBodies, tf)) {
-        const bodies = await input.hashTestFileBodies(tf);
-        if (bodies) mergedBodies[tf] = bodies;
-      }
-    }
-  }
-  if (Object.keys(mergedBodies).length > 0) {
-    testFileBodies = mergedBodies;
-  }
+
+  const testFileBodies = Object.keys(mergedBodies).length > 0 ? mergedBodies : undefined;
 
   const globalHashes: Record<string, string> = {
     ...prior.globalHashes,

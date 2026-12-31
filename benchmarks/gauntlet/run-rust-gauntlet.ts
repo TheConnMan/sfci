@@ -920,6 +920,258 @@ function main(): void {
       NodeFS.rmSync(fnRoot, { recursive: true, force: true });
     }
 
+    // 23-26: Adversarial soundness regressions for Rust generics, .cargo/config.toml rustflags,
+    // integration submodules (tests/common/mod.rs + new #[test]), #[ignore] cache exclusion, and
+    // child process .profraw isolation when strace is disabled.
+    const advRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-rust-adv-gauntlet-"));
+    try {
+      // Case 23: Generic function apply(helper) and apply(|| 1) attributes to `apply` (not `helper`)
+      extraTotal++;
+      const c23 = NodePath.join(advRoot, "c23_generic");
+      write(
+        c23,
+        "Cargo.toml",
+        `[package]\nname = "gen_crate"\nversion = "0.1.0"\nedition = "2021"\n`,
+      );
+      write(
+        c23,
+        "src/lib.rs",
+        [
+          "pub fn helper() -> i32 { 1 }",
+          "pub fn apply<F: Fn() -> i32>(f: F) -> i32 { f() + 1 }",
+          "#[cfg(test)]",
+          "mod tests {",
+          "    use super::*;",
+          "    #[test] fn fn_ptr_case() { assert_eq!(apply(helper), 2); }",
+          "    #[test] fn closure_case() { assert_eq!(apply(|| 1), 2); }",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      write(c23, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c23, stdio: "ignore" });
+      execFileSync("git", ["init", "-q"], { cwd: c23 });
+      execFileSync("git", ["config", "user.email", "gauntlet@sfci.local"], { cwd: c23 });
+      execFileSync("git", ["config", "user.name", "sfci"], { cwd: c23 });
+      execFileSync("git", ["add", "."], { cwd: c23 });
+      execFileSync("git", ["commit", "-q", "-m", "baseline"], { cwd: c23 });
+      const rec23 = runAction(c23, "record");
+      NodeFS.writeFileSync(
+        NodePath.join(c23, "src/lib.rs"),
+        NodeFS.readFileSync(NodePath.join(c23, "src/lib.rs"), "utf-8").replace(
+          "{ f() + 1 }",
+          "{ f() + 99 }",
+        ),
+      );
+      const gt23 = runGroundTruthCargo(c23);
+      const sel23 = runAction(c23, "select");
+      const sel23Failed = parseCargoFailed(`${sel23.stdout}\n${sel23.stderr}`);
+      const ok23 =
+        rec23.exitCode === 0 &&
+        gt23.exitCode !== 0 &&
+        sel23.exitCode !== 0 &&
+        sel23Failed.includes("tests::fn_ptr_case") &&
+        sel23Failed.includes("tests::closure_case");
+      if (ok23) {
+        passed++;
+        process.stdout.write(`PASS 23_rust_generic_v0_attribution_caught (fail=true)\n`);
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 23_rust_generic_v0_attribution_caught: sel=${JSON.stringify(sel23.outputs)} failed=${JSON.stringify(sel23Failed)}\n${sel23.stdout}\n`,
+        );
+      }
+
+      // Case 24: .cargo/config.toml build.rustflags (--cfg strict) preserved under instrumented select
+      extraTotal++;
+      const c24 = NodePath.join(advRoot, "c24_rustflags");
+      write(
+        c24,
+        "Cargo.toml",
+        `[package]\nname = "cfg_crate"\nversion = "0.1.0"\nedition = "2021"\n`,
+      );
+      write(c24, ".cargo/config.toml", `[build]\nrustflags = ["--cfg", "strict"]\n`);
+      write(
+        c24,
+        "src/lib.rs",
+        [
+          "pub fn check_val() -> i32 {",
+          "    #[cfg(strict)] { return 1; }",
+          "    #[cfg(not(strict))] { return 2; }",
+          "}",
+          "#[cfg(test)]",
+          "mod tests {",
+          "    use super::*;",
+          "    #[test] fn needs_strict() { assert_eq!(check_val(), 1); }",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      write(c24, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c24, stdio: "ignore" });
+      execFileSync("git", ["init", "-q"], { cwd: c24 });
+      execFileSync("git", ["config", "user.email", "gauntlet@sfci.local"], { cwd: c24 });
+      execFileSync("git", ["config", "user.name", "sfci"], { cwd: c24 });
+      execFileSync("git", ["add", "."], { cwd: c24 });
+      execFileSync("git", ["commit", "-q", "-m", "baseline"], { cwd: c24 });
+      const rec24 = runAction(c24, "record");
+      NodeFS.writeFileSync(
+        NodePath.join(c24, "src/lib.rs"),
+        NodeFS.readFileSync(NodePath.join(c24, "src/lib.rs"), "utf-8").replace(
+          "#[cfg(strict)] { return 1; }",
+          "#[cfg(strict)] { return 99; }",
+        ),
+      );
+      const gt24 = runGroundTruthCargo(c24);
+      const sel24 = runAction(c24, "select");
+      const ok24 = rec24.exitCode === 0 && gt24.exitCode !== 0 && sel24.exitCode !== 0;
+      if (ok24) {
+        passed++;
+        process.stdout.write(`PASS 24_cargo_config_rustflags_preserved (fail=true)\n`);
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 24_cargo_config_rustflags_preserved: rec=${rec24.exitCode} gt=${gt24.exitCode} sel=${sel24.exitCode}\n${sel24.stdout}\n`,
+        );
+      }
+
+      // Case 25: Integration submodule tests/common/mod.rs pub const edit AND new #[test] caught
+      extraTotal++;
+      const c25 = NodePath.join(advRoot, "c25_int_submod");
+      write(
+        c25,
+        "Cargo.toml",
+        `[package]\nname = "sub_crate"\nversion = "0.1.0"\nedition = "2021"\n`,
+      );
+      write(c25, "src/lib.rs", "pub fn id(x: i32) -> i32 { x }\n");
+      write(c25, "tests/common/mod.rs", "pub const EXPECTED: i32 = 7;\n");
+      write(
+        c25,
+        "tests/api.rs",
+        "mod common;\n#[test] fn uses_const() { assert_eq!(sub_crate::id(7), common::EXPECTED); }\n",
+      );
+      write(c25, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c25, stdio: "ignore" });
+      execFileSync("git", ["init", "-q"], { cwd: c25 });
+      execFileSync("git", ["config", "user.email", "gauntlet@sfci.local"], { cwd: c25 });
+      execFileSync("git", ["config", "user.name", "sfci"], { cwd: c25 });
+      execFileSync("git", ["add", "."], { cwd: c25 });
+      execFileSync("git", ["commit", "-q", "-m", "baseline"], { cwd: c25 });
+      const rec25 = runAction(c25, "record");
+      // 25a: mutate pub const EXPECTED in tests/common/mod.rs
+      write(c25, "tests/common/mod.rs", "pub const EXPECTED: i32 = 99;\n");
+      const gt25a = runGroundTruthCargo(c25);
+      const sel25a = runAction(c25, "select");
+      // 25b: restore const and add a new failing #[test] inside tests/common/mod.rs
+      write(
+        c25,
+        "tests/common/mod.rs",
+        "pub const EXPECTED: i32 = 7;\n#[test] fn added_in_submod() { assert_eq!(1, 2); }\n",
+      );
+      const gt25b = runGroundTruthCargo(c25);
+      const sel25b = runAction(c25, "select");
+      const ok25 =
+        rec25.exitCode === 0 &&
+        gt25a.exitCode !== 0 &&
+        sel25a.exitCode !== 0 &&
+        gt25b.exitCode !== 0 &&
+        sel25b.exitCode !== 0 &&
+        parseCargoFailed(`${sel25b.stdout}\n${sel25b.stderr}`).includes("common::added_in_submod");
+      if (ok25) {
+        passed++;
+        process.stdout.write(`PASS 25_integration_submodule_const_and_new_test_caught (fail=true)\n`);
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 25_integration_submodule_const_and_new_test_caught: a=(${gt25a.exitCode},${sel25a.exitCode}) b=(${gt25b.exitCode},${sel25b.exitCode})\n${sel25b.stdout}\n`,
+        );
+      }
+
+      // Case 26: #[ignore] test is never admitted to passing result cache, AND child process
+      // under SFCI_DISABLE_STRACE=1 never overwrites parent .profraw edges
+      extraTotal++;
+      const c26 = NodePath.join(advRoot, "c26_ignore_and_child");
+      write(
+        c26,
+        "Cargo.toml",
+        `[package]\nname = "child_crate"\nversion = "0.1.0"\nedition = "2021"\n`,
+      );
+      write(
+        c26,
+        "src/lib.rs",
+        [
+          "pub fn other() -> i32 { 10 }",
+          "pub fn msg() -> &'static str { \"ok\" }",
+          "#[cfg(test)]",
+          "mod tests {",
+          "    use super::*;",
+          "    #[ignore] #[test] fn deferred() { panic!(\"must never be cached passing\"); }",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      write(
+        c26,
+        "src/main.rs",
+        "fn main() { println!(\"{}\", child_crate::msg()); }\n",
+      );
+      write(
+        c26,
+        "tests/cli.rs",
+        [
+          "use std::process::Command;",
+          "#[test] fn runs_cli_and_other() {",
+          "    assert_eq!(child_crate::other(), 10);",
+          "    let out = Command::new(env!(\"CARGO_BIN_EXE_child_crate\")).output().unwrap();",
+          "    assert!(String::from_utf8_lossy(&out.stdout).contains(\"ok\"));",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      write(c26, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c26, stdio: "ignore" });
+      execFileSync("git", ["init", "-q"], { cwd: c26 });
+      execFileSync("git", ["config", "user.email", "gauntlet@sfci.local"], { cwd: c26 });
+      execFileSync("git", ["config", "user.name", "sfci"], { cwd: c26 });
+      execFileSync("git", ["add", "."], { cwd: c26 });
+      execFileSync("git", ["commit", "-q", "-m", "baseline"], { cwd: c26 });
+      const rec26 = runAction(c26, "record", { SFCI_DISABLE_STRACE: "1" });
+      // Verify #[ignore] test was NOT stored in results.sqlite as passing
+      const graph26 = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(c26, ".sfci/graph.json"), "utf-8"),
+      );
+      const ignoredRec = (graph26.tests ?? []).find(
+        (t: { id?: string; skipped?: boolean }) => t.id === "child_crate::lib::tests::deferred",
+      );
+      // Break other() -> runs_cli_and_other MUST still be caught even with SFCI_DISABLE_STRACE=1!
+      NodeFS.writeFileSync(
+        NodePath.join(c26, "src/lib.rs"),
+        NodeFS.readFileSync(NodePath.join(c26, "src/lib.rs"), "utf-8").replace(
+          "pub fn other() -> i32 { 10 }",
+          "pub fn other() -> i32 { 99 }",
+        ),
+      );
+      const gt26 = runGroundTruthCargo(c26);
+      const sel26 = runAction(c26, "select", { SFCI_DISABLE_STRACE: "1" });
+      const ok26 =
+        rec26.exitCode === 0 &&
+        ignoredRec?.skipped === true &&
+        gt26.exitCode !== 0 &&
+        sel26.exitCode !== 0 &&
+        parseCargoFailed(`${sel26.stdout}\n${sel26.stderr}`).includes("runs_cli_and_other");
+      if (ok26) {
+        passed++;
+        process.stdout.write(`PASS 26_ignore_not_cached_and_child_profraw_isolated (fail=true)\n`);
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 26_ignore_not_cached_and_child_profraw_isolated: ignoredRec=${JSON.stringify(ignoredRec)} gt=${gt26.exitCode} sel=${sel26.exitCode}\n${sel26.stdout}\n`,
+        );
+      }
+    } finally {
+      NodeFS.rmSync(advRoot, { recursive: true, force: true });
+    }
+
     const total = cases.length + 1 + extraTotal;
     process.stdout.write(
       `\nRust Gauntlet Summary: ${passed}/${total} passed, ${misses} misses, ${vacuous} vacuous, ${precisionFailures} precision failures.\n`,

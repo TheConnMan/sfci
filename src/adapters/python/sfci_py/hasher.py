@@ -99,20 +99,106 @@ def hash_python_source(source: str, filename: str = "<string>") -> dict:
     }
 
 
+def _is_immutable_py_expr(node: ast.AST | None) -> bool:
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (str, int, float, bool, bytes, type(None)))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not, ast.Invert)):
+        return _is_immutable_py_expr(node.operand)
+    if isinstance(node, ast.Tuple):
+        return all(_is_immutable_py_expr(e) for e in node.elts)
+    return False
+
+
+def _has_fixture_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        for sub in ast.walk(dec):
+            if isinstance(sub, ast.Name) and "fixture" in sub.id.lower():
+                return True
+            if isinstance(sub, ast.Attribute) and "fixture" in sub.attr.lower():
+                return True
+    return False
+
+
+def _fn_uses_global_or_nonlocal(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, (ast.Global, ast.Nonlocal)):
+            return True
+    return False
+
+
+def _collect_external_name_refs(tree: ast.Module) -> dict[str, int]:
+    """Count every Name load, Attribute name, and function parameter name across the AST."""
+    counts: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            counts[node.id] = counts.get(node.id, 0) + 1
+        elif isinstance(node, ast.Attribute):
+            counts[node.attr] = counts.get(node.attr, 0) + 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            all_args = [
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+            ]
+            if node.args.vararg is not None:
+                all_args.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                all_args.append(node.args.kwarg)
+            for arg in all_args:
+                counts[arg.arg] = counts.get(arg.arg, 0) + 1
+    return counts
+
+
+def _collect_own_refs(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            counts[node.id] = counts.get(node.id, 0) + 1
+        elif isinstance(node, ast.Attribute):
+            counts[node.attr] = counts.get(node.attr, 0) + 1
+    return counts
+
+
 def hash_python_test_file(source: str, filename: str = "<string>") -> dict | None:
     """Decompose a Python test file into a shared skeleton plus per-test normalized AST bodies.
 
-    Non-test helpers, fixtures, imports, constants, decorators, and test headers/order stay in
-    `skeleton` so editing any shared setup fails open to the file while editing a single test
-    body invalidates only that test. Returns None on duplicate test names or when no static
-    test functions are present.
+    Soundness fail-open rules:
+    1. Bails out (returns None) if any module-level or test-class-level assignment binds a
+       mutable/non-literal value (lists, dicts, sets, objects, calls), or if any test uses
+       `global` / `nonlocal`, because sibling tests can share mutable state across execution order.
+    2. Keeps any `test*` function in `skeleton` when it carries a fixture decorator OR its name is
+       referenced anywhere outside its own body (fixture injection, helper call `test_a()`, etc.).
+    3. Returns None on duplicate test names or when zero isolated test bodies remain.
     """
     tree = ast.parse(source, filename=filename)
+    total_refs = _collect_external_name_refs(tree)
     skeleton: list[str] = []
     bodies: dict[str, str] = {}
 
+    def is_referenced_elsewhere(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        own = _collect_own_refs(fn).get(fn.name, 0)
+        return total_refs.get(fn.name, 0) > own
+
+    def stmt_is_mutable_binding(stmt: ast.stmt) -> bool:
+        if isinstance(stmt, ast.Assign):
+            return not _is_immutable_py_expr(stmt.value)
+        if isinstance(stmt, ast.AnnAssign):
+            return stmt.value is not None and not _is_immutable_py_expr(stmt.value)
+        if isinstance(stmt, ast.AugAssign):
+            return True
+        return False
+
     for stmt in tree.body:
+        if stmt_is_mutable_binding(stmt):
+            return None
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("test"):
+            if _fn_uses_global_or_nonlocal(stmt):
+                return None
+            if _has_fixture_decorator(stmt) or is_referenced_elsewhere(stmt):
+                skeleton.append(_dump(stmt))
+                continue
             if stmt.name in bodies:
                 return None
             skeleton.append(f"test_hdr:{_fn_header(stmt)}")
@@ -125,7 +211,14 @@ def hash_python_test_file(source: str, filename: str = "<string>") -> dict | Non
             doc = ast.get_docstring(stmt, clean=False)
             member_skel: list[str] = []
             for member in stmt.body:
+                if stmt_is_mutable_binding(member):
+                    return None
                 if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name.startswith("test"):
+                    if _fn_uses_global_or_nonlocal(member):
+                        return None
+                    if _has_fixture_decorator(member) or is_referenced_elsewhere(member):
+                        member_skel.append(_dump(member))
+                        continue
                     key = f"{stmt.name}.{member.name}"
                     if key in bodies:
                         return None
@@ -256,7 +349,29 @@ def self_test() -> None:
     assert tb_edit_helper is not None
     assert tb_edit_helper["skeleton"] != tb0["skeleton"]
 
-    print("sfci python hasher self-test passed (13/13 invariants).")
+    fix_a = (
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def test_user():\n    return 'v1'\n"
+        "def test_consumer(test_user):\n    assert test_user == 'v1'\n"
+    )
+    fb0 = hash_python_test_file(fix_a)
+    fb1 = hash_python_test_file(fix_a.replace("return 'v1'", "return 'v2'"))
+    assert fb0 is not None and fb1 is not None
+    assert "test_user" not in fb0["bodies"]
+    assert fb0["skeleton"] != fb1["skeleton"]
+
+    call_a = "def test_a():\n    return 1\ndef test_b():\n    assert test_a() == 1\n"
+    cb0 = hash_python_test_file(call_a)
+    cb1 = hash_python_test_file(call_a.replace("return 1", "return 2"))
+    assert cb0 is not None and cb1 is not None
+    assert "test_a" not in cb0["bodies"]
+    assert cb0["skeleton"] != cb1["skeleton"]
+
+    mut_src = "STATE = {}\ndef test_a():\n    STATE['x'] = 1\ndef test_b():\n    assert not STATE\n"
+    assert hash_python_test_file(mut_src) is None
+
+    print("sfci python hasher self-test passed (16/16 invariants).")
 
 
 if __name__ == "__main__":

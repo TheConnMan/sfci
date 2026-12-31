@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -110,5 +111,52 @@ describe("Rust LLVM -C instrument-coverage pure-TS reader", () => {
     assert.equal(t1.skeleton, t2.skeleton);
     assert.notEqual(t1.bodies["a"], t2.bodies["a"]);
     assert.equal(t1.bodies["b"], t2.bodies["b"]);
+
+    // Generic Rust v0 instantiation `I <path> <generic-args> E` must attribute to `apply`, NOT `helper`
+    const genSym = extractRustSymbolSegments("_RINvCs1234_7mycrate5applyFNvB2_6helperE");
+    assert.deepEqual(genSym.segments, ["mycrate", "apply"]);
+    assert.ok(!genSym.segments.includes("helper"));
+  });
+
+  it("parses synthetic LLVM raw profile v9 (112-byte header) cleanly", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-profraw-v9-"));
+    try {
+      const nameStr = "_RNvCs1234_7mycrate3foo";
+      const nameBuf = Buffer.from(nameStr, "utf-8");
+      const nameRef = NodeCrypto.createHash("md5").update(nameBuf).digest().readBigUInt64LE(0);
+
+      // Build minimal valid v9 .profraw: 112-byte header + 64-byte Data + 8-byte Counter + Names
+      const namesPayload = Buffer.concat([Buffer.from([nameBuf.length, 0]), nameBuf]);
+      const buf = Buffer.alloc(112 + 64 + 8 + namesPayload.length);
+      buf.writeBigUInt64LE(0xff6c70726f667281n, 0); // Magic
+      buf.writeBigUInt64LE(9n, 8); // Version 9
+      buf.writeBigUInt64LE(0n, 16); // BinaryIdsSize
+      buf.writeBigUInt64LE(1n, 24); // NumData
+      buf.writeBigUInt64LE(0n, 32); // PaddingBeforeCounters
+      buf.writeBigUInt64LE(1n, 40); // NumCounters
+      buf.writeBigUInt64LE(0n, 48); // PaddingAfterCounters
+      buf.writeBigUInt64LE(0n, 56); // NumBitmapBytes
+      buf.writeBigUInt64LE(0n, 64); // PaddingAfterBitmapBytes
+      buf.writeBigUInt64LE(BigInt(namesPayload.length), 72); // NamesSize
+      buf.writeBigInt64LE(0n, 80); // CountersDelta
+      // Data record at offset 112 (64 bytes, NumCounters at +48)
+      buf.writeBigUInt64LE(nameRef, 112);
+      buf.writeBigInt64LE(0n, 112 + 16); // CounterPtr
+      buf.writeUInt32LE(1, 112 + 48); // NumCounters = 1
+      // Counter[0] at offset 176
+      buf.writeBigUInt64LE(5n, 176);
+      // Names at offset 184
+      namesPayload.copy(buf, 184);
+
+      const v9Path = NodePath.join(dir, "v9.profraw");
+      NodeFS.writeFileSync(v9Path, buf);
+      const res = parseExecutedRustFunctions(v9Path, {
+        filesByNameRef: new Map([[nameRef, ["src/lib.rs"]]]),
+      });
+      assert.ok(res && res.length === 1);
+      assert.equal(res[0]?.mangledName, nameStr);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

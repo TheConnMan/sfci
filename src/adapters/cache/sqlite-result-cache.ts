@@ -37,6 +37,7 @@ function parseTestRecord(raw: unknown): TestRecord | undefined {
   const envKeys = raw["envKeys"];
   const dirReads = raw["dirReads"];
   const unskippable = raw["unskippable"];
+  const skipped = raw["skipped"];
   if (
     typeof id !== "string" ||
     typeof file !== "string" ||
@@ -47,7 +48,8 @@ function parseTestRecord(raw: unknown): TestRecord | undefined {
     !isStringArray(assets) ||
     !isStringArray(envKeys) ||
     !isStringArray(dirReads) ||
-    typeof unskippable !== "boolean"
+    typeof unskippable !== "boolean" ||
+    (skipped !== undefined && typeof skipped !== "boolean")
   ) {
     return undefined;
   }
@@ -62,6 +64,7 @@ function parseTestRecord(raw: unknown): TestRecord | undefined {
     envKeys,
     dirReads,
     unskippable,
+    ...(skipped ? { skipped: true } : {}),
   };
 }
 
@@ -117,8 +120,16 @@ export function validateResultCacheEntry(raw: unknown): ResultCacheEntry | undef
   ) {
     return undefined;
   }
-  // Never admit unskippable entries into or out of the cache
-  if (record.unskippable) return undefined;
+  // Never admit unskippable, skipped/ignored, or identity-mismatched entries into or out of the cache
+  if (
+    record.unskippable ||
+    record.skipped ||
+    record.id !== testId ||
+    record.file !== file ||
+    record.name !== name
+  ) {
+    return undefined;
+  }
   return {
     closureDigest,
     language,

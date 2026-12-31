@@ -821,4 +821,150 @@ describe("mergeDistributedTraces", () => {
     assert.equal(merged.find((t) => t.id === "B")?.unskippable, true);
     assert.equal(merged.find((t) => t.id === "B")?.unskippableReason, "external-socket");
   });
+
+  it("propagates tokenless server_request dbWrites across distinct servers sharing a dbInstanceId", () => {
+    const tests = [makeTest("a"), makeTest("b")];
+    const tokenMap: TokenMap = {
+      ta: { testId: "a", workerId: "w0", order: 1, startedAtMs: 10, endedAtMs: 20 },
+      tb: { testId: "b", workerId: "w0", order: 2, startedAtMs: 30, endedAtMs: 40 },
+    };
+    const spans: TraceSpan[] = [
+      { kind: "server_boot", serverId: "srv-a", host: "127.0.0.1", port: 4301 },
+      { kind: "server_boot", serverId: "srv-b", host: "127.0.0.1", port: 4302 },
+      {
+        kind: "server_request",
+        serverId: "srv-a",
+        host: "127.0.0.1",
+        port: 4301,
+        reqId: "ra",
+        testToken: "ta",
+        completed: true,
+        startedAtMs: 10,
+        endedAtMs: 20,
+      },
+      {
+        kind: "server_request",
+        serverId: "srv-a",
+        host: "127.0.0.1",
+        port: 4301,
+        completed: true,
+        startedAtMs: 25,
+        endedAtMs: 26,
+        modules: ["srv/seed.ts"],
+        functions: ["srv/seed.ts::seed"],
+        dbWrites: ["pg:x/app::users"],
+      },
+      {
+        kind: "server_request",
+        serverId: "srv-b",
+        host: "127.0.0.1",
+        port: 4302,
+        reqId: "rb",
+        testToken: "tb",
+        completed: true,
+        startedAtMs: 31,
+        endedAtMs: 33,
+        dbReads: ["pg:x/app::users"],
+      },
+    ];
+    const clientReqs: ClientRequestRecord[] = [
+      {
+        testToken: "ta",
+        reqId: "ra",
+        host: "127.0.0.1",
+        port: 4301,
+        startedAtMs: 10,
+        endedAtMs: 20,
+      },
+      {
+        testToken: "tb",
+        reqId: "rb",
+        host: "127.0.0.1",
+        port: 4302,
+        startedAtMs: 31,
+        endedAtMs: 33,
+      },
+    ];
+
+    const merged = mergeDistributedTraces(tests, spans, clientReqs, tokenMap);
+    const b = merged.find((t) => t.id === "b");
+    assert.ok(b);
+    assert.ok(b.modules.includes("srv/seed.ts"));
+    assert.ok(b.functions.includes("srv/seed.ts::seed"));
+    assert.equal(b.unskippable, true);
+    assert.equal(b.unskippableReason, "unattributed-request");
+  });
+
+  it("propagates server_boot and background_frame dbWrites on uncontacted servers to readers sharing dbInstanceId", () => {
+    const mergedBoot = mergeDistributedTraces(
+      [makeTest("b")],
+      [
+        {
+          kind: "server_boot",
+          serverId: "srv-uncontacted",
+          host: "127.0.0.1",
+          port: 4401,
+          modules: ["srv/boot_seed.ts"],
+          functions: ["srv/boot_seed.ts::seed"],
+          dbWrites: ["pg:x/app::users"],
+        },
+        { kind: "server_boot", serverId: "srv-b", host: "127.0.0.1", port: 4402 },
+        {
+          kind: "server_request",
+          serverId: "srv-b",
+          host: "127.0.0.1",
+          port: 4402,
+          reqId: "rb",
+          testToken: "tb",
+          completed: true,
+          startedAtMs: 30,
+          endedAtMs: 35,
+          dbReads: ["pg:x/app::users"],
+        },
+      ],
+      [{ testToken: "tb", reqId: "rb", host: "127.0.0.1", port: 4402 }],
+      { tb: { testId: "b", workerId: "w0", order: 1 } },
+    );
+    const bBoot = mergedBoot.find((t) => t.id === "b");
+    assert.ok(bBoot);
+    assert.ok(bBoot.modules.includes("srv/boot_seed.ts"));
+    assert.ok(bBoot.functions.includes("srv/boot_seed.ts::seed"));
+
+    const mergedBg = mergeDistributedTraces(
+      [makeTest("b")],
+      [
+        { kind: "server_boot", serverId: "srv-uncontacted", host: "127.0.0.1", port: 4401 },
+        { kind: "server_boot", serverId: "srv-b", host: "127.0.0.1", port: 4402 },
+        {
+          kind: "background_frame",
+          serverId: "srv-uncontacted",
+          hasRepoCode: true,
+          startedAtMs: 15,
+          endedAtMs: 16,
+          modules: ["srv/bg.ts"],
+          dbWrites: ["pg:x/app::users"],
+          mutatesState: true,
+        },
+        {
+          kind: "server_request",
+          serverId: "srv-b",
+          host: "127.0.0.1",
+          port: 4402,
+          reqId: "rb",
+          testToken: "tb",
+          completed: true,
+          startedAtMs: 30,
+          endedAtMs: 35,
+          dbReads: ["pg:x/app::users"],
+        },
+      ],
+      [{ testToken: "tb", reqId: "rb", host: "127.0.0.1", port: 4402 }],
+      { tb: { testId: "b", workerId: "w0", order: 1 } },
+    );
+    const bBg = mergedBg.find((t) => t.id === "b");
+    assert.ok(bBg);
+    assert.ok(bBg.modules.includes("srv/bg.ts"));
+    assert.equal(bBg.unskippable, true);
+    assert.equal(bBg.unskippableReason, "background-worker");
+  });
 });

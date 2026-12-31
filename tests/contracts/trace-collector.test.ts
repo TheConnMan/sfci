@@ -570,6 +570,79 @@ describe("cli.ts merge-e2e bridge", () => {
     }
   });
 
+  it("taints all tests when a scrubbed span's server or token cannot be attributed", () => {
+    const cliPath = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+    const variants: Array<Record<string, unknown>> = [
+      {
+        kind: "db_event",
+        serverId: "srv-orphan",
+        dbInstanceId: "postgres://admin:pw12345@127.0.0.1:5432/app",
+        operation: "read",
+        tables: ["users"],
+      },
+      {
+        kind: "db_event",
+        testToken: "tok-unknown",
+        dbInstanceId: "postgres://admin:pw12345@127.0.0.1:5432/app",
+        operation: "read",
+        tables: ["users"],
+      },
+    ];
+    for (const [index, span] of variants.entries()) {
+      const dir = makeTmpDir(`sfci-merge-e2e-orphan-${index}-`);
+      try {
+        const spansDir = NodePath.join(dir, "spans");
+        NodeFS.mkdirSync(spansDir, { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(spansDir, "9101.ndjson"),
+          `${JSON.stringify(span)}\n`,
+          "utf-8",
+        );
+        const testsPath = NodePath.join(dir, "tests.json");
+        const outPath = NodePath.join(dir, "merged.json");
+        NodeFS.writeFileSync(
+          testsPath,
+          JSON.stringify({
+            tests: [
+              {
+                id: "t1",
+                file: "tests/a.spec.ts",
+                name: "a",
+                durationMs: 10,
+                modules: [],
+                functions: [],
+                assets: [],
+                envKeys: [],
+                dirReads: [],
+                unskippable: false,
+              },
+            ],
+            clientRequests: [],
+            tokenMap: {},
+          }),
+          "utf-8",
+        );
+        const run = spawnSync(
+          process.execPath,
+          [cliPath, "merge-e2e", "--tests", testsPath, "--spans-dir", spansDir, "--out", outPath],
+          { encoding: "utf-8" },
+        );
+        assert.equal(run.status, 0, run.stderr);
+        const payload: unknown = JSON.parse(NodeFS.readFileSync(outPath, "utf-8"));
+        assert.ok(isRecord(payload));
+        assert.equal(payload["scrubbed"], true);
+        const mergedTests = payload["tests"];
+        assert.ok(Array.isArray(mergedTests));
+        const t1 = mergedTests.find((t) => isRecord(t) && t["id"] === "t1");
+        assert.ok(isRecord(t1));
+        assert.equal(t1["unskippable"], true);
+        assert.equal(t1["unskippableReason"], "redacted-secret");
+      } finally {
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("errors on a malformed client request instead of silently discarding it", () => {
     const dir = makeTmpDir("sfci-merge-e2e-bad-req-");
     try {

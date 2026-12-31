@@ -794,6 +794,62 @@ describe("SourceMapResolverPort contract: VlqSourceMapResolver", () => {
       repo.cleanup();
     }
   });
+
+  it("pins segments that point at the export keyword and fails open when unpinnable", () => {
+    const repo = makeRepo();
+    try {
+      const utilCode =
+        "export function add(a: number, b: number) { return a + b; }\n" +
+        "export function other() { return 2; }\n";
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/util.ts"), utilCode);
+      const bundleCode = "function a(n,r){return n+r}function o(){return 2}";
+      const mappings = buildMappings([
+        [
+          { genCol: 0, src: 0, origLine: 0, origCol: 0 },
+          { genCol: 27, src: 0, origLine: 1, origCol: 0 },
+        ],
+      ]);
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["../src/util.ts"],
+        names: [],
+        mappings,
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [
+          { startOffset: 0, endOffset: 27, functionName: "a" },
+          { startOffset: 27, endOffset: bundleCode.length, functionName: "o" },
+        ],
+      });
+      assert.deepEqual(res.modules, ["src/util.ts"]);
+      assert.deepEqual(res.functions, ["src/util.ts::add", "src/util.ts::other"]);
+      assert.equal(res.missingSourcemap, false);
+
+      // A named range whose only segment points at a declaration with no
+      // pinnable symbol on its line fails open per file with the sentinel.
+      const constMap = JSON.stringify({
+        version: 3,
+        sources: ["../src/constants.ts"],
+        names: [],
+        mappings: buildMappings([[{ genCol: 0, src: 0, origLine: 0, origCol: 0 }]]),
+      });
+      const unpinnable = resolver.resolve({
+        bundleCode: "function a(){return 42}",
+        bundlePath: "dist/app.js",
+        sourceMapText: constMap,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ startOffset: 0, endOffset: 10, functionName: "a" }],
+      });
+      assert.deepEqual(unpinnable.functions, [`src/constants.ts::${UNMAPPED_SYMBOL}`]);
+    } finally {
+      repo.cleanup();
+    }
+  });
 });
 
 describe("SourceMapResolverPort contract: FakeSourceMapResolver", () => {

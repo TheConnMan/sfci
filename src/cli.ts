@@ -492,18 +492,24 @@ async function cmdMergeE2e(args: string[]): Promise<number> {
     );
   }
   const scrubbedTestIds = new Set<string>();
+  let scrubbedOrphaned = collection.scrubbedUnattributed;
   for (const token of collection.scrubbedTestTokens) {
     const testId = resolveTokenTestId(tokenMap, token);
     if (testId !== undefined) scrubbedTestIds.add(testId);
+    else scrubbedOrphaned = true;
   }
   if (scrubbedTestIds.size > 0) applyTaint(tests, scrubbedTestIds, "redacted-secret");
   for (const serverId of collection.scrubbedServerIds) {
     const contacted = contacts.get(serverId);
     if (contacted !== undefined && contacted.size > 0) {
       applyTaint(tests, contacted, "redacted-secret");
+    } else {
+      scrubbedOrphaned = true;
     }
   }
-  if (collection.scrubbedUnattributed) {
+  // Mirror the incomplete-trace fallback: a scrubbed payload whose server or
+  // token cannot be attributed to any test taints every test fail-open.
+  if (scrubbedOrphaned) {
     applyTaint(tests, undefined, "redacted-secret");
   }
 

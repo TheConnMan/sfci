@@ -566,8 +566,33 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
         forwardEnd > clamped
           ? this.hasher.resolveSymbolAtRange(origCode, clamped, forwardEnd, rel, v8FunctionName)
           : "<module>";
-      if (forward !== "<module>" || v8FunctionName !== undefined || clamped === 0) return forward;
-      return this.hasher.resolveSymbolAtRange(origCode, clamped - 1, clamped, rel, undefined);
+      if (forward !== "<module>") return forward;
+      if (v8FunctionName === "<instance_members_initializer>") return forward;
+      if (clamped > 0) {
+        const backward = this.hasher.resolveSymbolAtRange(
+          origCode,
+          clamped - 1,
+          clamped,
+          rel,
+          undefined,
+        );
+        if (backward !== "<module>") return backward;
+      }
+      // Governing segments often point at the `export` keyword (col 0) before
+      // the declaration span begins. Probe word starts later on the same line
+      // (for example `function` in `export function add`) before giving up.
+      const newlineIdx = origCode.indexOf("\n", clamped);
+      const lineEnd = newlineIdx === -1 ? origCode.length : newlineIdx;
+      let probes = 0;
+      for (let i = clamped + 1; i < lineEnd && probes < 8; i++) {
+        const ch = origCode[i] ?? "";
+        const isWordStart = /[A-Za-z_$]/.test(ch) && !/[A-Za-z0-9_$]/.test(origCode[i - 1] ?? " ");
+        if (!isWordStart) continue;
+        probes += 1;
+        const probed = this.hasher.resolveSymbolAtRange(origCode, i, i + 1, rel, undefined);
+        if (probed !== "<module>") return probed;
+      }
+      return "<module>";
     };
 
     const ranges = req.executedRanges ?? [];
@@ -603,6 +628,17 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
         const symbol = resolvePoint(origCode, origOffset, rel, range.functionName);
         if (symbol !== "<module>") {
           functions.add(`${rel}::${symbol}`);
+        } else if (
+          range.functionName !== undefined &&
+          range.functionName !== "" &&
+          range.functionName !== "<instance_members_initializer>"
+        ) {
+          // A named executed function whose segment still cannot pin to a
+          // canonical symbol must fail open per file instead of dropping.
+          functions.add(`${rel}::${UNMAPPED_SYMBOL}`);
+          diagnostics.push(
+            `${rel}: executed segment could not pin a symbol; failing open per file`,
+          );
         }
       }
     }

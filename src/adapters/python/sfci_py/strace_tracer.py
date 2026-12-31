@@ -266,7 +266,7 @@ def load_verified_server_pids(trace_collector_dir: Path, expected_nonce: str) ->
                     and nonce_val
                     and hmac.compare_digest(nonce_val, expected_nonce)
                     and (isinstance(pid_val, int) or (isinstance(pid_val, str) and pid_val.isdigit()))
-                    and entry.stem == str(pid_val)
+                    and (not entry.stem.isdigit() or entry.stem == str(pid_val))
                 ):
                     file_pids.add(str(pid_val))
         if not corrupt:
@@ -331,7 +331,7 @@ def load_complete_server_pids(
                     and nonce_val
                     and hmac.compare_digest(nonce_val, expected_nonce)
                     and (isinstance(pid_val, int) or (isinstance(pid_val, str) and pid_val.isdigit()))
-                    and entry.stem == str(pid_val)
+                    and (not entry.stem.isdigit() or entry.stem == str(pid_val))
                 ):
                     boot_pid = str(pid_val)
             elif kind == "server_request":
@@ -427,11 +427,18 @@ def reconcile_loopback_sockets(
         key = (str(pid), _norm_loopback_host(host), int(port))
         strace_counts[key] = strace_counts.get(key, 0) + 1
 
+    # Endpoint-wide taint: if ANY caller to (host, port) has an uncovered raw connect
+    # or an unhooked socket_event, NEVER release external-socket for ANY caller on (host, port).
+    tainted_endpoints: set[tuple[str, int]] = set(unhooked_endpoints)
+    for (pid, host, port), count in strace_counts.items():
+        if hooked_counts.get((pid, host, port), 0) < count:
+            tainted_endpoints.add((host, port))
+
     unhooked_events: list[dict[str, Any]] = []
     for (pid, host, port), count in sorted(strace_counts.items()):
-        if (host, port) in unhooked_endpoints or hooked_counts.get((pid, host, port), 0) < count:
-            missing = max(1, count - hooked_counts.get((pid, host, port), 0))
-            for _ in range(missing):
+        if (host, port) in tainted_endpoints:
+            emit_count = max(1, count - hooked_counts.get((pid, host, port), 0))
+            for _ in range(emit_count):
                 unhooked_events.append(
                     {
                         "kind": "socket_event",
@@ -1498,12 +1505,18 @@ def merge_strace_into_graph(
         defer_loopback_sockets=defer_loopback_sockets,
     )
     if defer_loopback_sockets:
+        all_deferred: list[tuple[str, str, int]] = []
         for io_data in per_scope.values():
-            deferred = io_data.get("deferredLoopbackConnects") or ()
-            if deferred:
-                all_covered, _ = reconcile_loopback_sockets(deferred, eff_collector_dir)
-                if not all_covered:
-                    io_data["unskippable"] = True
+            all_deferred.extend(io_data.get("deferredLoopbackConnects") or ())
+        if all_deferred:
+            all_covered, unhooked_evs = reconcile_loopback_sockets(all_deferred, eff_collector_dir)
+            if not all_covered:
+                tainted_eps = {(_norm_loopback_host(str(e["host"])), int(e["port"])) for e in unhooked_evs}
+                for io_data in per_scope.values():
+                    for _, h, p in io_data.get("deferredLoopbackConnects") or ():
+                        if (_norm_loopback_host(h), int(p)) in tainted_eps:
+                            io_data["unskippable"] = True
+                            break
     graph = decode_graph_string_table(json.loads(graph_path.read_text(encoding="utf-8")))
 
     test_markers: dict[str, str] = marker_meta.get("tests", {})

@@ -88,6 +88,7 @@ IGNORED_ENV_KEYS = {
     "PYREPL_TRACE",
     "SFCI_HMAC_KEY",
     "SFCI_HMAC_TRACKED_ENV_KEYS",
+    "SFCI_INPUT_HMAC_TRACKED_ENV_KEYS",
     "SFCI_GIT_ROOT",
     "SFCI_REPO_ROOT",
     "SFCI_SCOPE_ROOT",
@@ -146,8 +147,15 @@ _MIN_HMAC_KEY_BYTES = 32
 
 
 def parse_hmac_tracked_env_keys(raw: str | None = None) -> set[str]:
-    """Parse opt-in hmac-tracked-env-keys from SFCI_HMAC_TRACKED_ENV_KEYS."""
-    val = os.environ.get("SFCI_HMAC_TRACKED_ENV_KEYS", "") if raw is None else raw
+    """Parse opt-in hmac-tracked-env-keys from SFCI_HMAC_TRACKED_ENV_KEYS or SFCI_INPUT_HMAC_TRACKED_ENV_KEYS."""
+    if raw is None:
+        val = (
+            os.environ.get("SFCI_HMAC_TRACKED_ENV_KEYS")
+            or os.environ.get("SFCI_INPUT_HMAC_TRACKED_ENV_KEYS")
+            or ""
+        )
+    else:
+        val = raw
     val = val.strip()
     if not val:
         return set()
@@ -177,8 +185,22 @@ class SecretEnvProvenance:
         self._rebuild_ambient_needles()
 
     def _rebuild_ambient_needles(self) -> None:
-        # Strict contract: never exempt any value equal to or containing ANY non-empty ambient env value.
-        vals = {v for v in self._ambient.values() if v}
+        # Strict contract: never exempt any value equal to or containing ANY non-empty ambient env
+        # value (excluding only OS/harness noise keys like SHLVL=1 or PYTHONDONTWRITEBYTECODE=1;
+        # SFCI_HMAC_KEY and all app/secret env keys are always included).
+        vals: set[str] = set()
+        for k, v in self._ambient.items():
+            if not v:
+                continue
+            if k != "SFCI_HMAC_KEY" and (
+                k in IGNORED_ENV_KEYS
+                or k.startswith(IGNORED_ENV_PREFIXES)
+                or k.startswith("SFCI_TRACE_")
+                or k in RUNTIME_ENV_KEYS
+                or k.startswith(RUNTIME_ENV_PREFIXES)
+            ):
+                continue
+            vals.add(v)
         self._ambient_values = sorted(vals, key=len, reverse=True)
 
     def record_write(self, key: str, value: str, from_tracked_repo_file: bool) -> None:
@@ -403,7 +425,7 @@ def _collect_secret_needles() -> list[tuple[str, str]]:
     for k, v in os.environ.items():
         if not v:
             continue
-        if k == "SFCI_HMAC_TRACKED_ENV_KEYS":
+        if k in ("SFCI_HMAC_TRACKED_ENV_KEYS", "SFCI_INPUT_HMAC_TRACKED_ENV_KEYS"):
             continue
         is_hmac = k == "SFCI_HMAC_KEY"
         if not is_hmac and not is_secret_env_key(k):
@@ -1262,6 +1284,32 @@ class PythonTracer:
             f = f.f_back
         return False
 
+    def _env_write_caller_is_repo_code(self) -> bool:
+        """True when an os.environ write originates in repo code (including via monkeypatch/mock)."""
+        try:
+            f = sys._getframe(1)
+        except ValueError:
+            return False
+        this_file = __file__
+        depth = 0
+        while f is not None and depth < 40:
+            fn = f.f_code.co_filename
+            depth += 1
+            if fn == this_file:
+                f = f.f_back
+                continue
+            norm = fn.replace("\\", "/")
+            if (
+                norm.endswith("/os.py")
+                or "/_pytest/monkeypatch.py" in norm
+                or norm.endswith("/unittest/mock.py")
+                or "/_collections_abc.py" in norm
+            ):
+                f = f.f_back
+                continue
+            return self._rel_code_filename(fn) is not None
+        return False
+
     def _full_env_caller_is_repo_code(self) -> bool:
         """True when a full-env read originates in repo code.
 
@@ -1721,7 +1769,7 @@ class PythonTracer:
         def hooked_env_setitem(env_self, key, value):
             key_s = key.decode("utf-8", "surrogateescape") if isinstance(key, bytes) else str(key)
             val_s = value.decode("utf-8", "surrogateescape") if isinstance(value, bytes) else str(value)
-            tracer._secret_provenance.record_write(key_s, val_s, tracer._direct_caller_is_repo_code())
+            tracer._secret_provenance.record_write(key_s, val_s, tracer._env_write_caller_is_repo_code())
             return orig_env_setitem(env_self, key, value)
 
         def hooked_env_delitem(env_self, key):

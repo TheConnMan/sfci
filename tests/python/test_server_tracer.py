@@ -218,19 +218,56 @@ class TestServerTracerCore:
                 results = await asyncio.gather(*tasks)
                 assert all(status == 200 for status, _ in results)
 
-                # 2. CORS OPTIONS preflight for x-sfci-test-id / x-sfci-req-id only -> 204
-                st_cors, hdrs_cors = await _send_req(
-                    "OPTIONS",
-                    "/a",
-                    [
-                        (b"origin", b"http://localhost:3000"),
-                        (b"access-control-request-method", b"POST"),
-                        (b"access-control-request-headers", b"x-sfci-test-id, x-sfci-req-id"),
-                    ],
-                )
+                # 2. CORS OPTIONS preflight: app approves localhost:3000 -> merges x-sfci-test-id;
+                # app refuses evil.example (no Access-Control-Allow-Origin) -> NEVER grants origin!
+                async def cors_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
+                    hdrs = dict(scope["headers"])
+                    origin = hdrs.get(b"origin", b"")
+                    if origin == b"http://localhost:3000":
+                        await send({
+                            "type": "http.response.start",
+                            "status": 204,
+                            "headers": [(b"access-control-allow-origin", origin)],
+                        })
+                    else:
+                        await send({"type": "http.response.start", "status": 403, "headers": []})
+                    await send({"type": "http.response.body", "body": b""})
+
+                wrapped_cors = tracer.wrap_asgi_app(cors_asgi)
+
+                async def _send_cors(origin_b: bytes) -> tuple[int, dict[str, str]]:
+                    sent_c: list[dict[str, Any]] = []
+
+                    async def _s(m: dict[str, Any]) -> None:
+                        sent_c.append(m)
+
+                    await wrapped_cors(
+                        {
+                            "type": "http",
+                            "method": "OPTIONS",
+                            "path": "/a",
+                            "query_string": b"",
+                            "headers": [
+                                (b"origin", origin_b),
+                                (b"access-control-request-method", b"POST"),
+                                (b"access-control-request-headers", b"x-sfci-test-id, x-sfci-req-id"),
+                            ],
+                            "server": ("127.0.0.1", 8000),
+                        },
+                        lambda: None,
+                        _s,
+                    )
+                    st = next(m for m in sent_c if m["type"] == "http.response.start")
+                    return st["status"], {k.decode("latin1").lower(): v.decode("latin1") for k, v in st.get("headers", [])}
+
+                st_cors, hdrs_cors = await _send_cors(b"http://localhost:3000")
                 assert st_cors == 204
                 assert "x-sfci-test-id" in hdrs_cors["access-control-allow-headers"].lower()
                 assert hdrs_cors["access-control-allow-origin"] == "http://localhost:3000"
+
+                st_evil, hdrs_evil = await _send_cors(b"http://evil.example")
+                assert st_evil == 403
+                assert "access-control-allow-origin" not in hdrs_evil
 
                 # 3. HEAD /__sfci_flush -> synchronous 204
                 st_flush, _ = await _send_req("HEAD", "/__sfci_flush", [])
@@ -255,7 +292,7 @@ class TestServerTracerCore:
             assert len(boots) == 1
             assert "app_mod.py::boot_helper" in boots[0]["functions"]
 
-            reqs = [s for s in tracer.emitted_spans if s["kind"] == "server_request"]
+            reqs = [s for s in tracer.emitted_spans if s["kind"] == "server_request" and s.get("testToken")]
             assert len(reqs) == 20
             for s in reqs:
                 funcs = set(s.get("functions", ()))
@@ -466,21 +503,27 @@ class TestServerTracerCore:
             assert "__sfci_tid" not in seen_env["QUERY_STRING"]
             assert tracer.static_provenance.get("/static/app.css") == "static/app.css"
 
-            # 2. CORS preflight for x-sfci-test-id only -> 204
-            wrapped(
+            # 2. CORS preflight: app refuses origin (no ACAO) -> must NOT fabricate ACAO!
+            def cors_refusing_wsgi(environ: dict[str, Any], sr: Any) -> list[bytes]:
+                sr("403 Forbidden", [])
+                return [b""]
+
+            w_refuse = tracer.wrap_wsgi_app(cors_refusing_wsgi)
+            w_refuse(
                 {
                     "REQUEST_METHOD": "OPTIONS",
                     "PATH_INFO": "/api",
                     "QUERY_STRING": "",
                     "SERVER_NAME": "127.0.0.1",
                     "SERVER_PORT": "5000",
-                    "HTTP_ORIGIN": "http://localhost:5173",
+                    "HTTP_ORIGIN": "http://evil.example",
                     "HTTP_ACCESS_CONTROL_REQUEST_METHOD": "GET",
                     "HTTP_ACCESS_CONTROL_REQUEST_HEADERS": "x-sfci-test-id",
                 },
                 start_response,
             )
-            assert statuses[-1].startswith("204")
+            assert statuses[-1].startswith("403")
+            assert not any(k.lower() == "access-control-allow-origin" for k, _ in resp_headers[-1])
 
             # 3. HEAD /__sfci_flush -> 204
             wrapped(
@@ -649,12 +692,13 @@ class TestServerTracerCore:
                         {"Origin": "http://localhost:3000", "Access-Control-Request-Headers": "x-sfci-test-id"},
                     )
                 )
-                assert r_cors.status == 204
+                assert r_cors.status == 200
+                assert "Access-Control-Allow-Origin" not in r_cors.headers
                 r_flush = await app._handle(FakeAioReq("HEAD", "/__sfci_flush", {}))
                 assert r_flush.status == 204
 
             asyncio.run(_run())
-            reqs = [s for s in tracer.emitted_spans if s["kind"] == "server_request"]
+            reqs = [s for s in tracer.emitted_spans if s["kind"] == "server_request" and s.get("testToken") == "t-aio"]
             assert len(reqs) == 1
             assert "aio_mod.py::aio_handler" in reqs[0]["functions"]
             assert "aio_mod.py::anyio_worker" in reqs[0]["functions"]
@@ -758,7 +802,14 @@ class TestServerTracerCore:
             # #4 & #17: Post-response task -> background_frame, AND mixed CORS OPTIONS no RecursionError
             async def asgi_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 if scope["method"] == "OPTIONS":
-                    await send({"type": "http.response.start", "status": 200, "headers": [(b"access-control-allow-headers", b"content-type")]})
+                    await send({
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": [
+                            (b"access-control-allow-origin", b"http://localhost:3000"),
+                            (b"access-control-allow-headers", b"content-type"),
+                        ],
+                    })
                     await send({"type": "http.response.body", "body": b""})
                     return
 
@@ -859,6 +910,46 @@ class TestServerTracerCore:
                     sys.modules.pop("httpx", None)
                 else:
                     sys.modules["httpx"] = old_httpx
+
+            # Acceptance fix: hypercorn.utils.load_application wraps CLI-loaded ASGI apps
+            fake_hc = types.ModuleType("hypercorn")
+            fake_hc_utils = types.ModuleType("hypercorn.utils")
+
+            async def _raw_hc_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+                await send({"type": "http.response.start", "status": 404, "headers": []})
+                await send({"type": "http.response.body", "body": b"not found"})
+
+            fake_hc_utils.load_application = lambda target: _raw_hc_app  # type: ignore[attr-defined]
+            old_hc = sys.modules.get("hypercorn")
+            old_hcu = sys.modules.get("hypercorn.utils")
+            sys.modules["hypercorn"] = fake_hc
+            sys.modules["hypercorn.utils"] = fake_hc_utils
+            try:
+                tracer._try_hook_framework("hypercorn.utils")
+                loaded = fake_hc_utils.load_application("app:app")
+                sent_hc: list[dict[str, Any]] = []
+
+                async def _hc_flush() -> None:
+                    async def _s(m: dict[str, Any]) -> None:
+                        sent_hc.append(m)
+
+                    await loaded(
+                        {"type": "http", "method": "HEAD", "path": "/__sfci_flush", "query_string": b"", "headers": []},
+                        lambda: None,
+                        _s,
+                    )
+
+                asyncio.run(_hc_flush())
+                assert sent_hc[0]["status"] == 204
+            finally:
+                if old_hc is None:
+                    sys.modules.pop("hypercorn", None)
+                else:
+                    sys.modules["hypercorn"] = old_hc
+                if old_hcu is None:
+                    sys.modules.pop("hypercorn.utils", None)
+                else:
+                    sys.modules["hypercorn.utils"] = old_hcu
         finally:
             tracer.uninstall()
             sys.modules.pop("test_r1_mod", None)

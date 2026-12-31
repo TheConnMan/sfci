@@ -491,6 +491,32 @@ class ServerTracer:
             f = f.f_back
         return False
 
+    def _env_write_caller_is_repo_code(self) -> bool:
+        """True when an os.environ write originates in repo code (including via monkeypatch/mock)."""
+        try:
+            f = sys._getframe(1)
+        except ValueError:
+            return False
+        this_file = __file__
+        depth = 0
+        while f is not None and depth < 40:
+            fn = f.f_code.co_filename
+            depth += 1
+            if fn == this_file:
+                f = f.f_back
+                continue
+            norm = fn.replace("\\", "/")
+            if (
+                norm.endswith("/os.py")
+                or "/_pytest/monkeypatch.py" in norm
+                or norm.endswith("/unittest/mock.py")
+                or "/_collections_abc.py" in norm
+            ):
+                f = f.f_back
+                continue
+            return self._rel_code_filename(fn) is not None
+        return False
+
     def _full_env_caller_is_repo_code(self) -> bool:
         try:
             f = sys._getframe(1)
@@ -1060,44 +1086,32 @@ class ServerTracer:
                 clean_rp, _, _ = strip_sfci_path_query(rp_str)
                 clean_scope["raw_path"] = clean_rp.encode("latin1")
 
-            # 4. Transparent CORS OPTIONS preflight handling
+            # 4. Transparent CORS OPTIONS preflight handling (never grant origins the app refuses!)
             if scope_type == "http" and method == "OPTIONS" and cors_sfci_hdrs:
-                if cors_only_sfci:
-                    resp_headers: list[tuple[bytes, bytes]] = [
-                        (b"access-control-allow-headers", ", ".join(cors_sfci_hdrs).encode("latin1")),
-                        (
-                            b"access-control-allow-methods",
-                            acrm_header or b"GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
-                        ),
-                    ]
-                    if origin_header:
-                        resp_headers.append((b"access-control-allow-origin", origin_header))
-                        resp_headers.append((b"access-control-allow-credentials", b"true"))
-                    else:
-                        resp_headers.append((b"access-control-allow-origin", b"*"))
-                    await send({"type": "http.response.start", "status": 204, "headers": resp_headers})
-                    await send({"type": "http.response.body", "body": b""})
-                    return
-
                 orig_send = send
 
                 async def cors_send(message: dict[str, Any]) -> Any:
                     if message.get("type") == "http.response.start":
                         hdrs = list(message.get("headers") or ())
-                        out_hdrs: list[tuple[bytes, bytes]] = []
-                        found_allow = False
-                        for hk, hv in hdrs:
-                            if hk.decode("latin1").lower() == "access-control-allow-headers":
-                                merged = _merge_allow_headers(hv.decode("latin1"), cors_sfci_hdrs)
-                                out_hdrs.append((hk, merged.encode("latin1")))
-                                found_allow = True
-                            else:
-                                out_hdrs.append((hk, hv))
-                        if not found_allow:
-                            out_hdrs.append(
-                                (b"access-control-allow-headers", ", ".join(cors_sfci_hdrs).encode("latin1"))
-                            )
-                        message = {**message, "headers": out_hdrs}
+                        has_allow_origin = any(
+                            hk.decode("latin1").lower() == "access-control-allow-origin"
+                            for hk, _ in hdrs
+                        )
+                        if has_allow_origin:
+                            out_hdrs: list[tuple[bytes, bytes]] = []
+                            found_allow = False
+                            for hk, hv in hdrs:
+                                if hk.decode("latin1").lower() == "access-control-allow-headers":
+                                    merged = _merge_allow_headers(hv.decode("latin1"), cors_sfci_hdrs)
+                                    out_hdrs.append((hk, merged.encode("latin1")))
+                                    found_allow = True
+                                else:
+                                    out_hdrs.append((hk, hv))
+                            if not found_allow:
+                                out_hdrs.append(
+                                    (b"access-control-allow-headers", ", ".join(cors_sfci_hdrs).encode("latin1"))
+                                )
+                            message = {**message, "headers": out_hdrs}
                     return await orig_send(message)
 
                 send = cors_send
@@ -1156,7 +1170,7 @@ class ServerTracer:
                 if uri_key in clean_env and isinstance(clean_env[uri_key], str):
                     clean_env[uri_key], _, _ = strip_sfci_path_query(clean_env[uri_key])
 
-            # 3. Transparent CORS OPTIONS preflight handling
+            # 3. Transparent CORS OPTIONS preflight handling (never grant origins the app refuses!)
             cors_sfci_hdrs: list[str] = []
             if method == "OPTIONS" and "HTTP_ACCESS_CONTROL_REQUEST_HEADERS" in clean_env:
                 sfci_h, other_h = _parse_cors_requested_headers(
@@ -1164,29 +1178,19 @@ class ServerTracer:
                 )
                 if sfci_h:
                     cors_sfci_hdrs = sfci_h
-                    if not other_h:
-                        origin = clean_env.get("HTTP_ORIGIN")
-                        acrm = clean_env.get(
-                            "HTTP_ACCESS_CONTROL_REQUEST_METHOD",
-                            "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
-                        )
-                        hdrs = [
-                            ("Access-Control-Allow-Headers", ", ".join(sfci_h)),
-                            ("Access-Control-Allow-Methods", str(acrm)),
-                            ("Content-Length", "0"),
-                        ]
-                        if origin:
-                            hdrs.append(("Access-Control-Allow-Origin", str(origin)))
-                            hdrs.append(("Access-Control-Allow-Credentials", "true"))
-                        else:
-                            hdrs.append(("Access-Control-Allow-Origin", "*"))
-                        start_response("204 No Content", hdrs)
-                        return [b""]
-                    clean_env["HTTP_ACCESS_CONTROL_REQUEST_HEADERS"] = ", ".join(other_h)
+                    if other_h:
+                        clean_env["HTTP_ACCESS_CONTROL_REQUEST_HEADERS"] = ", ".join(other_h)
+                    else:
+                        clean_env.pop("HTTP_ACCESS_CONTROL_REQUEST_HEADERS", None)
 
             eff_start_response = start_response
             if cors_sfci_hdrs:
                 def cors_start_response(status: str, response_headers: list[tuple[str, str]], exc_info: Any = None) -> Any:
+                    has_allow_origin = any(
+                        hk.lower() == "access-control-allow-origin" for hk, _ in response_headers
+                    )
+                    if not has_allow_origin:
+                        return start_response(status, response_headers, exc_info)
                     out_hdrs: list[tuple[str, str]] = []
                     found_allow = False
                     for hk, hv in response_headers:
@@ -1428,11 +1432,10 @@ class ServerTracer:
 
                 st_cls.__call__ = hooked_st_call
 
-        # 9. Hypercorn ASGI
-        if (name == "hypercorn" or name.startswith("hypercorn.")) and "hypercorn" not in self._hooked_frameworks:
+        # 9. Hypercorn ASGI (programmatic serve + CLI load_application & worker_serve)
+        if name == "hypercorn" or name.startswith("hypercorn."):
             hc_mod = sys.modules.get("hypercorn.asyncio")
-            if hc_mod is not None and hasattr(hc_mod, "serve"):
-                self._hooked_frameworks.add("hypercorn")
+            if hc_mod is not None and hasattr(hc_mod, "serve") and "hypercorn.asyncio.serve" not in self._orig_hooks:
                 orig_serve = hc_mod.serve
                 self._orig_hooks["hypercorn.asyncio.serve"] = (hc_mod, "serve", orig_serve)
 
@@ -1440,6 +1443,27 @@ class ServerTracer:
                     return await orig_serve(tracer.wrap_asgi_app(app), config, *args, **kwargs)
 
                 hc_mod.serve = hooked_hc_serve
+
+            hc_run = sys.modules.get("hypercorn.asyncio.run")
+            if hc_run is not None and hasattr(hc_run, "worker_serve") and "hypercorn.asyncio.run.worker_serve" not in self._orig_hooks:
+                orig_wserve = hc_run.worker_serve
+                self._orig_hooks["hypercorn.asyncio.run.worker_serve"] = (hc_run, "worker_serve", orig_wserve)
+
+                async def hooked_hc_wserve(app: Any, config: Any, *args: Any, **kwargs: Any) -> Any:
+                    return await orig_wserve(tracer.wrap_asgi_app(app), config, *args, **kwargs)
+
+                hc_run.worker_serve = hooked_hc_wserve
+
+            hc_utils = sys.modules.get("hypercorn.utils")
+            if hc_utils is not None and hasattr(hc_utils, "load_application") and "hypercorn.utils.load_application" not in self._orig_hooks:
+                orig_load_app = hc_utils.load_application
+                self._orig_hooks["hypercorn.utils.load_application"] = (hc_utils, "load_application", orig_load_app)
+
+                def hooked_hc_load_app(*args: Any, **kwargs: Any) -> Any:
+                    app = orig_load_app(*args, **kwargs)
+                    return tracer.wrap_asgi_app(app) if callable(app) else app
+
+                hc_utils.load_application = hooked_hc_load_app
 
         # 10. aiohttp.web
         if (name == "aiohttp" or name.startswith("aiohttp.")) and "aiohttp" not in self._hooked_frameworks:
@@ -1471,27 +1495,13 @@ class ServerTracer:
                     if req_id is None and q_rid is not None:
                         req_id = q_rid
 
-                    # Transparent CORS OPTIONS preflight
+                    # Transparent CORS OPTIONS preflight (never grant origins the app refuses!)
                     acrh = headers.get("Access-Control-Request-Headers") or headers.get("access-control-request-headers")
                     cors_sfci_hdrs: list[str] = []
                     if method == "OPTIONS" and acrh:
-                        sfci_h, other_h = _parse_cors_requested_headers(acrh)
+                        sfci_h, _ = _parse_cors_requested_headers(acrh)
                         if sfci_h:
                             cors_sfci_hdrs = sfci_h
-                            if not other_h:
-                                origin = headers.get("Origin")
-                                acrm = headers.get(
-                                    "Access-Control-Request-Method",
-                                    "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
-                                )
-                                resp_hdrs = {
-                                    "Access-Control-Allow-Headers": ", ".join(sfci_h),
-                                    "Access-Control-Allow-Methods": acrm,
-                                    "Access-Control-Allow-Origin": origin or "*",
-                                }
-                                if origin:
-                                    resp_hdrs["Access-Control-Allow-Credentials"] = "true"
-                                return aio_web.Response(status=204, headers=resp_hdrs)
 
                     # Strip SFCI headers & query params before app sees request
                     clean_hdrs = [
@@ -1501,10 +1511,15 @@ class ServerTracer:
                     ]
                     if cors_sfci_hdrs:
                         _, other_h = _parse_cors_requested_headers(acrh or "")
-                        clean_hdrs = [
-                            (k, ", ".join(other_h) if k.lower() == "access-control-request-headers" else v)
-                            for k, v in clean_hdrs
-                        ]
+                        if other_h:
+                            clean_hdrs = [
+                                (k, ", ".join(other_h) if k.lower() == "access-control-request-headers" else v)
+                                for k, v in clean_hdrs
+                            ]
+                        else:
+                            clean_hdrs = [
+                                (k, v) for k, v in clean_hdrs if k.lower() != "access-control-request-headers"
+                            ]
                     try:
                         from multidict import CIMultiDictProxy, CIMultiDict  # type: ignore[import-not-found]
                         clean_rel_url = request.rel_url.with_query(
@@ -1525,7 +1540,7 @@ class ServerTracer:
                     completed = False
                     try:
                         resp = await orig_handle(a_self, request)
-                        if cors_sfci_hdrs and hasattr(resp, "headers"):
+                        if cors_sfci_hdrs and hasattr(resp, "headers") and "Access-Control-Allow-Origin" in resp.headers:
                             existing = resp.headers.get("Access-Control-Allow-Headers")
                             resp.headers["Access-Control-Allow-Headers"] = _merge_allow_headers(existing, cors_sfci_hdrs)
                         completed = True
@@ -1536,14 +1551,13 @@ class ServerTracer:
                 app_cls._handle = hooked_aio_handle
 
         # 12. httpx.Client / AsyncClient outbound loopback propagation & client request recording
-        if (name == "httpx" or name.startswith("httpx.")) and "httpx" not in self._hooked_frameworks:
+        if name == "httpx" or name.startswith("httpx."):
             httpx_mod = sys.modules.get("httpx")
             if httpx_mod is not None:
-                self._hooked_frameworks.add("httpx")
                 client_cls = getattr(httpx_mod, "Client", None)
                 aclient_cls = getattr(httpx_mod, "AsyncClient", None)
 
-                if client_cls is not None and hasattr(client_cls, "send"):
+                if client_cls is not None and hasattr(client_cls, "send") and "httpx.Client.send" not in self._orig_hooks:
                     orig_send_sync = client_cls.send
                     self._orig_hooks["httpx.Client.send"] = (client_cls, "send", orig_send_sync)
 
@@ -1579,7 +1593,7 @@ class ServerTracer:
 
                     client_cls.send = hooked_httpx_send
 
-                if aclient_cls is not None and hasattr(aclient_cls, "send"):
+                if aclient_cls is not None and hasattr(aclient_cls, "send") and "httpx.AsyncClient.send" not in self._orig_hooks:
                     orig_send_async = aclient_cls.send
                     self._orig_hooks["httpx.AsyncClient.send"] = (aclient_cls, "send", orig_send_async)
 
@@ -1719,33 +1733,16 @@ class ServerTracer:
                 if req_id is None and q_rid is not None:
                     req_id = q_rid
 
-                # CORS OPTIONS preflight
+                # CORS OPTIONS preflight (strip sfci headers; never grant origins the app refuses!)
                 if cmd == "OPTIONS":
                     acrh = handler_self.headers.get("Access-Control-Request-Headers")
                     if acrh:
                         sfci_h, other_h = _parse_cors_requested_headers(acrh)
                         if sfci_h:
                             cors_sfci_box[0] = sfci_h
-                            if not other_h:
-                                origin = handler_self.headers.get("Origin")
-                                acrm = handler_self.headers.get(
-                                    "Access-Control-Request-Method",
-                                    "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
-                                )
-                                handler_self.send_response(204)
-                                handler_self.send_header("Access-Control-Allow-Headers", ", ".join(sfci_h))
-                                handler_self.send_header("Access-Control-Allow-Methods", acrm)
-                                if origin:
-                                    handler_self.send_header("Access-Control-Allow-Origin", origin)
-                                    handler_self.send_header("Access-Control-Allow-Credentials", "true")
-                                else:
-                                    handler_self.send_header("Access-Control-Allow-Origin", "*")
-                                handler_self.send_header("Content-Length", "0")
-                                handler_self.end_headers()
-                                handled_short_circuit[0] = True
-                                return False
                             del handler_self.headers["Access-Control-Request-Headers"]
-                            handler_self.headers["Access-Control-Request-Headers"] = ", ".join(other_h)
+                            if other_h:
+                                handler_self.headers["Access-Control-Request-Headers"] = ", ".join(other_h)
 
                 srv_addr = getattr(handler_self.server, "server_address", None)
                 host = str(srv_addr[0]) if isinstance(srv_addr, tuple) and len(srv_addr) >= 1 else None
@@ -1753,14 +1750,22 @@ class ServerTracer:
                 state_box[0] = tracer.begin_request(test_token, req_id, host=host, port=port, url_path=path_only)
                 return True
 
+            orig_send_header = handler_self.send_header
             orig_end_headers = handler_self.end_headers
+            saw_allow_origin = [False]
+
+            def wrapped_send_header(keyword: str, value: str) -> None:
+                if keyword.lower() == "access-control-allow-origin":
+                    saw_allow_origin[0] = True
+                orig_send_header(keyword, value)
 
             def wrapped_end_headers() -> None:
-                if cors_sfci_box[0] and not handled_short_circuit[0]:
-                    handler_self.send_header("Access-Control-Allow-Headers", ", ".join(cors_sfci_box[0]))
+                if cors_sfci_box[0] and saw_allow_origin[0] and not handled_short_circuit[0]:
+                    orig_send_header("Access-Control-Allow-Headers", ", ".join(cors_sfci_box[0]))
                 orig_end_headers()
 
             handler_self.parse_request = wrapped_parse  # type: ignore[method-assign]
+            handler_self.send_header = wrapped_send_header  # type: ignore[method-assign]
             handler_self.end_headers = wrapped_end_headers  # type: ignore[method-assign]
             completed = False
             try:
@@ -1768,6 +1773,7 @@ class ServerTracer:
                 completed = True
             finally:
                 handler_self.parse_request = orig_parse  # type: ignore[method-assign]
+                handler_self.send_header = orig_send_header  # type: ignore[method-assign]
                 handler_self.end_headers = orig_end_headers  # type: ignore[method-assign]
                 if state_box[0] is not None:
                     st, tok = state_box[0]
@@ -1922,7 +1928,7 @@ class ServerTracer:
         def hooked_env_setitem(env_self: Any, key: Any, value: Any) -> None:
             key_s = key.decode("utf-8", "surrogateescape") if isinstance(key, bytes) else str(key)
             val_s = value.decode("utf-8", "surrogateescape") if isinstance(value, bytes) else str(value)
-            tracer.secret_provenance.record_write(key_s, val_s, tracer._direct_caller_is_repo_code())
+            tracer.secret_provenance.record_write(key_s, val_s, tracer._env_write_caller_is_repo_code())
             orig_setitem(env_self, key, value)
 
         def hooked_env_delitem(env_self: Any, key: Any) -> None:

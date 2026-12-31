@@ -200,6 +200,14 @@ class TestSqliteDynamicFactory:
             conn2.execute("SELECT id FROM users").fetchall()
             assert any(op == "read" and "users" in tbls for _, op, tbls, _ in events)
             conn2.close()
+
+            # Acceptance fix: positional factory arg (index 5) must NOT raise TypeError
+            events.clear()
+            conn_pos = sqlite3.connect(str(db_file), 5.0, 0, "", True, CustomConn)
+            assert isinstance(conn_pos, CustomConn)
+            conn_pos.execute("SELECT id FROM users").fetchall()
+            assert any(op == "read" and "users" in tbls for _, op, tbls, _ in events)
+            conn_pos.close()
             conn.close()
         finally:
             uninstall_sqlite_hooks()
@@ -318,6 +326,112 @@ class TestPgHooksAndCatalog:
                 db_id == "pg:127.0.0.1:5433/asyncdb" and op == "write" and tbls == ["events"]
                 for db_id, op, tbls, _ in db_events
             )
+        finally:
+            uninstall_pg_hooks()
+            if old_pg2 is None:
+                sys.modules.pop("psycopg2", None)
+            else:
+                sys.modules["psycopg2"] = old_pg2
+            if old_apg is None:
+                sys.modules.pop("asyncpg", None)
+            else:
+                sys.modules["asyncpg"] = old_apg
+
+    def test_partial_import_never_latches_pg_hooks_and_copy_and_ctx_exit_work(self) -> None:
+        """Acceptance fixes: partial import of psycopg2/asyncpg, psycopg COPY, and with-conn __exit__ flush."""
+        clear_pg_catalog_cache()
+        db_events: list[tuple[str, str, list[str], str | None]] = []
+
+        # Simulate partial import: psycopg2 module exists WITHOUT .connect yet when submodule imports
+        partial_pg2 = types.ModuleType("psycopg2")
+        partial_apg = types.ModuleType("asyncpg")
+        old_pg2 = sys.modules.get("psycopg2")
+        old_apg = sys.modules.get("asyncpg")
+        sys.modules["psycopg2"] = partial_pg2
+        sys.modules["asyncpg"] = partial_apg
+
+        install_pg_hooks(lambda db_id, op, tbls, rk: db_events.append((db_id, op, tbls, rk)))
+        try:
+            # First hook call during partial import (connect does NOT exist yet!)
+            try_hook_pg_module("psycopg2._psycopg", partial_pg2)
+            try_hook_pg_module("asyncpg.protocol", partial_apg)
+
+            # Now connect finishes defining on the modules
+            class RealLikeCur:
+                def execute(self, sql: str, *a: object) -> None:
+                    pass
+
+                def fetchall(self) -> list[tuple[str, ...]]:
+                    return []
+
+                def close(self) -> None:
+                    pass
+
+            class RealLikeConn:
+                autocommit = False
+
+                def get_dsn_parameters(self) -> dict[str, str]:
+                    return {"host": "127.0.0.1", "port": "5437", "dbname": "partialdb"}
+
+                def cursor(self) -> RealLikeCur:
+                    return RealLikeCur()
+
+                def __enter__(self) -> RealLikeConn:
+                    return self
+
+                def __exit__(self, *a: object) -> None:
+                    pass
+
+            partial_pg2.connect = lambda *a, **kw: RealLikeConn()  # type: ignore[attr-defined]
+            try_hook_pg_module("psycopg2", partial_pg2)
+
+            # Must be hooked now (NOT latched out by the partial import!)
+            with partial_pg2.connect() as conn:
+                cur = conn.cursor()
+                cur.execute("INSERT INTO orders VALUES (7)")
+                cur.execute("TRUNCATE orders")
+                assert not any(op == "reset" for _, op, _, _ in db_events)
+            # Context manager normal __exit__ must flush the TRUNCATE reset barrier!
+            assert any(op == "write" and tbls == ["orders"] for _, op, tbls, _ in db_events)
+            assert any(op == "reset" and tbls == ["orders"] for _, op, tbls, _ in db_events)
+
+            # psycopg3 Cursor.copy must emit DB events
+            class FakeCopyCur:
+                def __init__(self, conn: Any) -> None:
+                    self.connection = conn
+
+                def copy(self, statement: str) -> str:
+                    return statement
+
+                def execute(self, sql: str, *a: object) -> None:
+                    pass
+
+                def fetchall(self) -> list[tuple[str, ...]]:
+                    return []
+
+                def close(self) -> None:
+                    pass
+
+            class FakeCopyConn:
+                info = types.SimpleNamespace(host="127.0.0.1", port=5438, dbname="copydb")
+
+                def cursor(self) -> FakeCopyCur:
+                    return FakeCopyCur(self)
+
+            fake_pg3 = types.ModuleType("psycopg")
+            fake_pg3.Cursor = FakeCopyCur  # type: ignore[attr-defined]
+            old_pg3 = sys.modules.get("psycopg")
+            sys.modules["psycopg"] = fake_pg3
+            try:
+                try_hook_pg_module("psycopg", fake_pg3)
+                db_events.clear()
+                FakeCopyConn().cursor().copy("COPY orders FROM STDIN")
+                assert any(op == "write" and "*" in tbls for _, op, tbls, _ in db_events)
+            finally:
+                if old_pg3 is None:
+                    sys.modules.pop("psycopg", None)
+                else:
+                    sys.modules["psycopg"] = old_pg3
         finally:
             uninstall_pg_hooks()
             if old_pg2 is None:
@@ -517,6 +631,112 @@ class TestPgHooksAndCatalog:
             asyncio.run(_run_gather())
             assert any(op == "read" and "first_t" in tbls for _, op, tbls, _ in db_events)
             assert any(op == "write" and "second_t" in tbls for _, op, tbls, _ in db_events)
+        finally:
+            uninstall_pg_hooks()
+            if old_pg2 is None:
+                sys.modules.pop("psycopg2", None)
+            else:
+                sys.modules["psycopg2"] = old_pg2
+            if old_apg is None:
+                sys.modules.pop("asyncpg", None)
+            else:
+                sys.modules["asyncpg"] = old_apg
+
+    def test_partial_import_never_latches_pg_hooks_and_copy_and_ctx_exit_work(self) -> None:
+        """Acceptance fixes: partial import of psycopg2/asyncpg, psycopg COPY, and with-conn __exit__ flush."""
+        clear_pg_catalog_cache()
+        db_events: list[tuple[str, str, list[str], str | None]] = []
+
+        # Simulate partial import: psycopg2 module exists WITHOUT .connect yet when submodule imports
+        partial_pg2 = types.ModuleType("psycopg2")
+        partial_apg = types.ModuleType("asyncpg")
+        old_pg2 = sys.modules.get("psycopg2")
+        old_apg = sys.modules.get("asyncpg")
+        sys.modules["psycopg2"] = partial_pg2
+        sys.modules["asyncpg"] = partial_apg
+
+        install_pg_hooks(lambda db_id, op, tbls, rk: db_events.append((db_id, op, tbls, rk)))
+        try:
+            # First hook call during partial import (connect does NOT exist yet!)
+            try_hook_pg_module("psycopg2._psycopg", partial_pg2)
+            try_hook_pg_module("asyncpg.protocol", partial_apg)
+
+            # Now connect finishes defining on the modules
+            class RealLikeCur:
+                def execute(self, sql: str, *a: object) -> None:
+                    pass
+
+                def fetchall(self) -> list[tuple[str, ...]]:
+                    return []
+
+                def close(self) -> None:
+                    pass
+
+            class RealLikeConn:
+                autocommit = False
+
+                def get_dsn_parameters(self) -> dict[str, str]:
+                    return {"host": "127.0.0.1", "port": "5437", "dbname": "partialdb"}
+
+                def cursor(self) -> RealLikeCur:
+                    return RealLikeCur()
+
+                def __enter__(self) -> RealLikeConn:
+                    return self
+
+                def __exit__(self, *a: object) -> None:
+                    pass
+
+            partial_pg2.connect = lambda *a, **kw: RealLikeConn()  # type: ignore[attr-defined]
+            try_hook_pg_module("psycopg2", partial_pg2)
+
+            # Must be hooked now (NOT latched out by the partial import!)
+            with partial_pg2.connect() as conn:
+                cur = conn.cursor()
+                cur.execute("INSERT INTO orders VALUES (7)")
+                cur.execute("TRUNCATE orders")
+                assert not any(op == "reset" for _, op, _, _ in db_events)
+            # Context manager normal __exit__ must flush the TRUNCATE reset barrier!
+            assert any(op == "write" and tbls == ["orders"] for _, op, tbls, _ in db_events)
+            assert any(op == "reset" and tbls == ["orders"] for _, op, tbls, _ in db_events)
+
+            # psycopg3 Cursor.copy must emit DB events
+            class FakeCopyCur:
+                def __init__(self, conn: Any) -> None:
+                    self.connection = conn
+
+                def copy(self, statement: str) -> str:
+                    return statement
+
+                def execute(self, sql: str, *a: object) -> None:
+                    pass
+
+                def fetchall(self) -> list[tuple[str, ...]]:
+                    return []
+
+                def close(self) -> None:
+                    pass
+
+            class FakeCopyConn:
+                info = types.SimpleNamespace(host="127.0.0.1", port=5438, dbname="copydb")
+
+                def cursor(self) -> FakeCopyCur:
+                    return FakeCopyCur(self)
+
+            fake_pg3 = types.ModuleType("psycopg")
+            fake_pg3.Cursor = FakeCopyCur  # type: ignore[attr-defined]
+            old_pg3 = sys.modules.get("psycopg")
+            sys.modules["psycopg"] = fake_pg3
+            try:
+                try_hook_pg_module("psycopg", fake_pg3)
+                db_events.clear()
+                FakeCopyConn().cursor().copy("COPY orders FROM STDIN")
+                assert any(op == "write" and "*" in tbls for _, op, tbls, _ in db_events)
+            finally:
+                if old_pg3 is None:
+                    sys.modules.pop("psycopg", None)
+                else:
+                    sys.modules["psycopg"] = old_pg3
         finally:
             uninstall_pg_hooks()
             if old_pg2 is None:

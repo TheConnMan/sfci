@@ -251,6 +251,15 @@ class TestStraceSignalOwnership:
         ok_dup, _ = reconcile_loopback_sockets(dup_res["test:1"]["deferredLoopbackConnects"], cdir)
         assert ok_dup is False
 
+        # Acceptance fix: ONE raw connect from PID 900 to 127.0.0.1:5432 MUST block release
+        # for hooked caller PID 5 on that same endpoint (endpoint-wide taint)!
+        ok_mixed_pids, unhooked_mixed = reconcile_loopback_sockets(
+            [("5", "127.0.0.1", 5432), ("900", "127.0.0.1", 5432)],
+            cdir,
+        )
+        assert ok_mixed_pids is False
+        assert {e["pid"] for e in unhooked_mixed} == {5, 900}
+
 
 class TestStrictSecretEnvProvenance:
     def test_ambient_synthesized_containment_and_hmac_opt_in(self) -> None:
@@ -281,12 +290,17 @@ class TestStrictSecretEnvProvenance:
         prov.record_write("TEST_API_TOKEN", "brand-new-val", from_tracked_repo_file=False)
         assert prov.classify_secret_read("TEST_API_TOKEN", "brand-new-val", hmac_key="", tracked_keys=set()) == "unskippable"
 
-        # Finding #13: Short non-secret equality & short secret containment NEVER exempt!
-        prov_short = SecretEnvProvenance(ambient_env={"PIN_SRC": "12345", "S_TOKEN": "abc"})
+        # Finding #13: Short non-secret equality & short secret containment NEVER exempt,
+        # while OS/harness noise (SHLVL=1, PYTHONDONTWRITEBYTECODE=1) does NOT block synthesized secrets!
+        prov_short = SecretEnvProvenance(
+            ambient_env={"PIN_SRC": "12345", "S_TOKEN": "abc", "SHLVL": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        )
         prov_short.record_write("API_TOKEN", "12345", from_tracked_repo_file=True)
         assert prov_short.classify_secret_read("API_TOKEN", "12345", hmac_key="", tracked_keys=set()) == "unskippable"
         prov_short.record_write("API_TOKEN", "zabcz", from_tracked_repo_file=True)
         assert prov_short.classify_secret_read("API_TOKEN", "zabcz", hmac_key="", tracked_keys=set()) == "unskippable"
+        prov_short.record_write("API_TOKEN", "synth-token-1", from_tracked_repo_file=True)
+        assert prov_short.classify_secret_read("API_TOKEN", "synth-token-1", hmac_key="", tracked_keys=set()) == "exempt"
 
         # 6. Opt-in hmac-tracked-env-keys: requires >= 32-byte SFCI_HMAC_KEY
         assert prov.classify_secret_read("PROD_API_TOKEN", "super-secret-prod-999", hmac_key="short-key", tracked_keys={"PROD_API_TOKEN"}) == "unskippable"
@@ -303,7 +317,8 @@ class TestStrictSecretEnvProvenance:
         secret_val = "live-secret-token-xyz-987654"
         hmac_key = "a" * 32
         monkeypatch.setenv("SFCI_HMAC_KEY", hmac_key)
-        monkeypatch.setenv("SFCI_HMAC_TRACKED_ENV_KEYS", "APP_API_TOKEN")
+        monkeypatch.delenv("SFCI_HMAC_TRACKED_ENV_KEYS", raising=False)
+        monkeypatch.setenv("SFCI_INPUT_HMAC_TRACKED_ENV_KEYS", "APP_API_TOKEN")
         monkeypatch.setenv("APP_API_TOKEN", secret_val)
 
         tracer = PythonTracer(tmp_path, git_root=tmp_path)

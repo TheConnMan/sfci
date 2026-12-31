@@ -1550,6 +1550,12 @@ def install_sqlite_hooks(on_db_event: DbEventCallback) -> None:
         return
 
     def hooked_sqlite_connect(*args: Any, **kwargs: Any) -> Any:
+        if len(args) >= 6:
+            args_list = list(args)
+            user_factory = args_list[5]
+            if isinstance(user_factory, type) and issubclass(user_factory, sqlite3.Connection):
+                args_list[5] = make_sfci_sqlite_connection_class(user_factory)
+            return _ORIG_SQLITE_CONNECT(*args_list, **kwargs)
         user_factory = kwargs.get("factory", sqlite3.Connection)
         if isinstance(user_factory, type) and issubclass(user_factory, sqlite3.Connection):
             kwargs["factory"] = make_sfci_sqlite_connection_class(user_factory)
@@ -1573,7 +1579,6 @@ def uninstall_sqlite_hooks() -> None:
 # PostgreSQL Driver Hooks (psycopg, psycopg2, psycopg_pool, asyncpg)
 # ---------------------------------------------------------------------------
 
-_PG_HOOKED_MODULES: set[str] = set()
 _PG_ORIG_HOOKS: dict[str, Any] = {}
 # Per-connection transaction state for verified reset barrier deferral
 _PG_CONN_TX_LOCK = threading.Lock()
@@ -1743,18 +1748,13 @@ def _emit_pg_socket(host: str, port: int, db_instance_id: str) -> None:
 
 
 def _hook_psycopg3(mod: Any) -> None:
-    if "psycopg" in _PG_HOOKED_MODULES:
-        return
-    _PG_HOOKED_MODULES.add("psycopg")
-
     Cursor = getattr(mod, "Cursor", None)
     AsyncCursor = getattr(mod, "AsyncCursor", None)
     Connection = getattr(mod, "Connection", None)
     AsyncConnection = getattr(mod, "AsyncConnection", None)
 
-    if Cursor is not None and hasattr(Cursor, "execute"):
+    if Cursor is not None and hasattr(Cursor, "execute") and "psycopg.Cursor.execute" not in _PG_ORIG_HOOKS:
         orig_exec = Cursor.execute
-        orig_execmany = getattr(Cursor, "executemany", None)
         _PG_ORIG_HOOKS["psycopg.Cursor.execute"] = (Cursor, orig_exec)
 
         def wrapped_cursor_execute(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1771,27 +1771,42 @@ def _hook_psycopg3(mod: Any) -> None:
             return res
 
         Cursor.execute = wrapped_cursor_execute
-        if orig_execmany is not None:
-            _PG_ORIG_HOOKS["psycopg.Cursor.executemany"] = (Cursor, orig_execmany)
 
-            def wrapped_cursor_executemany(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
-                conn = getattr(self, "connection", None)
-                parsed: SqlParseResult | None = None
-                db_id = ""
-                if conn is not None and not _is_in_introspection():
-                    db_id, _, _ = _extract_pg_conn_info(conn)
-                    catalog = introspect_pg_catalog_sync(conn, db_id)
-                    parsed = _prepare_pg_sql_events(db_id, query, catalog)
-                res = orig_execmany(self, query, *args, **kwargs)
-                if conn is not None and parsed is not None:
-                    _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
-                return res
+    if Cursor is not None and hasattr(Cursor, "executemany") and "psycopg.Cursor.executemany" not in _PG_ORIG_HOOKS:
+        orig_execmany = Cursor.executemany
+        _PG_ORIG_HOOKS["psycopg.Cursor.executemany"] = (Cursor, orig_execmany)
 
-            Cursor.executemany = wrapped_cursor_executemany
+        def wrapped_cursor_executemany(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
+            conn = getattr(self, "connection", None)
+            parsed: SqlParseResult | None = None
+            db_id = ""
+            if conn is not None and not _is_in_introspection():
+                db_id, _, _ = _extract_pg_conn_info(conn)
+                catalog = introspect_pg_catalog_sync(conn, db_id)
+                parsed = _prepare_pg_sql_events(db_id, query, catalog)
+            res = orig_execmany(self, query, *args, **kwargs)
+            if conn is not None and parsed is not None:
+                _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
+            return res
 
-    if AsyncCursor is not None and hasattr(AsyncCursor, "execute"):
+        Cursor.executemany = wrapped_cursor_executemany
+
+    if Cursor is not None and hasattr(Cursor, "copy") and "psycopg.Cursor.copy" not in _PG_ORIG_HOOKS:
+        orig_copy = Cursor.copy
+        _PG_ORIG_HOOKS["psycopg.Cursor.copy"] = (Cursor, orig_copy)
+
+        def wrapped_cursor_copy(self: Any, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            conn = getattr(self, "connection", None)
+            if conn is not None and not _is_in_introspection():
+                db_id, _, _ = _extract_pg_conn_info(conn)
+                catalog = introspect_pg_catalog_sync(conn, db_id)
+                _prepare_pg_sql_events(db_id, statement, catalog)
+            return orig_copy(self, statement, *args, **kwargs)
+
+        Cursor.copy = wrapped_cursor_copy
+
+    if AsyncCursor is not None and hasattr(AsyncCursor, "execute") and "psycopg.AsyncCursor.execute" not in _PG_ORIG_HOOKS:
         orig_aexec = AsyncCursor.execute
-        orig_aexecmany = getattr(AsyncCursor, "executemany", None)
         _PG_ORIG_HOOKS["psycopg.AsyncCursor.execute"] = (AsyncCursor, orig_aexec)
 
         async def wrapped_acursor_execute(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1808,26 +1823,41 @@ def _hook_psycopg3(mod: Any) -> None:
             return res
 
         AsyncCursor.execute = wrapped_acursor_execute
-        if orig_aexecmany is not None:
-            _PG_ORIG_HOOKS["psycopg.AsyncCursor.executemany"] = (AsyncCursor, orig_aexecmany)
 
-            async def wrapped_acursor_executemany(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
-                conn = getattr(self, "connection", None)
-                parsed: SqlParseResult | None = None
-                db_id = ""
-                if conn is not None and not _is_in_introspection():
-                    db_id, _, _ = _extract_pg_conn_info(conn)
-                    catalog = await introspect_pg_catalog_async(conn, db_id)
-                    parsed = _prepare_pg_sql_events(db_id, query, catalog)
-                res = await orig_aexecmany(self, query, *args, **kwargs)
-                if conn is not None and parsed is not None:
-                    _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
-                return res
+    if AsyncCursor is not None and hasattr(AsyncCursor, "executemany") and "psycopg.AsyncCursor.executemany" not in _PG_ORIG_HOOKS:
+        orig_aexecmany = AsyncCursor.executemany
+        _PG_ORIG_HOOKS["psycopg.AsyncCursor.executemany"] = (AsyncCursor, orig_aexecmany)
 
-            AsyncCursor.executemany = wrapped_acursor_executemany
+        async def wrapped_acursor_executemany(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
+            conn = getattr(self, "connection", None)
+            parsed: SqlParseResult | None = None
+            db_id = ""
+            if conn is not None and not _is_in_introspection():
+                db_id, _, _ = _extract_pg_conn_info(conn)
+                catalog = await introspect_pg_catalog_async(conn, db_id)
+                parsed = _prepare_pg_sql_events(db_id, query, catalog)
+            res = await orig_aexecmany(self, query, *args, **kwargs)
+            if conn is not None and parsed is not None:
+                _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
+            return res
+
+        AsyncCursor.executemany = wrapped_acursor_executemany
+
+    if AsyncCursor is not None and hasattr(AsyncCursor, "copy") and "psycopg.AsyncCursor.copy" not in _PG_ORIG_HOOKS:
+        orig_acopy = AsyncCursor.copy
+        _PG_ORIG_HOOKS["psycopg.AsyncCursor.copy"] = (AsyncCursor, orig_acopy)
+
+        def wrapped_acursor_copy(self: Any, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            conn = getattr(self, "connection", None)
+            if conn is not None and not _is_in_introspection():
+                db_id, _, _ = _extract_pg_conn_info(conn)
+                _prepare_pg_sql_events(db_id, statement, None)
+            return orig_acopy(self, statement, *args, **kwargs)
+
+        AsyncCursor.copy = wrapped_acursor_copy
 
     if Connection is not None:
-        if hasattr(Connection, "connect"):
+        if hasattr(Connection, "connect") and "psycopg.Connection.connect" not in _PG_ORIG_HOOKS:
             orig_conn = Connection.connect
             _PG_ORIG_HOOKS["psycopg.Connection.connect"] = (Connection, orig_conn)
 
@@ -1848,7 +1878,7 @@ def _hook_psycopg3(mod: Any) -> None:
 
             Connection.connect = wrapped_connect
 
-        if hasattr(Connection, "commit"):
+        if hasattr(Connection, "commit") and "psycopg.Connection.commit" not in _PG_ORIG_HOOKS:
             orig_commit = Connection.commit
             _PG_ORIG_HOOKS["psycopg.Connection.commit"] = (Connection, orig_commit)
 
@@ -1859,7 +1889,7 @@ def _hook_psycopg3(mod: Any) -> None:
 
             Connection.commit = wrapped_commit
 
-        if hasattr(Connection, "rollback"):
+        if hasattr(Connection, "rollback") and "psycopg.Connection.rollback" not in _PG_ORIG_HOOKS:
             orig_rollback = Connection.rollback
             _PG_ORIG_HOOKS["psycopg.Connection.rollback"] = (Connection, orig_rollback)
 
@@ -1870,8 +1900,22 @@ def _hook_psycopg3(mod: Any) -> None:
 
             Connection.rollback = wrapped_rollback
 
+        if hasattr(Connection, "__exit__") and "psycopg.Connection.__exit__" not in _PG_ORIG_HOOKS:
+            orig_exit = Connection.__exit__
+            _PG_ORIG_HOOKS["psycopg.Connection.__exit__"] = (Connection, orig_exit)
+
+            def wrapped_exit(self: Any, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+                res = orig_exit(self, exc_type, exc_val, exc_tb)
+                if exc_type is None:
+                    _flush_pending_resets(self)
+                else:
+                    _discard_pending_resets(self)
+                return res
+
+            Connection.__exit__ = wrapped_exit
+
     if AsyncConnection is not None:
-        if hasattr(AsyncConnection, "connect"):
+        if hasattr(AsyncConnection, "connect") and "psycopg.AsyncConnection.connect" not in _PG_ORIG_HOOKS:
             orig_aconn = AsyncConnection.connect
             _PG_ORIG_HOOKS["psycopg.AsyncConnection.connect"] = (AsyncConnection, orig_aconn)
 
@@ -1892,7 +1936,7 @@ def _hook_psycopg3(mod: Any) -> None:
 
             AsyncConnection.connect = wrapped_aconnect
 
-        if hasattr(AsyncConnection, "commit"):
+        if hasattr(AsyncConnection, "commit") and "psycopg.AsyncConnection.commit" not in _PG_ORIG_HOOKS:
             orig_acommit = AsyncConnection.commit
             _PG_ORIG_HOOKS["psycopg.AsyncConnection.commit"] = (AsyncConnection, orig_acommit)
 
@@ -1903,7 +1947,7 @@ def _hook_psycopg3(mod: Any) -> None:
 
             AsyncConnection.commit = wrapped_acommit
 
-        if hasattr(AsyncConnection, "rollback"):
+        if hasattr(AsyncConnection, "rollback") and "psycopg.AsyncConnection.rollback" not in _PG_ORIG_HOOKS:
             orig_arollback = AsyncConnection.rollback
             _PG_ORIG_HOOKS["psycopg.AsyncConnection.rollback"] = (AsyncConnection, orig_arollback)
 
@@ -1913,6 +1957,20 @@ def _hook_psycopg3(mod: Any) -> None:
                 return res
 
             AsyncConnection.rollback = wrapped_arollback
+
+        if hasattr(AsyncConnection, "__aexit__") and "psycopg.AsyncConnection.__aexit__" not in _PG_ORIG_HOOKS:
+            orig_aexit = AsyncConnection.__aexit__
+            _PG_ORIG_HOOKS["psycopg.AsyncConnection.__aexit__"] = (AsyncConnection, orig_aexit)
+
+            async def wrapped_aexit(self: Any, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+                res = await orig_aexit(self, exc_type, exc_val, exc_tb)
+                if exc_type is None:
+                    _flush_pending_resets(self)
+                else:
+                    _discard_pending_resets(self)
+                return res
+
+            AsyncConnection.__aexit__ = wrapped_aexit
 
 
 @functools.lru_cache(maxsize=32)
@@ -1944,6 +2002,27 @@ def _make_sfci_psycopg2_cursor_class(base_cur: type[Any]) -> type[Any]:
                 _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
             return res
 
+        def copy_from(self, file: Any, table: str, *args: Any, **kwargs: Any) -> Any:
+            conn = getattr(self, "connection", None)
+            if conn is not None and not _is_in_introspection() and _ACTIVE_DB_CALLBACK is not None:
+                db_id, _, _ = _extract_pg_conn_info(conn)
+                _ACTIVE_DB_CALLBACK(db_id, "write", [table.lower()], None)
+            return super().copy_from(file, table, *args, **kwargs)
+
+        def copy_to(self, file: Any, table: str, *args: Any, **kwargs: Any) -> Any:
+            conn = getattr(self, "connection", None)
+            if conn is not None and not _is_in_introspection() and _ACTIVE_DB_CALLBACK is not None:
+                db_id, _, _ = _extract_pg_conn_info(conn)
+                _ACTIVE_DB_CALLBACK(db_id, "read", [table.lower()], None)
+            return super().copy_to(file, table, *args, **kwargs)
+
+        def copy_expert(self, sql: Any, file: Any, *args: Any, **kwargs: Any) -> Any:
+            conn = getattr(self, "connection", None)
+            if conn is not None and not _is_in_introspection():
+                db_id, _, _ = _extract_pg_conn_info(conn)
+                _prepare_pg_sql_events(db_id, sql, None)
+            return super().copy_expert(sql, file, *args, **kwargs)
+
     return SfciPsycopg2Cursor
 
 
@@ -1972,6 +2051,14 @@ def _make_sfci_psycopg2_connection_class(base_conn: type[Any], base_cur: type[An
         def rollback(self) -> Any:
             res = super().rollback()
             _discard_pending_resets(self)
+            return res
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+            res = super().__exit__(exc_type, exc_val, exc_tb)
+            if exc_type is None:
+                _flush_pending_resets(self)
+            else:
+                _discard_pending_resets(self)
             return res
 
     return SfciPsycopg2Connection
@@ -2044,8 +2131,13 @@ class _SfciPsycopg2ConnProxy:
         self._sfci_conn.__enter__()
         return self
 
-    def __exit__(self, *args: Any) -> Any:
-        return self._sfci_conn.__exit__(*args)
+    def __exit__(self, exc_type: Any = None, exc_val: Any = None, exc_tb: Any = None) -> Any:
+        res = self._sfci_conn.__exit__(exc_type, exc_val, exc_tb)
+        if exc_type is None:
+            _flush_pending_resets(self._sfci_conn)
+        else:
+            _discard_pending_resets(self._sfci_conn)
+        return res
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._sfci_conn, name)
@@ -2055,19 +2147,17 @@ class _SfciPsycopg2ConnProxy:
 
 
 def _hook_psycopg2(mod: Any) -> None:
-    if "psycopg2" in _PG_HOOKED_MODULES:
+    if "psycopg2.connect" in _PG_ORIG_HOOKS:
         return
-    _PG_HOOKED_MODULES.add("psycopg2")
     orig_connect = getattr(mod, "connect", None)
     if orig_connect is None:
         return
     _PG_ORIG_HOOKS["psycopg2.connect"] = (mod, orig_connect)
 
-    ext_mod = sys.modules.get("psycopg2.extensions") or getattr(mod, "extensions", None)
-    base_conn = getattr(ext_mod, "connection", None) if ext_mod is not None else None
-    base_cur = getattr(ext_mod, "cursor", None) if ext_mod is not None else None
-
     def wrapped_connect(*args: Any, **kwargs: Any) -> Any:
+        ext_mod = sys.modules.get("psycopg2.extensions") or getattr(mod, "extensions", None)
+        base_conn = getattr(ext_mod, "connection", None) if ext_mod is not None else None
+        base_cur = getattr(ext_mod, "cursor", None) if ext_mod is not None else None
         tok = _IN_HOOKED_DB_CONNECT.set(True)
         try:
             if isinstance(base_conn, type) and isinstance(base_cur, type):
@@ -2089,27 +2179,23 @@ def _hook_psycopg2(mod: Any) -> None:
 
 
 def _hook_psycopg_pool(mod: Any) -> None:
-    if "psycopg_pool" in _PG_HOOKED_MODULES:
-        return
-    _PG_HOOKED_MODULES.add("psycopg_pool")
     psycopg_mod = sys.modules.get("psycopg")
     if psycopg_mod is not None:
         _hook_psycopg3(psycopg_mod)
 
 
 def _hook_asyncpg(mod: Any) -> None:
-    if "asyncpg" in _PG_HOOKED_MODULES:
-        return
-    _PG_HOOKED_MODULES.add("asyncpg")
-
     conn_mod = sys.modules.get("asyncpg.connection")
     ConnCls = getattr(conn_mod, "Connection", None) if conn_mod else getattr(mod, "Connection", None)
     if ConnCls is not None:
         for method_name in ("execute", "executemany", "fetch", "fetchrow", "fetchval", "prepare"):
+            hook_key = f"asyncpg.Connection.{method_name}"
+            if hook_key in _PG_ORIG_HOOKS:
+                continue
             orig_m = getattr(ConnCls, method_name, None)
             if orig_m is None:
                 continue
-            _PG_ORIG_HOOKS[f"asyncpg.Connection.{method_name}"] = (ConnCls, orig_m)
+            _PG_ORIG_HOOKS[hook_key] = (ConnCls, orig_m)
 
             def _make_wrapper(fn: Any) -> Any:
                 async def _wrapped(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
@@ -2128,8 +2214,58 @@ def _hook_asyncpg(mod: Any) -> None:
 
             setattr(ConnCls, method_name, _make_wrapper(orig_m))
 
+        if hasattr(ConnCls, "transaction") and "asyncpg.Connection.transaction" not in _PG_ORIG_HOOKS:
+            orig_tx = ConnCls.transaction
+            _PG_ORIG_HOOKS["asyncpg.Connection.transaction"] = (ConnCls, orig_tx)
+
+            def wrapped_tx(self: Any, *args: Any, **kwargs: Any) -> Any:
+                tx = orig_tx(self, *args, **kwargs)
+                orig_aenter = tx.__aenter__
+                orig_aexit = tx.__aexit__
+                conn_ref = self
+
+                async def _aenter(*a: Any, **kw: Any) -> Any:
+                    _mark_explicit_tx(conn_ref)
+                    return await orig_aenter(*a, **kw)
+
+                async def _aexit(exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+                    res = await orig_aexit(exc_type, exc_val, exc_tb)
+                    if exc_type is None:
+                        _flush_pending_resets(conn_ref)
+                    else:
+                        _discard_pending_resets(conn_ref)
+                    return res
+
+                tx.__aenter__ = _aenter
+                tx.__aexit__ = _aexit
+                return tx
+
+            ConnCls.transaction = wrapped_tx
+
+        for copy_m, copy_op in (
+            ("copy_from_table", "read"),
+            ("copy_to_table", "write"),
+            ("copy_records_to_table", "write"),
+        ):
+            hook_key = f"asyncpg.Connection.{copy_m}"
+            if hook_key in _PG_ORIG_HOOKS or not hasattr(ConnCls, copy_m):
+                continue
+            orig_cm = getattr(ConnCls, copy_m)
+            _PG_ORIG_HOOKS[hook_key] = (ConnCls, orig_cm)
+
+            def _make_copy_w(fn: Any, op: str) -> Any:
+                async def _wrapped(self: Any, table_name: str, *args: Any, **kwargs: Any) -> Any:
+                    if not _is_in_introspection() and _ACTIVE_DB_CALLBACK is not None:
+                        db_id, _, _ = _extract_pg_conn_info(self)
+                        _ACTIVE_DB_CALLBACK(db_id, op, [str(table_name).lower()], None)
+                    return await fn(self, table_name, *args, **kwargs)
+
+                return _wrapped
+
+            setattr(ConnCls, copy_m, _make_copy_w(orig_cm, copy_op))
+
     orig_connect = getattr(mod, "connect", None)
-    if orig_connect is not None:
+    if orig_connect is not None and "asyncpg.connect" not in _PG_ORIG_HOOKS:
         _PG_ORIG_HOOKS["asyncpg.connect"] = (mod, orig_connect)
 
         async def wrapped_connect(*args: Any, **kwargs: Any) -> Any:
@@ -2189,4 +2325,3 @@ def uninstall_pg_hooks() -> None:
         except Exception:
             pass
     _PG_ORIG_HOOKS.clear()
-    _PG_HOOKED_MODULES.clear()

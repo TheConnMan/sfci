@@ -152,6 +152,7 @@ interface TimeWindow {
 
 interface DbTimelineEvent {
   testId: string | undefined;
+  serverId: string | undefined;
   workerId: string;
   order: number;
   seq: number;
@@ -159,6 +160,11 @@ interface DbTimelineEvent {
   endMs: number | undefined;
   operation: "read" | "write" | "reset";
   tables: Set<string>;
+}
+
+interface CausalEdge {
+  from: string;
+  to: string;
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
@@ -223,8 +229,12 @@ function propagateCausalDeps(dest: MutableTest, src: MutableTest): boolean {
   return changed;
 }
 
-function spanTouchesRepoOrState(span: SpanEdges & { mutatesState?: boolean | undefined }): boolean {
+function spanTouchesRepoOrState(
+  span: SpanEdges & { mutatesState?: boolean | undefined },
+  extraMutating = false,
+): boolean {
   return (
+    extraMutating ||
     (span.modules?.length ?? 0) > 0 ||
     (span.functions?.length ?? 0) > 0 ||
     (span.assets?.length ?? 0) > 0 ||
@@ -238,8 +248,12 @@ function spanTouchesRepoOrState(span: SpanEdges & { mutatesState?: boolean | und
   );
 }
 
-function spanMutatesState(span: SpanEdges & { mutatesState?: boolean | undefined }): boolean {
+function spanMutatesState(
+  span: SpanEdges & { mutatesState?: boolean | undefined },
+  extraMutating = false,
+): boolean {
   return (
+    extraMutating ||
     span.mutatesState === true ||
     (span.dbWrites?.length ?? 0) > 0 ||
     (span.mutates?.length ?? 0) > 0
@@ -283,13 +297,26 @@ function parseDbTableRef(ref: string): { dbInstanceId: string; table: string } |
   };
 }
 
-function tablesIntersect(writes: Set<string>, reads: Set<string>): boolean {
-  if (writes.size === 0 || reads.size === 0) return false;
-  if (writes.has("*") || reads.has("*")) return true;
-  for (const t of writes) {
-    if (reads.has(t)) return true;
+function overlappingTables(writes: Set<string>, reads: Set<string>): Set<string> {
+  const out = new Set<string>();
+  if (writes.size === 0 || reads.size === 0) return out;
+  if (writes.has("*") || reads.has("*")) {
+    out.add("*");
+    return out;
   }
-  return false;
+  for (const t of writes) {
+    if (reads.has(t)) out.add(t);
+  }
+  return out;
+}
+
+function resetCoversOverlap(resetTables: Set<string>, overlap: Set<string>): boolean {
+  if (resetTables.has("*")) return true;
+  if (overlap.has("*")) return false;
+  for (const t of overlap) {
+    if (!resetTables.has(t)) return false;
+  }
+  return true;
 }
 
 function compareOptionalNumbers(a: number | undefined, b: number | undefined): number {
@@ -318,6 +345,22 @@ export function mergeDistributedTraces(
   for (let i = 0; i < tests.length; i++) {
     const t = tests[i];
     if (!t) continue;
+    const existing = working.get(t.id);
+    if (existing) {
+      existing.durationMs += t.durationMs;
+      addAll(existing.modules, t.modules);
+      addAll(existing.functions, t.functions);
+      addAll(existing.assets, t.assets);
+      addAll(existing.envKeys, t.envKeys);
+      addAll(existing.dirReads, t.dirReads);
+      addAll(existing.dbReads, t.dbReads);
+      addAll(existing.dbWrites, t.dbWrites);
+      addAll(existing.mutates, t.mutates);
+      if (t.unskippable) {
+        markUnskippable(existing, t.unskippableReason ?? "unknown");
+      }
+      continue;
+    }
     testOrder.push(t.id);
     working.set(t.id, {
       id: t.id,
@@ -335,7 +378,7 @@ export function mergeDistributedTraces(
       unskippable: t.unskippable,
       unskippableReason: t.unskippableReason,
       workerId: undefined,
-      order: i,
+      order: testOrder.length - 1,
       startedAtMs: undefined,
       endedAtMs: undefined,
     });
@@ -345,6 +388,7 @@ export function mergeDistributedTraces(
   const tokenToTestId = new Map<string, string>();
   for (const [token, entry] of Object.entries(tokenMap)) {
     const meta: TestTokenMeta = typeof entry === "string" ? { testId: entry } : entry;
+    if (!working.has(meta.testId)) continue;
     tokenToTestId.set(token, meta.testId);
     const mt = working.get(meta.testId);
     if (!mt) continue;
@@ -366,7 +410,21 @@ export function mergeDistributedTraces(
   const socketSpans: SocketEventSpan[] = [];
 
   const endpointToServerId = new Map<string, string>();
+  const serverEndpoints = new Map<string, Set<string>>();
   const knownServerIds = new Set<string>();
+
+  const registerServerEndpoint = (serverId: string, host: string, port: number): void => {
+    const epKey = normalizeEndpointKey(host, port);
+    if (!endpointToServerId.has(epKey)) {
+      endpointToServerId.set(epKey, serverId);
+    }
+    let eps = serverEndpoints.get(serverId);
+    if (!eps) {
+      eps = new Set();
+      serverEndpoints.set(serverId, eps);
+    }
+    eps.add(epKey);
+  };
 
   for (const span of spans) {
     switch (span.kind) {
@@ -374,11 +432,11 @@ export function mergeDistributedTraces(
         bootSpans.push(span);
         knownServerIds.add(span.serverId);
         if (span.host !== undefined && span.port !== undefined) {
-          endpointToServerId.set(normalizeEndpointKey(span.host, span.port), span.serverId);
+          registerServerEndpoint(span.serverId, span.host, span.port);
         }
         if (span.endpoints) {
           for (const ep of span.endpoints) {
-            endpointToServerId.set(normalizeEndpointKey(ep.host, ep.port), span.serverId);
+            registerServerEndpoint(span.serverId, ep.host, ep.port);
           }
         }
         break;
@@ -389,10 +447,7 @@ export function mergeDistributedTraces(
         requestSpans.push(span);
         knownServerIds.add(span.serverId);
         if (span.host !== undefined && span.port !== undefined) {
-          const epKey = normalizeEndpointKey(span.host, span.port);
-          if (!endpointToServerId.has(epKey)) {
-            endpointToServerId.set(epKey, span.serverId);
-          }
+          registerServerEndpoint(span.serverId, span.host, span.port);
         }
         break;
       case "browser_context":
@@ -407,6 +462,14 @@ export function mergeDistributedTraces(
       case "socket_event":
         socketSpans.push(span);
         break;
+    }
+  }
+
+  // Track reqIds that performed DB writes so linked server_requests are known mutators
+  const mutatingReqIds = new Set<string>();
+  for (const ev of dbEventSpans) {
+    if (ev.operation === "write" && ev.reqId) {
+      mutatingReqIds.add(ev.reqId);
     }
   }
 
@@ -444,11 +507,88 @@ export function mergeDistributedTraces(
     }
   }
 
-  // 2. Per-request completeness via X-SFCI-Req-Id
-  const matchedServerSpans = new Set<ServerRequestSpan>();
+  const serverRequestMatchesClientEndpoint = (
+    sr: ServerRequestSpan,
+    cr: ClientRequestRecord,
+    crEpKey: string,
+    knownServerId: string | undefined,
+  ): boolean => {
+    if (cr.serverId !== undefined && sr.serverId !== cr.serverId) {
+      return false;
+    }
+    if (sr.host !== undefined && sr.port !== undefined) {
+      return normalizeEndpointKey(sr.host, sr.port) === crEpKey;
+    }
+    const eps = serverEndpoints.get(sr.serverId);
+    if (eps && eps.size > 0) {
+      return eps.has(crEpKey);
+    }
+    if (knownServerId !== undefined) {
+      return sr.serverId === knownServerId;
+    }
+    return false;
+  };
+
+  // Track DB timeline events emitted from spans so TestRecord fallback never drops or duplicates them
+  const eventsByDb = new Map<string, DbTimelineEvent[]>();
+  const emittedDbKeys = new Set<string>();
+  let eventSeq = 0;
+
+  const pushDbEvent = (dbInstanceId: string, ev: DbTimelineEvent): void => {
+    const list = eventsByDb.get(dbInstanceId);
+    if (list) list.push(ev);
+    else eventsByDb.set(dbInstanceId, [ev]);
+  };
+
+  const emitSpanDbRefs = (
+    testId: string | undefined,
+    serverId: string | undefined,
+    refs: readonly string[] | undefined,
+    operation: "read" | "write",
+    startMs: number | undefined,
+    endMs: number | undefined,
+  ): void => {
+    if (!refs || refs.length === 0) return;
+    const mt = testId ? working.get(testId) : undefined;
+    const grouped = new Map<string, Set<string>>();
+    for (const ref of refs) {
+      const parsed = parseDbTableRef(ref);
+      if (!parsed) continue;
+      let set = grouped.get(parsed.dbInstanceId);
+      if (!set) {
+        set = new Set();
+        grouped.set(parsed.dbInstanceId, set);
+      }
+      set.add(parsed.table);
+      if (testId) {
+        emittedDbKeys.add(`${testId}\0${parsed.dbInstanceId}\0${operation}\0${parsed.table}`);
+      }
+    }
+    for (const [dbId, tables] of grouped.entries()) {
+      pushDbEvent(dbId, {
+        testId,
+        serverId,
+        workerId: mt?.workerId ?? "default",
+        order: mt?.order ?? eventSeq,
+        seq: eventSeq++,
+        startMs: startMs ?? mt?.startedAtMs,
+        endMs: endMs ?? mt?.endedAtMs,
+        operation,
+        tables,
+      });
+    }
+  };
+
+  // 2. Per-request completeness via X-SFCI-Req-Id (enforcing endpoint identity & valid tokens)
+  const attributedServerSpans = new Set<ServerRequestSpan>();
+  const unresolvableClientReqs: ClientRequestRecord[] = [];
+
   for (const cr of clientRequests) {
     const testId = tokenToTestId.get(cr.testToken);
-    if (!testId) continue;
+    if (!testId) {
+      unresolvableClientReqs.push(cr);
+      continue;
+    }
     const mt = working.get(testId);
     if (!mt) continue;
 
@@ -462,8 +602,11 @@ export function mergeDistributedTraces(
       linkTestToServer(testId, knownServerId);
     }
 
-    const matches = serverReqByReqId.get(cr.reqId);
-    if (!matches || matches.length === 0) {
+    const rawMatches = serverReqByReqId.get(cr.reqId) ?? [];
+    const matches = rawMatches.filter((sr) =>
+      serverRequestMatchesClientEndpoint(sr, cr, epKey, knownServerId),
+    );
+    if (matches.length === 0) {
       const isInstrumented = knownServerId !== undefined && knownServerIds.has(knownServerId);
       markUnskippable(mt, isInstrumented ? "incomplete-server-trace" : "uninstrumented-server");
       continue;
@@ -471,16 +614,33 @@ export function mergeDistributedTraces(
 
     let allCompleted = cr.finished !== false;
     for (const sr of matches) {
-      matchedServerSpans.add(sr);
       linkTestToServer(testId, sr.serverId);
       mergeSpanEdges(mt, sr);
+      emitSpanDbRefs(testId, sr.serverId, sr.dbReads, "read", sr.startedAtMs, sr.endedAtMs);
+      emitSpanDbRefs(testId, sr.serverId, sr.dbWrites, "write", sr.startedAtMs, sr.endedAtMs);
       if (win) extendWindow(win, sr.startedAtMs, sr.endedAtMs);
       if (!sr.completed) {
         allCompleted = false;
       }
-      if (sr.testToken && sr.testToken !== cr.testToken) {
+
+      const srHasValidToken =
+        sr.testToken !== undefined && sr.testToken.length > 0 && tokenToTestId.has(sr.testToken);
+      if (!srHasValidToken) {
+        // Tokenless or stale-token server_request: keep eligible for step 4 conservative attribution
+        const isMutating = spanMutatesState(
+          sr,
+          sr.reqId !== undefined && mutatingReqIds.has(sr.reqId),
+        );
+        if (isMutating) {
+          markUnskippable(mt, "unattributed-request");
+        }
+        continue;
+      }
+
+      attributedServerSpans.add(sr);
+      if (sr.testToken !== cr.testToken) {
         allCompleted = false;
-        const otherTestId = tokenToTestId.get(sr.testToken);
+        const otherTestId = sr.testToken ? tokenToTestId.get(sr.testToken) : undefined;
         const otherMt = otherTestId ? working.get(otherTestId) : undefined;
         if (otherMt) {
           linkTestToServer(otherMt.id, sr.serverId);
@@ -495,21 +655,40 @@ export function mergeDistributedTraces(
     }
   }
 
-  // Also merge any tokenized server_request spans not already matched via clientRequests
+  // Also merge any validly-tokenized server_request spans not already matched via clientRequests
   for (const sr of requestSpans) {
-    if (matchedServerSpans.has(sr)) continue;
-    if (!sr.testToken) continue;
+    if (attributedServerSpans.has(sr)) continue;
+    if (!sr.testToken || !tokenToTestId.has(sr.testToken)) continue;
     const testId = tokenToTestId.get(sr.testToken);
     if (!testId) continue;
     const mt = working.get(testId);
     if (!mt) continue;
+    attributedServerSpans.add(sr);
     linkTestToServer(testId, sr.serverId);
     mergeSpanEdges(mt, sr);
+    emitSpanDbRefs(testId, sr.serverId, sr.dbReads, "read", sr.startedAtMs, sr.endedAtMs);
+    emitSpanDbRefs(testId, sr.serverId, sr.dbWrites, "write", sr.startedAtMs, sr.endedAtMs);
     const win = testWindows.get(testId);
     if (win) extendWindow(win, sr.startedAtMs, sr.endedAtMs);
     if (sr.reqId) reqIdToTestId.set(sr.reqId, testId);
     if (!sr.completed) {
       markUnskippable(mt, "incomplete-server-trace");
+    }
+  }
+
+  // Fail open conservatively for any clientRequest whose testToken is missing from tokenMap
+  for (const cr of unresolvableClientReqs) {
+    const epKey = normalizeEndpointKey(cr.host, cr.port);
+    const knownServerId = cr.serverId ?? endpointToServerId.get(epKey);
+    const contacted = knownServerId ? serverTests.get(knownServerId) : undefined;
+    const candidates = contacted && contacted.size > 0 ? [...contacted] : testOrder;
+    const reqWin: TimeWindow = { start: cr.startedAtMs, end: cr.endedAtMs };
+    for (const tid of candidates) {
+      const mt = working.get(tid);
+      if (!mt) continue;
+      const tWin = testWindows.get(tid) ?? { start: undefined, end: undefined };
+      if (!windowsOverlap(tWin, reqWin) && !windowIsAtOrAfter(tWin, reqWin)) continue;
+      markUnskippable(mt, "unattributed-request");
     }
   }
 
@@ -523,13 +702,13 @@ export function mergeDistributedTraces(
     }
   }
 
-  // 4. Tokenless post-boot server requests touching repo code or mutating state
+  // 4. Tokenless OR unresolvable-token post-boot server requests touching repo code or mutating state
   for (const sr of requestSpans) {
-    if (sr.testToken && sr.testToken.length > 0) continue;
-    if (matchedServerSpans.has(sr)) continue;
-    if (!spanTouchesRepoOrState(sr)) continue;
+    if (attributedServerSpans.has(sr)) continue;
+    const linkedDbWrite = sr.reqId !== undefined && mutatingReqIds.has(sr.reqId);
+    if (!spanTouchesRepoOrState(sr, linkedDbWrite)) continue;
 
-    const mutates = spanMutatesState(sr);
+    const mutates = spanMutatesState(sr, linkedDbWrite);
     const spanWin: TimeWindow = { start: sr.startedAtMs, end: sr.endedAtMs };
     const contacted = serverTests.get(sr.serverId);
     const candidates = contacted && contacted.size > 0 ? [...contacted] : testOrder;
@@ -569,47 +748,7 @@ export function mergeDistributedTraces(
     }
   }
 
-  // 6. Shared Page / BrowserContext mutation propagation
-  const spansByContext = new Map<string, Array<{ span: BrowserContextSpan; idx: number }>>();
-  for (let i = 0; i < browserContextSpans.length; i++) {
-    const span = browserContextSpans[i];
-    if (!span) continue;
-    const list = spansByContext.get(span.contextId);
-    if (list) list.push({ span, idx: i });
-    else spansByContext.set(span.contextId, [{ span, idx: i }]);
-  }
-
-  for (const entries of spansByContext.values()) {
-    entries.sort((a, b) => {
-      const ordCmp = compareOptionalNumbers(a.span.order, b.span.order);
-      return ordCmp !== 0 ? ordCmp : a.idx - b.idx;
-    });
-
-    const priorMutators: MutableTest[] = [];
-    for (const { span } of entries) {
-      const testId = tokenToTestId.get(span.testToken);
-      const mt = testId ? working.get(testId) : undefined;
-      if (mt) {
-        mergeSpanEdges(mt, span);
-        addAll(mt.assets, span.storageStateAssets);
-        for (const prev of priorMutators) {
-          if (prev.id !== mt.id) {
-            propagateCausalDeps(mt, prev);
-          }
-        }
-        const didMutate =
-          span.mutatesState === true || (span.mutates?.length ?? 0) > 0 || mt.mutates.size > 0;
-        if (didMutate) {
-          priorMutators.push(mt);
-        }
-      }
-      if (span.closedAfter === true) {
-        priorMutators.length = 0;
-      }
-    }
-  }
-
-  // 7. Hooked DB driver vs raw external socket taint release
+  // 6. Hooked DB driver vs raw external socket taint release (endpoint-wide completeness)
   const socketsByEndpoint = new Map<string, SocketEventSpan[]>();
   for (const sock of socketSpans) {
     const epKey = normalizeEndpointKey(sock.host, sock.port);
@@ -620,8 +759,8 @@ export function mergeDistributedTraces(
   for (const group of socketsByEndpoint.values()) {
     const allHooked = group.every((s) => s.hookedDbDriver);
     if (allHooked) continue;
+    // Partially hooked endpoint: NEVER release external-socket for ANY caller on this endpoint
     for (const sock of group) {
-      if (sock.hookedDbDriver) continue;
       if (sock.testToken) {
         const tid = tokenToTestId.get(sock.testToken);
         const mt = tid ? working.get(tid) : undefined;
@@ -638,15 +777,50 @@ export function mergeDistributedTraces(
     }
   }
 
-  // 8. DB table R/W causal closure per dbInstanceId with reset barriers
-  const eventsByDb = new Map<string, DbTimelineEvent[]>();
-  const pushDbEvent = (dbInstanceId: string, ev: DbTimelineEvent): void => {
-    const list = eventsByDb.get(dbInstanceId);
-    if (list) list.push(ev);
-    else eventsByDb.set(dbInstanceId, [ev]);
-  };
+  // Collect all cross-channel causal edges (BrowserContext + DB R/W) for global fixed-point closure
+  const causalEdges: CausalEdge[] = [];
 
-  let eventSeq = 0;
+  // 7. Shared Page / BrowserContext mutation propagation edges
+  const spansByContext = new Map<string, Array<{ span: BrowserContextSpan; idx: number }>>();
+  for (let i = 0; i < browserContextSpans.length; i++) {
+    const span = browserContextSpans[i];
+    if (!span) continue;
+    const list = spansByContext.get(span.contextId);
+    if (list) list.push({ span, idx: i });
+    else spansByContext.set(span.contextId, [{ span, idx: i }]);
+  }
+
+  for (const entries of spansByContext.values()) {
+    entries.sort((a, b) => {
+      const ordCmp = compareOptionalNumbers(a.span.order, b.span.order);
+      return ordCmp !== 0 ? ordCmp : a.idx - b.idx;
+    });
+
+    const priorMutatorIds: string[] = [];
+    for (const { span } of entries) {
+      const testId = tokenToTestId.get(span.testToken);
+      const mt = testId ? working.get(testId) : undefined;
+      if (mt) {
+        mergeSpanEdges(mt, span);
+        addAll(mt.assets, span.storageStateAssets);
+        for (const prevId of priorMutatorIds) {
+          if (prevId !== mt.id) {
+            causalEdges.push({ from: prevId, to: mt.id });
+          }
+        }
+        const didMutate =
+          span.mutatesState === true || (span.mutates?.length ?? 0) > 0 || mt.mutates.size > 0;
+        if (didMutate) {
+          priorMutatorIds.push(mt.id);
+        }
+      }
+      if (span.closedAfter === true) {
+        priorMutatorIds.length = 0;
+      }
+    }
+  }
+
+  // 8. DB table R/W causal edges per dbInstanceId with reset barriers and unattributed write handling
   for (const ev of dbEventSpans) {
     const resolvedTestId =
       (ev.testToken ? tokenToTestId.get(ev.testToken) : undefined) ??
@@ -657,14 +831,38 @@ export function mergeDistributedTraces(
 
     if (mt) {
       if (ev.operation === "read") {
-        for (const tbl of tableSet) mt.dbReads.add(`${ev.dbInstanceId}::${tbl}`);
+        for (const tbl of tableSet) {
+          mt.dbReads.add(`${ev.dbInstanceId}::${tbl}`);
+          emittedDbKeys.add(`${mt.id}\0${ev.dbInstanceId}\0read\0${tbl}`);
+        }
       } else if (ev.operation === "write") {
-        for (const tbl of tableSet) mt.dbWrites.add(`${ev.dbInstanceId}::${tbl}`);
+        for (const tbl of tableSet) {
+          mt.dbWrites.add(`${ev.dbInstanceId}::${tbl}`);
+          emittedDbKeys.add(`${mt.id}\0${ev.dbInstanceId}\0write\0${tbl}`);
+        }
+      }
+    } else if (ev.operation === "write") {
+      // Unattributed DB write: conservatively taint overlapping/subsequent tests on that server
+      const contacted = ev.serverId ? serverTests.get(ev.serverId) : undefined;
+      if (contacted && contacted.size > 0) {
+        const evWin: TimeWindow = {
+          start: ev.startedAtMs ?? ev.completedAtMs ?? ev.endedAtMs,
+          end: ev.completedAtMs ?? ev.endedAtMs ?? ev.startedAtMs,
+        };
+        for (const tid of contacted) {
+          const targetMt = working.get(tid);
+          if (!targetMt) continue;
+          const tWin = testWindows.get(tid) ?? { start: undefined, end: undefined };
+          if (windowsOverlap(tWin, evWin) || windowIsAtOrAfter(tWin, evWin)) {
+            markUnskippable(targetMt, "unattributed-request");
+          }
+        }
       }
     }
 
     pushDbEvent(ev.dbInstanceId, {
       testId: resolvedTestId,
+      serverId: ev.serverId,
       workerId: ev.workerId ?? mt?.workerId ?? "default",
       order: ev.order ?? mt?.order ?? eventSeq,
       seq: eventSeq++,
@@ -675,25 +873,16 @@ export function mergeDistributedTraces(
     });
   }
 
-  // Also include pre-existing dbReads / dbWrites recorded directly on TestRecords
+  // Include any remaining dbReads / dbWrites recorded on TestRecords not already emitted from spans
   for (const tid of testOrder) {
     const mt = working.get(tid);
     if (!mt) continue;
-    const writesByDb = new Map<string, Set<string>>();
     const readsByDb = new Map<string, Set<string>>();
-    for (const ref of mt.dbWrites) {
-      const parsed = parseDbTableRef(ref);
-      if (!parsed) continue;
-      let set = writesByDb.get(parsed.dbInstanceId);
-      if (!set) {
-        set = new Set();
-        writesByDb.set(parsed.dbInstanceId, set);
-      }
-      set.add(parsed.table);
-    }
+    const writesByDb = new Map<string, Set<string>>();
     for (const ref of mt.dbReads) {
       const parsed = parseDbTableRef(ref);
       if (!parsed) continue;
+      if (emittedDbKeys.has(`${tid}\0${parsed.dbInstanceId}\0read\0${parsed.table}`)) continue;
       let set = readsByDb.get(parsed.dbInstanceId);
       if (!set) {
         set = new Set();
@@ -701,23 +890,22 @@ export function mergeDistributedTraces(
       }
       set.add(parsed.table);
     }
-
-    const dbEventTestIds = new Set(
-      dbEventSpans
-        .map((e) =>
-          e.testToken
-            ? tokenToTestId.get(e.testToken)
-            : e.reqId
-              ? reqIdToTestId.get(e.reqId)
-              : undefined,
-        )
-        .filter((x): x is string => x !== undefined),
-    );
-    if (dbEventTestIds.has(tid)) continue;
+    for (const ref of mt.dbWrites) {
+      const parsed = parseDbTableRef(ref);
+      if (!parsed) continue;
+      if (emittedDbKeys.has(`${tid}\0${parsed.dbInstanceId}\0write\0${parsed.table}`)) continue;
+      let set = writesByDb.get(parsed.dbInstanceId);
+      if (!set) {
+        set = new Set();
+        writesByDb.set(parsed.dbInstanceId, set);
+      }
+      set.add(parsed.table);
+    }
 
     for (const [dbId, tables] of readsByDb.entries()) {
       pushDbEvent(dbId, {
         testId: tid,
+        serverId: undefined,
         workerId: mt.workerId ?? "default",
         order: mt.order,
         seq: eventSeq++,
@@ -730,6 +918,7 @@ export function mergeDistributedTraces(
     for (const [dbId, tables] of writesByDb.entries()) {
       pushDbEvent(dbId, {
         testId: tid,
+        serverId: undefined,
         workerId: mt.workerId ?? "default",
         order: mt.order,
         seq: eventSeq++,
@@ -741,6 +930,8 @@ export function mergeDistributedTraces(
     }
   }
 
+  const UNATTRIBUTED_WRITER = "__sfci_unattributed_writer__";
+
   for (const events of eventsByDb.values()) {
     const distinctWorkers = new Set<string>();
     for (const ev of events) {
@@ -748,10 +939,13 @@ export function mergeDistributedTraces(
     }
 
     if (distinctWorkers.size <= 1) {
-      // Sequential within a single worker: chronological order with clean reset barriers
+      // Sequential within a single worker: sort by timestamp when both have timestamps, else by order
       events.sort((a, b) => {
-        const timeCmp = compareOptionalNumbers(a.endMs ?? a.startMs, b.endMs ?? b.startMs);
-        if (timeCmp !== 0) return timeCmp;
+        const aTime = a.endMs ?? a.startMs;
+        const bTime = b.endMs ?? b.startMs;
+        if (aTime !== undefined && bTime !== undefined && aTime !== bTime) {
+          return aTime - bTime;
+        }
         if (a.order !== b.order) return a.order - b.order;
         return a.seq - b.seq;
       });
@@ -772,11 +966,23 @@ export function mergeDistributedTraces(
           continue;
         }
 
-        if (!ev.testId) continue;
-        const mt = working.get(ev.testId);
-        if (!mt) continue;
-
-        if (ev.operation === "read") {
+        if (ev.operation === "write") {
+          const writerId = ev.testId ?? UNATTRIBUTED_WRITER;
+          for (const tbl of ev.tables) {
+            if (tbl === "*") {
+              wildcardWriters.add(writerId);
+            } else {
+              let set = writersByTable.get(tbl);
+              if (!set) {
+                set = new Set();
+                writersByTable.set(tbl, set);
+              }
+              set.add(writerId);
+            }
+          }
+        } else if (ev.operation === "read" && ev.testId) {
+          const mt = working.get(ev.testId);
+          if (!mt) continue;
           const matchedWriters = new Set<string>(wildcardWriters);
           if (ev.tables.has("*")) {
             for (const writerSet of writersByTable.values()) {
@@ -791,55 +997,66 @@ export function mergeDistributedTraces(
             }
           }
           for (const writerId of matchedWriters) {
-            if (writerId === mt.id) continue;
-            const writerMt = working.get(writerId);
-            if (writerMt) propagateCausalDeps(mt, writerMt);
-          }
-        } else if (ev.operation === "write") {
-          for (const tbl of ev.tables) {
-            if (tbl === "*") {
-              wildcardWriters.add(mt.id);
-            } else {
-              let set = writersByTable.get(tbl);
-              if (!set) {
-                set = new Set();
-                writersByTable.set(tbl, set);
-              }
-              set.add(mt.id);
+            if (writerId === UNATTRIBUTED_WRITER) {
+              markUnskippable(mt, "unattributed-request");
+              continue;
             }
+            if (writerId === mt.id) continue;
+            causalEdges.push({ from: writerId, to: mt.id });
           }
         }
       }
     } else {
-      // Concurrent workers on the same DB instance: mutual R/W closure to fixed point
-      const writesByTest = new Map<string, Set<string>>();
-      const readsByTest = new Map<string, Set<string>>();
-      for (const ev of events) {
-        if (!ev.testId || ev.operation === "reset") continue;
-        const map = ev.operation === "write" ? writesByTest : readsByTest;
-        let set = map.get(ev.testId);
-        if (!set) {
-          set = new Set();
-          map.set(ev.testId, set);
-        }
-        addAll(set, ev.tables);
-      }
+      // Multiworker DB closure: honor verified reset barriers strictly separating write and read
+      const writes = events.filter((e) => e.operation === "write");
+      const reads = events.filter((e) => e.operation === "read" && e.testId !== undefined);
+      const resets = events.filter((e) => e.operation === "reset");
 
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const [readerId, readTables] of readsByTest.entries()) {
-          const readerMt = working.get(readerId);
-          if (!readerMt) continue;
-          for (const [writerId, writeTables] of writesByTest.entries()) {
-            if (writerId === readerId) continue;
-            if (!tablesIntersect(writeTables, readTables)) continue;
-            const writerMt = working.get(writerId);
-            if (writerMt && propagateCausalDeps(readerMt, writerMt)) {
-              changed = true;
+      for (const readEv of reads) {
+        if (!readEv.testId) continue;
+        const readerMt = working.get(readEv.testId);
+        if (!readerMt) continue;
+        const rTime = readEv.startMs ?? readEv.endMs;
+
+        for (const writeEv of writes) {
+          if (writeEv.testId === readEv.testId) continue;
+          const overlap = overlappingTables(writeEv.tables, readEv.tables);
+          if (overlap.size === 0) continue;
+
+          const wTime = writeEv.endMs ?? writeEv.startMs;
+          let blockedByReset = false;
+          if (wTime !== undefined && rTime !== undefined) {
+            for (const resetEv of resets) {
+              const bTime = resetEv.endMs ?? resetEv.startMs;
+              if (bTime === undefined) continue;
+              if (wTime <= bTime && bTime <= rTime && resetCoversOverlap(resetEv.tables, overlap)) {
+                blockedByReset = true;
+                break;
+              }
             }
           }
+          if (blockedByReset) continue;
+
+          if (writeEv.testId === undefined) {
+            markUnskippable(readerMt, "unattributed-request");
+          } else {
+            causalEdges.push({ from: writeEv.testId, to: readEv.testId });
+          }
         }
+      }
+    }
+  }
+
+  // 9. Global fixed-point causal propagation across all channels (BrowserContext + all DBs)
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const edge of causalEdges) {
+      if (edge.from === edge.to) continue;
+      const src = working.get(edge.from);
+      const dst = working.get(edge.to);
+      if (src && dst && propagateCausalDeps(dst, src)) {
+        changed = true;
       }
     }
   }

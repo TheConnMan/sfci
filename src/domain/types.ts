@@ -121,6 +121,11 @@ export interface WorkspaceSnapshot {
   currentDirHashes: Record<string, string>;
   /** Live test discovery from the framework, used to schedule newly added tests and drop deleted ones. */
   discoveredTests?: DiscoveredTest[] | undefined;
+  /**
+   * Optional sibling test file paths proven via test discovery (never filename heuristics),
+   * used to allow skipping unreferenced sibling test files when graph.meta.e2eMode is true.
+   */
+  provenSiblingTestFiles?: string[] | undefined;
   readText: (relPath: string) => string | undefined;
   hashRawFile: (relPath: string) => string;
 }

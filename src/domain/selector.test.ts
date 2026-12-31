@@ -606,9 +606,10 @@ describe("selectAffectedTests soundness invariants", () => {
       observedRepoPaths: [],
     };
 
-    // Untraced seed, migration, build-constant, and shell script files MUST fail open in E2E mode
+    // Untraced seed, migration, build-constant, shell script, and uncollected test_seed.py MUST fail open in E2E mode
     for (const file of [
       "scripts/seed.py",
+      "scripts/test_seed.py",
       "migrations/0001_init.py",
       "app/constants.py",
       "deploy/setup.sh",
@@ -625,13 +626,14 @@ describe("selectAffectedTests soundness invariants", () => {
       assert.equal(plan.runAll, true, `Expected E2E fail-open for untraced non-test file ${file}`);
     }
 
-    // Proven sibling test file never observed during recording stays skippable
+    // Sibling test file proven via discovery evidence stays skippable when never observed
     const siblingPlan = await selectAffectedTests(
       e2ePyGraph,
       baseSnapshot({
         changedFiles: ["tests/test_other_suite.py"],
         addedOrDeletedFiles: [],
         plainModifiedRegularFiles: ["tests/test_other_suite.py"],
+        provenSiblingTestFiles: ["tests/test_other_suite.py"],
       }),
       new FakeAstHasher({}),
     );

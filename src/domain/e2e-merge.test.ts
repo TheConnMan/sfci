@@ -438,4 +438,387 @@ describe("mergeDistributedTraces", () => {
     assert.equal(tMixed.unskippable, true);
     assert.equal(tMixed.unskippableReason, "external-socket");
   });
+
+  it("attributes tokenless DB writes (with or without server_request) as unattributed-request", () => {
+    // Case A: tokenless server_request + linked tokenless db_event write, then B reads table u
+    const tests = [makeTest("A"), makeTest("B")];
+    const tokenMap: TokenMap = { "tok-a": "A", "tok-b": "B" };
+    const spans: TraceSpan[] = [
+      { kind: "server_boot", serverId: "s", host: "127.0.0.1", port: 4100 },
+      { kind: "server_request", serverId: "s", reqId: "ra", testToken: "tok-a", completed: true },
+      { kind: "server_request", serverId: "s", reqId: "rb", testToken: "tok-b", completed: true },
+      {
+        kind: "server_request",
+        serverId: "s",
+        reqId: "zz",
+        completed: true,
+        modules: ["src/hook.ts"],
+      },
+      {
+        kind: "db_event",
+        dbInstanceId: "pg:127.0.0.1:5432/app",
+        serverId: "s",
+        reqId: "zz",
+        operation: "write",
+        tables: ["u"],
+      },
+      {
+        kind: "db_event",
+        dbInstanceId: "pg:127.0.0.1:5432/app",
+        testToken: "tok-b",
+        operation: "read",
+        tables: ["u"],
+      },
+    ];
+    const clientReqs: ClientRequestRecord[] = [
+      { testToken: "tok-a", reqId: "ra", host: "127.0.0.1", port: 4100 },
+      { testToken: "tok-b", reqId: "rb", host: "127.0.0.1", port: 4100 },
+    ];
+    const merged = mergeDistributedTraces(tests, spans, clientReqs, tokenMap);
+    assert.equal(merged.find((t) => t.id === "A")?.unskippableReason, "unattributed-request");
+    assert.equal(merged.find((t) => t.id === "B")?.unskippableReason, "unattributed-request");
+
+    // Case B: standalone tokenless db_event write with no server_request
+    const mergedOnlyDb = mergeDistributedTraces(
+      [makeTest("A"), makeTest("B")],
+      [
+        { kind: "server_boot", serverId: "s", host: "127.0.0.1", port: 4100 },
+        { kind: "server_request", serverId: "s", reqId: "ra", testToken: "tok-a", completed: true },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:127.0.0.1:5432/app",
+          serverId: "s",
+          operation: "write",
+          tables: ["u"],
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:127.0.0.1:5432/app",
+          testToken: "tok-b",
+          operation: "read",
+          tables: ["u"],
+        },
+      ],
+      [{ testToken: "tok-a", reqId: "ra", host: "127.0.0.1", port: 4100 }],
+      tokenMap,
+    );
+    assert.equal(mergedOnlyDb.find((t) => t.id === "A")?.unskippableReason, "unattributed-request");
+    assert.equal(mergedOnlyDb.find((t) => t.id === "B")?.unskippableReason, "unattributed-request");
+  });
+
+  it("treats unresolvable tokens on server_request and clientRequests as unattributed and fails open", () => {
+    const tests = [makeTest("A"), makeTest("B")];
+    const tokenMap: TokenMap = { "tok-a": "A", "tok-b": "B" };
+    const spans: TraceSpan[] = [
+      { kind: "server_boot", serverId: "s", host: "127.0.0.1", port: 4200 },
+      { kind: "server_request", serverId: "s", reqId: "ra", testToken: "tok-a", completed: true },
+      { kind: "server_request", serverId: "s", reqId: "rb", testToken: "tok-b", completed: true },
+      {
+        kind: "server_request",
+        serverId: "s",
+        reqId: "zz",
+        testToken: "stale",
+        completed: true,
+        modules: ["src/hook.ts"],
+        mutatesState: true,
+      },
+    ];
+    const clientReqs: ClientRequestRecord[] = [
+      { testToken: "tok-a", reqId: "ra", host: "127.0.0.1", port: 4200 },
+      { testToken: "tok-b", reqId: "rb", host: "127.0.0.1", port: 4200 },
+    ];
+    const merged = mergeDistributedTraces(tests, spans, clientReqs, tokenMap);
+    for (const id of ["A", "B"]) {
+      const t = merged.find((x) => x.id === id);
+      assert.ok(t);
+      assert.ok(t.modules.includes("src/hook.ts"));
+      assert.equal(t.unskippable, true);
+      assert.equal(t.unskippableReason, "unattributed-request");
+    }
+
+    // Unknown client request token also fails open conservatively
+    const mergedUnknownClient = mergeDistributedTraces(
+      [makeTest("A")],
+      [{ kind: "server_boot", serverId: "s", host: "127.0.0.1", port: 4200 }],
+      [{ testToken: "ghost", reqId: "r-ghost", host: "127.0.0.1", port: 4200 }],
+      { "tok-a": "A" },
+    );
+    assert.equal(mergedUnknownClient[0]?.unskippable, true);
+    assert.equal(mergedUnknownClient[0]?.unskippableReason, "unattributed-request");
+  });
+
+  it("preserves span-level and record-level dbWrites alongside unrelated db_event spans and respects order", () => {
+    const tests = [
+      makeTest("A", { modules: ["src/A.ts"], dbWrites: ["d::u"] }),
+      makeTest("B", { modules: ["src/B.ts"] }),
+    ];
+    const tokenMap: TokenMap = {
+      "tok-a": { testId: "A", workerId: "w0", order: 1 },
+      "tok-b": { testId: "B", workerId: "w0", order: 2 },
+    };
+    const spans: TraceSpan[] = [
+      {
+        kind: "db_event",
+        dbInstanceId: "other-db",
+        testToken: "tok-a",
+        operation: "read",
+        tables: ["other"],
+        completedAtMs: 5,
+      },
+      {
+        kind: "db_event",
+        dbInstanceId: "d",
+        testToken: "tok-b",
+        operation: "read",
+        tables: ["u"],
+        completedAtMs: 20,
+      },
+    ];
+    const merged = mergeDistributedTraces(tests, spans, [], tokenMap);
+    const b = merged.find((t) => t.id === "B");
+    assert.ok(b);
+    assert.deepEqual(b.modules, ["src/A.ts", "src/B.ts"]);
+  });
+
+  it("computes transitive causal closure across DB and BrowserContext channels and across multiple DBs", () => {
+    // A writes d::u -> B reads d::u & mutates browser context x -> C reuses x
+    const mergedCrossChannel = mergeDistributedTraces(
+      [
+        makeTest("A", { modules: ["src/A.ts"] }),
+        makeTest("B", { modules: ["src/B.ts"] }),
+        makeTest("C", { modules: ["src/C.ts"] }),
+      ],
+      [
+        {
+          kind: "db_event",
+          dbInstanceId: "d",
+          testToken: "ta",
+          operation: "write",
+          tables: ["u"],
+          completedAtMs: 10,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "d",
+          testToken: "tb",
+          operation: "read",
+          tables: ["u"],
+          completedAtMs: 20,
+        },
+        {
+          kind: "browser_context",
+          contextId: "x",
+          testToken: "tb",
+          order: 1,
+          mutatesState: true,
+        },
+        {
+          kind: "browser_context",
+          contextId: "x",
+          testToken: "tc",
+          order: 2,
+        },
+      ],
+      [],
+      {
+        ta: { testId: "A", workerId: "w0", order: 1 },
+        tb: { testId: "B", workerId: "w0", order: 2 },
+        tc: { testId: "C", workerId: "w0", order: 3 },
+      },
+    );
+    const c1 = mergedCrossChannel.find((t) => t.id === "C");
+    assert.ok(c1);
+    assert.deepEqual(c1.modules, ["src/A.ts", "src/B.ts", "src/C.ts"]);
+
+    // A -> B via d2 and B -> C via d1, with d1 appearing before d2 in spans
+    const mergedMultiDb = mergeDistributedTraces(
+      [
+        makeTest("A", { modules: ["src/A.ts"] }),
+        makeTest("B", { modules: ["src/B.ts"] }),
+        makeTest("C", { modules: ["src/C.ts"] }),
+      ],
+      [
+        {
+          kind: "db_event",
+          dbInstanceId: "d1",
+          testToken: "tb",
+          operation: "write",
+          tables: ["t1"],
+          completedAtMs: 30,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "d1",
+          testToken: "tc",
+          operation: "read",
+          tables: ["t1"],
+          completedAtMs: 40,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "d2",
+          testToken: "ta",
+          operation: "write",
+          tables: ["t2"],
+          completedAtMs: 10,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "d2",
+          testToken: "tb",
+          operation: "read",
+          tables: ["t2"],
+          completedAtMs: 20,
+        },
+      ],
+      [],
+      {
+        ta: { testId: "A", workerId: "w0", order: 1 },
+        tb: { testId: "B", workerId: "w0", order: 2 },
+        tc: { testId: "C", workerId: "w0", order: 3 },
+      },
+    );
+    const c2 = mergedMultiDb.find((t) => t.id === "C");
+    assert.ok(c2);
+    assert.deepEqual(c2.modules, ["src/A.ts", "src/B.ts", "src/C.ts"]);
+  });
+
+  it("enforces endpoint identity when matching client requests to server_request spans", () => {
+    const merged = mergeDistributedTraces(
+      [makeTest("A")],
+      [
+        { kind: "server_boot", serverId: "srv-81", host: "localhost", port: 81 },
+        {
+          kind: "server_request",
+          serverId: "srv-81",
+          host: "localhost",
+          port: 81,
+          reqId: "r",
+          testToken: "ta",
+          completed: true,
+        },
+      ],
+      [{ testToken: "ta", reqId: "r", host: "localhost", port: 82 }],
+      { ta: "A" },
+    );
+    assert.equal(merged[0]?.unskippable, true);
+    assert.equal(merged[0]?.unskippableReason, "uninstrumented-server");
+  });
+
+  it("marks tokenless mutating server_request unattributed-request even when reqId matches client", () => {
+    const merged = mergeDistributedTraces(
+      [makeTest("A")],
+      [
+        { kind: "server_boot", serverId: "srv-1", host: "127.0.0.1", port: 8080 },
+        {
+          kind: "server_request",
+          serverId: "srv-1",
+          host: "127.0.0.1",
+          port: 8080,
+          reqId: "r",
+          completed: true,
+          mutatesState: true,
+        },
+      ],
+      [{ testToken: "ta", reqId: "r", host: "127.0.0.1", port: 8080 }],
+      { ta: "A" },
+    );
+    assert.equal(merged[0]?.unskippable, true);
+    assert.equal(merged[0]?.unskippableReason, "unattributed-request");
+  });
+
+  it("honors verified reset barriers in multiworker DB closure", () => {
+    const merged = mergeDistributedTraces(
+      [makeTest("W1", { modules: ["src/w1.ts"] }), makeTest("W2", { modules: ["src/w2.ts"] })],
+      [
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:127.0.0.1:5432/app",
+          testToken: "t1",
+          workerId: "w1",
+          operation: "write",
+          tables: ["users"],
+          completedAtMs: 100,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:127.0.0.1:5432/app",
+          workerId: "w1",
+          operation: "reset",
+          tables: ["users"],
+          resetKind: "truncate",
+          completedAtMs: 150,
+        },
+        {
+          kind: "db_event",
+          dbInstanceId: "pg:127.0.0.1:5432/app",
+          testToken: "t2",
+          workerId: "w2",
+          operation: "read",
+          tables: ["users"],
+          startedAtMs: 200,
+          completedAtMs: 210,
+        },
+      ],
+      [],
+      {
+        t1: { testId: "W1", workerId: "w1" },
+        t2: { testId: "W2", workerId: "w2" },
+      },
+    );
+    const w2 = merged.find((t) => t.id === "W2");
+    assert.ok(w2);
+    assert.deepEqual(w2.modules, ["src/w2.ts"]);
+  });
+
+  it("merges duplicate input test IDs without overwriting earlier dependencies or unskippable status", () => {
+    const merged = mergeDistributedTraces(
+      [
+        makeTest("a", {
+          modules: ["src/first.ts"],
+          unskippable: true,
+          unskippableReason: "external-socket",
+        }),
+        makeTest("a", {
+          modules: ["src/second.ts"],
+          unskippable: false,
+        }),
+      ],
+      [],
+      [],
+      {},
+    );
+    assert.equal(merged.length, 1);
+    assert.deepEqual(merged[0]?.modules, ["src/first.ts", "src/second.ts"]);
+    assert.equal(merged[0]?.unskippable, true);
+    assert.equal(merged[0]?.unskippableReason, "external-socket");
+  });
+
+  it("taints all callers on a partially hooked DB endpoint with external-socket", () => {
+    const merged = mergeDistributedTraces(
+      [makeTest("A"), makeTest("B")],
+      [
+        {
+          kind: "socket_event",
+          testToken: "ta",
+          host: "localhost",
+          port: 5432,
+          hookedDbDriver: true,
+        },
+        {
+          kind: "socket_event",
+          testToken: "tb",
+          host: "localhost",
+          port: 5432,
+          hookedDbDriver: false,
+        },
+      ],
+      [],
+      { ta: "A", tb: "B" },
+    );
+    assert.equal(merged.find((t) => t.id === "A")?.unskippable, true);
+    assert.equal(merged.find((t) => t.id === "A")?.unskippableReason, "external-socket");
+    assert.equal(merged.find((t) => t.id === "B")?.unskippable, true);
+    assert.equal(merged.find((t) => t.id === "B")?.unskippableReason, "external-socket");
+  });
 });

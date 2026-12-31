@@ -129,19 +129,6 @@ const CONFIG_FILENAME_RE =
 
 const PYTHON_CODE_EXTENSIONS = new Set([".py"]);
 const SHELL_SCRIPT_EXTENSIONS = new Set([".sh", ".bash", ".zsh"]);
-const PYTHON_SIBLING_TEST_RE = /^(?:test_.*|.*_test)\.py$/i;
-const JS_SIBLING_TEST_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/i;
-
-function isProvenSiblingTestFile(relPath: string, language: string): boolean {
-  const base = relPath.split("/").pop() ?? "";
-  if (language === "python") {
-    return PYTHON_SIBLING_TEST_RE.test(base);
-  }
-  if (language === "ts" || language === "node-test" || language === "vitest") {
-    return JS_SIBLING_TEST_RE.test(base);
-  }
-  return false;
-}
 
 function isConfigOrStartupFile(relPath: string): boolean {
   const base = relPath.split("/").pop()?.toLowerCase() ?? "";
@@ -210,13 +197,14 @@ function isUnreferencedModifiedCodeOrScript(
   observedRepoSet: Set<string>,
   plainModifiedRegularFiles: string[] | undefined,
   plainModifiedRegularSet: Set<string>,
+  provenSiblingTestSet: Set<string>,
 ): boolean {
   if (graph.observedRepoPaths === undefined) return false;
   if (observedRepoSet.has(relPath)) return false;
   if (plainModifiedRegularFiles === undefined) return false;
   if (!plainModifiedRegularSet.has(relPath)) return false;
   if (graph.meta.e2eMode === true) {
-    return isProvenSiblingTestFile(relPath, graph.language);
+    return provenSiblingTestSet.has(relPath);
   }
   const ext = fileExtensionLower(relPath);
   if (graph.language === "python") {
@@ -239,6 +227,7 @@ function isRiskyUnrecognizedFile(
   observedRepoSet: Set<string>,
   plainModifiedRegularFiles: string[] | undefined,
   plainModifiedRegularSet: Set<string>,
+  provenSiblingTestSet: Set<string>,
   currentDirHashes: Record<string, string>,
   addedOrDeletedSet: Set<string>,
 ): boolean {
@@ -254,6 +243,7 @@ function isRiskyUnrecognizedFile(
       observedRepoSet,
       plainModifiedRegularFiles,
       plainModifiedRegularSet,
+      provenSiblingTestSet,
     )
   ) {
     return false;
@@ -346,6 +336,7 @@ export async function selectAffectedTests(
   }
 
   const discoveredFiles = new Set((liveTests ?? []).map((t) => t.file));
+  const provenSiblingTestSet = new Set(snapshot.provenSiblingTestFiles ?? []);
   const changedFilesSet = new Set(snapshot.changedFiles);
   const addedOrDeletedSet = new Set(snapshot.addedOrDeletedFiles ?? []);
   const plainModifiedRegularSet = new Set(snapshot.plainModifiedRegularFiles ?? []);
@@ -403,6 +394,7 @@ export async function selectAffectedTests(
           observedRepoSet,
           snapshot.plainModifiedRegularFiles,
           plainModifiedRegularSet,
+          provenSiblingTestSet,
           snapshot.currentDirHashes,
           addedOrDeletedSet,
         )

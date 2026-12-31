@@ -181,11 +181,8 @@ def merge_incremental(
         if can_adopt_fresh:
             test_file_hashes[tf] = fresh_h
             merged_bodies[tf] = fresh_b
-        else:
-            if prior_h is not None:
-                test_file_hashes[tf] = prior_h
-            if isinstance(prior_b, dict):
-                merged_bodies[tf] = prior_b
+        # Else: omit both `test_file_hashes[tf]` and `merged_bodies[tf]` so graph integrity
+        # validation refuses mixed-revision edges and falls back to a full record.
     merged_graph: dict[str, Any] = {
         **prior,
         "baseCommit": get_git_head(git_root),

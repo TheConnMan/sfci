@@ -96,6 +96,7 @@ interface ActiveTestState {
   dirs: Set<string>;
   env: Set<string>;
   unskippable: boolean;
+  skipped: boolean;
 }
 
 interface RecordedNodeTest {
@@ -109,9 +110,11 @@ interface RecordedNodeTest {
   envKeys: string[];
   dirReads: string[];
   unskippable: boolean;
+  skipped?: boolean | undefined;
 }
 
 if (verifyOutPath && !traceOutPath && !ioOutPath) {
+  const origExistsSync = NodeFS.existsSync;
   const origWriteFileSync = NodeFS.writeFileSync;
   const origMkdirSync = NodeFS.mkdirSync;
   const executedNames = new Set<string>();
@@ -123,6 +126,7 @@ if (verifyOutPath && !traceOutPath && !ioOutPath) {
   });
 
   const flushVerify = (): void => {
+    if (executedNames.size === 0 && origExistsSync(verifyOutPath)) return;
     try {
       origMkdirSync(NodePath.dirname(verifyOutPath), { recursive: true });
       origWriteFileSync(
@@ -574,6 +578,8 @@ if (ioOutPath || traceOutPath) {
     return { modules, funcs };
   };
 
+  let beforeExitCompleted = false;
+
   if (traceOutPath) {
     await ensureProfiler();
 
@@ -590,7 +596,20 @@ if (ioOutPath || traceOutPath) {
         dirs: new Set<string>(),
         env: new Set<string>(),
         unskippable: false,
+        skipped: false,
       };
+      // Hook runtime `t.skip()` and `t.todo()` because Node's `afterEach` reports `ctx.passed = true`
+      // even when a test skipped itself early before running its assertions.
+      const wrapSkipMethod = (method: "skip" | "todo"): void => {
+        const orig: unknown = Reflect.get(ctx, method);
+        if (typeof orig !== "function") return;
+        Reflect.set(ctx, method, (...args: unknown[]): unknown => {
+          state.skipped = true;
+          return Reflect.apply(orig, ctx, args);
+        });
+      };
+      wrapSkipMethod("skip");
+      wrapSkipMethod("todo");
       if (activeTests.size === 0) {
         for (const m of cov.modules) fileModules.add(m);
         for (const f of cov.funcs) fileFuncs.add(f);
@@ -655,12 +674,15 @@ if (ioOutPath || traceOutPath) {
         envKeys: [...state.env].sort(),
         dirReads: [...state.dirs].sort(),
         unskippable: state.unskippable,
+        ...(state.skipped ? { skipped: true } : {}),
       });
     });
 
     // Finalize coverage in `beforeExit` (NOT `after()`), because preload `after()` hooks run
     // BEFORE user-registered root `after()` hooks in `node:test`. Running on `beforeExit` ensures
     // every user teardown hook has completed and its coverage/IO edges merge into every test.
+    // If `process.exit()` or `--test-force-exit` bypasses `beforeExit`, the `exit` handler marks
+    // the file unskippable so teardown dependencies are never silently dropped.
     let finalizingBeforeExit = false;
     process.on("beforeExit", () => {
       if (finalizingBeforeExit || flushed) return;
@@ -676,8 +698,9 @@ if (ioOutPath || traceOutPath) {
             session.disconnect();
             session = undefined;
           }
+          beforeExitCompleted = true;
         } catch {
-          // ignore disconnect error
+          // leave beforeExitCompleted false so exit handler fails open
         }
         flushOutputs();
       })();
@@ -782,5 +805,10 @@ if (ioOutPath || traceOutPath) {
     }
   };
 
-  process.on("exit", () => flushOutputs());
+  process.on("exit", () => {
+    if (traceOutPath && !beforeExitCompleted) {
+      fileUnskippable = true;
+    }
+    flushOutputs();
+  });
 }

@@ -94,6 +94,7 @@ function parseTestRecordsFromPreload(raw: unknown): TestRecord[] {
         envKeys,
         dirReads,
         unskippable,
+        ...(item["skipped"] === true ? { skipped: true } : {}),
       });
     }
   }

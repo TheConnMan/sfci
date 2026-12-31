@@ -161,18 +161,44 @@ def _collect_own_refs(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, i
     return counts
 
 
+def _file_has_unsafe_shared_state(tree: ast.Module) -> bool:
+    """Return True if any construct in the AST can mutate state across sibling tests."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for d in node.args.defaults:
+                if not _is_immutable_py_expr(d):
+                    return True
+            for d in node.args.kw_defaults:
+                if d is not None and not _is_immutable_py_expr(d):
+                    return True
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            # Allow instance-local `self.x = ...` on fresh Test* instances; reject module/class/fn
+            # attribute mutations such as `Fake.rows = ...`, `fn.x = 0`, `type(self).n += 1`.
+            if not (isinstance(node.value, ast.Name) and node.value.id == "self"):
+                return True
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("setattr", "delattr", "globals"):
+                return True
+    return False
+
+
 def hash_python_test_file(source: str, filename: str = "<string>") -> dict | None:
     """Decompose a Python test file into a shared skeleton plus per-test normalized AST bodies.
 
-    Soundness fail-open rules:
-    1. Bails out (returns None) if any module-level or test-class-level assignment binds a
-       mutable/non-literal value (lists, dicts, sets, objects, calls), or if any test uses
-       `global` / `nonlocal`, because sibling tests can share mutable state across execution order.
+    Soundness fail-open rules (strict allowlist):
+    1. Bails out (returns None) on ANY `global`/`nonlocal`, mutable default argument, non-`self`
+       attribute write, `setattr`/`delattr`/`globals` call, non-`Test*` class, control-flow block
+       (`if`/`try`/`for`) at top-level/class-level, class attribute assignment on `Test*`, or
+       non-literal module binding.
     2. Keeps any `test*` function in `skeleton` when it carries a fixture decorator OR its name is
        referenced anywhere outside its own body (fixture injection, helper call `test_a()`, etc.).
     3. Returns None on duplicate test names or when zero isolated test bodies remain.
     """
     tree = ast.parse(source, filename=filename)
+    if _file_has_unsafe_shared_state(tree):
+        return None
     total_refs = _collect_external_name_refs(tree)
     skeleton: list[str] = []
     bodies: dict[str, str] = {}
@@ -181,21 +207,31 @@ def hash_python_test_file(source: str, filename: str = "<string>") -> dict | Non
         own = _collect_own_refs(fn).get(fn.name, 0)
         return total_refs.get(fn.name, 0) > own
 
-    def stmt_is_mutable_binding(stmt: ast.stmt) -> bool:
+    def is_immutable_binding(stmt: ast.stmt) -> bool:
         if isinstance(stmt, ast.Assign):
-            return not _is_immutable_py_expr(stmt.value)
+            return _is_immutable_py_expr(stmt.value)
         if isinstance(stmt, ast.AnnAssign):
-            return stmt.value is not None and not _is_immutable_py_expr(stmt.value)
-        if isinstance(stmt, ast.AugAssign):
-            return True
+            return stmt.value is None or _is_immutable_py_expr(stmt.value)
         return False
 
+    def is_docstring_expr(stmt: ast.stmt) -> bool:
+        return (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        )
+
     for stmt in tree.body:
-        if stmt_is_mutable_binding(stmt):
-            return None
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("test"):
-            if _fn_uses_global_or_nonlocal(stmt):
-                return None
+        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass)) or is_docstring_expr(stmt):
+            skeleton.append(_dump(stmt))
+            continue
+        if is_immutable_binding(stmt):
+            skeleton.append(_dump(stmt))
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not stmt.name.startswith("test"):
+                skeleton.append(_dump(stmt))
+                continue
             if _has_fixture_decorator(stmt) or is_referenced_elsewhere(stmt):
                 skeleton.append(_dump(stmt))
                 continue
@@ -203,7 +239,8 @@ def hash_python_test_file(source: str, filename: str = "<string>") -> dict | Non
                 return None
             skeleton.append(f"test_hdr:{_fn_header(stmt)}")
             bodies[stmt.name] = sha16(_dump(stmt))
-        elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            continue
+        if isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
             bases = [_dump(b) for b in stmt.bases]
             keywords = [_dump(kw) for kw in stmt.keywords]
             decs = [_dump(d) for d in stmt.decorator_list]
@@ -211,11 +248,13 @@ def hash_python_test_file(source: str, filename: str = "<string>") -> dict | Non
             doc = ast.get_docstring(stmt, clean=False)
             member_skel: list[str] = []
             for member in stmt.body:
-                if stmt_is_mutable_binding(member):
-                    return None
-                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name.startswith("test"):
-                    if _fn_uses_global_or_nonlocal(member):
-                        return None
+                if isinstance(member, ast.Pass) or is_docstring_expr(member):
+                    member_skel.append(_dump(member))
+                    continue
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if not member.name.startswith("test"):
+                        member_skel.append(_dump(member))
+                        continue
                     if _has_fixture_decorator(member) or is_referenced_elsewhere(member):
                         member_skel.append(_dump(member))
                         continue
@@ -224,14 +263,16 @@ def hash_python_test_file(source: str, filename: str = "<string>") -> dict | Non
                         return None
                     member_skel.append(f"test_hdr:{_fn_header(member)}")
                     bodies[key] = sha16(_dump(member))
-                else:
-                    member_skel.append(_dump(member))
+                    continue
+                # Any class attribute binding or control flow inside Test* bails out
+                return None
             skeleton.append(
                 f"test_class:{stmt.name}:tparams={tparams}:decs={decs}"
                 f":bases={bases}:kw={keywords}:doc={doc!r}:body={member_skel}"
             )
-        else:
-            skeleton.append(_dump(stmt))
+            continue
+        # Any other top-level statement (non-Test class, if/try/for, mutable assign, call) bails out
+        return None
 
     if not bodies:
         return None
@@ -371,7 +412,12 @@ def self_test() -> None:
     mut_src = "STATE = {}\ndef test_a():\n    STATE['x'] = 1\ndef test_b():\n    assert not STATE\n"
     assert hash_python_test_file(mut_src) is None
 
-    print("sfci python hasher self-test passed (16/16 invariants).")
+    # Non-Test class state, helper global mutation, and mutable default args all bail out
+    assert hash_python_test_file("class Fake:\n    rows = []\ndef test_a():\n    Fake.rows.append(1)\n") is None
+    assert hash_python_test_file("n = 0\ndef bump():\n    global n\n    n += 1\ndef test_a():\n    bump()\n") is None
+    assert hash_python_test_file("def h(buf=[]):\n    return buf\ndef test_a():\n    assert h() == []\n") is None
+
+    print("sfci python hasher self-test passed (19/19 invariants).")
 
 
 if __name__ == "__main__":

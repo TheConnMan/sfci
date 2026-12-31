@@ -2153,7 +2153,7 @@ function runStandaloneTracingAndReuseCases(): number {
         NodePath.join(dirV, "shared.test.ts"),
         [
           'import { expect, it } from "vitest";',
-          "const box = { x: 0 };",
+          "export const box = { x: 0 };",
           'it("a", () => { box.x = 0; expect(box.x).toBe(0); });',
           'it("b", () => { expect(box.x).toBe(0); });',
           "",
@@ -2214,9 +2214,11 @@ function runStandaloneTracingAndReuseCases(): number {
     }
   }
 
-  // TS57. node --test root after() teardown hook dependencies are traced after user hooks run
+  // TS57. node --test root after() teardown (including process.exit()) is captured/unskippable,
+  // and runtime t.skip() is never admitted to the passing result cache
   {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts57-node-after-"));
+    const dirExit = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts57-node-exit-"));
     try {
       NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
       NodeFS.writeFileSync(
@@ -2230,12 +2232,19 @@ function runStandaloneTracingAndReuseCases(): number {
           'import { after, test } from "node:test";',
           'import { cleanup } from "./teardown.mjs";',
           'test("passes", () => { assert.equal(1, 1); });',
+          'test("runtime_skip", (t) => { t.skip("deferred"); return; });',
           'after(() => { assert.equal(cleanup(), "ok"); });',
           "",
         ].join("\n"),
       );
       initGit(dir);
       const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      const graph57 = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(dir, ".sfci/graph.json"), "utf-8"),
+      );
+      const skippedRec = (graph57.tests ?? []).find(
+        (t: { id?: string; skipped?: boolean }) => t.id === "suite.test.mjs::runtime_skip",
+      );
       NodeFS.writeFileSync(
         NodePath.join(dir, "teardown.mjs"),
         "export function cleanup() { return 'broken'; }\n",
@@ -2245,13 +2254,52 @@ function runStandaloneTracingAndReuseCases(): number {
         encoding: "utf-8",
       });
       const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dirExit, "package.json"),
+        JSON.stringify({ type: "module" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dirExit, "tear.mjs"),
+        "export function check() { return 2; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dirExit, "exit.test.mjs"),
+        [
+          'import assert from "node:assert/strict";',
+          'import { after, test } from "node:test";',
+          'import { check } from "./tear.mjs";',
+          'test("ok", () => { assert.equal(1, 1); });',
+          "after(() => { process.exit(check() === 2 ? 0 : 1); });",
+          "",
+        ].join("\n"),
+      );
+      initGit(dirExit);
+      const recExit = runActionEntry(dirExit, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirExit, "tear.mjs"),
+        "export function check() { return 9; }\n",
+      );
+      const gtExit = spawnSync(process.execPath, ["--test", "exit.test.mjs"], {
+        cwd: dirExit,
+        encoding: "utf-8",
+      });
+      const selExit = runActionEntry(dirExit, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+
       report(
-        rec.exitCode === 0 && (gt.status ?? 0) !== 0 && sel.exitCode !== 0,
-        "TS57. node --test root after() teardown hook dependencies are captured and catch regressions",
-        `rec=${rec.exitCode} gt=${gt.status} sel=${sel.exitCode} out=${JSON.stringify(sel.outputs)}\n${sel.logs}`,
+        rec.exitCode === 0 &&
+          skippedRec?.skipped === true &&
+          (gt.status ?? 0) !== 0 &&
+          sel.exitCode !== 0 &&
+          recExit.exitCode === 0 &&
+          (gtExit.status ?? 0) !== 0 &&
+          selExit.exitCode !== 0,
+        "TS57. node --test root after() (and process.exit()) caught and runtime t.skip() excluded from cache",
+        `rec=${rec.exitCode} skippedRec=${JSON.stringify(skippedRec)} gt=${gt.status} sel=${sel.exitCode} exit=(rec=${recExit.exitCode},gt=${gtExit.status},sel=${selExit.exitCode})`,
       );
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
+      NodeFS.rmSync(dirExit, { recursive: true, force: true });
     }
   }
 

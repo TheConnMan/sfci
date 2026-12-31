@@ -204,10 +204,9 @@ export async function mergeIncrementalGraph(
     if (canAdoptFresh) {
       testFileHashes[tf] = freshHash;
       mergedBodies[tf] = freshBody;
-    } else {
-      if (priorHash !== undefined) testFileHashes[tf] = priorHash;
-      if (priorBody) mergedBodies[tf] = priorBody;
     }
+    // Else: omit both `testFileHashes[tf]` and `mergedBodies[tf]` so graph integrity validation
+    // refuses mixed-revision edges and fails open to a full record.
   }
 
   const testFileBodies = Object.keys(mergedBodies).length > 0 ? mergedBodies : undefined;

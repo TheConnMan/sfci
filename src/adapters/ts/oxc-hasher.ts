@@ -576,9 +576,41 @@ export class OxcAstHasher implements AstHasherPort {
       suitePrefix: readonly string[],
     ): unknown[] => {
       const skel: unknown[] = [];
-      for (const stmt of stmts) {
+      for (const rawStmt of stmts) {
         if (bailOut) return skel;
-        if (!isRecord(stmt) || stmt["type"] === "EmptyStatement") continue;
+        if (!isRecord(rawStmt) || rawStmt["type"] === "EmptyStatement") continue;
+
+        // Strict statement allowlist at top-level and suite-level: unwrap `export` declarations
+        // and reject classes, control-flow blocks, arbitrary expressions (`fn.x = 0`,
+        // `globalThis.S = {}`), `let`/`var`, and non-primitive `const` initializers.
+        let stmt = rawStmt;
+        let exported = false;
+        if (rawStmt["type"] === "ExportNamedDeclaration") {
+          if (rawStmt["declaration"] && isRecord(rawStmt["declaration"])) {
+            stmt = rawStmt["declaration"];
+            exported = true;
+          } else if (
+            rawStmt["source"] !== null &&
+            rawStmt["source"] !== undefined &&
+            Array.isArray(rawStmt["specifiers"])
+          ) {
+            skel.push(canonicalize(rawStmt));
+            continue;
+          } else {
+            bailOut = true;
+            return skel;
+          }
+        }
+
+        if (stmt["type"] === "ImportDeclaration") {
+          skel.push(canonicalize(rawStmt));
+          continue;
+        }
+
+        if (stmt["type"] === "FunctionDeclaration") {
+          skel.push(canonicalize(rawStmt));
+          continue;
+        }
 
         if (stmt["type"] === "VariableDeclaration") {
           const kind = stmt["kind"];
@@ -594,12 +626,17 @@ export class OxcAstHasher implements AstHasherPort {
               return skel;
             }
           }
-          skel.push(canonicalize(stmt));
+          skel.push(canonicalize(rawStmt));
           continue;
         }
 
-        if (stmt["type"] === "ExpressionStatement" && isRecord(stmt["expression"])) {
+        if (!exported && stmt["type"] === "ExpressionStatement" && isRecord(stmt["expression"])) {
           const expr = stmt["expression"];
+          // Allow `"use strict"` directive
+          if (expr["type"] === "Literal" && expr["value"] === "use strict") {
+            skel.push(canonicalize(rawStmt));
+            continue;
+          }
           if (
             expr["type"] === "CallExpression" &&
             isRecord(expr["callee"]) &&
@@ -607,15 +644,6 @@ export class OxcAstHasher implements AstHasherPort {
             Array.isArray(expr["arguments"])
           ) {
             const calleeName = expr["callee"]["name"];
-            if (
-              calleeName === "beforeAll" ||
-              calleeName === "afterAll" ||
-              calleeName === "before" ||
-              calleeName === "after"
-            ) {
-              bailOut = true;
-              return skel;
-            }
             const args = expr["arguments"];
             if (
               (calleeName === "describe" || calleeName === "suite") &&
@@ -671,7 +699,9 @@ export class OxcAstHasher implements AstHasherPort {
           }
         }
 
-        skel.push(canonicalize(stmt));
+        // Any other statement type (hooks, classes, blocks, assignments, dynamic calls) fails open
+        bailOut = true;
+        return skel;
       }
       return skel;
     };

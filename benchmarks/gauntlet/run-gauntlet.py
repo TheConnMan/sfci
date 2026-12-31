@@ -3234,6 +3234,19 @@ def run_standalone_python_split_job_cases() -> int:
             "def test_two():\n"
             "    assert STATE.get('k') == 'ok'\n"
         )
+        (r / "test_cls_global.py").write_text(
+            "class Fake:\n"
+            "    rows = []\n"
+            "n = 0\n"
+            "def bump():\n"
+            "    global n\n"
+            "    n += 1\n"
+            "def test_a():\n"
+            "    assert len(Fake.rows) == 0\n"
+            "    assert n == 0\n"
+            "def test_b():\n"
+            "    assert len(Fake.rows) == 0 and n == 0\n"
+        )
         _init_git(r)
         rc0, _, log0 = run_action_entry(r, "record")
         checks112: list[tuple[str, bool, str]] = [("record", rc0 == 0, log0)]
@@ -3241,6 +3254,7 @@ def run_standalone_python_split_job_cases() -> int:
             ("test_fix.py", "return 'ok'", "return 'broken'", "test_fix.py::test_uses"),
             ("test_call.py", "return 1", "return 99", "test_call.py::test_b"),
             ("test_mut.py", "STATE['k'] = 'ok'\n    assert STATE['k'] == 'ok'", "STATE['k'] = 'bad'\n    assert STATE['k'] == 'bad'", "test_mut.py::test_two"),
+            ("test_cls_global.py", "assert len(Fake.rows) == 0\n    assert n == 0", "Fake.rows.append(1); bump(); assert len(Fake.rows) == 1", "test_cls_global.py::test_b"),
         ):
             subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
             p = r / rel

@@ -1914,6 +1914,24 @@ def _hook_psycopg3(mod: Any) -> None:
 
             Connection.__exit__ = wrapped_exit
 
+    if hasattr(mod, "connect") and "psycopg.connect" not in _PG_ORIG_HOOKS:
+        orig_mod_connect = mod.connect
+        _PG_ORIG_HOOKS["psycopg.connect"] = (mod, orig_mod_connect)
+        if Connection is not None and getattr(orig_mod_connect, "__self__", None) is Connection:
+            mod.connect = Connection.connect
+        else:
+            def wrapped_mod_connect(*args: Any, **kwargs: Any) -> Any:
+                tok = _IN_HOOKED_DB_CONNECT.set(True)
+                try:
+                    conn = orig_mod_connect(*args, **kwargs)
+                finally:
+                    _IN_HOOKED_DB_CONNECT.reset(tok)
+                db_id, host, port = _extract_pg_conn_info(conn)
+                _emit_pg_socket(host, port, db_id)
+                return conn
+
+            mod.connect = wrapped_mod_connect
+
     if AsyncConnection is not None:
         if hasattr(AsyncConnection, "connect") and "psycopg.AsyncConnection.connect" not in _PG_ORIG_HOOKS:
             orig_aconn = AsyncConnection.connect
@@ -2184,6 +2202,45 @@ def _hook_psycopg_pool(mod: Any) -> None:
         _hook_psycopg3(psycopg_mod)
 
 
+class _SfciAsyncpgTransactionProxy:
+    """Proxy for Cython asyncpg.transaction.Transaction whose attributes are read-only."""
+
+    __slots__ = ("_tx", "_conn")
+
+    def __init__(self, tx: Any, conn: Any) -> None:
+        self._tx = tx
+        self._conn = conn
+
+    async def __aenter__(self) -> Any:
+        _mark_explicit_tx(self._conn)
+        return await self._tx.__aenter__()
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        res = await self._tx.__aexit__(exc_type, exc_val, exc_tb)
+        if exc_type is None:
+            _flush_pending_resets(self._conn)
+        else:
+            _discard_pending_resets(self._conn)
+        return res
+
+    async def start(self) -> Any:
+        _mark_explicit_tx(self._conn)
+        return await self._tx.start()
+
+    async def commit(self) -> Any:
+        res = await self._tx.commit()
+        _flush_pending_resets(self._conn)
+        return res
+
+    async def rollback(self) -> Any:
+        res = await self._tx.rollback()
+        _discard_pending_resets(self._conn)
+        return res
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tx, name)
+
+
 def _hook_asyncpg(mod: Any) -> None:
     conn_mod = sys.modules.get("asyncpg.connection")
     ConnCls = getattr(conn_mod, "Connection", None) if conn_mod else getattr(mod, "Connection", None)
@@ -2219,28 +2276,24 @@ def _hook_asyncpg(mod: Any) -> None:
             _PG_ORIG_HOOKS["asyncpg.Connection.transaction"] = (ConnCls, orig_tx)
 
             def wrapped_tx(self: Any, *args: Any, **kwargs: Any) -> Any:
-                tx = orig_tx(self, *args, **kwargs)
-                orig_aenter = tx.__aenter__
-                orig_aexit = tx.__aexit__
-                conn_ref = self
-
-                async def _aenter(*a: Any, **kw: Any) -> Any:
-                    _mark_explicit_tx(conn_ref)
-                    return await orig_aenter(*a, **kw)
-
-                async def _aexit(exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-                    res = await orig_aexit(exc_type, exc_val, exc_tb)
-                    if exc_type is None:
-                        _flush_pending_resets(conn_ref)
-                    else:
-                        _discard_pending_resets(conn_ref)
-                    return res
-
-                tx.__aenter__ = _aenter
-                tx.__aexit__ = _aexit
-                return tx
+                return _SfciAsyncpgTransactionProxy(orig_tx(self, *args, **kwargs), self)
 
             ConnCls.transaction = wrapped_tx
+
+        if hasattr(ConnCls, "cursor") and "asyncpg.Connection.cursor" not in _PG_ORIG_HOOKS:
+            orig_cursor = ConnCls.cursor
+            _PG_ORIG_HOOKS["asyncpg.Connection.cursor"] = (ConnCls, orig_cursor)
+
+            def wrapped_cursor(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
+                if not _is_in_introspection():
+                    db_id, _, _ = _extract_pg_conn_info(self)
+                    catalog = _CATALOG_CACHE.get(db_id)
+                    parsed = _prepare_pg_sql_events(db_id, query, catalog)
+                    if parsed is not None and parsed.resets:
+                        _buffer_or_emit_resets(self, db_id, parsed.resets, default_autocommit=True)
+                return orig_cursor(self, query, *args, **kwargs)
+
+            ConnCls.cursor = wrapped_cursor
 
         for copy_m, copy_op in (
             ("copy_from_table", "read"),

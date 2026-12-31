@@ -977,12 +977,25 @@ class _TracedFiles:
                 observed.add(rel)
         return False
 
-    def record_child(self, syscall: str, args_str: str, ret_str: str, bucket: dict, *ctx: Any) -> None:
+    def record_child(
+        self,
+        syscall: str,
+        args_str: str,
+        ret_str: str,
+        bucket: dict,
+        *ctx: Any,
+        exempt_exact_paths: set[str] | None = None,
+    ) -> None:
         """Record one filesystem syscall of an exec'd child as an input of its scope."""
         if syscall in _DIR_LIST_SYSCALLS:
             m = _FD_PATH_RE.match(args_str)
             if m:
-                self._access(os.path.normpath(_unescape(m.group(2))), bucket, listing=True)
+                self._access(
+                    os.path.normpath(_unescape(m.group(2))),
+                    bucket,
+                    listing=True,
+                    exempt_exact_paths=exempt_exact_paths,
+                )
             else:
                 _taint(bucket, f"{syscall} on unresolved fd")
             return
@@ -1017,7 +1030,14 @@ class _TracedFiles:
         if m_ret and not m_ret.group(1).startswith(("/memfd:", "/proc/")):
             paths.append(os.path.normpath(_unescape(m_ret.group(1))))
         for path in dict.fromkeys(paths):
-            self._access(path, bucket, missing=missing, dir_open=is_dir_open, write_only=write_only)
+            self._access(
+                path,
+                bucket,
+                missing=missing,
+                dir_open=is_dir_open,
+                write_only=write_only,
+                exempt_exact_paths=exempt_exact_paths,
+            )
 
     def _access(
         self,
@@ -1028,6 +1048,7 @@ class _TracedFiles:
         listing: bool = False,
         dir_open: bool = False,
         write_only: bool = False,
+        exempt_exact_paths: set[str] | None = None,
     ) -> None:
         """Record or taint one path, along with every symlink it crosses and the file it reaches."""
         for p in self._resolver.spellings(path):
@@ -1056,6 +1077,8 @@ class _TracedFiles:
             elif in_repo and {"__pycache__", ".pytest_cache"}.intersection(rel.split("/")):
                 continue
             elif not write_only:
+                if exempt_exact_paths and not in_repo and p in exempt_exact_paths:
+                    continue
                 self._access_untracked(p, bucket, in_repo, missing, listing)
 
     def _access_untracked(self, p: str, bucket: dict, in_repo: bool, missing: bool, listing: bool) -> None:
@@ -1188,6 +1211,7 @@ def parse_strace_per_scope(
     complete_server_pids: set[str] | None = None,
     exempt_driver_addrs: set[tuple] | None = None,
     defer_loopback_sockets: bool = False,
+    trace_collector_dir: Path | None = None,
 ) -> dict[str, dict]:
     """Parse a scope-marker-delimited strace log into per-scope IO summaries.
 
@@ -1212,6 +1236,22 @@ def parse_strace_per_scope(
     children = _LongLivedChildren(tree, complete_server_pids=complete_pids)
     resolver = PathResolver()
     files = _TracedFiles(repo_root, base_cwd, policy or ChildPathPolicy(repo_root), resolver)
+    collector_dir_spellings: set[str] = (
+        set(resolver.spellings(str(trace_collector_dir))) if trace_collector_dir is not None else set()
+    )
+    verified_exempt_cache: dict[str, set[str]] = {}
+
+    def _verified_self_paths(pid_str: str) -> set[str] | None:
+        if trace_collector_dir is None:
+            return None
+        cached = verified_exempt_cache.get(pid_str)
+        if cached is not None:
+            return cached
+        allowed = set(collector_dir_spellings)
+        for fname in (f"{pid_str}.ndjson", f"{pid_str}.client_requests.ndjson"):
+            allowed.update(resolver.spellings(str(trace_collector_dir / fname)))
+        verified_exempt_cache[pid_str] = allowed
+        return allowed
 
     # Pre-build bound endpoints from the whole trace before attribution.
     # A server bound by a session fixture, or by a child the test spawned,
@@ -1302,7 +1342,16 @@ def parse_strace_per_scope(
             is_verified_complete = tgid in complete_pids
             # Before the cwd update, so a relative chdir resolves against the old directory
             if scopes:
-                files.record_child(syscall, args_str, ret_str, child_io, tgid, tgid_cwd, fd_to_abs)
+                files.record_child(
+                    syscall,
+                    args_str,
+                    ret_str,
+                    child_io,
+                    tgid,
+                    tgid_cwd,
+                    fd_to_abs,
+                    exempt_exact_paths=_verified_self_paths(tgid) if is_verified_boot else None,
+                )
                 if is_verified_complete:
                     # Verified complete server PIDs attribute .py files per-request via
                     # sys.monitoring; keep non-.py repo reads as a backstop.
@@ -1503,6 +1552,7 @@ def merge_strace_into_graph(
         complete_server_pids=complete_pids,
         exempt_driver_addrs=exempt_driver_addrs,
         defer_loopback_sockets=defer_loopback_sockets,
+        trace_collector_dir=eff_collector_dir,
     )
     if defer_loopback_sockets:
         all_deferred: list[tuple[str, str, int]] = []

@@ -953,3 +953,129 @@ class TestServerTracerCore:
         finally:
             tracer.uninstall()
             sys.modules.pop("test_r1_mod", None)
+
+    def test_hypercorn_5arg_asgi_wrapper_and_worker_serve(self, tmp_path: Path) -> None:
+        """Hypercorn 0.18.0 wraps apps in 5-arg ASGIWrapper; tracer must preserve the 5-arg call contract."""
+        cdir = tmp_path / "traces"
+        cdir.mkdir()
+        tracer = ServerTracer(repo_root=tmp_path, collector_dir=cdir, nonce="hc5-nonce")
+        tracer.install()
+        old_hc = sys.modules.get("hypercorn")
+        old_hcu = sys.modules.get("hypercorn.utils")
+        old_hcr = sys.modules.get("hypercorn.asyncio.run")
+        try:
+            class ASGIWrapper:
+                def __init__(self, app: Any) -> None:
+                    self.app = app
+
+                async def __call__(
+                    self,
+                    scope: dict[str, Any],
+                    receive: Any,
+                    send: Any,
+                    sync_spawn: Any,
+                    call_soon: Any,
+                ) -> Any:
+                    assert callable(sync_spawn) and callable(call_soon)
+                    return await self.app(scope, receive, send)
+
+            async def _raw_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": b"ok"})
+
+            fake_hc = types.ModuleType("hypercorn")
+            fake_hcu = types.ModuleType("hypercorn.utils")
+            fake_hcu.load_application = lambda target: ASGIWrapper(_raw_app)  # type: ignore[attr-defined]
+            fake_hcr = types.ModuleType("hypercorn.asyncio.run")
+
+            async def _fake_worker_serve(app: Any, config: Any) -> list[dict[str, Any]]:
+                sent: list[dict[str, Any]] = []
+
+                async def _send(m: dict[str, Any]) -> None:
+                    sent.append(m)
+
+                await app(
+                    {
+                        "type": "http",
+                        "method": "GET",
+                        "path": "/hello",
+                        "query_string": b"",
+                        "headers": [(b"x-sfci-test-id", b"t-hc-1"), (b"x-sfci-req-id", b"r-hc-1")],
+                    },
+                    lambda: None,
+                    _send,
+                    lambda fn: fn,
+                    lambda fn: fn,
+                )
+                return sent
+
+            fake_hcr.worker_serve = _fake_worker_serve  # type: ignore[attr-defined]
+            sys.modules["hypercorn"] = fake_hc
+            sys.modules["hypercorn.utils"] = fake_hcu
+            sys.modules["hypercorn.asyncio.run"] = fake_hcr
+
+            tracer._try_hook_framework("hypercorn.utils")
+            tracer._try_hook_framework("hypercorn.asyncio.run")
+            loaded = fake_hcu.load_application("serve:asgi_app")
+            assert isinstance(loaded, ASGIWrapper)
+            sent = asyncio.run(fake_hcr.worker_serve(loaded, object()))
+            assert sent[0]["status"] == 200
+            assert sent[1]["body"] == b"ok"
+
+            tracer.flush(force_boot=True)
+            spans = [json.loads(line) for line in (cdir / f"{os.getpid()}.ndjson").read_text().splitlines()]
+            reqs = [s for s in spans if s["kind"] == "server_request" and s.get("testToken") == "t-hc-1"]
+            assert len(reqs) == 1 and reqs[0]["completed"] is True and reqs[0]["reqId"] == "r-hc-1"
+        finally:
+            if old_hc is None:
+                sys.modules.pop("hypercorn", None)
+            else:
+                sys.modules["hypercorn"] = old_hc
+            if old_hcu is None:
+                sys.modules.pop("hypercorn.utils", None)
+            else:
+                sys.modules["hypercorn.utils"] = old_hcu
+            if old_hcr is None:
+                sys.modules.pop("hypercorn.asyncio.run", None)
+            else:
+                sys.modules["hypercorn.asyncio.run"] = old_hcr
+            tracer.uninstall()
+
+    def test_full_env_enumeration_marks_unskippable(self, tmp_path: Path) -> None:
+        """All 6 full-env read forms in repo request code must mark unskippableReason='full-env'."""
+        req_file = tmp_path / "req.py"
+        req_file.write_text("import os\n", encoding="utf-8")
+        cdir = tmp_path / "traces"
+        cdir.mkdir()
+        tracer = ServerTracer(repo_root=tmp_path, collector_dir=cdir, nonce="fe-nonce")
+        tracer.install()
+        try:
+            ns = {"os": os}
+            forms = [
+                ("keys", "os.environ.keys()"),
+                ("items", "os.environ.items()"),
+                ("values", "os.environ.values()"),
+                ("list", "list(os.environ)"),
+                ("dict", "dict(os.environ)"),
+                ("copy", "os.environ.copy()"),
+            ]
+            for label, expr in forms:
+                code = compile(expr, str(req_file), "eval")
+                st, tok = tracer.begin_request(f"tok-{label}", f"req-{label}")
+                eval(code, ns)
+                tracer.end_request(st, tok, completed=True)
+
+            # A stdlib/non-repo caller doing dict(os.environ) must NOT trigger full-env taint.
+            st_ok, tok_ok = tracer.begin_request("tok-stdlib", "req-stdlib")
+            _ = dict(os.environ)
+            tracer.end_request(st_ok, tok_ok, completed=True)
+        finally:
+            tracer.uninstall()
+
+        spans = [json.loads(line) for line in (cdir / f"{os.getpid()}.ndjson").read_text().splitlines()]
+        by_tok = {s["testToken"]: s for s in spans if s["kind"] == "server_request"}
+        for label in ("keys", "items", "values", "list", "dict", "copy"):
+            sp = by_tok[f"tok-{label}"]
+            assert sp.get("unskippable") is True, f"{label} was not marked unskippable"
+            assert sp.get("unskippableReason") == "full-env", f"{label} got reason {sp.get('unskippableReason')}"
+        assert not by_tok["tok-stdlib"].get("unskippable")

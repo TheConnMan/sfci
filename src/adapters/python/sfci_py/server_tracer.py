@@ -319,9 +319,15 @@ class ServerTracer:
         collector_dir: Path | None = None,
         nonce: str | None = None,
     ) -> None:
-        env_root = os.environ.get("SFCI_GIT_ROOT") or os.environ.get("SFCI_REPO_ROOT")
-        base = Path(env_root) if env_root else Path.cwd()
-        self.repo_root = (repo_root or get_git_root(base)).resolve()
+        env_git_root = os.environ.get("SFCI_GIT_ROOT")
+        env_repo_root = os.environ.get("SFCI_REPO_ROOT")
+        if repo_root is not None:
+            self.repo_root = repo_root.resolve()
+        elif env_git_root and Path(env_git_root).is_dir():
+            self.repo_root = Path(env_git_root).resolve()
+        else:
+            base = Path(env_repo_root) if env_repo_root else Path.cwd()
+            self.repo_root = get_git_root(base).resolve()
         self.root_str = str(self.repo_root)
 
         cdir_env = os.environ.get("SFCI_TRACE_COLLECTOR_DIR")
@@ -353,6 +359,11 @@ class ServerTracer:
         self._state_lock = threading.Lock()
 
         self._filename_cache: dict[str, str | None] = {}
+        try:
+            self._stdlib_os_path = str((Path(sysconfig.get_path("stdlib")) / "os.py").resolve())
+        except Exception:
+            self._stdlib_os_path = ""
+        self._orig_inherited_hooks: list[tuple[Any, str]] = []
         self._class_qualnames_cache: dict[str, set[str]] = {}
         self._mutator_cache: dict[str, set[str]] = {}
         self._module_mutator_edges: dict[str, dict[str, Any]] = {}
@@ -523,15 +534,15 @@ class ServerTracer:
         except ValueError:
             return False
         this_file = __file__
-        try:
-            environ_impl = str((Path(sysconfig.get_path("stdlib")) / "os.py").resolve())
-        except Exception:
-            environ_impl = ""
+        environ_impl = self._stdlib_os_path
         depth = 0
         while f is not None and depth < 40:
             fn = f.f_code.co_filename
             depth += 1
             if fn == this_file:
+                f = f.f_back
+                continue
+            if fn == "<frozen _collections_abc>" or fn.replace("\\", "/").endswith("/_collections_abc.py"):
                 f = f.f_back
                 continue
             if fn.startswith("<frozen"):
@@ -545,6 +556,13 @@ class ServerTracer:
                 continue
             return self._rel_code_filename(fn) is not None
         return False
+
+    def _record_full_env_read(self) -> None:
+        if self._active and self._full_env_caller_is_repo_code():
+            bucket, mode = self._current_bucket()
+            bucket.mark_unskippable("full-env")
+            if mode == "background":
+                self._bg_dirty = True
 
     def _is_loader_open(self) -> bool:
         try:
@@ -1432,7 +1450,22 @@ class ServerTracer:
 
                 st_cls.__call__ = hooked_st_call
 
-        # 9. Hypercorn ASGI (programmatic serve + CLI load_application & worker_serve)
+        # 9. Hypercorn ASGI/WSGI (programmatic serve + CLI load_application & worker_serve)
+        def _wrap_hypercorn_app(app: Any) -> Any:
+            cls_name = type(app).__name__
+            inner = getattr(app, "app", None)
+            if cls_name == "ASGIWrapper" and callable(inner):
+                wrapped_inner = tracer.wrap_asgi_app(inner)
+                if wrapped_inner is not inner:
+                    app.app = wrapped_inner
+                return app
+            if cls_name == "WSGIWrapper" and callable(inner):
+                wrapped_inner = tracer.wrap_wsgi_app(inner)
+                if wrapped_inner is not inner:
+                    app.app = wrapped_inner
+                return app
+            return tracer.wrap_asgi_app(app) if callable(app) else app
+
         if name == "hypercorn" or name.startswith("hypercorn."):
             hc_mod = sys.modules.get("hypercorn.asyncio")
             if hc_mod is not None and hasattr(hc_mod, "serve") and "hypercorn.asyncio.serve" not in self._orig_hooks:
@@ -1440,7 +1473,7 @@ class ServerTracer:
                 self._orig_hooks["hypercorn.asyncio.serve"] = (hc_mod, "serve", orig_serve)
 
                 async def hooked_hc_serve(app: Any, config: Any, *args: Any, **kwargs: Any) -> Any:
-                    return await orig_serve(tracer.wrap_asgi_app(app), config, *args, **kwargs)
+                    return await orig_serve(_wrap_hypercorn_app(app), config, *args, **kwargs)
 
                 hc_mod.serve = hooked_hc_serve
 
@@ -1450,7 +1483,7 @@ class ServerTracer:
                 self._orig_hooks["hypercorn.asyncio.run.worker_serve"] = (hc_run, "worker_serve", orig_wserve)
 
                 async def hooked_hc_wserve(app: Any, config: Any, *args: Any, **kwargs: Any) -> Any:
-                    return await orig_wserve(tracer.wrap_asgi_app(app), config, *args, **kwargs)
+                    return await orig_wserve(_wrap_hypercorn_app(app), config, *args, **kwargs)
 
                 hc_run.worker_serve = hooked_hc_wserve
 
@@ -1461,7 +1494,7 @@ class ServerTracer:
 
                 def hooked_hc_load_app(*args: Any, **kwargs: Any) -> Any:
                     app = orig_load_app(*args, **kwargs)
-                    return tracer.wrap_asgi_app(app) if callable(app) else app
+                    return _wrap_hypercorn_app(app)
 
                 hc_utils.load_application = hooked_hc_load_app
 
@@ -1875,6 +1908,9 @@ class ServerTracer:
         orig_contains = env_cls.__contains__
         orig_iter = env_cls.__iter__
         orig_copy = env_cls.copy
+        orig_keys = env_cls.keys
+        orig_items = env_cls.items
+        orig_values = env_cls.values
 
         self._orig_hooks["os.getenv"] = (os, "getenv", orig_getenv)
         if orig_getenvb is not None:
@@ -1886,6 +1922,11 @@ class ServerTracer:
         self._orig_hooks["env.__contains__"] = (env_cls, "__contains__", orig_contains)
         self._orig_hooks["env.__iter__"] = (env_cls, "__iter__", orig_iter)
         self._orig_hooks["env.copy"] = (env_cls, "copy", orig_copy)
+        for view_attr, orig_view in (("keys", orig_keys), ("items", orig_items), ("values", orig_values)):
+            if view_attr in env_cls.__dict__:
+                self._orig_hooks[f"env.{view_attr}"] = (env_cls, view_attr, orig_view)
+            else:
+                self._orig_inherited_hooks.append((env_cls, view_attr))
 
         def hooked_getenv(key: str, default: Any = None) -> Any:
             val = orig_getenv(key, None)
@@ -1937,20 +1978,24 @@ class ServerTracer:
             orig_delitem(env_self, key)
 
         def hooked_env_iter(env_self: Any) -> Any:
-            if tracer._active and tracer._full_env_caller_is_repo_code():
-                bucket, mode = tracer._current_bucket()
-                bucket.mark_unskippable("full-env")
-                if mode == "background":
-                    tracer._bg_dirty = True
+            tracer._record_full_env_read()
             return orig_iter(env_self)
 
         def hooked_env_copy(env_self: Any) -> Any:
-            if tracer._active and tracer._full_env_caller_is_repo_code():
-                bucket, mode = tracer._current_bucket()
-                bucket.mark_unskippable("full-env")
-                if mode == "background":
-                    tracer._bg_dirty = True
+            tracer._record_full_env_read()
             return orig_copy(env_self)
+
+        def hooked_env_keys(env_self: Any) -> Any:
+            tracer._record_full_env_read()
+            return orig_keys(env_self)
+
+        def hooked_env_items(env_self: Any) -> Any:
+            tracer._record_full_env_read()
+            return orig_items(env_self)
+
+        def hooked_env_values(env_self: Any) -> Any:
+            tracer._record_full_env_read()
+            return orig_values(env_self)
 
         os.getenv = hooked_getenv
         if orig_getenvb is not None:
@@ -1962,6 +2007,9 @@ class ServerTracer:
         env_cls.__contains__ = hooked_env_contains
         env_cls.__iter__ = hooked_env_iter
         env_cls.copy = hooked_env_copy
+        env_cls.keys = hooked_env_keys
+        env_cls.items = hooked_env_items
+        env_cls.values = hooked_env_values
 
         # 5. functools.lru_cache / cache / cached_property (WITHOUT restart_events()!)
         orig_lru_cache = functools.lru_cache
@@ -2162,6 +2210,12 @@ class ServerTracer:
             except Exception:
                 pass
         self._orig_hooks.clear()
+        for target, attr in self._orig_inherited_hooks:
+            try:
+                delattr(target, attr)
+            except Exception:
+                pass
+        self._orig_inherited_hooks.clear()
         self._hooked_frameworks.clear()
         uninstall_sqlite_hooks()
         uninstall_pg_hooks()

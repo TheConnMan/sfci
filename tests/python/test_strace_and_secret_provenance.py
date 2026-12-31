@@ -260,6 +260,65 @@ class TestStraceSignalOwnership:
         assert ok_mixed_pids is False
         assert {e["pid"] for e in unhooked_mixed} == {5, 900}
 
+    def test_verified_server_exempts_sfci_self_paths_but_taints_external_reads(self, tmp_path: Path) -> None:
+        """Verified server children must not self-taint on sfci config/collector paths, yet still taint external inputs."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        cdir = tmp_path / "collector"
+        cdir.mkdir()
+        sfci_src = REPO_ROOT / "src"
+        secret_patterns = sfci_src / "domain" / "secret-patterns.json"
+        ambient_noise = sfci_src / "adapters" / "shared" / "ambient-env-noise.json"
+        own_ndjson = cdir / "200.ndjson"
+        ext_file = tmp_path / "outside-secret.cfg"
+        ext_file.write_text("x=1\n", encoding="utf-8")
+
+        clean_log = "\n".join(
+            [
+                '[pid 100] lstat("/__sfci_scope_push__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] clone(child_stack=NULL, flags=SIGCHLD) = 200',
+                '[pid 200] execve("/usr/bin/python3", ["python3", "srv.py"], 0x1) = 0',
+                f'[pid 200] openat(AT_FDCWD, "{secret_patterns}", O_RDONLY) = 3',
+                f'[pid 200] openat(AT_FDCWD, "{ambient_noise}", O_RDONLY) = 4',
+                f'[pid 200] newfstatat(AT_FDCWD, "{cdir}", {{st_mode=S_IFDIR|0755}}, 0) = 0',
+                f'[pid 200] newfstatat(AT_FDCWD, "{own_ndjson}", 0x1, AT_SYMLINK_NOFOLLOW) = -1 ENOENT',
+                '[pid 200] newfstatat(AT_FDCWD, "/etc/python3.12", {st_mode=S_IFDIR|0755}, AT_SYMLINK_NOFOLLOW) = 0',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:1", 0x1) = -1 ENOENT',
+            ]
+        )
+        res_clean = parse_strace_per_scope(
+            clean_log,
+            repo,
+            verified_server_pids={"200"},
+            complete_server_pids={"200"},
+            trace_collector_dir=cdir,
+        )
+        assert res_clean["test:1"]["unskippable"] is False
+        assert res_clean["test:1"]["execs"] is False
+
+        # An unverified child touching collector paths MUST still taint!
+        res_unverified = parse_strace_per_scope(clean_log, repo, trace_collector_dir=cdir)
+        assert res_unverified["test:1"]["unskippable"] is True
+
+        # A verified child reading a genuine external file MUST still taint!
+        ext_log = "\n".join(
+            [
+                '[pid 100] lstat("/__sfci_scope_push__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] clone(child_stack=NULL, flags=SIGCHLD) = 200',
+                '[pid 200] execve("/usr/bin/python3", ["python3", "srv.py"], 0x1) = 0',
+                f'[pid 200] openat(AT_FDCWD, "{ext_file}", O_RDONLY) = 5',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:1", 0x1) = -1 ENOENT',
+            ]
+        )
+        res_ext = parse_strace_per_scope(
+            ext_log,
+            repo,
+            verified_server_pids={"200"},
+            complete_server_pids={"200"},
+            trace_collector_dir=cdir,
+        )
+        assert res_ext["test:1"]["unskippable"] is True
+
 
 class TestStrictSecretEnvProvenance:
     def test_ambient_synthesized_containment_and_hmac_opt_in(self) -> None:

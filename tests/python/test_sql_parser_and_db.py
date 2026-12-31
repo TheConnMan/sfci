@@ -747,3 +747,129 @@ class TestPgHooksAndCatalog:
                 sys.modules.pop("asyncpg", None)
             else:
                 sys.modules["asyncpg"] = old_apg
+
+    def test_asyncpg_readonly_transaction_proxy_and_cursor_hook(self) -> None:
+        """Cython asyncpg.Transaction forbids attribute writes; proxy must delegate cleanly."""
+        import asyncio
+        import types
+
+        db_events: list[tuple[str, str, list[str], str | None]] = []
+        socket_events: list[tuple[str, int, bool, str | None]] = []
+
+        class ReadOnlyTx:
+            def __init__(self, log: list[str]) -> None:
+                object.__setattr__(self, "_log", log)
+                object.__setattr__(self, "isolation", "read_committed")
+
+            def __setattr__(self, name: str, value: Any) -> None:
+                raise AttributeError(f"'Transaction' object attribute '{name}' is read-only")
+
+            async def __aenter__(self) -> "ReadOnlyTx":
+                self._log.append("aenter")
+                return self
+
+            async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+                self._log.append("aexit")
+
+            async def start(self) -> None:
+                self._log.append("start")
+
+            async def commit(self) -> None:
+                self._log.append("commit")
+
+            async def rollback(self) -> None:
+                self._log.append("rollback")
+
+        class FakeApgConn:
+            _addr = ("127.0.0.1", 5444)
+            _params = types.SimpleNamespace(database="apgdb")
+
+            def __init__(self) -> None:
+                self.tx_log: list[str] = []
+
+            def transaction(self) -> ReadOnlyTx:
+                return ReadOnlyTx(self.tx_log)
+
+            def cursor(self, query: str) -> str:
+                return f"cursor:{query}"
+
+        fake_apg = types.ModuleType("asyncpg")
+        fake_apg.Connection = FakeApgConn  # type: ignore[attr-defined]
+        old_apg = sys.modules.get("asyncpg")
+        sys.modules["asyncpg"] = fake_apg
+        try:
+            install_pg_hooks(
+                lambda d, op, t, rk: db_events.append((d, op, t, rk)),
+                lambda h, p, hooked, d: socket_events.append((h, p, hooked, d)),
+            )
+            conn = FakeApgConn()
+
+            async def _run() -> None:
+                async with conn.transaction() as tx:
+                    assert tx.isolation == "read_committed"
+                    assert conn.cursor("SELECT * FROM orders") == "cursor:SELECT * FROM orders"
+                tx2 = conn.transaction()
+                await tx2.start()
+                await tx2.commit()
+                tx3 = conn.transaction()
+                await tx3.start()
+                await tx3.rollback()
+
+            asyncio.run(_run())
+            assert conn.tx_log == ["aenter", "aexit", "start", "commit", "start", "rollback"]
+            assert any(op == "read" and "orders" in tbls for _, op, tbls, _ in db_events)
+        finally:
+            uninstall_pg_hooks()
+            if old_apg is None:
+                sys.modules.pop("asyncpg", None)
+            else:
+                sys.modules["asyncpg"] = old_apg
+
+    def test_psycopg3_top_level_and_async_connect_emit_socket_events(self) -> None:
+        """psycopg.connect is a separate bound method from Connection.connect; both must emit socket_event."""
+        import asyncio
+        import types
+
+        socket_events: list[tuple[str, int, bool, str | None]] = []
+
+        class FakePg3Conn:
+            info = types.SimpleNamespace(host="127.0.0.1", port=5455, dbname="pg3db")
+
+            @classmethod
+            def connect(cls, dsn: str = "", **kwargs: Any) -> "FakePg3Conn":
+                return cls()
+
+        class FakePg3AsyncConn:
+            info = types.SimpleNamespace(host="127.0.0.1", port=5456, dbname="pg3adb")
+
+            @classmethod
+            async def connect(cls, dsn: str = "", **kwargs: Any) -> "FakePg3AsyncConn":
+                return cls()
+
+        fake_pg3 = types.ModuleType("psycopg")
+        fake_pg3.Connection = FakePg3Conn  # type: ignore[attr-defined]
+        fake_pg3.AsyncConnection = FakePg3AsyncConn  # type: ignore[attr-defined]
+        # Match real psycopg3: module-level connect is a separate bound method object
+        fake_pg3.connect = FakePg3Conn.connect  # type: ignore[attr-defined]
+
+        old_pg3 = sys.modules.get("psycopg")
+        sys.modules["psycopg"] = fake_pg3
+        try:
+            install_pg_hooks(
+                lambda d, op, t, rk: None,
+                lambda h, p, hooked, d: socket_events.append((h, p, hooked, d)),
+            )
+            fake_pg3.connect("postgresql://127.0.0.1:5455/pg3db")
+            FakePg3Conn.connect("postgresql://127.0.0.1:5455/pg3db")
+            asyncio.run(FakePg3AsyncConn.connect("postgresql://127.0.0.1:5456/pg3adb"))
+            assert socket_events == [
+                ("127.0.0.1", 5455, True, "pg:127.0.0.1:5455/pg3db"),
+                ("127.0.0.1", 5455, True, "pg:127.0.0.1:5455/pg3db"),
+                ("127.0.0.1", 5456, True, "pg:127.0.0.1:5456/pg3adb"),
+            ]
+        finally:
+            uninstall_pg_hooks()
+            if old_pg3 is None:
+                sys.modules.pop("psycopg", None)
+            else:
+                sys.modules["psycopg"] = old_pg3

@@ -73,6 +73,7 @@ _GIT_DISCOVERY_NAMES = {".git", "HEAD"}
 _PYTHON_ZIP_RE = re.compile(r"python\d+\.zip")
 # Debian and Ubuntu link the system interpreter's startup hook here, so every child runs it.
 _ETC_SITECUSTOMIZE_RE = re.compile(r"/etc/python3\.\d+/sitecustomize\.py")
+_ETC_PYTHON_DIR_RE = re.compile(r"/etc/python3\.\d+")
 
 
 def path_and_ancestors(path: str) -> list[str]:
@@ -130,11 +131,21 @@ class ChildPathPolicy:
             roots.add(site.getusersitepackages())
         roots.update([os.path.realpath(r) for r in roots])
         self._safe_roots = {os.path.normpath(r) for r in roots} - {"/", self.home}
+        # Exact sfci internal config files loaded by runner.py (never exempt the whole src/ tree).
+        sfci_src_dir = Path(__file__).resolve().parents[3]
+        self._sfci_internal_files: set[str] = set()
+        for rel_internal in ("domain/secret-patterns.json", "adapters/shared/ambient-env-noise.json"):
+            cand = sfci_src_dir / rel_internal
+            self._sfci_internal_files.update(resolver.spellings(str(cand)))
         self.known_dirs: set[str] = set()
         for base in (self.repo_root, self.home, *self._safe_roots, *self.path_dirs):
             self.known_dirs.update(path_and_ancestors(base))
+        for internal_file in self._sfci_internal_files:
+            self.known_dirs.update(path_and_ancestors(os.path.dirname(internal_file)))
 
     def is_safe(self, path: str) -> bool:
+        if path in self._sfci_internal_files or _ETC_PYTHON_DIR_RE.fullmatch(path) is not None:
+            return True
         return any(p in self._safe_roots for p in path_and_ancestors(path))
 
     def shadows_repo_package(self, path: str) -> bool:

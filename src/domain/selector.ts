@@ -53,6 +53,68 @@ const CONFIG_BASENAMES = new Set([
   "vite.config.mjs",
   "vite.config.cts",
   "vite.config.cjs",
+  "playwright.config.ts",
+  "playwright.config.js",
+  "playwright.config.mts",
+  "playwright.config.mjs",
+  "playwright.config.cts",
+  "playwright.config.cjs",
+  "next.config.ts",
+  "next.config.js",
+  "next.config.mts",
+  "next.config.mjs",
+  "next.config.cts",
+  "next.config.cjs",
+  "nuxt.config.ts",
+  "nuxt.config.js",
+  "nuxt.config.mts",
+  "nuxt.config.mjs",
+  "nuxt.config.cts",
+  "nuxt.config.cjs",
+  "svelte.config.ts",
+  "svelte.config.js",
+  "svelte.config.mts",
+  "svelte.config.mjs",
+  "svelte.config.cts",
+  "svelte.config.cjs",
+  "astro.config.ts",
+  "astro.config.js",
+  "astro.config.mts",
+  "astro.config.mjs",
+  "astro.config.cts",
+  "astro.config.cjs",
+  "webpack.config.ts",
+  "webpack.config.js",
+  "webpack.config.mts",
+  "webpack.config.mjs",
+  "webpack.config.cts",
+  "webpack.config.cjs",
+  "rspack.config.ts",
+  "rspack.config.js",
+  "rspack.config.mts",
+  "rspack.config.mjs",
+  "rspack.config.cts",
+  "rspack.config.cjs",
+  "tailwind.config.ts",
+  "tailwind.config.js",
+  "tailwind.config.mts",
+  "tailwind.config.mjs",
+  "tailwind.config.cts",
+  "tailwind.config.cjs",
+  "postcss.config.ts",
+  "postcss.config.js",
+  "postcss.config.mts",
+  "postcss.config.mjs",
+  "postcss.config.cts",
+  "postcss.config.cjs",
+  "schema.prisma",
+  "drizzle.config.ts",
+  "drizzle.config.js",
+  "drizzle.config.mts",
+  "drizzle.config.mjs",
+  "drizzle.config.cts",
+  "drizzle.config.cjs",
+  "alembic.ini",
   "dockerfile",
   "makefile",
   "cargo.toml",
@@ -63,7 +125,7 @@ const CONFIG_BASENAMES = new Set([
 ]);
 
 const CONFIG_FILENAME_RE =
-  /^(?:vitest|vite|playwright|jest|babel|postcss|webpack|rollup|next|nuxt|svelte|astro|tsup|esbuild|tailwind)\.config\.[cm]?[jt]sx?$|^vitest\.workspace\.[cm]?[jt]s$|^tsconfig\..*\.json$/i;
+  /^(?:vitest|vite|playwright|jest|babel|postcss|webpack|rspack|rollup|next|nuxt|svelte|astro|tsup|esbuild|tailwind|drizzle)\.config\.[cm]?[jt]sx?$|^vitest\.workspace\.[cm]?[jt]s$|^tsconfig\..*\.json$/i;
 
 const PYTHON_CODE_EXTENSIONS = new Set([".py"]);
 const SHELL_SCRIPT_EXTENSIONS = new Set([".sh", ".bash", ".zsh"]);
@@ -135,11 +197,15 @@ function isUnreferencedModifiedCodeOrScript(
   observedRepoSet: Set<string>,
   plainModifiedRegularFiles: string[] | undefined,
   plainModifiedRegularSet: Set<string>,
+  provenSiblingTestSet: Set<string>,
 ): boolean {
   if (graph.observedRepoPaths === undefined) return false;
   if (observedRepoSet.has(relPath)) return false;
   if (plainModifiedRegularFiles === undefined) return false;
   if (!plainModifiedRegularSet.has(relPath)) return false;
+  if (graph.meta.e2eMode === true) {
+    return provenSiblingTestSet.has(relPath);
+  }
   const ext = fileExtensionLower(relPath);
   if (graph.language === "python") {
     return PYTHON_CODE_EXTENSIONS.has(ext) || SHELL_SCRIPT_EXTENSIONS.has(ext);
@@ -161,6 +227,7 @@ function isRiskyUnrecognizedFile(
   observedRepoSet: Set<string>,
   plainModifiedRegularFiles: string[] | undefined,
   plainModifiedRegularSet: Set<string>,
+  provenSiblingTestSet: Set<string>,
   currentDirHashes: Record<string, string>,
   addedOrDeletedSet: Set<string>,
 ): boolean {
@@ -176,6 +243,7 @@ function isRiskyUnrecognizedFile(
       observedRepoSet,
       plainModifiedRegularFiles,
       plainModifiedRegularSet,
+      provenSiblingTestSet,
     )
   ) {
     return false;
@@ -189,7 +257,15 @@ function isRiskyUnrecognizedFile(
   return true;
 }
 
-function mergeDuplicateTestRecords(tests: TestRecord[]): Map<string, TestRecord> {
+function mergeOptionalSorted(
+  a: string[] | undefined,
+  b: string[] | undefined,
+): string[] | undefined {
+  if (a === undefined && b === undefined) return undefined;
+  return [...new Set([...(a ?? []), ...(b ?? [])])].sort();
+}
+
+export function mergeDuplicateTestRecords(tests: TestRecord[]): Map<string, TestRecord> {
   const byId = new Map<string, TestRecord>();
   for (const t of tests) {
     const existing = byId.get(t.id);
@@ -197,6 +273,13 @@ function mergeDuplicateTestRecords(tests: TestRecord[]): Map<string, TestRecord>
       byId.set(t.id, t);
       continue;
     }
+    const dbReads = mergeOptionalSorted(existing.dbReads, t.dbReads);
+    const dbWrites = mergeOptionalSorted(existing.dbWrites, t.dbWrites);
+    const mutates = mergeOptionalSorted(existing.mutates, t.mutates);
+    const unskippable = existing.unskippable || t.unskippable;
+    const unskippableReason = unskippable
+      ? (existing.unskippableReason ?? t.unskippableReason)
+      : undefined;
     byId.set(t.id, {
       id: existing.id,
       file: existing.file,
@@ -207,7 +290,11 @@ function mergeDuplicateTestRecords(tests: TestRecord[]): Map<string, TestRecord>
       assets: [...new Set([...existing.assets, ...t.assets])].sort(),
       envKeys: [...new Set([...existing.envKeys, ...t.envKeys])].sort(),
       dirReads: [...new Set([...existing.dirReads, ...t.dirReads])].sort(),
-      unskippable: existing.unskippable || t.unskippable,
+      ...(dbReads !== undefined ? { dbReads } : {}),
+      ...(dbWrites !== undefined ? { dbWrites } : {}),
+      ...(mutates !== undefined ? { mutates } : {}),
+      unskippable,
+      ...(unskippableReason !== undefined ? { unskippableReason } : {}),
     });
   }
   return byId;
@@ -249,6 +336,7 @@ export async function selectAffectedTests(
   }
 
   const discoveredFiles = new Set((liveTests ?? []).map((t) => t.file));
+  const provenSiblingTestSet = new Set(snapshot.provenSiblingTestFiles ?? []);
   const changedFilesSet = new Set(snapshot.changedFiles);
   const addedOrDeletedSet = new Set(snapshot.addedOrDeletedFiles ?? []);
   const plainModifiedRegularSet = new Set(snapshot.plainModifiedRegularFiles ?? []);
@@ -306,6 +394,7 @@ export async function selectAffectedTests(
           observedRepoSet,
           snapshot.plainModifiedRegularFiles,
           plainModifiedRegularSet,
+          provenSiblingTestSet,
           snapshot.currentDirHashes,
           addedOrDeletedSet,
         )
@@ -453,7 +542,11 @@ function findTriggerReason(
   changedSymbols: Set<string>,
   fullAstChangedFiles: Set<string>,
 ): string | undefined {
-  if (t.unskippable) return "unskippable (external IO, secret/full env, or pinned)";
+  if (t.unskippable) {
+    return t.unskippableReason
+      ? `unskippable (${t.unskippableReason})`
+      : "unskippable (external IO, secret/full env, or pinned)";
+  }
   if (changedTestFiles.has(t.file)) return `test file changed: ${t.file}`;
   for (const asset of t.assets) if (changedAssets.has(asset)) return `asset changed: ${asset}`;
   if (!envHmacValid && t.envKeys.length > 0) {

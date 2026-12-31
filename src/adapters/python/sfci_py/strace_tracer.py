@@ -1112,7 +1112,7 @@ def _seal_ambient_env(graph: dict) -> None:
     material, secret_keys = ambient_env_material()
     if not hmac_key or secret_keys:
         for t in spawning:
-            for record in (t, t.get("mutates")):
+            for record in (t, t.get("mutatorEdges")):
                 if record is not None and AMBIENT_ENV_SENTINEL in record["envKeys"]:
                     record["envKeys"] = [k for k in record["envKeys"] if k != AMBIENT_ENV_SENTINEL]
                     record["unskippable"] = True
@@ -1212,10 +1212,10 @@ def merge_strace_into_graph(
         for fix_mkey in test_fixtures.get(nid, ()):
             if fix_mkey in per_scope:
                 _merge_io_into_test(t, per_scope[fix_mkey], new_assets, new_dirs)
-        if "mutates" in t:
-            for mkey in t["mutates"].pop("scopes"):
+        if "mutatorEdges" in t:
+            for mkey in t["mutatorEdges"].pop("scopes"):
                 if mkey in per_scope:
-                    _merge_io_into_test(t["mutates"], per_scope[mkey], new_assets, new_dirs)
+                    _merge_io_into_test(t["mutatorEdges"], per_scope[mkey], new_assets, new_dirs)
 
     _seal_ambient_env(graph)
 

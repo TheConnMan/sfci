@@ -11,7 +11,7 @@ There is ONE canonical selection engine (`src/domain/selector.ts`) invoked by a 
 ## Soundness rules
 
 1. Fail open by default. Any parse error, missing file hash, unrecognized changed file (outside the tiny safe-ignore allowlist), lockfile change, stale `baseCommit`, corrupt cache, or unmapped runtime symbol schedules affected tests (or all tests when global).
-2. Never store plaintext environment variable values or `SFCI_HMAC_KEY` in any cache or graph file. Store only keyed HMAC digests with explicit `null` sentinels for unset keys, a non-reversible `hmacKeyFingerprint`, and mark secret-like or full-env reads `unskippable`.
+2. Never store plaintext environment variable values or `SFCI_HMAC_KEY` in any cache or graph file. Store only keyed HMAC digests with explicit `null` sentinels for unset keys and a non-reversible `hmacKeyFingerprint`. Ambient CI secret-matching env reads stay `unskippable` by default; only values synthesized inside a tracked test or fixture file that neither equal nor contain any ambient env value may be auto-exempted. Opt-in `hmac-tracked-env-keys` requires `SFCI_HMAC_KEY` of at least 32 bytes and stores keyed HMAC digests only; full-env reads always stay `unskippable`.
 3. Never treat a test that never executed (for example an unawaited coroutine, crashed setup, or Vitest `-t` silent skip) as passing or recorded.
 4. Every soundness fix must add a regression case to `benchmarks/gauntlet/` that asserts ground truth actually fails (no vacuous passes) AND executes through the real `src/action-entry.ts` shipping path to confirm it reproduces the failure.
 

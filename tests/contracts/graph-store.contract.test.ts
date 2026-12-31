@@ -8,7 +8,7 @@ import type { DependencyGraph } from "../../src/domain/types.ts";
 
 function validGraph(): DependencyGraph {
   return {
-    version: 2,
+    version: 3,
     language: "ts",
     baseCommit: "0123456789abcdef0123456789abcdef01234567",
     hmacKeyFingerprint: "abcdef0123456789",
@@ -58,8 +58,11 @@ describe("GraphStorePort contract: JsonGraphStore", () => {
       const loaded = store.load(graphPath);
       assert.deepEqual(loaded, g);
 
-      // Reject incomplete version-only JSON
-      NodeFS.writeFileSync(graphPath, JSON.stringify({ version: 2 }), "utf-8");
+      // Reject v2 schema (zero dual-schema compatibility) and incomplete version-only JSON
+      NodeFS.writeFileSync(graphPath, JSON.stringify({ ...g, version: 2 }), "utf-8");
+      assert.throws(() => store.load(graphPath), /Unsupported sfci graph version/);
+
+      NodeFS.writeFileSync(graphPath, JSON.stringify({ version: 3 }), "utf-8");
       assert.throws(() => store.load(graphPath));
 
       // Reject legacy plaintext envHmacKey field
@@ -147,6 +150,83 @@ describe("GraphStorePort contract: JsonGraphStore", () => {
       store.save(graphPath, rust);
       assert.deepEqual(store.load(graphPath), rust);
     } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("interns dbReads, dbWrites, and mutates in stringTable and preserves meta.e2eMode and unskippableReason", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-store-v3-"));
+    try {
+      const store = new JsonGraphStore();
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      const base = validGraph();
+      const firstTest = base.tests[0];
+      assert.ok(firstTest);
+      const e2eGraph: DependencyGraph = {
+        ...base,
+        meta: { ...base.meta, e2eMode: true },
+        tests: [
+          {
+            ...firstTest,
+            dbReads: ["pg:127.0.0.1:5432/app::users"],
+            dbWrites: ["pg:127.0.0.1:5432/app::sessions"],
+            mutates: ["cache:session-store"],
+            unskippable: true,
+            unskippableReason: "incomplete-server-trace",
+          },
+        ],
+      };
+
+      store.save(graphPath, e2eGraph);
+      const raw = JSON.parse(NodeFS.readFileSync(graphPath, "utf-8"));
+      assert.equal(raw.version, 3);
+      assert.equal(raw.meta.e2eMode, true);
+      assert.ok(Array.isArray(raw.stringTable));
+      assert.ok(raw.stringTable.includes("pg:127.0.0.1:5432/app::users"));
+      assert.ok(raw.stringTable.includes("pg:127.0.0.1:5432/app::sessions"));
+      assert.ok(raw.stringTable.includes("cache:session-store"));
+      assert.equal(typeof raw.tests[0].dbReads[0], "number");
+      assert.equal(typeof raw.tests[0].dbWrites[0], "number");
+      assert.equal(typeof raw.tests[0].mutates[0], "number");
+
+      const loaded = store.load(graphPath);
+      assert.deepEqual(loaded, e2eGraph);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("scrubs secrets and URL credentials inside dbReads/dbWrites/mutates including dbInstanceId", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-store-scrub-"));
+    const saved = process.env["DATABASE_PASSWORD"];
+    try {
+      process.env["DATABASE_PASSWORD"] = "super_secret_db_pass_99";
+      const store = new JsonGraphStore();
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      const base = validGraph();
+      const firstTest = base.tests[0];
+      assert.ok(firstTest);
+      const dirty: DependencyGraph = {
+        ...base,
+        tests: [
+          {
+            ...firstTest,
+            dbReads: ["postgres://admin:super_secret_db_pass_99@127.0.0.1:5432/app::users"],
+            dbWrites: ["pg:super_secret_db_pass_99::orders"],
+            mutates: ["token:super_secret_db_pass_99"],
+          },
+        ],
+      };
+
+      store.save(graphPath, dirty);
+      const raw = NodeFS.readFileSync(graphPath, "utf-8");
+      assert.ok(!raw.includes("super_secret_db_pass_99"));
+      assert.ok(!raw.includes("admin:"));
+      const loaded = store.load(graphPath);
+      assert.equal(loaded?.tests[0]?.unskippable, true);
+    } finally {
+      if (saved === undefined) delete process.env["DATABASE_PASSWORD"];
+      else process.env["DATABASE_PASSWORD"] = saved;
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });

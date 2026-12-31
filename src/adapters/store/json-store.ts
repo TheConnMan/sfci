@@ -1,12 +1,14 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { isSecretEnvKey } from "../../domain/selector.ts";
-import type {
-  DependencyGraph,
-  FileHashes,
-  GraphMetadata,
-  GraphStorePort,
-  TestRecord,
+import {
+  type DependencyGraph,
+  type FileHashes,
+  type GraphMetadata,
+  type GraphStorePort,
+  type TestRecord,
+  UNSKIPPABLE_REASONS,
+  type UnskippableReason,
 } from "../../domain/types.ts";
 import { sha16 } from "../shared/crypto.ts";
 
@@ -72,13 +74,34 @@ function parseMetadata(value: unknown): GraphMetadata {
   }
   const scope = value["scope"];
   const arch = value["arch"];
+  const e2eMode = value["e2eMode"];
   if (scope !== undefined && typeof scope !== "string") {
     throw new Error("Invalid meta.scope: expected string");
   }
   if (arch !== undefined && typeof arch !== "string") {
     throw new Error("Invalid meta.arch: expected string");
   }
-  return { os, runtimeVersion, adapterVersion, scope, arch };
+  if (e2eMode !== undefined && typeof e2eMode !== "boolean") {
+    throw new Error("Invalid meta.e2eMode: expected boolean");
+  }
+  return {
+    os,
+    runtimeVersion,
+    adapterVersion,
+    ...(scope !== undefined ? { scope } : {}),
+    ...(arch !== undefined ? { arch } : {}),
+    ...(e2eMode !== undefined ? { e2eMode } : {}),
+  };
+}
+
+function parseUnskippableReason(value: unknown, label: string): UnskippableReason | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "string") {
+    for (const allowed of UNSKIPPABLE_REASONS) {
+      if (allowed === value) return allowed;
+    }
+  }
+  throw new Error(`Invalid ${label}: unsupported unskippableReason`);
 }
 
 function parseStringOrInternedArray(
@@ -125,7 +148,23 @@ function parseTestRecords(
     const assets = parseStringOrInternedArray(item["assets"], stringTable);
     const envKeys = parseStringOrInternedArray(item["envKeys"], stringTable);
     const dirReads = parseStringOrInternedArray(item["dirReads"], stringTable);
+    const dbReads =
+      item["dbReads"] !== undefined
+        ? parseStringOrInternedArray(item["dbReads"], stringTable)
+        : undefined;
+    const dbWrites =
+      item["dbWrites"] !== undefined
+        ? parseStringOrInternedArray(item["dbWrites"], stringTable)
+        : undefined;
+    const mutates =
+      item["mutates"] !== undefined
+        ? parseStringOrInternedArray(item["mutates"], stringTable)
+        : undefined;
     const unskippable = item["unskippable"];
+    const unskippableReason = parseUnskippableReason(
+      item["unskippableReason"],
+      `tests[${i}].unskippableReason`,
+    );
     if (
       typeof id !== "string" ||
       typeof file !== "string" ||
@@ -136,6 +175,9 @@ function parseTestRecords(
       assets === undefined ||
       envKeys === undefined ||
       dirReads === undefined ||
+      (item["dbReads"] !== undefined && dbReads === undefined) ||
+      (item["dbWrites"] !== undefined && dbWrites === undefined) ||
+      (item["mutates"] !== undefined && mutates === undefined) ||
       typeof unskippable !== "boolean"
     ) {
       throw new Error(`Invalid tests[${i}]: malformed test record`);
@@ -150,7 +192,11 @@ function parseTestRecords(
       assets,
       envKeys,
       dirReads,
+      ...(dbReads !== undefined ? { dbReads } : {}),
+      ...(dbWrites !== undefined ? { dbWrites } : {}),
+      ...(mutates !== undefined ? { mutates } : {}),
       unskippable,
+      ...(unskippableReason !== undefined ? { unskippableReason } : {}),
     });
   }
   return out;
@@ -169,7 +215,7 @@ function isHashedFunctionRef(ref: string, fileHashes: Record<string, FileHashes>
 
 export function validateDependencyGraph(raw: unknown): DependencyGraph {
   if (!isRecord(raw)) throw new Error("Invalid sfci graph: expected JSON object");
-  if (raw["version"] !== 2) {
+  if (raw["version"] !== 3) {
     throw new Error(`Unsupported sfci graph version: ${String(raw["version"])}`);
   }
   if (Object.hasOwn(raw, "envHmacKey")) {
@@ -246,7 +292,7 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
   }
 
   return {
-    version: 2,
+    version: 3,
     language,
     baseCommit,
     hmacKeyFingerprint,
@@ -321,17 +367,67 @@ function scrubSecretValues(graph: DependencyGraph): {
     return { value: out, changed };
   };
 
+  const redactArray = (
+    items: string[] | undefined,
+  ): { value: string[] | undefined; changed: boolean } => {
+    if (items === undefined) return { value: undefined, changed: false };
+    let changed = false;
+    const out = items.map((item) => {
+      const r = redact(item);
+      if (r.changed) changed = true;
+      return r.value;
+    });
+    return { value: out, changed };
+  };
+
   const scrubbedTests = graph.tests.map((t) => {
     const rId = redact(t.id);
     const rName = redact(t.name);
-    if (!rId.changed && !rName.changed) return t;
-    return { ...t, id: rId.value, name: rName.value, unskippable: true };
+    const rFile = redact(t.file);
+    const rModules = redactArray(t.modules);
+    const rFunctions = redactArray(t.functions);
+    const rAssets = redactArray(t.assets);
+    const rEnvKeys = redactArray(t.envKeys);
+    const rDirReads = redactArray(t.dirReads);
+    const rDbReads = redactArray(t.dbReads);
+    const rDbWrites = redactArray(t.dbWrites);
+    const rMutates = redactArray(t.mutates);
+    const anyChanged =
+      rId.changed ||
+      rName.changed ||
+      rFile.changed ||
+      rModules.changed ||
+      rFunctions.changed ||
+      rAssets.changed ||
+      rEnvKeys.changed ||
+      rDirReads.changed ||
+      rDbReads.changed ||
+      rDbWrites.changed ||
+      rMutates.changed;
+    if (!anyChanged) return t;
+    return {
+      ...t,
+      id: rId.value,
+      name: rName.value,
+      file: rFile.value,
+      modules: rModules.value ?? t.modules,
+      functions: rFunctions.value ?? t.functions,
+      assets: rAssets.value ?? t.assets,
+      envKeys: rEnvKeys.value ?? t.envKeys,
+      dirReads: rDirReads.value ?? t.dirReads,
+      ...(rDbReads.value !== undefined ? { dbReads: rDbReads.value } : {}),
+      ...(rDbWrites.value !== undefined ? { dbWrites: rDbWrites.value } : {}),
+      ...(rMutates.value !== undefined ? { mutates: rMutates.value } : {}),
+      unskippable: true,
+    };
   });
 
   const scrubbedGlobalHashes: Record<string, string> = {};
   for (const [gk, gv] of Object.entries(graph.globalHashes)) {
-    scrubbedGlobalHashes[gk] = redact(gv).value;
+    scrubbedGlobalHashes[redact(gk).value] = redact(gv).value;
   }
+
+  const scrubbedObserved = redactArray(graph.observedRepoPaths).value;
 
   const scrubbedMeta: GraphMetadata = {
     os: redact(graph.meta.os).value,
@@ -339,6 +435,7 @@ function scrubSecretValues(graph: DependencyGraph): {
     adapterVersion: redact(graph.meta.adapterVersion).value,
     ...(graph.meta.scope !== undefined ? { scope: redact(graph.meta.scope).value } : {}),
     ...(graph.meta.arch !== undefined ? { arch: redact(graph.meta.arch).value } : {}),
+    ...(graph.meta.e2eMode !== undefined ? { e2eMode: graph.meta.e2eMode } : {}),
   };
 
   return {
@@ -346,6 +443,7 @@ function scrubSecretValues(graph: DependencyGraph): {
       ...graph,
       meta: scrubbedMeta,
       globalHashes: scrubbedGlobalHashes,
+      ...(scrubbedObserved !== undefined ? { observedRepoPaths: scrubbedObserved } : {}),
       tests: scrubbedTests,
     },
     needles,
@@ -388,7 +486,11 @@ function encodeInternedGraph(graph: DependencyGraph): Record<string, unknown> {
     assets: t.assets.map(intern),
     envKeys: t.envKeys.map(intern),
     dirReads: t.dirReads.map(intern),
+    ...(t.dbReads !== undefined ? { dbReads: t.dbReads.map(intern) } : {}),
+    ...(t.dbWrites !== undefined ? { dbWrites: t.dbWrites.map(intern) } : {}),
+    ...(t.mutates !== undefined ? { mutates: t.mutates.map(intern) } : {}),
     unskippable: t.unskippable,
+    ...(t.unskippableReason !== undefined ? { unskippableReason: t.unskippableReason } : {}),
   }));
   return {
     version: graph.version,
@@ -402,6 +504,9 @@ function encodeInternedGraph(graph: DependencyGraph): Record<string, unknown> {
     fileHashes: graph.fileHashes,
     assetHashes: graph.assetHashes,
     testFileHashes: graph.testFileHashes,
+    ...(graph.observedRepoPaths !== undefined
+      ? { observedRepoPaths: graph.observedRepoPaths }
+      : {}),
     stringTable,
     tests: encodedTests,
   };

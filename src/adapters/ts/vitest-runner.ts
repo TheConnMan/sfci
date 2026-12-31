@@ -1040,7 +1040,7 @@ export async function recordVitestGraph(
     }
 
     const graph: DependencyGraph = {
-      version: 2,
+      version: 3,
       language: "ts",
       baseCommit: vcs.getHeadCommit(gitRoot) ?? "NO_GIT_HEAD",
       hmacKeyFingerprint: keyFingerprint,

@@ -47,6 +47,203 @@ function readBoolean(obj: Record<string, unknown>, key: string): boolean | undef
   return typeof v === "boolean" ? v : undefined;
 }
 
+function readNumber(obj: Record<string, unknown>, key: string): number | undefined {
+  const v = obj[key];
+  return typeof v === "number" ? v : undefined;
+}
+
+/**
+ * Convert a UTF-16 code-unit offset (JavaScript string index / V8 coverage offset)
+ * into a UTF-8 byte offset in the encoded source string.
+ */
+export function utf16ToUtf8Offset(code: string, utf16Offset: number): number {
+  const clamped = Math.max(0, Math.min(utf16Offset, code.length));
+  let bytes = 0;
+  for (let i = 0; i < clamped; i++) {
+    const cu = code.charCodeAt(i);
+    if (cu <= 0x7f) {
+      bytes += 1;
+    } else if (cu <= 0x7ff) {
+      bytes += 2;
+    } else if (cu >= 0xd800 && cu <= 0xdbff && i + 1 < clamped) {
+      const next = code.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Convert a UTF-8 byte offset into a UTF-16 code-unit offset (JavaScript string index).
+ */
+export function utf8ToUtf16Offset(code: string, utf8Offset: number): number {
+  if (utf8Offset <= 0) return 0;
+  let bytes = 0;
+  let i = 0;
+  while (i < code.length && bytes < utf8Offset) {
+    const cu = code.charCodeAt(i);
+    if (cu <= 0x7f) {
+      bytes += 1;
+      i += 1;
+    } else if (cu <= 0x7ff) {
+      bytes += 2;
+      i += 1;
+    } else if (cu >= 0xd800 && cu <= 0xdbff && i + 1 < code.length) {
+      const next = code.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 2;
+      } else {
+        bytes += 3;
+        i += 1;
+      }
+    } else {
+      bytes += 3;
+      i += 1;
+    }
+  }
+  return i;
+}
+
+interface IndexedSymbolSpan {
+  name: string;
+  start: number;
+  end: number;
+  isClassInitializer: boolean;
+}
+
+function collectSymbolSpans(program: unknown): IndexedSymbolSpan[] {
+  const spans: IndexedSymbolSpan[] = [];
+  const rawBody = isRecord(program) && Array.isArray(program["body"]) ? program["body"] : [];
+
+  const pushSpan = (
+    name: string,
+    node: Record<string, unknown>,
+    isClassInitializer = false,
+  ): void => {
+    const start = readNumber(node, "start");
+    const end = readNumber(node, "end");
+    if (start === undefined || end === undefined || end < start) return;
+    spans.push({ name, start, end, isClassInitializer });
+  };
+
+  const walkNested = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walkNested(item);
+      return;
+    }
+    if (!isRecord(node)) return;
+
+    if (node["type"] === "FunctionDeclaration") {
+      const name = getIdentifierName(node["id"]);
+      if (name) pushSpan(name, node);
+    } else if (node["type"] === "FunctionExpression") {
+      const innerName = getIdentifierName(node["id"]);
+      if (innerName) pushSpan(innerName, node);
+    } else if (node["type"] === "VariableDeclarator" && isFunctionLike(node["init"])) {
+      const name = getIdentifierName(node["id"]);
+      if (name && isRecord(node["init"])) {
+        pushSpan(name, node["init"]);
+      }
+    } else if (node["type"] === "ClassDeclaration" || node["type"] === "ClassExpression") {
+      walkClass(node, false);
+      return;
+    } else if (node["type"] === "MethodDefinition") {
+      const mname = getPropertyKeyName(node["key"]);
+      if (mname) {
+        pushSpan(mname, node);
+        if (isRecord(node["value"])) pushSpan(mname, node["value"]);
+      }
+    } else if (node["type"] === "Property" && isFunctionLike(node["value"])) {
+      const pname = getPropertyKeyName(node["key"]);
+      if (pname && isRecord(node["value"])) pushSpan(pname, node["value"]);
+    }
+
+    for (const [k, v] of Object.entries(node)) {
+      if (SKIP_KEYS.has(k)) continue;
+      if (v && typeof v === "object") walkNested(v);
+    }
+  };
+
+  const walkClass = (clsNode: Record<string, unknown>, isDefaultExport: boolean): void => {
+    const className = getIdentifierName(clsNode["id"]) ?? (isDefaultExport ? "default" : undefined);
+    const bodyNode = clsNode["body"];
+    const classBody = isRecord(bodyNode) && Array.isArray(bodyNode["body"]) ? bodyNode["body"] : [];
+    let hasConstructor = false;
+    for (const member of classBody) {
+      if (!isRecord(member)) continue;
+      if (
+        member["type"] === "MethodDefinition" &&
+        getPropertyKeyName(member["key"]) === "constructor"
+      ) {
+        hasConstructor = true;
+        break;
+      }
+    }
+    const initTarget = hasConstructor && className ? `${className}.constructor` : "<module>";
+    pushSpan(initTarget, clsNode, true);
+
+    for (const member of classBody) {
+      if (!isRecord(member)) continue;
+      if (member["type"] === "MethodDefinition") {
+        const mname = getPropertyKeyName(member["key"]);
+        if (mname) {
+          const sym = className ? `${className}.${mname}` : mname;
+          pushSpan(sym, member);
+          if (isRecord(member["value"])) {
+            pushSpan(sym, member["value"]);
+            walkNested(member["value"]["body"]);
+          }
+          continue;
+        }
+      } else if (member["type"] === "PropertyDefinition" || member["type"] === "StaticBlock") {
+        pushSpan(initTarget, member, true);
+        continue;
+      }
+      walkNested(member);
+    }
+  };
+
+  for (const rawItem of rawBody) {
+    if (!isRecord(rawItem)) continue;
+    const isDefault = rawItem["type"] === "ExportDefaultDeclaration";
+    const isNamed = rawItem["type"] === "ExportNamedDeclaration";
+    const decl = rawItem["declaration"];
+    const stmt = (isDefault || isNamed) && isRecord(decl) ? decl : rawItem;
+
+    if (isDefault && isFunctionLike(stmt)) {
+      const explicitName = getIdentifierName(stmt["id"]);
+      pushSpan(explicitName ?? "default", stmt);
+      walkNested(stmt["body"]);
+      continue;
+    }
+
+    if (stmt["type"] === "FunctionDeclaration") {
+      const name = getIdentifierName(stmt["id"]) ?? "default";
+      pushSpan(name, stmt);
+      walkNested(stmt["body"]);
+      continue;
+    }
+
+    if (stmt["type"] === "ClassDeclaration" || (isDefault && stmt["type"] === "ClassExpression")) {
+      walkClass(stmt, isDefault);
+      continue;
+    }
+
+    walkNested(rawItem);
+  }
+
+  return spans;
+}
+
 function stripJsonComments(text: string): string {
   let out = "";
   let inStr = false;
@@ -391,9 +588,20 @@ export class OxcAstHasher implements AstHasherPort {
       const decl = rawItem["declaration"];
       const stmt = exportKind !== "none" && isRecord(decl) ? decl : rawItem;
 
-      if (stmt["type"] === "FunctionDeclaration") {
-        const name = getIdentifierName(stmt["id"]) ?? "default";
-        addFn(name, stmt);
+      if (
+        stmt["type"] === "FunctionDeclaration" ||
+        (exportKind === "default" && isFunctionLike(stmt))
+      ) {
+        const explicitName = getIdentifierName(stmt["id"]);
+        const name = explicitName ?? "default";
+        if (exportKind === "default") {
+          addFn("default", stmt);
+          if (explicitName && explicitName !== "default") {
+            addFn(explicitName, stmt);
+          }
+        } else {
+          addFn(name, stmt);
+        }
         collectNested(stmt["body"]);
         moduleSkeleton.push({
           kind: "fn",
@@ -499,5 +707,57 @@ export class OxcAstHasher implements AstHasherPort {
       full: sha16(JSON.stringify(canonicalize(program))),
       functions,
     };
+  }
+
+  /**
+   * Resolve a V8 UTF-16 code-unit coverage span `[startUtf16, endUtf16]` in `code`
+   * to the canonical sfci symbol name (or `"<module>"` for top-level / unmapped spans).
+   *
+   * Handles multi-byte UTF-8 / UTF-16 surrogate-pair offsets, anonymous default exports
+   * (`"default"`), and V8 `<instance_members_initializer>` spans mapped to class
+   * `ClassName.constructor` or `"<module>"`.
+   */
+  resolveSymbolAtRange(
+    code: string,
+    startUtf16: number,
+    endUtf16: number,
+    relPath = "module.js",
+    v8FunctionName?: string,
+  ): string {
+    const start = Math.max(0, Math.min(startUtf16, code.length));
+    const end = Math.max(start, Math.min(endUtf16, code.length));
+
+    let parsed = parseSync(relPath, code);
+    if (parsed.errors && parsed.errors.length > 0 && !isTypeScriptOrJsx(relPath)) {
+      parsed = parseSync("module.tsx", code);
+    }
+    if (parsed.errors && parsed.errors.length > 0) {
+      return "<module>";
+    }
+
+    const spans = collectSymbolSpans(parsed.program);
+    if (v8FunctionName === "<instance_members_initializer>") {
+      let bestInit: IndexedSymbolSpan | undefined;
+      for (const s of spans) {
+        if (!s.isClassInitializer) continue;
+        const contains = s.start <= start && end <= s.end;
+        const overlaps = s.start <= end && start <= s.end;
+        if (!contains && !overlaps) continue;
+        if (!bestInit || s.end - s.start < bestInit.end - bestInit.start) {
+          bestInit = s;
+        }
+      }
+      return bestInit ? bestInit.name : "<module>";
+    }
+
+    let best: IndexedSymbolSpan | undefined;
+    for (const s of spans) {
+      if (s.start <= start && end <= s.end) {
+        if (!best || s.end - s.start < best.end - best.start) {
+          best = s;
+        }
+      }
+    }
+    return best ? best.name : "<module>";
   }
 }

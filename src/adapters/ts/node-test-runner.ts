@@ -273,7 +273,7 @@ export async function recordNodeTestGraph(
     };
 
     const graph: DependencyGraph = {
-      version: 2,
+      version: 3,
       language: "node-test",
       baseCommit: vcs.getHeadCommit(gitRoot) ?? "NO_GIT_HEAD",
       hmacKeyFingerprint: keyFingerprint,

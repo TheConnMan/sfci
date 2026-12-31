@@ -87,7 +87,7 @@ def pytest_addoption(parser: Any) -> None:
 def _validate_graph_shape(raw: Any) -> bool:
     if not isinstance(raw, dict):
         return False
-    if raw.get("version") != 2 or "envHmacKey" in raw:
+    if raw.get("version") != 3 or "envHmacKey" in raw:
         return False
     required_dicts = ("meta", "globalHashes", "envSnapshot", "dirHashes", "fileHashes", "assetHashes", "testFileHashes")
     if not all(isinstance(raw.get(k), dict) for k in required_dicts):
@@ -707,11 +707,11 @@ class SfciPytestPlugin:
 
                 touched_mods = set(self._transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
                 touched_mods.discard(tfile)
-                mutates = None
+                mutator_edges = None
                 if passed_full:
                     own = edges.pop("own", edges)
                     self.tracer.apply_prior_mutator_state(touched_mods, edges)
-                    mutates = self.tracer.record_test_mutator_state(own)
+                    mutator_edges = self.tracer.record_test_mutator_state(own)
 
                 test_mods = set(self._transitive_cache[tfile]) | {f for f, _ in edges["funcs"]}
                 test_mods.discard(tfile)
@@ -738,7 +738,7 @@ class SfciPytestPlugin:
                         "envKeys": sorted(edges["env"]),
                         "dirReads": sorted(edges["dirs"]),
                         "unskippable": edges["unskippable"],
-                        **({"mutates": mutates} if mutates else {}),
+                        **({"mutatorEdges": mutator_edges} if mutator_edges else {}),
                     }
                 )
             else:

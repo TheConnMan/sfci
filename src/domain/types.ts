@@ -13,6 +13,26 @@ export interface DiscoveredTest {
   name: string;
 }
 
+export const UNSKIPPABLE_REASONS = [
+  "incomplete-server-trace",
+  "uninstrumented-server",
+  "unattributed-request",
+  "background-worker",
+  "missing-sourcemap",
+  "external-socket",
+  "secret-env",
+  "non-chromium",
+  "unprofiled-target",
+  "unhooked-db",
+  "subprocess",
+  "full-env",
+  "pinned",
+  "redacted-secret",
+  "unknown",
+] as const;
+
+export type UnskippableReason = (typeof UNSKIPPABLE_REASONS)[number];
+
 export interface TestRecord {
   id: string;
   file: string;
@@ -28,8 +48,16 @@ export interface TestRecord {
   envKeys: string[];
   /** Directory paths listed/globbed during this test (guards against negative dependencies). */
   dirReads: string[];
+  /** Database table reads formatted as "<dbInstanceId>::<table>" or "<dbInstanceId>::*". */
+  dbReads?: string[] | undefined;
+  /** Database table writes formatted as "<dbInstanceId>::<table>" or "<dbInstanceId>::*". */
+  dbWrites?: string[] | undefined;
+  /** Shared state/cache/context mutation keys touched during this test. */
+  mutates?: string[] | undefined;
   /** True when the test opened an external socket, hit a DB/service, read secrets/full env, spawned a subprocess, or was pinned. */
   unskippable: boolean;
+  /** Typed machine-readable reason why this test was marked unskippable. */
+  unskippableReason?: UnskippableReason | undefined;
 }
 
 export interface GraphMetadata {
@@ -38,10 +66,12 @@ export interface GraphMetadata {
   arch?: string | undefined;
   runtimeVersion: string;
   adapterVersion: string;
+  /** True when the graph was recorded in E2E mode (disables unreferenced non-test file skip relaxation). */
+  e2eMode?: boolean | undefined;
 }
 
 export interface DependencyGraph {
-  version: 2;
+  version: 3;
   language: string;
   baseCommit: string;
   /** Non-reversible SHA-256 fingerprint of the HMAC key used to digest envSnapshot. Never stores the key itself. */
@@ -91,6 +121,11 @@ export interface WorkspaceSnapshot {
   currentDirHashes: Record<string, string>;
   /** Live test discovery from the framework, used to schedule newly added tests and drop deleted ones. */
   discoveredTests?: DiscoveredTest[] | undefined;
+  /**
+   * Optional sibling test file paths proven via test discovery (never filename heuristics),
+   * used to allow skipping unreferenced sibling test files when graph.meta.e2eMode is true.
+   */
+  provenSiblingTestFiles?: string[] | undefined;
   readText: (relPath: string) => string | undefined;
   hashRawFile: (relPath: string) => string;
 }

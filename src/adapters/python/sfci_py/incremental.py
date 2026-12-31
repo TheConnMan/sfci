@@ -48,14 +48,14 @@ def _inherit_mutator_state(tests: list[dict], fresh_ids: set[str], order: dict[s
     """
     mutators: dict[str, list[dict]] = {}
     for t in tests:
-        for mod in t["mutates"]["modules"] if "mutates" in t else ():
+        for mod in t["mutatorEdges"]["modules"] if "mutatorEdges" in t else ():
             mutators.setdefault(mod, []).append(t)
     # Resolved up front so an inherited module never pulls in further mutators
     inherited: list[tuple[dict, list[dict]]] = []
     for t in tests:
         position = order.get(t["id"], len(order))
         upstream = {
-            m["id"]: m["mutates"]
+            m["id"]: m["mutatorEdges"]
             for mod in _touched_modules(t)
             for m in mutators.get(mod, ())
             if m is not t

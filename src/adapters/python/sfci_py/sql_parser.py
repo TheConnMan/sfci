@@ -11,10 +11,12 @@ Covers:
 """
 from __future__ import annotations
 
+import contextvars
 import functools
 import hashlib
 import os
 import sqlite3
+import sqlite3.dbapi2
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -381,6 +383,8 @@ class SqlParseResult:
     resets: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
     wildcard_read: bool = False
     wildcard_write: bool = False
+    is_ddl: bool = False
+    tx_control: str | None = None  # "begin" | "commit" | "rollback" | None
 
     @property
     def all_read_tables(self) -> set[str]:
@@ -526,6 +530,10 @@ class _SqlParser:
             self.result.wildcard_read = True
         if other.wildcard_write:
             self.result.wildcard_write = True
+        if other.is_ddl:
+            self.result.is_ddl = True
+        if other.tx_control is not None:
+            self.result.tx_control = other.tx_control
 
     def _parse_statement(self, outer_ctes: set[str]) -> None:
         tok = self._peek()
@@ -551,6 +559,8 @@ class _SqlParser:
             self._parse_with(outer_ctes)
         elif kw == "select":
             self._parse_select(outer_ctes)
+        elif kw == "table":
+            self._parse_table_stmt(outer_ctes)
         elif kw == "values":
             self._scan_expr_until_end(outer_ctes)
         elif kw == "insert":
@@ -565,20 +575,43 @@ class _SqlParser:
             self._parse_truncate()
         elif kw == "drop":
             self._parse_drop()
-        elif kw in ("begin", "commit", "end", "rollback", "abort", "savepoint", "release", "set", "reset", "show", "deallocate"):
+        elif kw == "begin":
+            self.result.tx_control = "begin"
             return
         elif kw == "start" and self._at_word("transaction", 1):
+            self.result.tx_control = "begin"
+            return
+        elif kw in ("commit", "end"):
+            self.result.tx_control = "commit"
+            return
+        elif kw in ("rollback", "abort"):
+            self.result.tx_control = "rollback"
+            return
+        elif kw in ("savepoint", "release", "set", "reset", "show", "deallocate"):
             return
         elif kw == "explain":
             self._parse_explain(outer_ctes)
+        elif kw in ("create", "alter"):
+            self.result.is_ddl = True
+            self.result.mark_wildcard()
         elif kw in (
-            "call", "do", "execute", "prepare", "create", "alter", "grant", "revoke",
+            "call", "do", "execute", "prepare", "grant", "revoke",
             "copy", "vacuum", "analyze", "cluster", "reindex", "lock", "refresh",
             "listen", "notify", "replace",
         ):
             self.result.mark_wildcard()
         else:
             self.result.mark_wildcard()
+
+    def _parse_table_stmt(self, outer_ctes: set[str]) -> None:
+        self._next()  # TABLE
+        self._match_word("only")
+        name = self._read_table_name()
+        if name is None:
+            self.result.mark_wildcard()
+            return
+        self._record_read(name, outer_ctes)
+        self._parse_set_ops(outer_ctes)
 
     def _parse_explain(self, outer_ctes: set[str]) -> None:
         self._next()  # EXPLAIN
@@ -636,15 +669,32 @@ class _SqlParser:
     def _parse_select(self, ctes: set[str]) -> None:
         self._next()  # SELECT
         # Scan projection list up to top-level FROM or set-op / end
+        prev_was_distinct = False
         while self.pos < self.n:
-            if self._at_word("from"):
+            if self._at_word("into"):
+                self._next()  # INTO
+                while self._peek() is not None and self._peek().kind == _TOK_WORD and self._peek().lower in (
+                    "temporary", "temp", "unlogged", "table"
+                ):
+                    self._next()
+                into_target = self._read_table_name()
+                if into_target is not None:
+                    self._record_write(into_target)
+                else:
+                    self.result.mark_wildcard()
+                prev_was_distinct = False
+                continue
+            if self._at_word("from") and not prev_was_distinct:
                 self._next()
                 self._parse_from_clause(ctes)
                 break
+            cur_tok = self._peek()
+            is_distinct_kw = cur_tok is not None and cur_tok.kind == _TOK_WORD and cur_tok.lower == "distinct"
             if self._at_word("union") or self._at_word("intersect") or self._at_word("except"):
                 self._parse_set_ops(ctes)
                 return
             self._consume_expr_token(ctes)
+            prev_was_distinct = is_distinct_kw
 
         # Scan remaining clauses (WHERE, GROUP BY, HAVING, ORDER BY, etc.)
         while self.pos < self.n:
@@ -707,7 +757,7 @@ class _SqlParser:
             inner = self._extract_balanced_parens()
             if inner is not None:
                 sub = _SqlParser(inner)
-                if inner and inner[0].kind == _TOK_WORD and inner[0].lower in ("select", "with", "values"):
+                if inner and inner[0].kind == _TOK_WORD and inner[0].lower in ("select", "with", "values", "table"):
                     sub._parse_statement(set(ctes))
                 else:
                     # Parenthesized join group e.g. FROM (a JOIN b ON ...)
@@ -863,20 +913,42 @@ class _SqlParser:
                 self._match_punct(",")
             else:
                 self._next()
-        if cascade or not tables:
+        if cascade:
             self.result.wildcard_write = True
-            self.result.resets.append(("truncate", ("*",)))
-        else:
+        if tables:
+            # Scope the reset barrier strictly to the explicitly named tables (never '*'
+            # on TRUNCATE ... CASCADE so unrelated tables never lose causal write links).
             self.result.resets.append(("truncate", tuple(sorted(set(tables)))))
+        else:
+            self.result.wildcard_write = True
 
     def _parse_drop(self) -> None:
         self._next()  # DROP
+        self.result.is_ddl = True
         if self._match_word("schema"):
             self._match_word("if")
             self._match_word("exists")
-            has_cascade = any(t.kind == _TOK_WORD and t.lower == "cascade" for t in self.tokens[self.pos :])
+            schemas: list[str] = []
+            has_cascade = False
+            while self.pos < self.n:
+                if self._match_word("cascade"):
+                    has_cascade = True
+                    continue
+                if self._match_word("restrict"):
+                    continue
+                if self._match_punct(","):
+                    continue
+                tok = self._peek()
+                if self._is_ident(tok):
+                    assert tok is not None
+                    schemas.append(tok.lower)
+                    self._next()
+                else:
+                    self._next()
             self.result.wildcard_write = True
-            if has_cascade:
+            # Only emit a '*' reset barrier when dropping the default 'public' schema;
+            # dropping a scratch schema like tmp_x must NOT clear causal links on unrelated tables.
+            if has_cascade and "public" in schemas:
                 self.result.resets.append(("drop_schema_cascade", ("*",)))
             return
         self.result.mark_wildcard()
@@ -895,7 +967,7 @@ class _SqlParser:
             inner = self._extract_balanced_parens()
             if inner:
                 sub = _SqlParser(inner)
-                if inner[0].kind == _TOK_WORD and inner[0].lower in ("select", "with", "values"):
+                if inner[0].kind == _TOK_WORD and inner[0].lower in ("select", "with", "values", "table"):
                     sub._parse_statement(set(ctes))
                 else:
                     sub._scan_expr_until_end(set(ctes))
@@ -977,9 +1049,13 @@ class PgCatalogMetadata:
     fk_cascade_children: dict[str, set[str]] = field(default_factory=dict)
     # child_table -> set of referenced parent tables (FK integrity reads)
     fk_parents: dict[str, set[str]] = field(default_factory=dict)
+    # True when any catalog query failed; forces fail-open wildcard expansion.
+    incomplete: bool = False
 
     def expand_reads(self, tables: set[str]) -> tuple[set[str], bool]:
         """Resolve views transitively to their underlying base tables."""
+        if self.incomplete:
+            return {"*"}, True
         expanded: set[str] = set()
         wildcard = False
         queue = list(tables)
@@ -1007,6 +1083,8 @@ class PgCatalogMetadata:
 
         Returns (expanded_writes, extra_reads, wildcard).
         """
+        if self.incomplete:
+            return {"*"}, {"*"}, True
         expanded_writes: set[str] = set()
         extra_reads: set[str] = set()
         wildcard = False
@@ -1052,22 +1130,40 @@ class PgCatalogMetadata:
 
 _CATALOG_LOCK = threading.Lock()
 _CATALOG_CACHE: dict[str, PgCatalogMetadata] = {}
-_IN_CATALOG_INTROSPECTION = threading.local()
+_IN_CATALOG_INTROSPECTION: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "sfci_in_pg_introspection", default=False
+)
+_IN_HOOKED_DB_CONNECT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "sfci_in_hooked_db_connect", default=False
+)
 
 
 def _is_in_introspection() -> bool:
-    return bool(getattr(_IN_CATALOG_INTROSPECTION, "active", False))
+    return _IN_CATALOG_INTROSPECTION.get()
+
+
+def is_in_hooked_db_connect() -> bool:
+    return _IN_HOOKED_DB_CONNECT.get()
+
+
+def invalidate_pg_catalog(db_instance_id: str) -> None:
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE.pop(db_instance_id, None)
 
 
 def introspect_pg_catalog_sync(conn: Any, db_instance_id: str) -> PgCatalogMetadata:
-    """Query pg_trigger, pg_views, and referential_constraints once per db_instance_id."""
+    """Query pg_trigger, pg_views, and referential_constraints once per db_instance_id.
+
+    Invalidated on DDL. Any query failure marks metadata incomplete (fail-open '*')
+    and is NOT cached as clean metadata.
+    """
     with _CATALOG_LOCK:
         cached = _CATALOG_CACHE.get(db_instance_id)
         if cached is not None:
             return cached
 
     meta = PgCatalogMetadata()
-    _IN_CATALOG_INTROSPECTION.active = True
+    tok = _IN_CATALOG_INTROSPECTION.set(True)
     try:
         cur = conn.cursor()
         try:
@@ -1085,7 +1181,7 @@ def introspect_pg_catalog_sync(conn: Any, db_instance_id: str) -> PgCatalogMetad
                     else:
                         meta.view_deps[vkey] = set(parsed.reads)
             except Exception:
-                pass
+                meta.incomplete = True
 
             # 2. Triggers -> inspect pg_trigger + pg_proc source
             try:
@@ -1101,12 +1197,11 @@ def introspect_pg_catalog_sync(conn: Any, db_instance_id: str) -> PgCatalogMetad
                 for schema, relname, prosrc in cur.fetchall() or ():
                     tkey = _normalize_table_name([str(schema), str(relname)])
                     targets = meta.trigger_tables.setdefault(tkey, set())
-                    # Trigger bodies are PL/pgSQL; conservatively mark '*' unless trivially empty
                     src_text = str(prosrc or "").strip()
                     if src_text:
                         targets.add("*")
             except Exception:
-                pass
+                meta.incomplete = True
 
             # 3. Referential constraints (FK cascades + parent checks)
             try:
@@ -1131,19 +1226,20 @@ def introspect_pg_catalog_sync(conn: Any, db_instance_id: str) -> PgCatalogMetad
                     if str(upd_rule).upper() == "CASCADE" or str(del_rule).upper() == "CASCADE":
                         meta.fk_cascade_children.setdefault(parent, set()).add(child)
             except Exception:
-                pass
+                meta.incomplete = True
         finally:
             try:
                 cur.close()
             except Exception:
                 pass
     except Exception:
-        pass
+        meta.incomplete = True
     finally:
-        _IN_CATALOG_INTROSPECTION.active = False
+        _IN_CATALOG_INTROSPECTION.reset(tok)
 
-    with _CATALOG_LOCK:
-        _CATALOG_CACHE[db_instance_id] = meta
+    if not meta.incomplete:
+        with _CATALOG_LOCK:
+            _CATALOG_CACHE[db_instance_id] = meta
     return meta
 
 
@@ -1155,12 +1251,13 @@ async def introspect_pg_catalog_async(conn: Any, db_instance_id: str) -> PgCatal
             return cached
 
     meta = PgCatalogMetadata()
-    _IN_CATALOG_INTROSPECTION.active = True
+    tok = _IN_CATALOG_INTROSPECTION.set(True)
     try:
-        is_asyncpg = hasattr(conn, "fetch") and not hasattr(conn, "cursor")
+        # Real asyncpg.Connection has BOTH fetch() and cursor(query), so check fetch() first!
+        use_fetch = hasattr(conn, "fetch")
 
         async def _fetch(query: str) -> list[Any]:
-            if is_asyncpg:
+            if use_fetch:
                 return list(await conn.fetch(query))
             async with conn.cursor() as cur:
                 await cur.execute(query)
@@ -1176,7 +1273,7 @@ async def introspect_pg_catalog_async(conn: Any, db_instance_id: str) -> PgCatal
                 parsed = parse_sql(str(definition or ""))
                 meta.view_deps[vkey] = {"*"} if parsed.wildcard_read else set(parsed.reads)
         except Exception:
-            pass
+            meta.incomplete = True
 
         try:
             rows = await _fetch(
@@ -1193,7 +1290,7 @@ async def introspect_pg_catalog_async(conn: Any, db_instance_id: str) -> PgCatal
                 if str(prosrc or "").strip():
                     meta.trigger_tables.setdefault(tkey, set()).add("*")
         except Exception:
-            pass
+            meta.incomplete = True
 
         try:
             rows = await _fetch(
@@ -1217,14 +1314,15 @@ async def introspect_pg_catalog_async(conn: Any, db_instance_id: str) -> PgCatal
                 if str(upd_rule).upper() == "CASCADE" or str(del_rule).upper() == "CASCADE":
                     meta.fk_cascade_children.setdefault(parent, set()).add(child)
         except Exception:
-            pass
+            meta.incomplete = True
     except Exception:
-        pass
+        meta.incomplete = True
     finally:
-        _IN_CATALOG_INTROSPECTION.active = False
+        _IN_CATALOG_INTROSPECTION.reset(tok)
 
-    with _CATALOG_LOCK:
-        _CATALOG_CACHE[db_instance_id] = meta
+    if not meta.incomplete:
+        with _CATALOG_LOCK:
+            _CATALOG_CACHE[db_instance_id] = meta
     return meta
 
 
@@ -1276,6 +1374,7 @@ SocketEventCallback = Callable[[str, int, bool, str | None], None]
 _ACTIVE_DB_CALLBACK: DbEventCallback | None = None
 _ACTIVE_SOCKET_CALLBACK: SocketEventCallback | None = None
 _ORIG_SQLITE_CONNECT = sqlite3.connect
+_ORIG_SQLITE_DBAPI2_CONNECT = sqlite3.dbapi2.connect
 _SQLITE_HOOKED = False
 
 
@@ -1296,6 +1395,40 @@ def compute_sqlite_db_instance_id(database: Any, conn_id: int) -> str:
 
 
 @functools.lru_cache(maxsize=64)
+def _make_sfci_sqlite_cursor_class(base_cur: type[sqlite3.Cursor]) -> type[sqlite3.Cursor]:
+    if not (isinstance(base_cur, type) and issubclass(base_cur, sqlite3.Cursor)):
+        base_cur = sqlite3.Cursor
+
+    class SfciCursor(base_cur):  # type: ignore[valid-type, misc]
+        def execute(self, sql: str, parameters: Any = (), /) -> Any:
+            conn = self.connection
+            if hasattr(conn, "_sfci_run_tracked"):
+                return conn._sfci_run_tracked(
+                    sql, lambda: super(SfciCursor, self).execute(sql, parameters)
+                )
+            return super().execute(sql, parameters)
+
+        def executemany(self, sql: str, seq_of_parameters: Any, /) -> Any:
+            conn = self.connection
+            if hasattr(conn, "_sfci_run_tracked"):
+                return conn._sfci_run_tracked(
+                    sql, lambda: super(SfciCursor, self).executemany(sql, seq_of_parameters)
+                )
+            return super().executemany(sql, seq_of_parameters)
+
+        def executescript(self, sql_script: str, /) -> Any:
+            conn = self.connection
+            if hasattr(conn, "_sfci_run_tracked"):
+                return conn._sfci_run_tracked(
+                    sql_script, lambda: super(SfciCursor, self).executescript(sql_script)
+                )
+            return super().executescript(sql_script)
+
+    SfciCursor.__name__ = f"Sfci{base_cur.__name__}"
+    return SfciCursor
+
+
+@functools.lru_cache(maxsize=64)
 def make_sfci_sqlite_connection_class(base_cls: type[sqlite3.Connection]) -> type[sqlite3.Connection]:
     """Memoized dynamic SfciConnection subclass factory supporting custom factory= classes."""
     if not (isinstance(base_cls, type) and issubclass(base_cls, sqlite3.Connection)):
@@ -1305,6 +1438,10 @@ def make_sfci_sqlite_connection_class(base_cls: type[sqlite3.Connection]) -> typ
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self._sfci_user_authorizer: Callable[..., int] | None = None
             self._sfci_db_id: str = ""
+            # Maps SQL text -> (reads, writes) observed when sqlite3 prepared the statement,
+            # so repeated executions hitting sqlite3's internal statement cache still emit edges.
+            self._sfci_stmt_cache: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+            self._sfci_exec_local = threading.local()
             super().__init__(*args, **kwargs)
             db_arg = args[0] if args else kwargs.get("database", ":memory:")
             self._sfci_db_id = compute_sqlite_db_instance_id(db_arg, id(self))
@@ -1319,13 +1456,25 @@ def make_sfci_sqlite_connection_class(base_cls: type[sqlite3.Connection]) -> typ
                 source: str | None,
             ) -> int:
                 cb = _ACTIVE_DB_CALLBACK
+                rec = getattr(self._sfci_exec_local, "active", None)
+                if rec is not None:
+                    rec["fired"] = True
                 if cb is not None:
                     try:
                         if action_code in _SQLITE_READ_ACTIONS and arg1:
-                            cb(self._sfci_db_id, "read", [arg1.lower()], None)
+                            tbl = arg1.lower()
+                            if rec is not None:
+                                rec["reads"].add(tbl)
+                            cb(self._sfci_db_id, "read", [tbl], None)
                         elif action_code in _SQLITE_WRITE_ACTIONS and arg1:
-                            cb(self._sfci_db_id, "write", [arg1.lower()], None)
+                            tbl = arg1.lower()
+                            if rec is not None:
+                                rec["writes"].add(tbl)
+                            cb(self._sfci_db_id, "write", [tbl], None)
                         elif action_code in _SQLITE_DDL_ACTIONS:
+                            self._sfci_stmt_cache.clear()
+                            if rec is not None:
+                                rec["writes"].add("*")
                             cb(self._sfci_db_id, "write", ["*"], None)
                     except Exception:
                         pass
@@ -1335,6 +1484,55 @@ def make_sfci_sqlite_connection_class(base_cls: type[sqlite3.Connection]) -> typ
                 return sqlite3.SQLITE_OK
 
             super().set_authorizer(_combined_authorizer)
+
+        def _sfci_run_tracked(self, sql: str, fn: Callable[[], Any]) -> Any:
+            prev = getattr(self._sfci_exec_local, "active", None)
+            rec: dict[str, Any] = {"fired": False, "reads": set(), "writes": set()}
+            self._sfci_exec_local.active = rec
+            try:
+                res = fn()
+            finally:
+                self._sfci_exec_local.active = prev
+
+            if rec["fired"]:
+                if "*" not in rec["writes"]:
+                    self._sfci_stmt_cache[sql] = (frozenset(rec["reads"]), frozenset(rec["writes"]))
+            else:
+                # Statement cache hit: sqlite3 skipped prepare/authorizer -> replay cached or parsed edges!
+                cb = _ACTIVE_DB_CALLBACK
+                if cb is not None:
+                    cached = self._sfci_stmt_cache.get(sql)
+                    if cached is not None:
+                        c_reads, c_writes = cached
+                        if c_reads:
+                            cb(self._sfci_db_id, "read", sorted(c_reads), None)
+                        if c_writes:
+                            cb(self._sfci_db_id, "write", sorted(c_writes), None)
+                    else:
+                        parsed = parse_sql(sql)
+                        r_tbls = parsed.all_read_tables
+                        w_tbls = parsed.all_write_tables
+                        if r_tbls:
+                            cb(self._sfci_db_id, "read", sorted(r_tbls), None)
+                        if w_tbls:
+                            cb(self._sfci_db_id, "write", sorted(w_tbls), None)
+            return res
+
+        def cursor(self, factory: Any = sqlite3.Cursor) -> Any:
+            if isinstance(factory, type) and issubclass(factory, sqlite3.Cursor):
+                factory = _make_sfci_sqlite_cursor_class(factory)
+            return super().cursor(factory)
+
+        def execute(self, sql: str, parameters: Any = (), /) -> Any:
+            return self._sfci_run_tracked(sql, lambda: super(SfciConnection, self).execute(sql, parameters))
+
+        def executemany(self, sql: str, seq_of_parameters: Any, /) -> Any:
+            return self._sfci_run_tracked(
+                sql, lambda: super(SfciConnection, self).executemany(sql, seq_of_parameters)
+            )
+
+        def executescript(self, sql_script: str, /) -> Any:
+            return self._sfci_run_tracked(sql_script, lambda: super(SfciConnection, self).executescript(sql_script))
 
         def set_authorizer(self, authorizer_callback: Callable[..., int] | None) -> None:
             self._sfci_user_authorizer = authorizer_callback
@@ -1358,6 +1556,7 @@ def install_sqlite_hooks(on_db_event: DbEventCallback) -> None:
         return _ORIG_SQLITE_CONNECT(*args, **kwargs)
 
     sqlite3.connect = hooked_sqlite_connect  # type: ignore[assignment]
+    sqlite3.dbapi2.connect = hooked_sqlite_connect  # type: ignore[assignment]
     _SQLITE_HOOKED = True
 
 
@@ -1366,6 +1565,7 @@ def uninstall_sqlite_hooks() -> None:
     _ACTIVE_DB_CALLBACK = None
     if _SQLITE_HOOKED:
         sqlite3.connect = _ORIG_SQLITE_CONNECT  # type: ignore[assignment]
+        sqlite3.dbapi2.connect = _ORIG_SQLITE_DBAPI2_CONNECT  # type: ignore[assignment]
         _SQLITE_HOOKED = False
 
 
@@ -1375,32 +1575,89 @@ def uninstall_sqlite_hooks() -> None:
 
 _PG_HOOKED_MODULES: set[str] = set()
 _PG_ORIG_HOOKS: dict[str, Any] = {}
+# Per-connection transaction state for verified reset barrier deferral
+_PG_CONN_TX_LOCK = threading.Lock()
+_PG_CONN_PENDING_RESETS: dict[int, list[tuple[str, str, list[str]]]] = {}
+_PG_CONN_IN_EXPLICIT_TX: set[int] = set()
 
 
-def _emit_pg_sql_events(
+def _conn_is_autocommit(conn: Any, default_autocommit: bool = False) -> bool:
+    cid = id(conn)
+    with _PG_CONN_TX_LOCK:
+        if cid in _PG_CONN_IN_EXPLICIT_TX:
+            return False
+    ac = getattr(conn, "autocommit", None)
+    if isinstance(ac, bool):
+        return ac
+    return default_autocommit
+
+
+def _buffer_or_emit_resets(
+    conn: Any,
+    db_instance_id: str,
+    resets: list[tuple[str, tuple[str, ...]]],
+    default_autocommit: bool = False,
+) -> None:
+    if not resets:
+        return
+    cb = _ACTIVE_DB_CALLBACK
+    if cb is None:
+        return
+    if _conn_is_autocommit(conn, default_autocommit=default_autocommit):
+        for reset_kind, reset_tables in resets:
+            cb(db_instance_id, "reset", list(reset_tables), reset_kind)
+    else:
+        cid = id(conn)
+        with _PG_CONN_TX_LOCK:
+            buf = _PG_CONN_PENDING_RESETS.setdefault(cid, [])
+            for reset_kind, reset_tables in resets:
+                buf.append((db_instance_id, reset_kind, list(reset_tables)))
+
+
+def _flush_pending_resets(conn: Any) -> None:
+    cid = id(conn)
+    with _PG_CONN_TX_LOCK:
+        _PG_CONN_IN_EXPLICIT_TX.discard(cid)
+        pending = _PG_CONN_PENDING_RESETS.pop(cid, [])
+    cb = _ACTIVE_DB_CALLBACK
+    if cb is None:
+        return
+    for db_id, reset_kind, reset_tables in pending:
+        cb(db_id, "reset", reset_tables, reset_kind)
+
+
+def _discard_pending_resets(conn: Any) -> None:
+    cid = id(conn)
+    with _PG_CONN_TX_LOCK:
+        _PG_CONN_IN_EXPLICIT_TX.discard(cid)
+        _PG_CONN_PENDING_RESETS.pop(cid, None)
+
+
+def _mark_explicit_tx(conn: Any) -> None:
+    with _PG_CONN_TX_LOCK:
+        _PG_CONN_IN_EXPLICIT_TX.add(id(conn))
+
+
+def _prepare_pg_sql_events(
     db_instance_id: str,
     sql: Any,
     catalog: PgCatalogMetadata | None = None,
-) -> None:
+) -> SqlParseResult | None:
+    """Emit read/write events before execution and return SqlParseResult for post-exec reset/DDL handling."""
     cb = _ACTIVE_DB_CALLBACK
     if cb is None or _is_in_introspection():
-        return
+        return None
     if not isinstance(sql, str):
-        # psycopg.sql.Composable or bytes -> stringify or fail open
         try:
             sql_text = sql.decode("utf-8", "replace") if isinstance(sql, (bytes, bytearray)) else str(sql)
         except Exception:
             cb(db_instance_id, "read", ["*"], None)
             cb(db_instance_id, "write", ["*"], None)
-            return
+            return None
     else:
         sql_text = sql
 
     parsed = parse_sql(sql_text)
-
-    # Emit reset barriers first
-    for reset_kind, reset_tables in parsed.resets:
-        cb(db_instance_id, "reset", list(reset_tables), reset_kind)
 
     read_tables = parsed.all_read_tables
     write_tables = parsed.all_write_tables
@@ -1412,14 +1669,36 @@ def _emit_pg_sql_events(
         if write_tables:
             exp_w, extra_r, wc_w = catalog.expand_writes(write_tables)
             write_tables = {"*"} if wc_w else exp_w
-            if extra_r:
-                if "*" not in read_tables:
-                    read_tables = read_tables | extra_r
+            if extra_r and "*" not in read_tables:
+                read_tables = read_tables | extra_r
 
     if read_tables:
         cb(db_instance_id, "read", sorted(read_tables), None)
     if write_tables:
         cb(db_instance_id, "write", sorted(write_tables), None)
+
+    return parsed
+
+
+def _finalize_pg_sql_events(
+    conn: Any,
+    db_instance_id: str,
+    parsed: SqlParseResult | None,
+    default_autocommit: bool = False,
+) -> None:
+    """Run ONLY after SQL execution succeeds: invalidate catalog on DDL and handle verified reset barriers."""
+    if parsed is None:
+        return
+    if parsed.is_ddl:
+        invalidate_pg_catalog(db_instance_id)
+    if parsed.tx_control == "begin":
+        _mark_explicit_tx(conn)
+    elif parsed.tx_control == "commit":
+        _flush_pending_resets(conn)
+    elif parsed.tx_control == "rollback":
+        _discard_pending_resets(conn)
+    if parsed.resets:
+        _buffer_or_emit_resets(conn, db_instance_id, parsed.resets, default_autocommit=default_autocommit)
 
 
 def _pg_db_id_from_params(host: str | None, port: int | None, dbname: str | None) -> tuple[str, str, int]:
@@ -1480,12 +1759,16 @@ def _hook_psycopg3(mod: Any) -> None:
 
         def wrapped_cursor_execute(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
             conn = getattr(self, "connection", None)
+            parsed: SqlParseResult | None = None
+            db_id = ""
             if conn is not None and not _is_in_introspection():
-                db_id, host, port = _extract_pg_conn_info(conn)
-                _emit_pg_socket(host, port, db_id)
+                db_id, _, _ = _extract_pg_conn_info(conn)
                 catalog = introspect_pg_catalog_sync(conn, db_id)
-                _emit_pg_sql_events(db_id, query, catalog)
-            return orig_exec(self, query, *args, **kwargs)
+                parsed = _prepare_pg_sql_events(db_id, query, catalog)
+            res = orig_exec(self, query, *args, **kwargs)
+            if conn is not None and parsed is not None:
+                _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
+            return res
 
         Cursor.execute = wrapped_cursor_execute
         if orig_execmany is not None:
@@ -1493,12 +1776,16 @@ def _hook_psycopg3(mod: Any) -> None:
 
             def wrapped_cursor_executemany(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
                 conn = getattr(self, "connection", None)
+                parsed: SqlParseResult | None = None
+                db_id = ""
                 if conn is not None and not _is_in_introspection():
-                    db_id, host, port = _extract_pg_conn_info(conn)
-                    _emit_pg_socket(host, port, db_id)
+                    db_id, _, _ = _extract_pg_conn_info(conn)
                     catalog = introspect_pg_catalog_sync(conn, db_id)
-                    _emit_pg_sql_events(db_id, query, catalog)
-                return orig_execmany(self, query, *args, **kwargs)
+                    parsed = _prepare_pg_sql_events(db_id, query, catalog)
+                res = orig_execmany(self, query, *args, **kwargs)
+                if conn is not None and parsed is not None:
+                    _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
+                return res
 
             Cursor.executemany = wrapped_cursor_executemany
 
@@ -1509,12 +1796,16 @@ def _hook_psycopg3(mod: Any) -> None:
 
         async def wrapped_acursor_execute(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
             conn = getattr(self, "connection", None)
+            parsed: SqlParseResult | None = None
+            db_id = ""
             if conn is not None and not _is_in_introspection():
-                db_id, host, port = _extract_pg_conn_info(conn)
-                _emit_pg_socket(host, port, db_id)
+                db_id, _, _ = _extract_pg_conn_info(conn)
                 catalog = await introspect_pg_catalog_async(conn, db_id)
-                _emit_pg_sql_events(db_id, query, catalog)
-            return await orig_aexec(self, query, *args, **kwargs)
+                parsed = _prepare_pg_sql_events(db_id, query, catalog)
+            res = await orig_aexec(self, query, *args, **kwargs)
+            if conn is not None and parsed is not None:
+                _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
+            return res
 
         AsyncCursor.execute = wrapped_acursor_execute
         if orig_aexecmany is not None:
@@ -1522,101 +1813,245 @@ def _hook_psycopg3(mod: Any) -> None:
 
             async def wrapped_acursor_executemany(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
                 conn = getattr(self, "connection", None)
+                parsed: SqlParseResult | None = None
+                db_id = ""
                 if conn is not None and not _is_in_introspection():
-                    db_id, host, port = _extract_pg_conn_info(conn)
-                    _emit_pg_socket(host, port, db_id)
+                    db_id, _, _ = _extract_pg_conn_info(conn)
                     catalog = await introspect_pg_catalog_async(conn, db_id)
-                    _emit_pg_sql_events(db_id, query, catalog)
-                return await orig_aexecmany(self, query, *args, **kwargs)
+                    parsed = _prepare_pg_sql_events(db_id, query, catalog)
+                res = await orig_aexecmany(self, query, *args, **kwargs)
+                if conn is not None and parsed is not None:
+                    _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
+                return res
 
             AsyncCursor.executemany = wrapped_acursor_executemany
 
-    if Connection is not None and hasattr(Connection, "connect"):
-        orig_conn = Connection.connect
-        _PG_ORIG_HOOKS["psycopg.Connection.connect"] = (Connection, orig_conn)
+    if Connection is not None:
+        if hasattr(Connection, "connect"):
+            orig_conn = Connection.connect
+            _PG_ORIG_HOOKS["psycopg.Connection.connect"] = (Connection, orig_conn)
 
-        @classmethod  # type: ignore[misc]
-        def wrapped_connect(cls: Any, *args: Any, **kwargs: Any) -> Any:
-            conn = orig_conn.__func__(cls, *args, **kwargs) if hasattr(orig_conn, "__func__") else orig_conn(*args, **kwargs)
-            db_id, host, port = _extract_pg_conn_info(conn)
-            _emit_pg_socket(host, port, db_id)
-            return conn
+            @classmethod  # type: ignore[misc]
+            def wrapped_connect(cls: Any, *args: Any, **kwargs: Any) -> Any:
+                tok = _IN_HOOKED_DB_CONNECT.set(True)
+                try:
+                    conn = (
+                        orig_conn.__func__(cls, *args, **kwargs)
+                        if hasattr(orig_conn, "__func__")
+                        else orig_conn(*args, **kwargs)
+                    )
+                finally:
+                    _IN_HOOKED_DB_CONNECT.reset(tok)
+                db_id, host, port = _extract_pg_conn_info(conn)
+                _emit_pg_socket(host, port, db_id)
+                return conn
 
-        Connection.connect = wrapped_connect
+            Connection.connect = wrapped_connect
 
-    if AsyncConnection is not None and hasattr(AsyncConnection, "connect"):
-        orig_aconn = AsyncConnection.connect
-        _PG_ORIG_HOOKS["psycopg.AsyncConnection.connect"] = (AsyncConnection, orig_aconn)
+        if hasattr(Connection, "commit"):
+            orig_commit = Connection.commit
+            _PG_ORIG_HOOKS["psycopg.Connection.commit"] = (Connection, orig_commit)
 
-        @classmethod  # type: ignore[misc]
-        async def wrapped_aconnect(cls: Any, *args: Any, **kwargs: Any) -> Any:
-            conn = await (
-                orig_aconn.__func__(cls, *args, **kwargs)
-                if hasattr(orig_aconn, "__func__")
-                else orig_aconn(*args, **kwargs)
-            )
-            db_id, host, port = _extract_pg_conn_info(conn)
-            _emit_pg_socket(host, port, db_id)
-            return conn
+            def wrapped_commit(self: Any, *args: Any, **kwargs: Any) -> Any:
+                res = orig_commit(self, *args, **kwargs)
+                _flush_pending_resets(self)
+                return res
 
-        AsyncConnection.connect = wrapped_aconnect
+            Connection.commit = wrapped_commit
+
+        if hasattr(Connection, "rollback"):
+            orig_rollback = Connection.rollback
+            _PG_ORIG_HOOKS["psycopg.Connection.rollback"] = (Connection, orig_rollback)
+
+            def wrapped_rollback(self: Any, *args: Any, **kwargs: Any) -> Any:
+                res = orig_rollback(self, *args, **kwargs)
+                _discard_pending_resets(self)
+                return res
+
+            Connection.rollback = wrapped_rollback
+
+    if AsyncConnection is not None:
+        if hasattr(AsyncConnection, "connect"):
+            orig_aconn = AsyncConnection.connect
+            _PG_ORIG_HOOKS["psycopg.AsyncConnection.connect"] = (AsyncConnection, orig_aconn)
+
+            @classmethod  # type: ignore[misc]
+            async def wrapped_aconnect(cls: Any, *args: Any, **kwargs: Any) -> Any:
+                tok = _IN_HOOKED_DB_CONNECT.set(True)
+                try:
+                    conn = await (
+                        orig_aconn.__func__(cls, *args, **kwargs)
+                        if hasattr(orig_aconn, "__func__")
+                        else orig_aconn(*args, **kwargs)
+                    )
+                finally:
+                    _IN_HOOKED_DB_CONNECT.reset(tok)
+                db_id, host, port = _extract_pg_conn_info(conn)
+                _emit_pg_socket(host, port, db_id)
+                return conn
+
+            AsyncConnection.connect = wrapped_aconnect
+
+        if hasattr(AsyncConnection, "commit"):
+            orig_acommit = AsyncConnection.commit
+            _PG_ORIG_HOOKS["psycopg.AsyncConnection.commit"] = (AsyncConnection, orig_acommit)
+
+            async def wrapped_acommit(self: Any, *args: Any, **kwargs: Any) -> Any:
+                res = await orig_acommit(self, *args, **kwargs)
+                _flush_pending_resets(self)
+                return res
+
+            AsyncConnection.commit = wrapped_acommit
+
+        if hasattr(AsyncConnection, "rollback"):
+            orig_arollback = AsyncConnection.rollback
+            _PG_ORIG_HOOKS["psycopg.AsyncConnection.rollback"] = (AsyncConnection, orig_arollback)
+
+            async def wrapped_arollback(self: Any, *args: Any, **kwargs: Any) -> Any:
+                res = await orig_arollback(self, *args, **kwargs)
+                _discard_pending_resets(self)
+                return res
+
+            AsyncConnection.rollback = wrapped_arollback
+
+
+@functools.lru_cache(maxsize=32)
+def _make_sfci_psycopg2_cursor_class(base_cur: type[Any]) -> type[Any]:
+    class SfciPsycopg2Cursor(base_cur):  # type: ignore[valid-type, misc]
+        def execute(self, query: Any, vars: Any = None) -> Any:
+            conn = getattr(self, "connection", None)
+            parsed: SqlParseResult | None = None
+            db_id = ""
+            if conn is not None and not _is_in_introspection():
+                db_id, _, _ = _extract_pg_conn_info(conn)
+                catalog = introspect_pg_catalog_sync(conn, db_id)
+                parsed = _prepare_pg_sql_events(db_id, query, catalog)
+            res = super().execute(query, vars)
+            if conn is not None and parsed is not None:
+                _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
+            return res
+
+        def executemany(self, query: Any, vars_list: Any) -> Any:
+            conn = getattr(self, "connection", None)
+            parsed: SqlParseResult | None = None
+            db_id = ""
+            if conn is not None and not _is_in_introspection():
+                db_id, _, _ = _extract_pg_conn_info(conn)
+                catalog = introspect_pg_catalog_sync(conn, db_id)
+                parsed = _prepare_pg_sql_events(db_id, query, catalog)
+            res = super().executemany(query, vars_list)
+            if conn is not None and parsed is not None:
+                _finalize_pg_sql_events(conn, db_id, parsed, default_autocommit=False)
+            return res
+
+    return SfciPsycopg2Cursor
+
+
+@functools.lru_cache(maxsize=32)
+def _make_sfci_psycopg2_connection_class(base_conn: type[Any], base_cur: type[Any]) -> type[Any]:
+    """Dynamic psycopg2.extensions.connection subclass preserving C API identity and attribute writes."""
+    default_cur_cls = _make_sfci_psycopg2_cursor_class(base_cur)
+
+    class SfciPsycopg2Connection(base_conn):  # type: ignore[valid-type, misc]
+        def cursor(self, *args: Any, **kwargs: Any) -> Any:
+            if "cursor_factory" in kwargs and kwargs["cursor_factory"] is not None:
+                cf = kwargs["cursor_factory"]
+                if isinstance(cf, type):
+                    kwargs["cursor_factory"] = _make_sfci_psycopg2_cursor_class(cf)
+            elif len(args) >= 2 and isinstance(args[1], type):
+                args = (args[0], _make_sfci_psycopg2_cursor_class(args[1]), *args[2:])
+            else:
+                kwargs["cursor_factory"] = default_cur_cls
+            return super().cursor(*args, **kwargs)
+
+        def commit(self) -> Any:
+            res = super().commit()
+            _flush_pending_resets(self)
+            return res
+
+        def rollback(self) -> Any:
+            res = super().rollback()
+            _discard_pending_resets(self)
+            return res
+
+    return SfciPsycopg2Connection
 
 
 class _SfciPsycopg2CursorProxy:
-    def __init__(self, cursor: Any, conn: Any, db_id: str, host: str, port: int) -> None:
-        self._cursor = cursor
-        self._conn = conn
-        self._db_id = db_id
-        self._host = host
-        self._port = port
+    def __init__(self, cursor: Any, conn: Any, db_id: str) -> None:
+        object.__setattr__(self, "_sfci_cursor", cursor)
+        object.__setattr__(self, "_sfci_conn", conn)
+        object.__setattr__(self, "_sfci_db_id", db_id)
 
     def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+        parsed: SqlParseResult | None = None
         if not _is_in_introspection():
-            _emit_pg_socket(self._host, self._port, self._db_id)
-            catalog = introspect_pg_catalog_sync(self._conn, self._db_id)
-            _emit_pg_sql_events(self._db_id, query, catalog)
-        return self._cursor.execute(query, *args, **kwargs)
+            catalog = introspect_pg_catalog_sync(self._sfci_conn, self._sfci_db_id)
+            parsed = _prepare_pg_sql_events(self._sfci_db_id, query, catalog)
+        res = self._sfci_cursor.execute(query, *args, **kwargs)
+        if parsed is not None:
+            _finalize_pg_sql_events(self._sfci_conn, self._sfci_db_id, parsed, default_autocommit=False)
+        return res
 
     def executemany(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+        parsed: SqlParseResult | None = None
         if not _is_in_introspection():
-            _emit_pg_socket(self._host, self._port, self._db_id)
-            catalog = introspect_pg_catalog_sync(self._conn, self._db_id)
-            _emit_pg_sql_events(self._db_id, query, catalog)
-        return self._cursor.executemany(query, *args, **kwargs)
+            catalog = introspect_pg_catalog_sync(self._sfci_conn, self._sfci_db_id)
+            parsed = _prepare_pg_sql_events(self._sfci_db_id, query, catalog)
+        res = self._sfci_cursor.executemany(query, *args, **kwargs)
+        if parsed is not None:
+            _finalize_pg_sql_events(self._sfci_conn, self._sfci_db_id, parsed, default_autocommit=False)
+        return res
 
     def __enter__(self) -> _SfciPsycopg2CursorProxy:
-        self._cursor.__enter__()
+        self._sfci_cursor.__enter__()
         return self
 
     def __exit__(self, *args: Any) -> Any:
-        return self._cursor.__exit__(*args)
+        return self._sfci_cursor.__exit__(*args)
 
     def __iter__(self) -> Any:
-        return iter(self._cursor)
+        return iter(self._sfci_cursor)
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._cursor, name)
+        return getattr(self._sfci_cursor, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._sfci_cursor, name, value)
 
 
 class _SfciPsycopg2ConnProxy:
     def __init__(self, conn: Any) -> None:
-        self._conn = conn
-        self._db_id, self._host, self._port = _extract_pg_conn_info(conn)
-        _emit_pg_socket(self._host, self._port, self._db_id)
+        db_id, _, _ = _extract_pg_conn_info(conn)
+        object.__setattr__(self, "_sfci_conn", conn)
+        object.__setattr__(self, "_sfci_db_id", db_id)
 
     def cursor(self, *args: Any, **kwargs: Any) -> Any:
-        cur = self._conn.cursor(*args, **kwargs)
-        return _SfciPsycopg2CursorProxy(cur, self._conn, self._db_id, self._host, self._port)
+        cur = self._sfci_conn.cursor(*args, **kwargs)
+        return _SfciPsycopg2CursorProxy(cur, self._sfci_conn, self._sfci_db_id)
+
+    def commit(self) -> Any:
+        res = self._sfci_conn.commit()
+        _flush_pending_resets(self._sfci_conn)
+        return res
+
+    def rollback(self) -> Any:
+        res = self._sfci_conn.rollback()
+        _discard_pending_resets(self._sfci_conn)
+        return res
 
     def __enter__(self) -> _SfciPsycopg2ConnProxy:
-        self._conn.__enter__()
+        self._sfci_conn.__enter__()
         return self
 
     def __exit__(self, *args: Any) -> Any:
-        return self._conn.__exit__(*args)
+        return self._sfci_conn.__exit__(*args)
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._conn, name)
+        return getattr(self._sfci_conn, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._sfci_conn, name, value)
 
 
 def _hook_psycopg2(mod: Any) -> None:
@@ -1628,8 +2063,26 @@ def _hook_psycopg2(mod: Any) -> None:
         return
     _PG_ORIG_HOOKS["psycopg2.connect"] = (mod, orig_connect)
 
+    ext_mod = sys.modules.get("psycopg2.extensions") or getattr(mod, "extensions", None)
+    base_conn = getattr(ext_mod, "connection", None) if ext_mod is not None else None
+    base_cur = getattr(ext_mod, "cursor", None) if ext_mod is not None else None
+
     def wrapped_connect(*args: Any, **kwargs: Any) -> Any:
-        conn = orig_connect(*args, **kwargs)
+        tok = _IN_HOOKED_DB_CONNECT.set(True)
+        try:
+            if isinstance(base_conn, type) and isinstance(base_cur, type):
+                user_factory = kwargs.get("connection_factory") or base_conn
+                if isinstance(user_factory, type) and issubclass(user_factory, base_conn):
+                    kwargs["connection_factory"] = _make_sfci_psycopg2_connection_class(user_factory, base_cur)
+                    conn = orig_connect(*args, **kwargs)
+                    db_id, host, port = _extract_pg_conn_info(conn)
+                    _emit_pg_socket(host, port, db_id)
+                    return conn
+            conn = orig_connect(*args, **kwargs)
+        finally:
+            _IN_HOOKED_DB_CONNECT.reset(tok)
+        db_id, host, port = _extract_pg_conn_info(conn)
+        _emit_pg_socket(host, port, db_id)
         return _SfciPsycopg2ConnProxy(conn)
 
     mod.connect = wrapped_connect
@@ -1639,8 +2092,6 @@ def _hook_psycopg_pool(mod: Any) -> None:
     if "psycopg_pool" in _PG_HOOKED_MODULES:
         return
     _PG_HOOKED_MODULES.add("psycopg_pool")
-    # psycopg_pool uses psycopg.Connection / AsyncConnection under the hood;
-    # ensure psycopg is hooked if present.
     psycopg_mod = sys.modules.get("psycopg")
     if psycopg_mod is not None:
         _hook_psycopg3(psycopg_mod)
@@ -1662,12 +2113,16 @@ def _hook_asyncpg(mod: Any) -> None:
 
             def _make_wrapper(fn: Any) -> Any:
                 async def _wrapped(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
+                    parsed: SqlParseResult | None = None
+                    db_id = ""
                     if not _is_in_introspection():
-                        db_id, host, port = _extract_pg_conn_info(self)
-                        _emit_pg_socket(host, port, db_id)
+                        db_id, _, _ = _extract_pg_conn_info(self)
                         catalog = await introspect_pg_catalog_async(self, db_id)
-                        _emit_pg_sql_events(db_id, query, catalog)
-                    return await fn(self, query, *args, **kwargs)
+                        parsed = _prepare_pg_sql_events(db_id, query, catalog)
+                    res = await fn(self, query, *args, **kwargs)
+                    if parsed is not None:
+                        _finalize_pg_sql_events(self, db_id, parsed, default_autocommit=True)
+                    return res
 
                 return _wrapped
 
@@ -1678,7 +2133,11 @@ def _hook_asyncpg(mod: Any) -> None:
         _PG_ORIG_HOOKS["asyncpg.connect"] = (mod, orig_connect)
 
         async def wrapped_connect(*args: Any, **kwargs: Any) -> Any:
-            conn = await orig_connect(*args, **kwargs)
+            tok = _IN_HOOKED_DB_CONNECT.set(True)
+            try:
+                conn = await orig_connect(*args, **kwargs)
+            finally:
+                _IN_HOOKED_DB_CONNECT.reset(tok)
             db_id, host, port = _extract_pg_conn_info(conn)
             _emit_pg_socket(host, port, db_id)
             return conn

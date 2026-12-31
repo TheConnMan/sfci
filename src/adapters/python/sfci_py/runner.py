@@ -173,22 +173,13 @@ class SecretEnvProvenance:
         self._ambient: dict[str, str] = dict(_AMBIENT_ENV if ambient_env is None else ambient_env)
         self._synthesized: dict[str, str] = {}
         self._lock = threading.Lock()
-        self._ambient_secret_values: list[str] = []
-        self._ambient_nonsecret_needles: list[str] = []
+        self._ambient_values: list[str] = []
         self._rebuild_ambient_needles()
 
     def _rebuild_ambient_needles(self) -> None:
-        secret_vals: set[str] = set()
-        nonsecret_needles: set[str] = set()
-        for k, v in self._ambient.items():
-            if not v:
-                continue
-            if k == "SFCI_HMAC_KEY" or is_secret_env_key(k):
-                secret_vals.add(v)
-            elif len(v) >= 6:
-                nonsecret_needles.add(v)
-        self._ambient_secret_values = sorted(secret_vals, key=len, reverse=True)
-        self._ambient_nonsecret_needles = sorted(nonsecret_needles, key=len, reverse=True)
+        # Strict contract: never exempt any value equal to or containing ANY non-empty ambient env value.
+        vals = {v for v in self._ambient.values() if v}
+        self._ambient_values = sorted(vals, key=len, reverse=True)
 
     def record_write(self, key: str, value: str, from_tracked_repo_file: bool) -> None:
         with self._lock:
@@ -204,16 +195,8 @@ class SecretEnvProvenance:
     def _matches_or_contains_ambient(self, key: str, value: str) -> bool:
         if not value:
             return False
-        amb_same = self._ambient.get(key)
-        if amb_same and (value == amb_same or (len(amb_same) >= 4 and amb_same in value)):
-            return True
-        for sv in self._ambient_secret_values:
-            if value == sv:
-                return True
-            if len(sv) >= 4 and sv in value:
-                return True
-        for nv in self._ambient_nonsecret_needles:
-            if value == nv or nv in value:
+        for amb_val in self._ambient_values:
+            if value == amb_val or amb_val in value:
                 return True
         return False
 

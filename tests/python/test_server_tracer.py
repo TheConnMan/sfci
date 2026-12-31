@@ -51,7 +51,8 @@ class TestSitecustomizeBootstrap:
         env["SFCI_TRACE_NONCE"] = "nonce-test-123"
         env["SFCI_GIT_ROOT"] = str(tmp_path)
 
-        proc = subprocess.run(
+        # 1. Plain script (never listens/serves) must NOT emit server_boot
+        proc_plain = subprocess.run(
             [
                 sys.executable,
                 "-c",
@@ -69,18 +70,35 @@ class TestSitecustomizeBootstrap:
             text=True,
             check=True,
         )
-        payload = json.loads(proc.stdout.strip())
+        payload = json.loads(proc_plain.stdout.strip())
         assert payload["user"] == "yes"
         assert payload["marker"] == 42
         assert payload["installed"] is True
+        assert not (collector_dir / f"{payload['pid']}.ndjson").exists()
 
-        # Verify atexit flushed server_boot NDJSON with matching PID and nonce
-        ndjson = collector_dir / f"{payload['pid']}.ndjson"
+        # 2. Process that actually listens on a socket DOES emit verified server_boot
+        proc_srv = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os, json, socket; "
+                    "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1); s.close(); "
+                    "print(json.dumps({'pid': os.getpid()}))"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        srv_pid = json.loads(proc_srv.stdout.strip())["pid"]
+        ndjson = collector_dir / f"{srv_pid}.ndjson"
         assert ndjson.is_file()
         spans = [json.loads(line) for line in ndjson.read_text(encoding="utf-8").splitlines() if line.strip()]
         boots = [s for s in spans if s.get("kind") == "server_boot"]
         assert len(boots) == 1
-        assert boots[0]["pid"] == payload["pid"]
+        assert boots[0]["pid"] == srv_pid
         assert boots[0]["nonce"] == "nonce-test-123"
 
 
@@ -650,3 +668,197 @@ class TestServerTracerCore:
                     sys.modules.pop(k, None)
                 else:
                     sys.modules[k] = v
+
+    def test_review_round1_server_regressions(self, tmp_path: Path) -> None:
+        """Covers Findings #3, #4, #14, #17, #18, #19, #20, #21."""
+        mod_py = tmp_path / "r1_mod.py"
+        mod_py.write_text(
+            "import functools, time\n\n"
+            "def inner_handler():\n"
+            "    return 'inner'\n\n"
+            "def late_bg_work():\n"
+            "    return 'bg'\n\n"
+            "def dep_for_a():\n"
+            "    return 'a'\n\n"
+            "def dep_for_b():\n"
+            "    return 'b'\n\n"
+            "@functools.lru_cache(maxsize=16)\n"
+            "def slow_cached(key, delay=0.0):\n"
+            "    if delay:\n"
+            "        time.sleep(delay)\n"
+            "    return dep_for_a() if key == 'A' else dep_for_b()\n",
+            encoding="utf-8",
+        )
+        static_dir = tmp_path / "static"
+        static_dir.mkdir()
+        (static_dir / "style.css").write_text("body{}\n", encoding="utf-8")
+
+        collector_dir = tmp_path / "collector"
+        tracer = ServerTracer(repo_root=tmp_path, collector_dir=collector_dir, nonce="n-r1")
+        tracer.install()
+        try:
+            r1 = _load_module_from_path("test_r1_mod", mod_py)
+
+            # #3 & #18: Nested WSGI wrappers emit ONE tagged span holding all edges
+            def inner_wsgi(env: dict[str, Any], sr: Any) -> list[bytes]:
+                r1.inner_handler()
+                sr("200 OK", [])
+                return [b"ok"]
+
+            nested_wsgi = tracer.wrap_wsgi_app(tracer.wrap_wsgi_app(inner_wsgi))
+            nested_wsgi(
+                {
+                    "REQUEST_METHOD": "GET",
+                    "PATH_INFO": "/nested",
+                    "QUERY_STRING": "",
+                    "HTTP_X_SFCI_TEST_ID": "T1",
+                    "HTTP_X_SFCI_REQ_ID": "r-nested",
+                },
+                lambda s, h, e=None: None,
+            )
+            nested_spans = [s for s in tracer.emitted_spans if s["kind"] == "server_request"]
+            assert len(nested_spans) == 1
+            assert nested_spans[0]["testToken"] == "T1"
+            assert "r1_mod.py::inner_handler" in nested_spans[0]["functions"]
+
+            # #14: WSGI streaming generator delivers first chunk immediately without buffering
+            def sse_wsgi(env: dict[str, Any], sr: Any) -> Any:
+                sr("200 OK", [("Content-Type", "text/event-stream")])
+
+                def _gen() -> Any:
+                    yield b"data: first\n\n"
+                    while True:
+                        yield b"data: tick\n\n"
+
+                return _gen()
+
+            wrapped_sse = tracer.wrap_wsgi_app(sse_wsgi)
+            stream = wrapped_sse(
+                {"REQUEST_METHOD": "GET", "PATH_INFO": "/sse", "QUERY_STRING": "", "HTTP_X_SFCI_TEST_ID": "T-sse", "HTTP_X_SFCI_REQ_ID": "r-sse"},
+                lambda s, h, e=None: None,
+            )
+            it = iter(stream)
+            assert next(it) == b"data: first\n\n"
+            stream.close()
+            assert any(s.get("reqId") == "r-sse" for s in tracer.emitted_spans if s["kind"] == "server_request")
+
+            # #20: Static provenance consumed on RAM cache hits
+            def static_wsgi(env: dict[str, Any], sr: Any) -> list[bytes]:
+                if env["QUERY_STRING"] == "first":
+                    tracer.record_static_asset(static_dir / "style.css")
+                sr("200 OK", [])
+                return [b"body{}"]
+
+            w_static = tracer.wrap_wsgi_app(static_wsgi)
+            w_static({"REQUEST_METHOD": "GET", "PATH_INFO": "/style.css", "QUERY_STRING": "first", "HTTP_X_SFCI_TEST_ID": "Ts1", "HTTP_X_SFCI_REQ_ID": "rs1"}, lambda s, h, e=None: None)
+            w_static({"REQUEST_METHOD": "GET", "PATH_INFO": "/style.css", "QUERY_STRING": "ram", "HTTP_X_SFCI_TEST_ID": "Ts2", "HTTP_X_SFCI_REQ_ID": "rs2"}, lambda s, h, e=None: None)
+            rs2 = next(s for s in tracer.emitted_spans if s.get("reqId") == "rs2")
+            assert "static/style.css" in rs2.get("assets", [])
+
+            # #4 & #17: Post-response task -> background_frame, AND mixed CORS OPTIONS no RecursionError
+            async def asgi_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+                if scope["method"] == "OPTIONS":
+                    await send({"type": "http.response.start", "status": 200, "headers": [(b"access-control-allow-headers", b"content-type")]})
+                    await send({"type": "http.response.body", "body": b""})
+                    return
+
+                async def _late() -> None:
+                    await asyncio.sleep(0.03)
+                    r1.late_bg_work()
+
+                asyncio.create_task(_late())
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": b"ok"})
+
+            wrapped_asgi = tracer.wrap_asgi_app(asgi_app)
+
+            async def _run_asgi() -> None:
+                sent_cors: list[dict[str, Any]] = []
+
+                async def _send_c(m: dict[str, Any]) -> None:
+                    sent_cors.append(m)
+
+                await wrapped_asgi(
+                    {
+                        "type": "http",
+                        "method": "OPTIONS",
+                        "path": "/api",
+                        "query_string": b"",
+                        "headers": [(b"access-control-request-headers", b"content-type, x-sfci-test-id")],
+                    },
+                    lambda: None,
+                    _send_c,
+                )
+                start_hdrs = dict(sent_cors[0]["headers"])
+                assert b"x-sfci-test-id" in start_hdrs[b"access-control-allow-headers"].lower()
+
+                async def _noop(m: dict[str, Any]) -> None:
+                    pass
+
+                await wrapped_asgi(
+                    {
+                        "type": "http",
+                        "method": "GET",
+                        "path": "/bg",
+                        "query_string": b"",
+                        "headers": [(b"x-sfci-test-id", b"T-bg"), (b"x-sfci-req-id", b"r-bg")],
+                    },
+                    lambda: None,
+                    _noop,
+                )
+                await asyncio.sleep(0.06)
+                tracer.flush()
+
+            asyncio.run(_run_asgi())
+            bgs = [s for s in tracer.emitted_spans if s["kind"] == "background_frame"]
+            assert any("r1_mod.py::late_bg_work" in b.get("functions", []) for b in bgs)
+
+            # #21: Concurrent lru_cache hit for B during slow miss for A must NOT discard A's frame
+            r1.slow_cached("B")  # warm B
+            t_a = threading.Thread(target=lambda: r1.slow_cached("A", 0.05))
+            t_a.start()
+            threading.Event().wait(0.01)
+            r1.slow_cached("B")  # hit B while A is still computing!
+            t_a.join()
+            st_hit, tok_hit = tracer.begin_request("T-lru", "r-lru-hit")
+            try:
+                r1.slow_cached("A", 0.05)  # cache hit for A
+            finally:
+                tracer.end_request(st_hit, tok_hit, completed=True)
+            lru_span = next(s for s in tracer.emitted_spans if s.get("reqId") == "r-lru-hit")
+            assert "r1_mod.py::dep_for_a" in lru_span.get("functions", [])
+
+            # #19: Outbound loopback httpx client request propagates headers and records client_request
+            fake_httpx = types.ModuleType("httpx")
+            seen_outbound_hdrs: dict[str, str] = {}
+
+            class FakeHttpxClient:
+                def send(self, request: Any, *a: Any, **kw: Any) -> str:
+                    seen_outbound_hdrs.update(request.headers)
+                    return "200"
+
+            fake_httpx.Client = FakeHttpxClient  # type: ignore[attr-defined]
+            old_httpx = sys.modules.get("httpx")
+            sys.modules["httpx"] = fake_httpx
+            try:
+                tracer._try_hook_framework("httpx")
+                st_out, tok_out = tracer.begin_request("T-out", "r-out")
+                try:
+                    req_obj = types.SimpleNamespace(
+                        url=types.SimpleNamespace(host="127.0.0.1", port=9001, scheme="http"),
+                        headers={},
+                    )
+                    fake_httpx.Client().send(req_obj)
+                finally:
+                    tracer.end_request(st_out, tok_out, completed=True)
+                assert seen_outbound_hdrs.get("X-SFCI-Test-Id") == "T-out"
+                assert seen_outbound_hdrs.get("X-SFCI-Req-Id")
+                assert any(c["testToken"] == "T-out" and c["port"] == 9001 for c in tracer.client_requests)
+            finally:
+                if old_httpx is None:
+                    sys.modules.pop("httpx", None)
+                else:
+                    sys.modules["httpx"] = old_httpx
+        finally:
+            tracer.uninstall()
+            sys.modules.pop("test_r1_mod", None)

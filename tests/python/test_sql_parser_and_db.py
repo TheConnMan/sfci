@@ -92,8 +92,29 @@ class TestSqlParser:
         assert res_trunc.all_write_tables == {"orders", "line_items"}
 
         res_trunc_cascade = parse_sql("TRUNCATE orders CASCADE")
-        assert ("truncate", ("*",)) in res_trunc_cascade.resets
+        # Scoped to explicitly named table (never '*' so unrelated tables keep causal links)
+        assert ("truncate", ("orders",)) in res_trunc_cascade.resets
         assert "*" in res_trunc_cascade.all_write_tables
+
+        # DROP SCHEMA tmp_x CASCADE must NOT emit a '*' reset barrier
+        res_drop_tmp = parse_sql("DROP SCHEMA tmp_x CASCADE")
+        assert res_drop_tmp.resets == []
+        assert "*" in res_drop_tmp.all_write_tables
+
+    def test_is_distinct_from_select_into_and_table_subquery(self) -> None:
+        # Finding #8: IS DISTINCT FROM must not be mistaken for FROM clause
+        res_dist = parse_sql("SELECT a IS DISTINCT FROM b FROM t")
+        assert res_dist.all_read_tables == {"t"}
+        assert res_dist.all_write_tables == set()
+
+        # Finding #8: SELECT INTO must record write target
+        res_into = parse_sql("SELECT * INTO newt FROM old")
+        assert res_into.all_write_tables == {"newt"}
+        assert res_into.all_read_tables == {"old"}
+
+        # Finding #25: TABLE subquery
+        res_tbl = parse_sql("SELECT a FROM t WHERE id IN (TABLE ids)")
+        assert res_tbl.all_read_tables == {"t", "ids"}
 
 
 class TestSqliteDynamicFactory:
@@ -159,6 +180,26 @@ class TestSqliteDynamicFactory:
                 conn.execute("SELECT msg FROM audit_log").fetchall()
             reads_after_deny = {t for _, op, tbls, _ in events if op == "read" for t in tbls}
             assert "audit_log" in reads_after_deny
+
+            # Findings #5 & #22: repeated SELECT hitting SQLite statement cache still emits dbReads
+            conn.set_authorizer(None)
+            events.clear()
+            conn.execute("SELECT id FROM users").fetchall()
+            reads_1 = [tbls for _, op, tbls, _ in events if op == "read" and "users" in tbls]
+            events.clear()
+            conn.execute("SELECT id FROM users").fetchall()
+            reads_2 = [tbls for _, op, tbls, _ in events if op == "read" and "users" in tbls]
+            assert len(reads_1) >= 1
+            assert len(reads_2) >= 1
+
+            # Finding #6: sqlite3.dbapi2.connect is also hooked
+            import sqlite3.dbapi2 as dbapi2
+
+            events.clear()
+            conn2 = dbapi2.connect(str(db_file))
+            conn2.execute("SELECT id FROM users").fetchall()
+            assert any(op == "read" and "users" in tbls for _, op, tbls, _ in events)
+            conn2.close()
             conn.close()
         finally:
             uninstall_sqlite_hooks()
@@ -256,11 +297,14 @@ class TestPgHooksAndCatalog:
             try_hook_pg_module("asyncpg", fake_asyncpg)
 
             conn = fake_pg2.connect()
+            conn.autocommit = True
             cur = conn.cursor()
             cur.execute("SELECT * FROM v_items")
             cur.execute("DROP SCHEMA public CASCADE")
 
             assert ("127.0.0.1", 5432, True, "pg:127.0.0.1:5432/appdb") in sock_events
+            # Finding #11: connect emits 1 socket_event (queries do not inflate socket_event count)
+            assert sock_events.count(("127.0.0.1", 5432, True, "pg:127.0.0.1:5432/appdb")) == 1
             assert any(op == "read" and "items" in tbls for _, op, tbls, _ in db_events)
             assert any(op == "reset" and rk == "drop_schema_cascade" for _, op, _, rk in db_events)
 
@@ -349,3 +393,137 @@ class TestPgHooksAndCatalog:
                 sys.modules.pop("psycopg_pool", None)
             else:
                 sys.modules["psycopg_pool"] = old_pool
+
+    def test_pg_ddl_invalidation_tx_reset_async_guard_and_psycopg2_setattr(self) -> None:
+        """Covers Findings #9, #10, #12, #23, #24."""
+        clear_pg_catalog_cache()
+        db_events: list[tuple[str, str, list[str], str | None]] = []
+
+        # Fake psycopg2 with DDL-created view, autocommit attribute write, and rollback/commit
+        views_state: list[tuple[str, str, str]] = []
+
+        class FakePg2Cur:
+            def __init__(self) -> None:
+                self._last = ""
+
+            def execute(self, sql: str, *a: object, **kw: object) -> None:
+                self._last = sql
+                if sql.upper().startswith("CREATE VIEW V "):
+                    views_state.append(("public", "v", "SELECT * FROM orders"))
+                if "DENIED" in sql.upper():
+                    raise RuntimeError("permission denied")
+
+            def fetchall(self) -> list[tuple[str, ...]]:
+                if "pg_views" in self._last:
+                    return list(views_state)
+                return []
+
+            def close(self) -> None:
+                pass
+
+        class FakePg2RealConn:
+            def __init__(self) -> None:
+                self.autocommit = False
+
+            def get_dsn_parameters(self) -> dict[str, str]:
+                return {"host": "127.0.0.1", "port": "5435", "dbname": "txdb"}
+
+            def cursor(self) -> FakePg2Cur:
+                return FakePg2Cur()
+
+            def commit(self) -> None:
+                pass
+
+            def rollback(self) -> None:
+                pass
+
+        real_conn = FakePg2RealConn()
+        fake_pg2 = types.ModuleType("psycopg2")
+        fake_pg2.connect = lambda *a, **kw: real_conn  # type: ignore[attr-defined]
+
+        # Fake asyncpg with BOTH fetch() and cursor(query) + slow introspection for concurrent gather
+        class FakeAsyncpgDual:
+            _addr = ("127.0.0.1", 5436)
+            _params = types.SimpleNamespace(database="concurdb")
+
+            def cursor(self, query: str) -> Any:
+                raise AssertionError("introspect_pg_catalog_async must call fetch(), not cursor() without SQL")
+
+            async def fetch(self, sql: str, *a: object) -> list[tuple[str, ...]]:
+                if "pg_views" in sql:
+                    await asyncio.sleep(0.02)
+                    return [("public", "v_orders", "SELECT * FROM orders")]
+                return []
+
+            async def execute(self, sql: str, *a: object) -> str:
+                return "OK"
+
+        fake_apg = types.ModuleType("asyncpg")
+        fake_apg.Connection = FakeAsyncpgDual  # type: ignore[attr-defined]
+
+        async def _fake_ac(*a: object, **kw: object) -> FakeAsyncpgDual:
+            return FakeAsyncpgDual()
+
+        fake_apg.connect = _fake_ac  # type: ignore[attr-defined]
+
+        old_pg2 = sys.modules.get("psycopg2")
+        old_apg = sys.modules.get("asyncpg")
+        sys.modules["psycopg2"] = fake_pg2
+        sys.modules["asyncpg"] = fake_apg
+
+        install_pg_hooks(lambda db_id, op, tbls, rk: db_events.append((db_id, op, tbls, rk)))
+        try:
+            try_hook_pg_module("psycopg2", fake_pg2)
+            try_hook_pg_module("asyncpg", fake_apg)
+
+            # #12: Attribute writes forward to real connection
+            c = fake_pg2.connect()
+            c.autocommit = True
+            assert real_conn.autocommit is True
+
+            # #9: DDL invalidates cached catalog so newly created view resolves base table 'orders'
+            cur = c.cursor()
+            cur.execute("CREATE VIEW v AS SELECT * FROM orders")
+            db_events.clear()
+            cur.execute("SELECT * FROM v")
+            assert any(op == "read" and "orders" in tbls for _, op, tbls, _ in db_events)
+
+            # #23: Denied TRUNCATE and rolled-back TRUNCATE emit NO reset; committed TRUNCATE emits reset
+            c.autocommit = False
+            db_events.clear()
+            with pytest.raises(RuntimeError):
+                cur.execute("TRUNCATE denied_table")
+            assert not any(op == "reset" for _, op, _, _ in db_events)
+
+            cur.execute("TRUNCATE orders")
+            assert not any(op == "reset" for _, op, _, _ in db_events)  # not yet committed
+            c.rollback()
+            assert not any(op == "reset" for _, op, _, _ in db_events)  # discarded on rollback
+
+            cur.execute("TRUNCATE orders")
+            c.commit()
+            assert any(op == "reset" and tbls == ["orders"] for _, op, tbls, _ in db_events)
+
+            # #10 & #24: Concurrent asyncio.gather with asyncpg (has both fetch & cursor) records BOTH tables
+            db_events.clear()
+
+            async def _run_gather() -> None:
+                ac = await fake_apg.connect()
+                await asyncio.gather(
+                    ac.fetch("SELECT * FROM first_t"),
+                    ac.execute("INSERT INTO second_t VALUES (1)"),
+                )
+
+            asyncio.run(_run_gather())
+            assert any(op == "read" and "first_t" in tbls for _, op, tbls, _ in db_events)
+            assert any(op == "write" and "second_t" in tbls for _, op, tbls, _ in db_events)
+        finally:
+            uninstall_pg_hooks()
+            if old_pg2 is None:
+                sys.modules.pop("psycopg2", None)
+            else:
+                sys.modules["psycopg2"] = old_pg2
+            if old_apg is None:
+                sys.modules.pop("asyncpg", None)
+            else:
+                sys.modules["asyncpg"] = old_apg

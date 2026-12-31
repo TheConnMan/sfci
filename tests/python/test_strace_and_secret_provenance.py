@@ -12,6 +12,7 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "adapters" / "python"))
 
 from sfci_py.runner import SecretEnvProvenance, parse_hmac_tracked_env_keys
 from sfci_py.strace_tracer import (
+    load_complete_server_pids,
     load_verified_server_pids,
     parse_strace_per_scope,
     reconcile_loopback_sockets,
@@ -78,20 +79,72 @@ class TestStraceSignalOwnership:
         assert load_verified_server_pids(cdir, "expected-nonce") == set()
         (cdir / "999.ndjson").unlink()
 
-        # 3. Matching PID + nonce -> verified! Releases exec seal & .py smearing while keeping data.json backstop
+        # 3. Matching PID + nonce (boot only) releases exec seal, but NOT .py until per-request completeness!
         (cdir / "200.ndjson").write_text(
             json.dumps({"kind": "server_boot", "serverId": "py-200", "pid": 200, "nonce": "expected-nonce"}) + "\n",
             encoding="utf-8",
         )
         verified_pids = load_verified_server_pids(cdir, "expected-nonce")
         assert verified_pids == {"200"}
+        # Finding #15: boot-only without completed requests must NOT suppress .py
+        assert load_complete_server_pids(cdir, "expected-nonce") == set()
+        boot_only = parse_strace_per_scope(log_text, tmp_path, verified_server_pids=verified_pids)
+        assert boot_only["test:1"]["execs"] is False
+        assert "app.py" in boot_only["test:1"]["assets"]
+        assert "later.py" in boot_only["test:2"]["assets"]
 
-        verified = parse_strace_per_scope(log_text, tmp_path, verified_server_pids=verified_pids)
+        # Incomplete request (completed=False) must NOT suppress .py
+        with open(cdir / "200.ndjson", "a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({"kind": "server_request", "serverId": "py-200", "reqId": "r1", "completed": False}) + "\n"
+            )
+        assert load_complete_server_pids(cdir, "expected-nonce") == set()
+
+        # Verified boot + all requests completed=True -> suppresses .py smearing while keeping data.json backstop!
+        (cdir / "200.ndjson").write_text(
+            json.dumps({"kind": "server_boot", "serverId": "py-200", "pid": 200, "nonce": "expected-nonce"})
+            + "\n"
+            + json.dumps({"kind": "server_request", "serverId": "py-200", "reqId": "r1", "completed": True})
+            + "\n",
+            encoding="utf-8",
+        )
+        complete_pids = load_complete_server_pids(cdir, "expected-nonce")
+        assert complete_pids == {"200"}
+
+        verified = parse_strace_per_scope(
+            log_text,
+            tmp_path,
+            verified_server_pids=verified_pids,
+            complete_server_pids=complete_pids,
+        )
         assert verified["test:1"]["execs"] is False
         assert "app.py" not in verified["test:1"]["assets"]
         assert "data.json" in verified["test:1"]["assets"]
         assert "app.py" not in verified["test:2"]["assets"]
         assert "later.py" not in verified["test:2"]["assets"]
+
+    def test_uninstrumented_descendant_of_verified_server_retains_taint(self, tmp_path: Path) -> None:
+        """Finding #2: uninstrumented child PID 777 spawned by verified server PID 200 keeps execs & .py."""
+        (tmp_path / "gen.py").write_text("x = 1\n", encoding="utf-8")
+        log_text = "\n".join(
+            [
+                '[pid 100] lstat("/__sfci_scope_push__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] clone(child_stack=NULL, flags=SIGCHLD) = 200',
+                '[pid 200] execve("/usr/bin/python3", ["python3", "srv.py"], 0x1) = 0',
+                '[pid 200] clone(child_stack=NULL, flags=SIGCHLD) = 777',
+                '[pid 777] execve("/usr/bin/python3", ["python3", "-S", "gen.py"], 0x1) = 0',
+                f'[pid 777] openat(AT_FDCWD, "{tmp_path / "gen.py"}", O_RDONLY) = 3',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:1", 0x1) = -1 ENOENT',
+            ]
+        )
+        res = parse_strace_per_scope(
+            log_text,
+            tmp_path,
+            verified_server_pids={"200"},
+            complete_server_pids={"200"},
+        )
+        assert res["test:1"]["execs"] is True
+        assert "gen.py" in res["test:1"]["assets"]
 
     def test_exempt_driver_addrs_only_exempts_exact_playwright_addr(self, tmp_path: Path) -> None:
         log_text = "\n".join(
@@ -173,6 +226,31 @@ class TestStraceSignalOwnership:
         ok_trunc, _ = reconcile_loopback_sockets(deferred, cdir)
         assert ok_trunc is False
 
+        # Findings #11 & #16: per-PID matching and connection multiplicity preserved!
+        # PID 900 raw connect + PID 5 hooked span -> must NOT cover PID 900
+        (cdir / "100.ndjson").unlink()
+        (cdir / "5.ndjson").write_text(
+            json.dumps({"kind": "socket_event", "pid": 5, "host": "127.0.0.1", "port": 5432, "hookedDbDriver": True})
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_wrong_pid, _ = reconcile_loopback_sockets([("900", "127.0.0.1", 5432)], cdir)
+        assert ok_wrong_pid is False
+
+        # Two connects from PID 5 (1 hooked + 1 raw) -> multiplicity=2, NOT covered by 1 hooked event
+        dup_log = "\n".join(
+            [
+                '[pid 5] lstat("/__sfci_scope_push__/test:1", 0x1) = -1 ENOENT',
+                '[pid 5] connect(5, {sa_family=AF_INET, sin_port=htons(5432), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '[pid 5] connect(6, {sa_family=AF_INET, sin_port=htons(5432), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '[pid 5] lstat("/__sfci_scope_pop__/test:1", 0x1) = -1 ENOENT',
+            ]
+        )
+        dup_res = parse_strace_per_scope(dup_log, tmp_path, defer_loopback_sockets=True)
+        assert len(dup_res["test:1"]["deferredLoopbackConnects"]) == 2
+        ok_dup, _ = reconcile_loopback_sockets(dup_res["test:1"]["deferredLoopbackConnects"], cdir)
+        assert ok_dup is False
+
 
 class TestStrictSecretEnvProvenance:
     def test_ambient_synthesized_containment_and_hmac_opt_in(self) -> None:
@@ -202,6 +280,13 @@ class TestStrictSecretEnvProvenance:
         # 5. Written by non-repo code (unknown provenance) -> NEVER exempt!
         prov.record_write("TEST_API_TOKEN", "brand-new-val", from_tracked_repo_file=False)
         assert prov.classify_secret_read("TEST_API_TOKEN", "brand-new-val", hmac_key="", tracked_keys=set()) == "unskippable"
+
+        # Finding #13: Short non-secret equality & short secret containment NEVER exempt!
+        prov_short = SecretEnvProvenance(ambient_env={"PIN_SRC": "12345", "S_TOKEN": "abc"})
+        prov_short.record_write("API_TOKEN", "12345", from_tracked_repo_file=True)
+        assert prov_short.classify_secret_read("API_TOKEN", "12345", hmac_key="", tracked_keys=set()) == "unskippable"
+        prov_short.record_write("API_TOKEN", "zabcz", from_tracked_repo_file=True)
+        assert prov_short.classify_secret_read("API_TOKEN", "zabcz", hmac_key="", tracked_keys=set()) == "unskippable"
 
         # 6. Opt-in hmac-tracked-env-keys: requires >= 32-byte SFCI_HMAC_KEY
         assert prov.classify_secret_read("PROD_API_TOKEN", "super-secret-prod-999", hmac_key="short-key", tracked_keys={"PROD_API_TOKEN"}) == "unskippable"

@@ -15,6 +15,7 @@ import builtins
 import concurrent.futures
 import contextvars
 import functools
+import http.client
 import http.server
 import importlib
 import json
@@ -45,6 +46,7 @@ from .runner import (
 from .sql_parser import (
     install_pg_hooks,
     install_sqlite_hooks,
+    is_in_hooked_db_connect,
     try_hook_pg_module,
     uninstall_pg_hooks,
     uninstall_sqlite_hooks,
@@ -169,6 +171,7 @@ class RequestSpanState:
     mutates_state: bool = False
     unskippable: bool = False
     unskippable_reason: str | None = None
+    finished: bool = False
     dep_frame_stack: list[dict[str, Any]] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -333,6 +336,14 @@ class ServerTracer:
         self.ndjson_path: Path | None = (
             (self.collector_dir / f"{self.pid}.ndjson") if self.collector_dir is not None else None
         )
+        self.client_requests_path: Path | None = (
+            (self.collector_dir / f"{self.pid}.client_requests.ndjson")
+            if self.collector_dir is not None
+            else None
+        )
+        self._is_server = False
+        self.client_requests: list[dict[str, Any]] = []
+        self._client_req_seq = 0
 
         self._active = False
         self._installed = False
@@ -540,7 +551,7 @@ class ServerTracer:
     def _current_bucket(self) -> tuple[RequestSpanState, str]:
         """Return (active_state, mode) where mode is 'request', 'boot', or 'background'."""
         ctx = _CURRENT_REQUEST_CTX.get()
-        if ctx is not None:
+        if ctx is not None and not ctx.finished:
             return ctx, "request"
         if not self._boot_emitted:
             return self._boot_state, "boot"
@@ -628,10 +639,51 @@ class ServerTracer:
         }
         self._emit_span(span)
 
-    def flush(self) -> None:
-        """Synchronously flush boot + background spans to disk (invoked by HEAD /__sfci_flush)."""
-        self.ensure_boot_emitted()
+    def flush(self, *, force_boot: bool = False) -> None:
+        """Synchronously flush boot + background spans to disk (invoked by HEAD /__sfci_flush).
+
+        Only emits server_boot when this process actually acted as a server (listened on a
+        socket, handled a request, or answered HEAD /__sfci_flush), never for plain scripts.
+        """
+        if self._is_server or force_boot:
+            self.ensure_boot_emitted()
         self.flush_background()
+
+    def _is_loopback_host(self, host: str) -> bool:
+        h = host.strip().lower().strip("[]")
+        return h in ("127.0.0.1", "localhost", "::1") or h.startswith("127.")
+
+    def _next_client_req_id(self) -> str:
+        with self._state_lock:
+            self._client_req_seq += 1
+            return f"srv-{self.pid}-{self._client_req_seq}"
+
+    def _record_client_request(
+        self,
+        test_token: str,
+        req_id: str,
+        host: str,
+        port: int,
+        started_at_ms: int,
+        ended_at_ms: int,
+        finished: bool = True,
+    ) -> None:
+        rec = {
+            "testToken": test_token,
+            "reqId": req_id,
+            "host": host,
+            "port": int(port),
+            "finished": finished,
+            "startedAtMs": started_at_ms,
+            "endedAtMs": ended_at_ms,
+        }
+        with self._write_lock:
+            self.client_requests.append(rec)
+            if self.client_requests_path is not None:
+                self.client_requests_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.client_requests_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                    fh.flush()
 
     # ------------------------------------------------------------------
     # Request Lifecycle
@@ -645,6 +697,7 @@ class ServerTracer:
         port: int | None = None,
         url_path: str = "",
     ) -> tuple[RequestSpanState, contextvars.Token[RequestSpanState | None]]:
+        self._is_server = True
         self.ensure_boot_emitted(host=host, port=port)
         state = RequestSpanState(
             req_id=req_id,
@@ -654,16 +707,29 @@ class ServerTracer:
             started_at_ms=_now_ms(),
             url_path=url_path,
         )
+        # Consume RAM-cached static asset provenance on repeated requests to the same URL
+        if url_path:
+            cached_asset = self.static_provenance.get(url_path)
+            if cached_asset:
+                state.add_asset(cached_asset)
         tok = _CURRENT_REQUEST_CTX.set(state)
         return state, tok
 
     def end_request(
         self,
         state: RequestSpanState,
-        ctx_token: contextvars.Token[RequestSpanState | None],
+        ctx_token: contextvars.Token[RequestSpanState | None] | None,
         completed: bool = True,
     ) -> None:
-        _CURRENT_REQUEST_CTX.reset(ctx_token)
+        with state.lock:
+            if state.finished:
+                return
+            state.finished = True
+        if ctx_token is not None:
+            try:
+                _CURRENT_REQUEST_CTX.reset(ctx_token)
+            except (ValueError, RuntimeError):
+                pass
 
         # Apply prior module mutator state for every module touched by this request,
         # and record any new module mutators executed during this request.
@@ -785,6 +851,8 @@ class ServerTracer:
                     if mode == "background":
                         self._bg_dirty = True
         elif event == "socket.connect":
+            if is_in_hooked_db_connect():
+                return
             sock_arg = args[0] if args else None
             addr_arg = args[1] if len(args) > 1 else None
             family = getattr(sock_arg, "family", None)
@@ -880,6 +948,7 @@ class ServerTracer:
         span: dict[str, Any] = {
             "kind": "socket_event",
             "serverId": self.server_id,
+            "pid": self.pid,
             "host": host,
             "port": int(port),
             "hookedDbDriver": bool(hooked_db_driver),
@@ -920,12 +989,18 @@ class ServerTracer:
             if scope_type not in ("http", "websocket"):
                 return await app(scope, receive, send)
 
+            # Reuse active request context across nested wrappers (e.g. uvicorn + Starlette)
+            existing_ctx = _CURRENT_REQUEST_CTX.get()
+            if existing_ctx is not None and not existing_ctx.finished:
+                return await app(scope, receive, send)
+
             path = scope.get("path", "")
             method = str(scope.get("method", "")).upper()
 
             # 1. Synchronous HEAD /__sfci_flush -> 204
             if scope_type == "http" and method == "HEAD" and path == SFCI_FLUSH_PATH:
-                tracer.flush()
+                tracer._is_server = True
+                tracer.flush(force_boot=True)
                 await send({"type": "http.response.start", "status": 204, "headers": []})
                 await send({"type": "http.response.body", "body": b""})
                 return
@@ -1004,6 +1079,8 @@ class ServerTracer:
                     await send({"type": "http.response.body", "body": b""})
                     return
 
+                orig_send = send
+
                 async def cors_send(message: dict[str, Any]) -> Any:
                     if message.get("type") == "http.response.start":
                         hdrs = list(message.get("headers") or ())
@@ -1021,7 +1098,7 @@ class ServerTracer:
                                 (b"access-control-allow-headers", ", ".join(cors_sfci_hdrs).encode("latin1"))
                             )
                         message = {**message, "headers": out_hdrs}
-                    return await send(message)
+                    return await orig_send(message)
 
                 send = cors_send
 
@@ -1044,12 +1121,18 @@ class ServerTracer:
         tracer = self
 
         def sfci_wsgi_app(environ: dict[str, Any], start_response: Any) -> Any:
+            # Reuse active request context across nested wrappers (e.g. Werkzeug + Flask)
+            existing_ctx = _CURRENT_REQUEST_CTX.get()
+            if existing_ctx is not None and not existing_ctx.finished:
+                return app(environ, start_response)
+
             method = str(environ.get("REQUEST_METHOD", "")).upper()
             path = str(environ.get("PATH_INFO", ""))
 
             # 1. Synchronous HEAD /__sfci_flush -> 204
             if method == "HEAD" and path == SFCI_FLUSH_PATH:
-                tracer.flush()
+                tracer._is_server = True
+                tracer.flush(force_boot=True)
                 start_response("204 No Content", [("Content-Length", "0")])
                 return [b""]
 
@@ -1119,20 +1202,58 @@ class ServerTracer:
                 eff_start_response = cors_start_response
 
             state, ctx_tok = tracer.begin_request(test_token, req_id, host=host, port=port, url_path=path)
-            completed = False
             try:
                 body_iter = app(clean_env, eff_start_response)
-                # Materialize or wrap iterator so end_request runs after body iteration completes
-                if isinstance(body_iter, (list, tuple)):
-                    completed = True
-                    return body_iter
-                chunks = list(body_iter)
-                if hasattr(body_iter, "close"):
-                    body_iter.close()
-                completed = True
-                return chunks
-            finally:
-                tracer.end_request(state, ctx_tok, completed=completed)
+            except BaseException:
+                tracer.end_request(state, ctx_tok, completed=False)
+                raise
+
+            if isinstance(body_iter, (list, tuple)):
+                tracer.end_request(state, ctx_tok, completed=True)
+                return body_iter
+
+            # Stream generator/iterator responses without buffering so SSE / endless streams
+            # deliver chunks immediately and end_request runs on exhaustion or close().
+            class _SfciWsgiStream:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+                    self._it = iter(inner)
+                    self._closed = False
+
+                def __iter__(self) -> _SfciWsgiStream:
+                    return self
+
+                def __next__(self) -> Any:
+                    if self._closed:
+                        raise StopIteration
+                    tok = _CURRENT_REQUEST_CTX.set(state)
+                    try:
+                        return next(self._it)
+                    except StopIteration:
+                        self._finish(completed=True)
+                        raise
+                    except BaseException:
+                        self._finish(completed=False)
+                        raise
+                    finally:
+                        _CURRENT_REQUEST_CTX.reset(tok)
+
+                def _finish(self, completed: bool) -> None:
+                    if self._closed:
+                        return
+                    self._closed = True
+                    try:
+                        if hasattr(self._inner, "close"):
+                            self._inner.close()
+                    finally:
+                        tracer.end_request(state, None, completed=completed)
+
+                def close(self) -> None:
+                    self._finish(completed=True)
+
+            # Reset the outer context token now; __next__ re-binds state per yielded chunk
+            _CURRENT_REQUEST_CTX.reset(ctx_tok)
+            return _SfciWsgiStream(body_iter)
 
         sfci_wsgi_app._sfci_wsgi_wrapped = True  # type: ignore[attr-defined]
         return sfci_wsgi_app
@@ -1330,10 +1451,14 @@ class ServerTracer:
                 self._orig_hooks["aiohttp.web.Application._handle"] = (app_cls, "_handle", orig_handle)
 
                 async def hooked_aio_handle(a_self: Any, request: Any) -> Any:
+                    existing_ctx = _CURRENT_REQUEST_CTX.get()
+                    if existing_ctx is not None and not existing_ctx.finished:
+                        return await orig_handle(a_self, request)
                     method = str(getattr(request, "method", "")).upper()
                     path = str(getattr(request, "path", ""))
                     if method == "HEAD" and path == SFCI_FLUSH_PATH:
-                        tracer.flush()
+                        tracer._is_server = True
+                        tracer.flush(force_boot=True)
                         return aio_web.Response(status=204)
 
                     headers = request.headers
@@ -1406,9 +1531,89 @@ class ServerTracer:
                         completed = True
                         return resp
                     finally:
-                        tracer.end_request(state, ctx_tok, completed=completed)
+                        tracer.end_request(state, None, completed=completed)
 
                 app_cls._handle = hooked_aio_handle
+
+        # 12. httpx.Client / AsyncClient outbound loopback propagation & client request recording
+        if (name == "httpx" or name.startswith("httpx.")) and "httpx" not in self._hooked_frameworks:
+            httpx_mod = sys.modules.get("httpx")
+            if httpx_mod is not None:
+                self._hooked_frameworks.add("httpx")
+                client_cls = getattr(httpx_mod, "Client", None)
+                aclient_cls = getattr(httpx_mod, "AsyncClient", None)
+
+                if client_cls is not None and hasattr(client_cls, "send"):
+                    orig_send_sync = client_cls.send
+                    self._orig_hooks["httpx.Client.send"] = (client_cls, "send", orig_send_sync)
+
+                    def hooked_httpx_send(c_self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+                        ctx = _CURRENT_REQUEST_CTX.get()
+                        url = getattr(request, "url", None)
+                        host = str(getattr(url, "host", "") or "")
+                        port_val = getattr(url, "port", None)
+                        scheme = str(getattr(url, "scheme", "http") or "http")
+                        port = int(port_val) if port_val else (443 if scheme == "https" else 80)
+                        started = _now_ms()
+                        injected_req_id: str | None = None
+                        if ctx is not None and not ctx.finished and host:
+                            if tracer._is_loopback_host(host):
+                                if ctx.test_token:
+                                    injected_req_id = tracer._next_client_req_id()
+                                    if "x-sfci-test-id" not in request.headers:
+                                        request.headers["X-SFCI-Test-Id"] = ctx.test_token
+                                    if "x-sfci-req-id" not in request.headers:
+                                        request.headers["X-SFCI-Req-Id"] = injected_req_id
+                            else:
+                                ctx.mark_unskippable("external-socket")
+                        finished = False
+                        try:
+                            resp = orig_send_sync(c_self, request, *args, **kwargs)
+                            finished = True
+                            return resp
+                        finally:
+                            if injected_req_id is not None and ctx is not None and ctx.test_token:
+                                tracer._record_client_request(
+                                    ctx.test_token, injected_req_id, host, port, started, _now_ms(), finished=finished
+                                )
+
+                    client_cls.send = hooked_httpx_send
+
+                if aclient_cls is not None and hasattr(aclient_cls, "send"):
+                    orig_send_async = aclient_cls.send
+                    self._orig_hooks["httpx.AsyncClient.send"] = (aclient_cls, "send", orig_send_async)
+
+                    async def hooked_httpx_asend(c_self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+                        ctx = _CURRENT_REQUEST_CTX.get()
+                        url = getattr(request, "url", None)
+                        host = str(getattr(url, "host", "") or "")
+                        port_val = getattr(url, "port", None)
+                        scheme = str(getattr(url, "scheme", "http") or "http")
+                        port = int(port_val) if port_val else (443 if scheme == "https" else 80)
+                        started = _now_ms()
+                        injected_req_id: str | None = None
+                        if ctx is not None and not ctx.finished and host:
+                            if tracer._is_loopback_host(host):
+                                if ctx.test_token:
+                                    injected_req_id = tracer._next_client_req_id()
+                                    if "x-sfci-test-id" not in request.headers:
+                                        request.headers["X-SFCI-Test-Id"] = ctx.test_token
+                                    if "x-sfci-req-id" not in request.headers:
+                                        request.headers["X-SFCI-Req-Id"] = injected_req_id
+                            else:
+                                ctx.mark_unskippable("external-socket")
+                        finished = False
+                        try:
+                            resp = await orig_send_async(c_self, request, *args, **kwargs)
+                            finished = True
+                            return resp
+                        finally:
+                            if injected_req_id is not None and ctx is not None and ctx.test_token:
+                                tracer._record_client_request(
+                                    ctx.test_token, injected_req_id, host, port, started, _now_ms(), finished=finished
+                                )
+
+                    aclient_cls.send = hooked_httpx_asend
 
         # 11. wsgiref.simple_server.WSGIServer.set_app
         if (name == "wsgiref" or name.startswith("wsgiref.")) and "wsgiref" not in self._hooked_frameworks:
@@ -1490,7 +1695,8 @@ class ServerTracer:
 
                 # HEAD /__sfci_flush -> 204
                 if cmd == "HEAD" and path_only == SFCI_FLUSH_PATH:
-                    tracer.flush()
+                    tracer._is_server = True
+                    tracer.flush(force_boot=True)
                     handler_self.send_response(204)
                     handler_self.send_header("Content-Length", "0")
                     handler_self.end_headers()
@@ -1569,9 +1775,11 @@ class ServerTracer:
 
         http.server.BaseHTTPRequestHandler.handle_one_request = hooked_handle_one  # type: ignore[method-assign]
 
-        # 3. socket.bind to track bound endpoints for server_boot
+        # 3. socket.bind & socket.listen to track server endpoints and detect real servers
         orig_sock_bind = socket.socket.bind
+        orig_sock_listen = socket.socket.listen
         self._orig_hooks["socket.bind"] = (socket.socket, "bind", orig_sock_bind)
+        self._orig_hooks["socket.listen"] = (socket.socket, "listen", orig_sock_listen)
 
         def hooked_sock_bind(sock_self: socket.socket, address: Any) -> Any:
             res = orig_sock_bind(sock_self, address)
@@ -1586,7 +1794,69 @@ class ServerTracer:
                 pass
             return res
 
+        def hooked_sock_listen(sock_self: socket.socket, *args: Any, **kwargs: Any) -> Any:
+            res = orig_sock_listen(sock_self, *args, **kwargs)
+            self._is_server = True
+            try:
+                sn = sock_self.getsockname()
+                fam = sock_self.family
+                if fam in (socket.AF_INET, socket.AF_INET6) and isinstance(sn, tuple) and len(sn) >= 2:
+                    self._bound_sock_addrs.add((fam, str(sn[0]), int(sn[1])))
+                    if int(sn[1]) > 0:
+                        self.register_endpoint(str(sn[0]), int(sn[1]))
+            except OSError:
+                pass
+            return res
+
         socket.socket.bind = hooked_sock_bind  # type: ignore[method-assign]
+        socket.socket.listen = hooked_sock_listen  # type: ignore[method-assign]
+
+        # 3b. Outbound http.client.HTTPConnection.request propagation (covers http.client/urllib/requests)
+        orig_http_request = http.client.HTTPConnection.request
+        self._orig_hooks["http.client.HTTPConnection.request"] = (
+            http.client.HTTPConnection,
+            "request",
+            orig_http_request,
+        )
+
+        def hooked_http_request(
+            conn_self: http.client.HTTPConnection,
+            method: str,
+            url: str,
+            body: Any = None,
+            headers: Any = None,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            ctx = _CURRENT_REQUEST_CTX.get()
+            host = str(getattr(conn_self, "host", "") or "")
+            port = int(getattr(conn_self, "port", 80) or 80)
+            hdr_dict = dict(headers) if headers is not None else {}
+            injected_req_id: str | None = None
+            started = _now_ms()
+            if ctx is not None and not ctx.finished and host:
+                if tracer._is_loopback_host(host):
+                    if ctx.test_token:
+                        low_keys = {k.lower() for k in hdr_dict}
+                        if SFCI_TEST_ID_HEADER not in low_keys:
+                            hdr_dict["X-SFCI-Test-Id"] = ctx.test_token
+                        if SFCI_REQ_ID_HEADER not in low_keys:
+                            injected_req_id = tracer._next_client_req_id()
+                            hdr_dict["X-SFCI-Req-Id"] = injected_req_id
+                else:
+                    ctx.mark_unskippable("external-socket")
+            finished = False
+            try:
+                res = orig_http_request(conn_self, method, url, body, hdr_dict, *args, **kwargs)
+                finished = True
+                return res
+            finally:
+                if injected_req_id is not None and ctx is not None and ctx.test_token:
+                    tracer._record_client_request(
+                        ctx.test_token, injected_req_id, host, port, started, _now_ms(), finished=finished
+                    )
+
+        http.client.HTTPConnection.request = hooked_http_request  # type: ignore[method-assign]
 
         # 4. os.environ hooks (strict secret-env provenance + full-env detection)
         env_cls = os.environ.__class__
@@ -1700,7 +1970,15 @@ class ServerTracer:
             orig_cached_prop_get,
         )
 
-        def _wrap_cached_fn(user_fn: Any, cached_wrapper: Any) -> Any:
+        def _wrap_cached_fn(user_fn: Any, make_cached: Any) -> Any:
+            call_state = threading.local()
+
+            @functools.wraps(user_fn)
+            def _inner(*args: Any, **kwargs: Any) -> Any:
+                call_state.missed = True
+                return user_fn(*args, **kwargs)
+
+            cached_wrapper = make_cached(_inner)
             fn_id = id(cached_wrapper)
             code = getattr(user_fn, "__code__", None)
 
@@ -1713,17 +1991,19 @@ class ServerTracer:
                     rel = tracer._rel_code_filename(code.co_filename)
                     if rel is not None and rel.endswith(".py"):
                         bucket.add_func(rel, tracer._normalize_py_qualname(rel, code.co_qualname))
-                before_hits = cached_wrapper.cache_info().hits
+                prev_missed = getattr(call_state, "missed", False)
+                call_state.missed = False
                 frame = _new_dep_frame()
                 with bucket.lock:
                     bucket.dep_frame_stack.append(frame)
                 try:
                     result = cached_wrapper(*args, **kwargs)
+                    was_miss = bool(call_state.missed)
                 finally:
+                    call_state.missed = prev_missed
                     with bucket.lock:
                         if bucket.dep_frame_stack and bucket.dep_frame_stack[-1] is frame:
                             bucket.dep_frame_stack.pop()
-                after_hits = cached_wrapper.cache_info().hits
                 cache_key: tuple[Any, ...] = (
                     (fn_id, args, tuple(sorted(kwargs.items()))) if kwargs else (fn_id, args)
                 )
@@ -1731,7 +2011,7 @@ class ServerTracer:
                     hash(cache_key)
                 except TypeError:
                     cache_key = (fn_id, None)
-                if after_hits == before_hits:
+                if was_miss:
                     with tracer._state_lock:
                         tracer._lru_dep_cache[cache_key] = frame
                 else:
@@ -1750,10 +2030,10 @@ class ServerTracer:
         def hooked_lru_cache(maxsize: Any = 128, typed: bool = False) -> Any:
             if callable(maxsize) and isinstance(typed, bool):
                 user_fn = maxsize
-                return _wrap_cached_fn(user_fn, orig_lru_cache(maxsize=128, typed=typed)(user_fn))
+                return _wrap_cached_fn(user_fn, orig_lru_cache(maxsize=128, typed=typed))
 
             def decorator(user_fn: Any) -> Any:
-                return _wrap_cached_fn(user_fn, orig_lru_cache(maxsize=maxsize, typed=typed)(user_fn))
+                return _wrap_cached_fn(user_fn, orig_lru_cache(maxsize=maxsize, typed=typed))
 
             return decorator
 
@@ -1803,7 +2083,7 @@ class ServerTracer:
         _WATCHED_ROOTS = frozenset(
             {
                 "anyio", "jinja2", "werkzeug", "flask", "django", "gunicorn",
-                "uvicorn", "starlette", "hypercorn", "aiohttp", "wsgiref",
+                "uvicorn", "starlette", "hypercorn", "aiohttp", "wsgiref", "httpx",
                 "psycopg", "psycopg2", "psycopg_pool", "asyncpg",
             }
         )

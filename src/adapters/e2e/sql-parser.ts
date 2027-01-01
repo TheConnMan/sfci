@@ -988,7 +988,8 @@ class SqlParser {
     if (other.txControl !== undefined) this.result.txControl = other.txControl;
   }
 
-  parseAll(): MutableParseResult {
+  parseStatements(): MutableParseResult[] {
+    const results: MutableParseResult[] = [];
     while (this.pos < this.n) {
       while (this.matchPunct(";")) {
         // skip empty statements
@@ -1011,9 +1012,15 @@ class SqlParser {
       if (stmtTokens.length > 0) {
         const sub = new SqlParser(stmtTokens);
         sub.parseStatement(new Set());
+        results.push(sub.result);
         this.mergeResult(sub.result);
       }
     }
+    return results;
+  }
+
+  parseAll(): MutableParseResult {
+    this.parseStatements();
     return this.result;
   }
 
@@ -1746,6 +1753,31 @@ class SqlParser {
     const tok = this.peek();
     if (!tok) return;
 
+    // SQLite supports `expr [NOT] IN table_name` and `expr [NOT] IN schema.table_name`
+    // as shorthand for `IN (SELECT * FROM table_name)`.
+    if (tok.kind === "WORD" && tok.lower === "in") {
+      this.next();
+      const afterIn = this.peek();
+      if (afterIn && !this.atPunct("(") && this.isIdent(afterIn)) {
+        const tblName = this.readTableName();
+        if (tblName !== undefined) {
+          if (this.atPunct("(")) {
+            const argsInner = this.extractBalancedParens();
+            if (!SAFE_SET_RETURNING_FUNCS.has(tblName)) {
+              this.markWildcard();
+            } else if (argsInner && argsInner.length > 0) {
+              const sub = new SqlParser(argsInner);
+              sub.scanExprUntilEnd(new Set(ctes));
+              this.mergeResult(sub.result);
+            }
+          } else {
+            this.recordRead(tblName, ctes);
+          }
+        }
+      }
+      return;
+    }
+
     if (tok.kind === "PUNCT" && tok.value === "(") {
       const inner = this.extractBalancedParens();
       if (inner && inner.length > 0) {
@@ -1811,7 +1843,34 @@ class SqlParser {
 }
 
 /**
- * Parse one or more SQL statements into table reads, writes, reset barriers, and wildcards.
+ * Parse a SQL string into an ordered array of per-statement results (preserving
+ * statement order for multi-statement batches such as `BEGIN; INSERT ...; COMMIT`).
+ */
+export function parseSqlStatements(sql: string): SqlParseResult[] {
+  if (typeof sql !== "string" || sql.trim() === "") {
+    return [];
+  }
+  let tokens: SqlToken[];
+  try {
+    tokens = tokenizeSql(sql);
+  } catch (err) {
+    if (err instanceof SqlLexError) {
+      const m = emptyMutableResult();
+      m.wildcardRead = true;
+      m.wildcardWrite = true;
+      return [freezeResult(m)];
+    }
+    throw err;
+  }
+  if (tokens.length === 0) {
+    return [];
+  }
+  const parser = new SqlParser(tokens);
+  return parser.parseStatements().map(freezeResult);
+}
+
+/**
+ * Parse one or more SQL statements into aggregated table reads, writes, reset barriers, and wildcards.
  * Never throws: any lex error or unparseable syntax fails open with wildcardRead & wildcardWrite.
  */
 export function parseSql(sql: string): SqlParseResult {
@@ -1876,8 +1935,32 @@ export const PG_FK_CONSTRAINTS_QUERY =
   "  AND ccu.constraint_schema = rc.unique_constraint_schema " +
   "WHERE tc.constraint_type = 'FOREIGN KEY'";
 
+export const MYSQL_VIEWS_QUERY =
+  "SELECT TABLE_SCHEMA AS schemaname, TABLE_NAME AS viewname, VIEW_DEFINITION AS definition " +
+  "FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()";
+
+export const MYSQL_TRIGGERS_QUERY =
+  "SELECT EVENT_OBJECT_SCHEMA AS nspname, EVENT_OBJECT_TABLE AS relname, ACTION_STATEMENT AS prosrc " +
+  "FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = DATABASE()";
+
+export const MYSQL_FK_CONSTRAINTS_QUERY =
+  "SELECT " +
+  "  kcu.TABLE_SCHEMA AS child_schema, kcu.TABLE_NAME AS child_table, " +
+  "  kcu.REFERENCED_TABLE_SCHEMA AS parent_schema, kcu.REFERENCED_TABLE_NAME AS parent_table, " +
+  "  rc.UPDATE_RULE AS update_rule, rc.DELETE_RULE AS delete_rule " +
+  "FROM information_schema.REFERENTIAL_CONSTRAINTS rc " +
+  "JOIN information_schema.KEY_COLUMN_USAGE kcu " +
+  "  ON kcu.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA " +
+  "  AND kcu.CONSTRAINT_NAME = rc.CONSTRAINT_NAME " +
+  "  AND kcu.TABLE_NAME = rc.TABLE_NAME " +
+  "WHERE rc.CONSTRAINT_SCHEMA = DATABASE() " +
+  "  AND kcu.REFERENCED_TABLE_NAME IS NOT NULL";
+
+const FK_CHILD_MUTATING_RULES = new Set(["CASCADE", "SET NULL", "SET DEFAULT"]);
+
 /**
- * Pure model of PostgreSQL view, trigger, and FK cascade/parent dependencies.
+ * Pure model of SQL view, trigger, and FK cascade/SET NULL/SET DEFAULT/parent dependencies.
+ * Used for PostgreSQL, SQLite, and MySQL catalog expansion.
  * If `incomplete` is true, every read/write expansion fails open to wildcard '*'.
  */
 export class PgCatalogMetadata {
@@ -1924,7 +2007,10 @@ export class PgCatalogMetadata {
       this.fkParents.set(child, parents);
     }
     parents.add(parent);
-    if (updateRule.toUpperCase() === "CASCADE" || deleteRule.toUpperCase() === "CASCADE") {
+    if (
+      FK_CHILD_MUTATING_RULES.has(updateRule.toUpperCase()) ||
+      FK_CHILD_MUTATING_RULES.has(deleteRule.toUpperCase())
+    ) {
       let children = this.fkCascadeChildren.get(parent);
       if (!children) {
         children = new Set<string>();

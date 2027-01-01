@@ -14,7 +14,10 @@ import {
   type ServerRequestSpan,
 } from "../../domain/e2e-merge.ts";
 import type { TestRecord } from "../../domain/types.ts";
+import { captureRawFs, createRepoPathMapper } from "../shared/node-io-hooks.ts";
+import { createModuleAnalysisCache, resolveV8FunctionSymbols } from "./node-ast-mutators.ts";
 import {
+  clearDbCatalogCache,
   findModuleMutators,
   parseHmacTrackedEnvKeys,
   SecretEnvProvenance,
@@ -207,6 +210,10 @@ describe("sql-parser: table extraction, wildcards, resets, and PG catalog expans
     `);
     assert.equal(rec.wildcardRead, false);
     assert.deepEqual(getAllReadTables(rec), ["categories"]);
+
+    // SQLite `IN table_name` shorthand (Finding #22)
+    const inTbl = parseSql("SELECT * FROM users WHERE x IN hidden_table");
+    assert.deepEqual(getAllReadTables(inTbl), ["hidden_table", "users"]);
   });
 
   it("extracts reads and writes from INSERT, REPLACE, UPDATE, multi-table UPDATE, DELETE, MERGE, and data-modifying CTEs", () => {
@@ -321,6 +328,16 @@ describe("sql-parser: table extraction, wildcards, resets, and PG catalog expans
     });
     assert.equal(meta.expandWrites(["invoices"]).wildcard, true);
 
+    // FK SET NULL and SET DEFAULT also mutate child rows (Finding #8)
+    meta.addFkRow("public", "shipments", "public", "users", "NO ACTION", "SET NULL");
+    meta.addFkRow("public", "invoices_default", "public", "users", "SET DEFAULT", "NO ACTION");
+    const userWrites = meta.expandWrites(["users"]);
+    assert.ok(userWrites.writes.includes("shipments"), "SET NULL child must be in expanded writes");
+    assert.ok(
+      userWrites.writes.includes("invoices_default"),
+      "SET DEFAULT child must be in expanded writes",
+    );
+
     meta.incomplete = true;
     assert.equal(meta.expandReads(["users"]).wildcard, true);
     assert.equal(meta.expandWrites(["users"]).wildcard, true);
@@ -375,6 +392,56 @@ describe("node-server-preload pure helpers: Oxc module mutators & secret-env pro
       false,
       "constructor must not be flagged as mutator",
     );
+
+    // Finding #2: top-level inline route callback, object-literal singleton methods, class arrow fields
+    const inlineMut = findModuleMutators(
+      "src/app.ts",
+      `const items = []; app.post('/add', (q, r) => { items.push(1); });`,
+    );
+    assert.ok(inlineMut.size > 0, "top-level inline callback mutator must be detected");
+
+    const objSingletonMut = findModuleMutators(
+      "src/store.ts",
+      `export const store = { n: 0, inc(x) { this.n += x; }, get() { return this.n; } };`,
+    );
+    assert.ok(objSingletonMut.has("store.inc") || objSingletonMut.has("inc"));
+    assert.equal(objSingletonMut.has("store.get"), false);
+
+    const arrowFieldMut = findModuleMutators(
+      "src/cls.ts",
+      `export class Counter { n = 0; inc = () => { this.n += 1; }; read = () => this.n; }`,
+    );
+    assert.ok(arrowFieldMut.has("Counter.inc"));
+    assert.equal(arrowFieldMut.has("Counter.read"), false);
+  });
+
+  it("resolves transpiled V8 offsets by symbol name or <unmapped> instead of misattributing to earlier functions (Finding #5)", () => {
+    const dir = makeTempDir("sfci-transpile-");
+    try {
+      const src =
+        `export function big() {\n` +
+        `${"  // long comment line that tsx strips during transpilation\n".repeat(20)}` +
+        `  return 1;\n` +
+        `}\n` +
+        `export function target() {\n` +
+        `  return 2;\n` +
+        `}\n`;
+      NodeFS.writeFileSync(NodePath.join(dir, "t2.ts"), src);
+      const rawFs = captureRawFs();
+      const mapper = createRepoPathMapper({ gitRoot: dir, rawFs });
+      const cache = createModuleAnalysisCache(mapper, rawFs);
+      const meta = cache.getModuleAst("t2.ts");
+      assert.ok(meta);
+      // Transpiled script is much shorter; V8 offset [40, 80] falls inside `big` in original source,
+      // while V8 explicitly reports functionName "target".
+      const resolved = resolveV8FunctionSymbols(meta, 40, 80, "target", 120);
+      assert.deepEqual(resolved, ["target"]);
+      // Anonymous transpiled function must fail open with "<unmapped>" instead of misattributing to "big".
+      const anonResolved = resolveV8FunctionSymbols(meta, 40, 80, "", 120);
+      assert.deepEqual(anonResolved, ["<unmapped>"]);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("enforces strict secret-env provenance and >=32-byte hmac-tracked-env-keys", () => {
@@ -781,6 +848,184 @@ describe("node-server-preload DB driver wrappers", () => {
     await client.connect();
     await client.query("SELECT * FROM users");
     assert.ok(events.some((e) => e.op === "read" && e.tables.includes("*")));
+  });
+
+  it("handles PG post-DDL catalog invalidation, Pool.connect deadlock bypass, callback ALS isolation, rejected TRUNCATE, and postgres chainable Query (Findings #6, #10, #13, #19, #21)", async () => {
+    clearDbCatalogCache();
+    const events: Array<{
+      dbId: string;
+      op: string;
+      tables: string[];
+      resetKind?: string | undefined;
+    }> = [];
+    let inIntrospection = false;
+    let inHookedConnect = false;
+    const sink = {
+      recordDbEvent: (
+        dbId: string,
+        op: "read" | "write" | "reset",
+        tables: string[],
+        resetKind?: "drop_schema_cascade" | "truncate" | "fresh_schema",
+      ) => {
+        events.push({ dbId, op, tables, resetKind });
+      },
+      recordSocketEvent: () => {},
+      runInHookedDbConnect: <T>(
+        _meta: { dbInstanceId: string; host: string; port: number },
+        fn: () => T,
+      ) => {
+        const prev = inHookedConnect;
+        inHookedConnect = true;
+        try {
+          return fn();
+        } finally {
+          inHookedConnect = prev;
+        }
+      },
+      runOutsideHookedDbConnect: <T>(fn: () => T) => {
+        const prev = inHookedConnect;
+        inHookedConnect = false;
+        try {
+          return fn();
+        } finally {
+          inHookedConnect = prev;
+        }
+      },
+      isInIntrospection: () => inIntrospection,
+      runInIntrospection: <T>(fn: () => T) => {
+        const prev = inIntrospection;
+        inIntrospection = true;
+        try {
+          return fn();
+        } finally {
+          inIntrospection = prev;
+        }
+      },
+    };
+
+    // Finding #6 (DDL invalidates AFTER execution) + #21 (rejected TRUNCATE emits no reset)
+    let viewCreated = false;
+    class DdlPgClient {
+      database = "ddl_db";
+      async connect(): Promise<void> {}
+      async query(sql: string): Promise<{ rows: Record<string, unknown>[] }> {
+        if (sql === PG_VIEWS_QUERY) {
+          return {
+            rows: viewCreated
+              ? [
+                  {
+                    schemaname: "public",
+                    viewname: "active_users",
+                    definition: "SELECT * FROM users",
+                  },
+                ]
+              : [],
+          };
+        }
+        if (sql === PG_TRIGGERS_QUERY || sql === PG_FK_CONSTRAINTS_QUERY) return { rows: [] };
+        if (sql.startsWith("CREATE VIEW")) {
+          viewCreated = true;
+          return { rows: [] };
+        }
+        if (sql.startsWith("TRUNCATE")) {
+          throw new Error("permission denied on truncate");
+        }
+        return { rows: [] };
+      }
+    }
+    const wrappedDdlPg = wrapPgExport({ Client: DdlPgClient }, sink) as {
+      Client: typeof DdlPgClient;
+    };
+    const ddlClient = new wrappedDdlPg.Client();
+    await ddlClient.connect();
+    await ddlClient.query("CREATE VIEW active_users AS SELECT * FROM users");
+    await ddlClient.query("SELECT * FROM active_users");
+    const viewRead = events.find((e) => e.op === "read" && e.tables.includes("active_users"));
+    assert.deepEqual(viewRead?.tables, ["active_users", "users"]);
+
+    await assert.rejects(() => ddlClient.query("TRUNCATE foo"));
+    assert.equal(
+      events.some((e) => e.op === "reset"),
+      false,
+      "rejected TRUNCATE must never emit a reset barrier",
+    );
+
+    // Finding #10 (callback ALS isolation) + #19 (cold Pool.query async connect(cb) no deadlock)
+    let hookedInsideCallback: boolean | undefined;
+    class AsyncPoolDouble {
+      database = "pool_db";
+      connect(
+        cb: (err: null, client: { query: (q: string) => Promise<{ rows: unknown[] }> }) => void,
+      ): void {
+        setTimeout(() => {
+          cb(null, {
+            query: async (_q: string) => ({ rows: [] }),
+          });
+        }, 5);
+      }
+      query(sql: string, cb?: (err: null, res: { rows: unknown[] }) => void): unknown {
+        if (cb) {
+          this.connect((_err, client) => {
+            void client.query(sql).then((res) => cb(null, res));
+          });
+          return undefined;
+        }
+        return new Promise((resolve) => {
+          this.connect((_err, client) => {
+            void client.query(sql).then(resolve);
+          });
+        });
+      }
+    }
+    const wrappedPool = wrapPgExport({ Pool: AsyncPoolDouble }, sink) as {
+      Pool: typeof AsyncPoolDouble;
+    };
+    const pool = new wrappedPool.Pool();
+    await pool.query("SELECT * FROM foo");
+    await new Promise<void>((resolve) => {
+      pool.query("SELECT * FROM foo", () => {
+        hookedInsideCallback = inHookedConnect;
+        resolve();
+      });
+    });
+    assert.equal(
+      hookedInsideCallback,
+      false,
+      "hookedDbConnectAls must not leak into user callback",
+    );
+
+    // Finding #13: postgres wrapper preserves chainable Query methods (.values, .cursor, .raw) on first cold query
+    class FakePostgresQuery extends Promise<unknown[]> {
+      constructor(
+        executor: (
+          resolve: (value: unknown[] | PromiseLike<unknown[]>) => void,
+          reject: (reason?: unknown) => void,
+        ) => void = (resolve) => resolve([]),
+      ) {
+        super(executor);
+      }
+      values = () => this;
+      cursor = async () => [];
+      raw = () => this;
+    }
+    const fakeChainablePostgres = (_url?: string) => {
+      const tag = (_strings: TemplateStringsArray, ..._vals: unknown[]) => new FakePostgresQuery();
+      tag.unsafe = (_q: string) => new FakePostgresQuery();
+      return tag;
+    };
+    const wrappedChainable = wrapPostgresExport(
+      fakeChainablePostgres,
+      sink,
+    ) as typeof fakeChainablePostgres;
+    const coldSql = wrappedChainable("postgres://127.0.0.1:5432/chain_db");
+    const firstQ = coldSql`SELECT * FROM widgets`;
+    assert.equal(typeof firstQ.values, "function");
+    assert.equal(typeof firstQ.cursor, "function");
+    assert.equal(typeof firstQ.raw, "function");
+    await firstQ;
+    assert.ok(
+      events.some((e) => e.dbId === "pg:127.0.0.1:5432/chain_db" && e.tables.includes("widgets")),
+    );
   });
 });
 
@@ -1635,6 +1880,9 @@ server.listen(0, "127.0.0.1", () => {
     NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "@prisma", "client"), {
       recursive: true,
     });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "fake-dotenv"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "fixtures"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "src"), { recursive: true });
     NodeFS.mkdirSync(collectorDir, { recursive: true });
 
     // Local stub for @prisma/client to test unhooked-db fail-open via real Module._load / ESM hook
@@ -1645,6 +1893,27 @@ server.listen(0, "127.0.0.1", () => {
     NodeFS.writeFileSync(
       NodePath.join(repoDir, "node_modules", "@prisma", "client", "index.cjs"),
       "module.exports = { PrismaClient: class PrismaClient {} };\n",
+    );
+
+    // Local stub for dotenv-like package in node_modules (Finding #11)
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "fake-dotenv", "package.json"),
+      JSON.stringify({ name: "fake-dotenv", main: "index.cjs" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "fake-dotenv", "index.cjs"),
+      "module.exports = { loadEnv(k, v) { process.env[k] = v; } };\n",
+    );
+
+    // Tracked fixture file that synthesizes a non-ambient secret (exempt) and an ambient-wrapping secret (not exempt)
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "fixtures", "env-setup.mjs"),
+      `
+export function initFixtureEnv() {
+  process.env.SYNTH_FIXTURE_TOKEN = "tracked-fixture-local-value-999";
+  process.env.LEAKED_SYNTH_TOKEN = "wrap-" + (process.env.REAL_AMBIENT_SECRET || "");
+}
+`,
     );
 
     NodeFS.writeFileSync(
@@ -1667,17 +1936,20 @@ export async function startPromiseLoop() {
     );
 
     NodeFS.writeFileSync(
-      NodePath.join(repoDir, "server.mjs"),
+      NodePath.join(repoDir, "src", "server.mjs"),
       `
 import * as http from "node:http";
 import { createRequire } from "node:module";
-import { startPromiseLoop } from "./bg.mjs";
+import { initFixtureEnv } from "../fixtures/env-setup.mjs";
+import { startPromiseLoop } from "../bg.mjs";
 
 const require = createRequire(import.meta.url);
-// Synthesize a non-ambient secret inside tracked repo code (exempt)
-process.env.SYNTH_LOCAL_TOKEN = "tracked-fixture-local-value-999";
-// Synthesize a secret embedding an ambient secret (must still taint secret-env)
-process.env.LEAKED_SYNTH_TOKEN = "wrap-" + (process.env.REAL_AMBIENT_SECRET || "");
+const fakeDotenv = require("fake-dotenv");
+initFixtureEnv();
+// Production code synthesizing a secret literal must NOT be exempt (Finding #18)
+process.env.PROD_LITERAL_TOKEN = "prod-literal-secret-not-fixture";
+// node_modules dotenv loading a secret must NOT be exempt (Finding #11)
+fakeDotenv.loadEnv("DOTENV_API_KEY", "dotenv-secret-from-file-123");
 
 let sharedCounter = 0;
 export function tokenlessMutator() {
@@ -1686,7 +1958,15 @@ export function tokenlessMutator() {
 }
 
 export function cleanRoute() {
-  return process.env.SYNTH_LOCAL_TOKEN || "";
+  return process.env.SYNTH_FIXTURE_TOKEN || "";
+}
+
+export function prodSecretRoute() {
+  return (process.env.PROD_LITERAL_TOKEN || "").length;
+}
+
+export function dotenvSecretRoute() {
+  return (process.env.DOTENV_API_KEY || "").length;
 }
 
 export function leakedSynthRoute() {
@@ -1706,6 +1986,16 @@ const server = http.createServer((req, res) => {
   if (req.url === "/clean") {
     res.writeHead(200);
     res.end(cleanRoute());
+    return;
+  }
+  if (req.url === "/prod-secret") {
+    res.writeHead(200);
+    res.end(String(prodSecretRoute()));
+    return;
+  }
+  if (req.url === "/dotenv-secret") {
+    res.writeHead(200);
+    res.end(String(dotenvSecretRoute()));
     return;
   }
   if (req.url === "/leaked-synth") {
@@ -1734,7 +2024,7 @@ server.listen(0, "127.0.0.1", () => {
     );
 
     const ambientSecret = "amb_secret_never_exempt_888";
-    const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir, {
+    const srv = await startPreloadedServer(repoDir, "src/server.mjs", collectorDir, {
       REAL_AMBIENT_SECRET: ambientSecret,
       USE_PROMISE_BG: "1",
     });
@@ -1742,6 +2032,14 @@ server.listen(0, "127.0.0.1", () => {
       await httpRequest(srv.port, {
         path: "/clean",
         headers: { "x-sfci-test-id": "t-clean", "x-sfci-req-id": "r-clean" },
+      });
+      await httpRequest(srv.port, {
+        path: "/prod-secret",
+        headers: { "x-sfci-test-id": "t-prod", "x-sfci-req-id": "r-prod" },
+      });
+      await httpRequest(srv.port, {
+        path: "/dotenv-secret",
+        headers: { "x-sfci-test-id": "t-dotenv", "x-sfci-req-id": "r-dotenv" },
       });
       await httpRequest(srv.port, {
         path: "/leaked-synth",
@@ -1768,8 +2066,20 @@ server.listen(0, "127.0.0.1", () => {
       assert.deepEqual(col.truncatedFiles, []);
       assert.equal(col.scrubbed, false);
 
+      // Finding #14: server_boot must NEVER contain node:* or internal/* modules
+      const bootSpans = col.spans.filter((s) => s.kind === "server_boot");
+      for (const b of bootSpans) {
+        assert.equal(
+          b.modules?.some((m) => m.startsWith("node:") || m.startsWith("internal/")) ?? false,
+          false,
+          `server_boot must not include node:* builtins: ${JSON.stringify(b.modules)}`,
+        );
+      }
+
       const reqSpans = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
       const cleanSpan = reqSpans.find((s) => s.testToken === "t-clean");
+      const prodSpan = reqSpans.find((s) => s.testToken === "t-prod");
+      const dotenvSpan = reqSpans.find((s) => s.testToken === "t-dotenv");
       const leakedSpan = reqSpans.find((s) => s.testToken === "t-leaked");
       const prismaSpan = reqSpans.find((s) => s.testToken === "t-prisma");
       const tokenlessSpan = reqSpans.find((s) => s.testToken === undefined);
@@ -1777,8 +2087,16 @@ server.listen(0, "127.0.0.1", () => {
       assert.equal(
         cleanSpan?.unskippable ?? false,
         false,
-        "tracked-repo non-ambient synthesized secret must be exempt",
+        "tracked fixture non-ambient synthesized secret must be exempt",
       );
+      assert.equal(
+        prodSpan?.unskippable,
+        true,
+        "production src/ secret literal must not be exempt",
+      );
+      assert.equal(prodSpan?.unskippableReason, "secret-env");
+      assert.equal(dotenvSpan?.unskippable, true, "dotenv-loaded secret must not be exempt");
+      assert.equal(dotenvSpan?.unskippableReason, "secret-env");
       assert.equal(leakedSpan?.unskippable, true);
       assert.equal(leakedSpan?.unskippableReason, "secret-env");
       assert.equal(prismaSpan?.unskippable, true);
@@ -1790,6 +2108,416 @@ server.listen(0, "127.0.0.1", () => {
       assert.ok(
         bgFrames.some((f) => f.hasRepoCode && f.mutatesState === true),
         `expected node:timers/promises mutating background_frame, got: ${JSON.stringify(bgFrames)}`,
+      );
+    } finally {
+      await srv.killAndWait("SIGKILL");
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies Round 1 E2E regressions: ESM DB hooks, imported state & lazy-import closure, SQLite views & tx batches, late timers, promisify/.native, mid-flight flush, and delayed POST body ALS (Findings #1, #2, #3, #4, #7, #9, #12, #15, #17, #20)", async () => {
+    const repoDir = makeTempDir("sfci-node-e2e-r1-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "better-sqlite3"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "pg", "lib"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "mysql2"), { recursive: true });
+    NodeFS.mkdirSync(collectorDir, { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "package.json"),
+      '{"name":"r1-test","type":"module"}',
+    );
+
+    // Fake CJS better-sqlite3, pg, and mysql2/promise in node_modules imported from ESM (Finding #1)
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "better-sqlite3", "package.json"),
+      JSON.stringify({ name: "better-sqlite3", main: "index.cjs" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "better-sqlite3", "index.cjs"),
+      `
+class FakeDatabase {
+  constructor(filename) { this.name = filename; }
+  exec() { return this; }
+  prepare() { return { run() { return { changes: 1 }; }, all() { return []; }, get() { return undefined; } }; }
+  transaction(fn) { return fn; }
+}
+module.exports = FakeDatabase;
+`,
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "pg", "package.json"),
+      JSON.stringify({ name: "pg", main: "lib/index.js" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "pg", "lib", "index.js"),
+      `
+class Client {
+  async connect() {}
+  async query() { return { rows: [] }; }
+}
+class Pool extends Client {}
+module.exports = { Client, Pool };
+`,
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "mysql2", "package.json"),
+      JSON.stringify({
+        name: "mysql2",
+        main: "index.js",
+        exports: { ".": "./index.js", "./promise": "./promise.js", "./promise.js": "./promise.js" },
+      }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "mysql2", "promise.js"),
+      `
+module.exports = {
+  createPool() {
+    return { async query() { return [[], []]; }, async execute() { return [[], []]; } };
+  },
+  async createConnection() {
+    return { async query() { return [[], []]; }, async execute() { return [[], []]; } };
+  },
+};
+`,
+    );
+
+    // Imported mutable const + validator (Finding #3) and object-literal singleton (Finding #2)
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "state.mjs"),
+      `export const state = { items: [] };\nexport const store = { n: 0, inc(x) { this.n += x; }, get() { return this.n; } };\n`,
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "validate.mjs"),
+      `export function validate(v) { return v + 1; }\n`,
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "add.mjs"),
+      `import { state, store } from "./state.mjs";\nimport { validate } from "./validate.mjs";\nexport function addItem() { state.items.push(validate(1)); }\nexport function incStore() { store.inc(validate(1)); }\n`,
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "list.mjs"),
+      `import { state, store } from "./state.mjs";\nexport function listItems() { return state.items.length; }\nexport function getStore() { return store.get(); }\n`,
+    );
+
+    // Lazy dynamic import with const-only transitive module (Finding #4)
+    NodeFS.writeFileSync(NodePath.join(repoDir, "rate.mjs"), `export const RATE = 42;\n`);
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "lazy.mjs"),
+      `import { RATE } from "./rate.mjs";\nexport function computeRate() { return RATE * 2; }\n`,
+    );
+
+    // Late post-response timer module (Finding #9)
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "late.mjs"),
+      `let lateCount = 0;\nexport function runLate() { lateCount += 1; }\n`,
+    );
+
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "server.mjs"),
+      `
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as path from "node:path";
+import * as util from "node:util";
+import { exec } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import BetterSqlite from "better-sqlite3";
+import { Client as PgClient } from "pg";
+import { createPool as createMysqlPool } from "mysql2/promise";
+import { addItem, incStore } from "./add.mjs";
+import { listItems, getStore } from "./list.mjs";
+import { runLate } from "./late.mjs";
+
+const bdb = new BetterSqlite(":memory:");
+const pgClient = new PgClient({ host: "127.0.0.1", port: 5432, database: "esm_pg" });
+const mysqlPool = createMysqlPool({ host: "127.0.0.1", port: 3306, database: "esm_mysql" });
+const db = new DatabaseSync(path.join(process.cwd(), "view.db"));
+db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)");
+db.exec("CREATE VIEW IF NOT EXISTS active AS SELECT * FROM users");
+const insertUser = db.prepare("INSERT INTO users (name) VALUES (?)");
+const selectActive = db.prepare("SELECT * FROM active");
+
+const server = http.createServer(async (req, res) => {
+  if (req.url === "/esm-bsqlite") {
+    bdb.exec("INSERT INTO esm_users (id) VALUES (1)");
+    await pgClient.query("INSERT INTO esm_pg_orders (id) VALUES (1)");
+    await mysqlPool.execute("INSERT INTO esm_mysql_items (id) VALUES (1)");
+    res.writeHead(200);
+    res.end("ok");
+    return;
+  }
+  if (req.url === "/add") {
+    addItem();
+    res.writeHead(200);
+    res.end("added");
+    return;
+  }
+  if (req.url === "/list") {
+    res.writeHead(200);
+    res.end(String(listItems()));
+    return;
+  }
+  if (req.url === "/inc") {
+    incStore();
+    res.writeHead(200);
+    res.end("inc");
+    return;
+  }
+  if (req.url === "/get") {
+    res.writeHead(200);
+    res.end(String(getStore()));
+    return;
+  }
+  if (req.url === "/lazy" || req.url === "/lazy2") {
+    const mod = await import("./lazy.mjs");
+    res.writeHead(200);
+    res.end(String(mod.computeRate()));
+    return;
+  }
+  if (req.url === "/view-write") {
+    insertUser.run("alice");
+    res.writeHead(200);
+    res.end("ok");
+    return;
+  }
+  if (req.url === "/view-read") {
+    res.writeHead(200);
+    res.end(JSON.stringify(selectActive.all()));
+    return;
+  }
+  if (req.url === "/tx-batch") {
+    db.exec("BEGIN; INSERT INTO users (name) VALUES ('bob'); COMMIT");
+    res.writeHead(200);
+    res.end("ok");
+    return;
+  }
+  if (req.url === "/promisify") {
+    await util.promisify(setTimeout)(5);
+    const { stdout } = await util.promisify(exec)("echo hi");
+    const nativePath = fs.realpathSync.native(path.join(process.cwd(), "package.json"));
+    res.writeHead(200);
+    res.end(JSON.stringify({ stdout: stdout.trim(), hasNative: typeof nativePath === "string" }));
+    return;
+  }
+  if (req.url === "/slow-flush") {
+    await new Promise((r) => setTimeout(r, 80));
+    res.writeHead(200);
+    res.end("slow-done");
+    return;
+  }
+  if (req.url === "/delayed-body") {
+    let seen = "";
+    req.on("data", () => {
+      seen = fs.readFileSync(path.join(process.cwd(), "package.json"), "utf-8");
+    });
+    req.on("end", () => {
+      res.writeHead(200);
+      res.end(String(seen.length));
+    });
+    return;
+  }
+  if (req.url === "/late") {
+    setTimeout(() => runLate(), 50);
+    res.writeHead(200);
+    res.end("scheduled");
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+server.listen(0, "127.0.0.1", () => {
+  console.log("READY:" + server.address().port);
+});
+`,
+    );
+
+    const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+    try {
+      // #1: ESM better-sqlite3
+      await httpRequest(srv.port, {
+        path: "/esm-bsqlite",
+        headers: { "x-sfci-test-id": "t-bsqlite", "x-sfci-req-id": "r-bsqlite" },
+      });
+      // #3: imported mutable const propagation (/add -> /list)
+      await httpRequest(srv.port, {
+        path: "/add",
+        headers: { "x-sfci-test-id": "t-add", "x-sfci-req-id": "r-add" },
+      });
+      await httpRequest(srv.port, {
+        path: "/list",
+        headers: { "x-sfci-test-id": "t-list", "x-sfci-req-id": "r-list" },
+      });
+      // #2: object-literal singleton propagation (/inc -> /get)
+      await httpRequest(srv.port, {
+        path: "/inc",
+        headers: { "x-sfci-test-id": "t-inc", "x-sfci-req-id": "r-inc" },
+      });
+      await httpRequest(srv.port, {
+        path: "/get",
+        headers: { "x-sfci-test-id": "t-get", "x-sfci-req-id": "r-get" },
+      });
+      // #4: lazy import transitive const dependency (/lazy and /lazy2)
+      await httpRequest(srv.port, {
+        path: "/lazy",
+        headers: { "x-sfci-test-id": "t-lazy1", "x-sfci-req-id": "r-lazy1" },
+      });
+      await httpRequest(srv.port, {
+        path: "/lazy2",
+        headers: { "x-sfci-test-id": "t-lazy2", "x-sfci-req-id": "r-lazy2" },
+      });
+      // #7 & #20: SQLite view expansion and transaction batch order
+      await httpRequest(srv.port, {
+        path: "/view-write",
+        headers: { "x-sfci-test-id": "t-vw", "x-sfci-req-id": "r-vw" },
+      });
+      await httpRequest(srv.port, {
+        path: "/view-read",
+        headers: { "x-sfci-test-id": "t-vr", "x-sfci-req-id": "r-vr" },
+      });
+      await httpRequest(srv.port, {
+        path: "/tx-batch",
+        headers: { "x-sfci-test-id": "t-txb", "x-sfci-req-id": "r-txb" },
+      });
+      // #12: promisify(setTimeout), promisify(exec), fs.realpathSync.native
+      const promRes = await httpRequest(srv.port, {
+        path: "/promisify",
+        headers: { "x-sfci-test-id": "t-prom", "x-sfci-req-id": "r-prom" },
+      });
+      assert.deepEqual(JSON.parse(promRes.body), { stdout: "hi", hasNative: true });
+
+      // #15: mid-flight HEAD /__sfci_flush while /slow-flush is running
+      const slowP = httpRequest(srv.port, {
+        path: "/slow-flush",
+        headers: { "x-sfci-test-id": "t-slow", "x-sfci-req-id": "r-slow" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(
+        (await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" })).status,
+        204,
+      );
+      await slowP;
+
+      // #17: Node 24 delayed POST body (flushHeaders then end 100ms later)
+      const bodyLen = await new Promise<string>((resolve, reject) => {
+        const req = NodeHttp.request(
+          {
+            host: "127.0.0.1",
+            port: srv.port,
+            method: "POST",
+            path: "/delayed-body",
+            headers: { "x-sfci-test-id": "t-body", "x-sfci-req-id": "r-body" },
+          },
+          (res) => {
+            let out = "";
+            res.on("data", (c: Buffer) => {
+              out += c.toString("utf-8");
+            });
+            res.on("end", () => resolve(out));
+          },
+        );
+        req.on("error", reject);
+        req.flushHeaders();
+        setTimeout(() => req.end("hi"), 100);
+      });
+      assert.ok(Number(bodyLen) > 0);
+
+      // #9: late post-response timer fires WHILE /slow-flush is concurrently in flight
+      const concurrentSlow = httpRequest(srv.port, {
+        path: "/slow-flush",
+        headers: { "x-sfci-test-id": "t-slow2", "x-sfci-req-id": "r-slow2" },
+      });
+      await httpRequest(srv.port, {
+        path: "/late",
+        headers: { "x-sfci-test-id": "t-late", "x-sfci-req-id": "r-late" },
+      });
+      await concurrentSlow;
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(
+        (await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" })).status,
+        204,
+      );
+      await srv.killAndWait("SIGKILL");
+
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      assert.deepEqual(col.truncatedFiles, []);
+      const reqSpans = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+
+      // #1 assertion: ESM better-sqlite3, pg, and mysql2/promise all wrapped
+      const bsqlSpan = reqSpans.find((s) => s.testToken === "t-bsqlite");
+      assert.ok(
+        bsqlSpan?.dbWrites?.some((w) => w.endsWith("::esm_users")),
+        `ESM better-sqlite3 write missing: ${JSON.stringify(bsqlSpan)}`,
+      );
+      assert.ok(
+        bsqlSpan?.dbWrites?.some((w) => w.endsWith("::esm_pg_orders")),
+        `ESM pg write missing: ${JSON.stringify(bsqlSpan)}`,
+      );
+      assert.ok(
+        bsqlSpan?.dbWrites?.some((w) => w.endsWith("::esm_mysql_items")),
+        `ESM mysql2/promise write missing: ${JSON.stringify(bsqlSpan)}`,
+      );
+
+      // #3 assertion
+      const listSpan = reqSpans.find((s) => s.testToken === "t-list");
+      assert.ok(
+        listSpan?.functions?.includes("validate.mjs::validate"),
+        `/list must inherit validate.mjs::validate via state.mjs: ${JSON.stringify(listSpan?.functions)}`,
+      );
+
+      // #2 assertion
+      const getSpan = reqSpans.find((s) => s.testToken === "t-get");
+      assert.ok(
+        getSpan?.functions?.includes("validate.mjs::validate"),
+        `/get must inherit validate.mjs::validate via object singleton store: ${JSON.stringify(getSpan?.functions)}`,
+      );
+
+      // #4 assertion
+      const lazy2Span = reqSpans.find((s) => s.testToken === "t-lazy2");
+      assert.ok(
+        lazy2Span?.modules?.includes("rate.mjs"),
+        `/lazy2 must include rate.mjs: ${JSON.stringify(lazy2Span?.modules)}`,
+      );
+
+      // #7 assertion
+      const vrSpan = reqSpans.find((s) => s.testToken === "t-vr");
+      assert.ok(
+        vrSpan?.dbReads?.some((r) => r.endsWith("::users")),
+        `SQLite view read must expand to base table users: ${JSON.stringify(vrSpan?.dbReads)}`,
+      );
+
+      // #20 assertion
+      const txbSpan = reqSpans.find((s) => s.testToken === "t-txb");
+      assert.ok(
+        txbSpan?.dbWrites?.some((w) => w.endsWith("::users")),
+        `BEGIN; INSERT; COMMIT batch must emit write on users: ${JSON.stringify(txbSpan?.dbWrites)}`,
+      );
+
+      // #12 assertion: promisify(exec) still taints subprocess
+      const promSpan = reqSpans.find((s) => s.testToken === "t-prom");
+      assert.equal(promSpan?.unskippable, true);
+      assert.equal(promSpan?.unskippableReason, "subprocess");
+
+      // #15 assertion: mid-flight flush must NOT emit completed:false for /slow-flush
+      const slowSpans = reqSpans.filter((s) => s.testToken === "t-slow");
+      assert.equal(slowSpans.length, 1);
+      assert.equal(slowSpans[0]?.completed, true);
+
+      // #17 assertion: delayed POST body fs.readFileSync must land on tagged server_request
+      const bodySpan = reqSpans.find((s) => s.testToken === "t-body");
+      assert.ok(
+        bodySpan?.assets?.includes("package.json"),
+        `delayed POST body read missing from server_request: ${JSON.stringify(bodySpan?.assets)}`,
+      );
+
+      // #9 assertion: late post-response timer must emit mutating background_frame with late.mjs
+      const bgFrames = col.spans.filter((s) => s.kind === "background_frame");
+      assert.ok(
+        bgFrames.some(
+          (f) => f.hasRepoCode && f.mutatesState === true && f.modules?.includes("late.mjs"),
+        ),
+        `late post-response timer must drain into background_frame: ${JSON.stringify(bgFrames)}`,
       );
     } finally {
       await srv.killAndWait("SIGKILL");

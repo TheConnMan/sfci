@@ -112,14 +112,14 @@ export function utf8ToUtf16Offset(code: string, utf8Offset: number): number {
   return i;
 }
 
-interface IndexedSymbolSpan {
+export interface IndexedSymbolSpan {
   name: string;
   start: number;
   end: number;
   isClassInitializer: boolean;
 }
 
-function collectSymbolSpans(program: unknown): IndexedSymbolSpan[] {
+export function collectSymbolSpans(program: unknown): IndexedSymbolSpan[] {
   const spans: IndexedSymbolSpan[] = [];
   const rawBody = isRecord(program) && Array.isArray(program["body"]) ? program["body"] : [];
 

@@ -10,11 +10,11 @@ import type {
 import { PythonAstHasher } from "../python/py-hasher-port.ts";
 import { RustAstHasher } from "../rust/rust-hasher.ts";
 import { OxcAstHasher } from "../ts/oxc-hasher.ts";
-import { computePlaywrightConfigFingerprint } from "../ts/playwright-runner.ts";
 import { computeVitestConfigFingerprint } from "../ts/vitest-runner.ts";
 import { GitVcsAdapter } from "../vcs/git-vcs.ts";
 import {
   AMBIENT_ENV_SENTINEL,
+  computePlaywrightConfigFingerprint,
   hashDirListing,
   hashRawFile,
   hmacEnvValue,

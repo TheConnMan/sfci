@@ -43,11 +43,15 @@ import {
 import { NdjsonTraceCollector } from "../e2e/trace-collector.ts";
 import {
   collectGlobalFileHashes,
+  computePlaywrightConfigFingerprint,
+  findPlaywrightConfig,
   generateEnvHmacKey,
   hashDirListing,
   hashRawFile,
+  hasPlaywrightConfig,
   hmacEnvValue,
   hmacKeyFingerprint,
+  PLAYWRIGHT_CONFIG_CANDIDATES,
   resolveEnvValueForHmac,
 } from "../shared/crypto.ts";
 import { isRecord } from "../shared/node-io-hooks.ts";
@@ -70,14 +74,12 @@ const SFCI_ROOT = NodePath.resolve(THIS_DIR, "../../..");
 const PW_PRELOAD_SCRIPT = NodePath.join(THIS_DIR, "playwright-preload.ts");
 const NODE_SERVER_PRELOAD_SCRIPT = NodePath.resolve(THIS_DIR, "../e2e/node-server-preload.ts");
 
-export const PLAYWRIGHT_CONFIG_CANDIDATES = [
-  "playwright.config.ts",
-  "playwright.config.js",
-  "playwright.config.mjs",
-  "playwright.config.mts",
-  "playwright.config.cjs",
-  "playwright.config.cts",
-] as const;
+export {
+  computePlaywrightConfigFingerprint,
+  findPlaywrightConfig,
+  hasPlaywrightConfig,
+  PLAYWRIGHT_CONFIG_CANDIDATES,
+};
 
 const PLAYWRIGHT_GLOBAL_FILES = [
   "package.json",
@@ -169,45 +171,6 @@ export class PlaywrightTestFailureError extends Error {
     this.totalCount = totalCount;
     this.failedCount = failedCount;
   }
-}
-
-export function hasPlaywrightConfig(scopeRoot: string): boolean {
-  const absScope = NodePath.resolve(scopeRoot);
-  for (const name of PLAYWRIGHT_CONFIG_CANDIDATES) {
-    if (NodeFS.existsSync(NodePath.join(absScope, name))) return true;
-  }
-  return false;
-}
-
-export function findPlaywrightConfig(
-  scopeRoot: string,
-  explicitConfig?: string,
-): string | undefined {
-  const absScope = NodePath.resolve(scopeRoot);
-  if (explicitConfig) return NodePath.resolve(absScope, explicitConfig);
-  let cur = absScope;
-  while (true) {
-    for (const name of PLAYWRIGHT_CONFIG_CANDIDATES) {
-      const full = NodePath.join(cur, name);
-      if (NodeFS.existsSync(full)) return full;
-    }
-    if (NodeFS.existsSync(NodePath.join(cur, ".git"))) break;
-    const parent = NodePath.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-  return undefined;
-}
-
-export function computePlaywrightConfigFingerprint(
-  scopeRoot: string,
-  explicitConfig?: string,
-): string {
-  const absScope = NodePath.resolve(scopeRoot);
-  const resolved = findPlaywrightConfig(absScope, explicitConfig);
-  if (!resolved) return explicitConfig ? `missing:${explicitConfig}` : "default";
-  const rel = NodePath.relative(absScope, resolved).replaceAll("\\", "/");
-  return `${rel}:${hashRawFile(resolved)}`;
 }
 
 export function resolvePlaywrightCommand(scopeRoot: string): PlaywrightCommand {

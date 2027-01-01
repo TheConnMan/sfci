@@ -1319,6 +1319,12 @@ def run_ts_e2e_cases() -> int:
             'import { handleWsMessage } from "./ws_handler.mjs";\n'
             "const PORT = Number(process.env.PORT);\n"
             "let sawTidInReqUrl = false;\n"
+            "function recordTidLeak(url) {\n"
+            '  if (String(url || "").includes("__sfci_tid")) sawTidInReqUrl = true;\n'
+            "}\n"
+            "function readLeakFlag() {\n"
+            "  return String(sawTidInReqUrl);\n"
+            "}\n"
             "function encodeTextFrame(str) {\n"
             '  const payload = Buffer.from(str, "utf-8");\n'
             "  const header = Buffer.from([0x81, payload.length]);\n"
@@ -1335,11 +1341,14 @@ def run_ts_e2e_cases() -> int:
             '    res.writeHead(200, { "Content-Type": "text/html" });\n'
             '    return res.end("<!doctype html><body><div id=\'out\'>other-ok</div></body>");\n'
             "  }\n"
-            '  res.writeHead(200, { "Content-Type": "text/plain" });\n'
-            '  res.end(String(sawTidInReqUrl));\n'
+            '  if (p === "/check-leak") {\n'
+            '    res.writeHead(200, { "Content-Type": "text/plain" });\n'
+            "    return res.end(readLeakFlag());\n"
+            "  }\n"
+            '  res.writeHead(404); res.end("not found");\n'
             "});\n"
             'server.on("upgrade", (req, socket) => {\n'
-            '  if ((req.url || "").includes("__sfci_tid")) sawTidInReqUrl = true;\n'
+            "  recordTidLeak(req.url);\n"
             '  const key = req.headers["sec-websocket-key"];\n'
             '  const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");\n'
             '  socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + accept + "\\r\\n\\r\\n");\n'
@@ -1382,7 +1391,8 @@ def run_ts_e2e_cases() -> int:
             encoding="utf-8",
         )
         (r / "playwright.config.ts").write_text(
-            _pw_config_ts(port, f"PORT={port} node server/app.mjs"), encoding="utf-8"
+            _pw_config_ts(port, f"PORT={port} node server/app.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
         )
         _link_playwright_node_modules(r)
         _init_git(r)

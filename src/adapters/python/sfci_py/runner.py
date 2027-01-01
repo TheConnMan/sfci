@@ -101,6 +101,7 @@ IGNORED_ENV_KEYS = {
     "UV_USE_IO_URING",
     # Ephemeral per-job GitHub Actions file-command paths probed internally by
     # Playwright/tools; never ignore repo-facing CI metadata like GITHUB_BASE_REF.
+    "GITHUB_ARTIFACTS",
     "GITHUB_OUTPUT",
     "GITHUB_ENV",
     "GITHUB_PATH",

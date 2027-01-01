@@ -1515,6 +1515,10 @@ function runStandaloneTsCouncil4Cases(): number {
         `import { statSync } from "node:fs";\nimport * as p from "node:path";\nimport { expect, test } from "vitest";\ntest("statSync size", () => { expect(statSync(p.resolve(import.meta.dirname, "plugins/sz.mjs")).size).toBe(${szBytes}); });\n`,
       );
       NodeFS.writeFileSync(
+        NodePath.join(dir, "stat_promisify.test.ts"),
+        `import { stat } from "node:fs";\nimport * as p from "node:path";\nimport { promisify } from "node:util";\nimport { expect, test } from "vitest";\nconst statAsync = promisify(stat);\ntest("promisify stat size", async () => { const st = await statAsync(p.resolve(import.meta.dirname, "plugins/sz.mjs")); expect(st.size).toBe(${szBytes}); });\n`,
+      );
+      NodeFS.writeFileSync(
         NodePath.join(dir, "importer.test.ts"),
         `import { expect, test } from "vitest";\nimport { pluginTag } from "./plugins/sz.mjs";\ntest("imports sz", () => { expect(pluginTag).toBe("v1"); });\n`,
       );
@@ -1531,8 +1535,10 @@ function runStandaloneTsCouncil4Cases(): number {
       };
       const szIdx = raw.stringTable.indexOf("plugins/sz.mjs");
       const tStat = raw.tests.find((t) => t.id.includes("stat_size.test.ts"));
+      const tProm = raw.tests.find((t) => t.id.includes("stat_promisify.test.ts"));
       const tImp = raw.tests.find((t) => t.id.includes("importer.test.ts"));
       const statHasAsset = szIdx >= 0 && (tStat?.assets.includes(szIdx) ?? false);
+      const promHasAsset = szIdx >= 0 && (tProm?.assets.includes(szIdx) ?? false);
       const impNoAsset = szIdx < 0 || !(tImp?.assets.includes(szIdx) ?? false);
 
       NodeFS.writeFileSync(NodePath.join(dir, "plugins/sz.mjs"), `${szSrc}// size changed\n`);
@@ -1542,14 +1548,15 @@ function runStandaloneTsCouncil4Cases(): number {
       report(
         rec.exitCode === 0 &&
           statHasAsset &&
+          promHasAsset &&
           impNoAsset &&
-          gt.failedIds.size > 0 &&
+          gt.failedIds.size >= 2 &&
           sel.exitCode !== 0 &&
           sel.outputs["run-all"] === "false" &&
           [...gt.failedIds].every((id) => sel.failedIds.has(id)) &&
           skippedUnrelated,
-        "TS50. Vitest MASKED recordStat on .mjs file (statSync size regression)",
-        `statHasAsset=${statHasAsset} impNoAsset=${impNoAsset} skippedUnrelated=${skippedUnrelated} gt=${JSON.stringify([...gt.failedIds])} sel=${JSON.stringify([...sel.failedIds])} out=${JSON.stringify(sel.outputs)}\n${sel.logs}`,
+        "TS50. Vitest MASKED recordStat on .mjs file (statSync + promisify(fs.stat) size regression)",
+        `statHasAsset=${statHasAsset} promHasAsset=${promHasAsset} impNoAsset=${impNoAsset} skippedUnrelated=${skippedUnrelated} gt=${JSON.stringify([...gt.failedIds])} sel=${JSON.stringify([...sel.failedIds])} out=${JSON.stringify(sel.outputs)}\n${sel.logs}`,
       );
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
@@ -1570,6 +1577,10 @@ function runStandaloneTsCouncil4Cases(): number {
         `import assert from "node:assert/strict";\nimport { statSync } from "node:fs";\nimport * as p from "node:path";\nimport { test } from "node:test";\ntest("statSync size", () => { assert.equal(statSync(p.resolve(import.meta.dirname, "plugins/sz.mjs")).size, ${szBytes}); });\n`,
       );
       NodeFS.writeFileSync(
+        NodePath.join(dir, "stat_promisify.test.ts"),
+        `import assert from "node:assert/strict";\nimport { stat } from "node:fs";\nimport * as p from "node:path";\nimport { test } from "node:test";\nimport { promisify } from "node:util";\nconst statAsync = promisify(stat);\ntest("promisify stat size", async () => { const st = await statAsync(p.resolve(import.meta.dirname, "plugins/sz.mjs")); assert.equal(st.size, ${szBytes}); });\n`,
+      );
+      NodeFS.writeFileSync(
         NodePath.join(dir, "importer.test.ts"),
         `import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { pluginTag } from "./plugins/sz.mjs";\ntest("imports sz", () => { assert.equal(pluginTag, "v1"); });\n`,
       );
@@ -1586,26 +1597,36 @@ function runStandaloneTsCouncil4Cases(): number {
       };
       const szIdx = raw.stringTable.indexOf("plugins/sz.mjs");
       const tStat = raw.tests.find((t) => t.id.includes("stat_size.test.ts"));
+      const tProm = raw.tests.find((t) => t.id.includes("stat_promisify.test.ts"));
       const tImp = raw.tests.find((t) => t.id.includes("importer.test.ts"));
       const statHasAsset = szIdx >= 0 && (tStat?.assets.includes(szIdx) ?? false);
+      const promHasAsset = szIdx >= 0 && (tProm?.assets.includes(szIdx) ?? false);
       const impNoAsset = szIdx < 0 || !(tImp?.assets.includes(szIdx) ?? false);
 
       NodeFS.writeFileSync(NodePath.join(dir, "plugins/sz.mjs"), `${szSrc}// size changed\n`);
-      const gt = spawnSync("node", ["--test", "stat_size.test.ts", "importer.test.ts", "unrelated.test.ts"], {
-        cwd: dir,
-        encoding: "utf-8",
-      });
+      const gt = spawnSync(
+        "node",
+        ["--test", "stat_size.test.ts", "stat_promisify.test.ts", "importer.test.ts", "unrelated.test.ts"],
+        {
+          cwd: dir,
+          encoding: "utf-8",
+        },
+      );
       const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      const ranBothStat =
+        sel.logs.includes("stat_size.test.ts") && sel.logs.includes("stat_promisify.test.ts");
       report(
         rec.exitCode === 0 &&
           statHasAsset &&
+          promHasAsset &&
           impNoAsset &&
           (gt.status ?? 0) !== 0 &&
           sel.exitCode !== 0 &&
           sel.outputs["run-all"] === "false" &&
+          ranBothStat &&
           Number(sel.outputs["skipped-tests"] ?? 0) >= 1,
-        "TS51. node-test MASKED recordStat on .mjs file (statSync size regression)",
-        `statHasAsset=${statHasAsset} impNoAsset=${impNoAsset} gtStatus=${gt.status} selStatus=${sel.exitCode} out=${JSON.stringify(sel.outputs)}\n${sel.logs}`,
+        "TS51. node-test MASKED recordStat on .mjs file (statSync + promisify(fs.stat) size regression)",
+        `statHasAsset=${statHasAsset} promHasAsset=${promHasAsset} impNoAsset=${impNoAsset} ranBothStat=${ranBothStat} gtStatus=${gt.status} selStatus=${sel.exitCode} out=${JSON.stringify(sel.outputs)}\n${sel.logs}`,
       );
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });

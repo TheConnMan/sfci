@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-20-case adversarial TypeScript/Node @playwright/test E2E battle-test gauntlet.
+21-case adversarial TypeScript/Node @playwright/test E2E battle-test gauntlet.
 
 Every case drives the REAL shipping path:
   `node src/action-entry.ts` -> `playwright-runner.ts` -> `playwright-preload.ts` /

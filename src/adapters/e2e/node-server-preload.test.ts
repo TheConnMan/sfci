@@ -5320,9 +5320,17 @@ srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import util from "node:util";
+const statAsync = util.promisify(fs.stat);
 const srv = http.createServer(async (req, res) => {
   if (req.url === "/stat-mjs") {
     const st = fs.statSync(path.resolve("plugins/sz.mjs"));
+    res.writeHead(200);
+    res.end(String(st.size));
+    return;
+  }
+  if (req.url === "/stat-promisify") {
+    const st = await statAsync(path.resolve("plugins/sz.mjs"));
     res.writeHead(200);
     res.end(String(st.size));
     return;
@@ -5354,6 +5362,7 @@ srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
       try {
         for (const [ep, tid] of [
           ["/stat-mjs", "t-stat-mjs"],
+          ["/stat-promisify", "t-stat-promisify"],
           ["/exists-ts", "t-exists-ts"],
           ["/access-mjs", "t-access-mjs"],
           ["/import-only", "t-import-only"],
@@ -5370,12 +5379,17 @@ srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
       const col = new NdjsonTraceCollector().load(collectorDir);
       const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
       const statMjs = reqs.find((s) => s.testToken === "t-stat-mjs");
+      const statPromisify = reqs.find((s) => s.testToken === "t-stat-promisify");
       const existsTs = reqs.find((s) => s.testToken === "t-exists-ts");
       const accessMjs = reqs.find((s) => s.testToken === "t-access-mjs");
       const importOnly = reqs.find((s) => s.testToken === "t-import-only");
       assert.ok(
         statMjs?.assets?.includes("plugins/sz.mjs"),
         `statMjs=${JSON.stringify(statMjs?.assets)}`,
+      );
+      assert.ok(
+        statPromisify?.assets?.includes("plugins/sz.mjs"),
+        `statPromisify=${JSON.stringify(statPromisify?.assets)}`,
       );
       assert.ok(
         existsTs?.assets?.includes("plugins/helper.ts"),

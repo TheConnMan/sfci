@@ -819,13 +819,18 @@ function installVitestRuntime(shardDir: string): VitestRuntime {
     for (const line of stack.split("\n").slice(2, 25)) {
       if (line.includes("vitest-setup.ts")) continue;
       if (
-        /^\s*at\s+(?:Object|Reflect|JSON|Function)\.[A-Za-z0-9_$]+\s+\(<anonymous>\)$/.test(line)
+        /^\s*at\s+(?:(?:Object|Reflect|JSON|Function)\.[A-Za-z0-9_$]+|new\s+Promise)\s+\(<anonymous>\)$/.test(
+          line,
+        )
       ) {
         continue;
       }
       if (line.includes("node_modules")) return false;
       const framePath = extractFramePath(line);
       if (!framePath) return false;
+      if (framePath === "node:internal/util" || framePath === "internal/util") {
+        continue;
+      }
       if (framePath.startsWith("node:") || framePath.startsWith("internal/")) {
         return false;
       }

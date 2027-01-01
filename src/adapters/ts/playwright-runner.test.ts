@@ -23,6 +23,7 @@ import {
   buildPreloadNodeOptions,
   type CdpOwner,
   canonicalPlaywrightTestId,
+  computeScriptSourceHash,
   flattenV8ExecutedRanges,
   injectRemoteDebuggingArgs,
   isLoopbackHost,
@@ -39,6 +40,7 @@ import {
   forwardFilterFlags,
   hasDynamicSubsetPlaywrightFlag,
   hasPlaywrightConfig,
+  mergeSerializedBuckets,
   parsePlaywrightJsonReport,
   recordPlaywrightGraph,
   resolveBrowserScriptCoverage,
@@ -5284,6 +5286,698 @@ http.createServer((req, res) => {
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
       NodeFS.rmSync(extSrvDir, { recursive: true, force: true });
+    }
+  });
+
+  it("injects __sfci_tid on separate WebSocket server, attributes mapped inline <script> in HTML, and keeps Cache-Control:max-age repeat fetch skippable", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-cdp-domains-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/assets"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/.vite"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "cdp-domains-app", type: "module" }),
+      );
+
+      // Build minified bundle with external .map, then inline the bundle into HTML with sourceMappingURL
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/inline-fmt.ts"),
+        'export function inlineFmt(x: string): string { return "INLINE:" + x; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/inline-entry.ts"),
+        'import { inlineFmt } from "./inline-fmt.ts";\n' +
+          'const el = document.getElementById("inline-out");\n' +
+          'if (el) el.textContent = inlineFmt("ok");\n',
+      );
+      const esbuildBin = NodePath.join(installedPwNodeModules, ".bin/esbuild");
+      const build = spawnSync(
+        esbuildBin,
+        [
+          "src/inline-entry.ts",
+          "--bundle",
+          "--minify",
+          "--sourcemap=external",
+          "--format=iife",
+          "--outfile=dist/assets/inline-app.js",
+        ],
+        { cwd: dir, encoding: "utf-8" },
+      );
+      assert.equal(build.status, 0, `esbuild failed: ${build.stderr}`);
+      const inlineBundle = NodeFS.readFileSync(
+        NodePath.join(dir, "dist/assets/inline-app.js"),
+        "utf-8",
+      ).trim();
+
+      // Separate backend WS module + server 2 (WS) + server 1 (HTTP)
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/ws-reply.mjs"),
+        'export function wsReply(msg) { return "WS:" + msg; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/api-handler.mjs"),
+        "export function apiPayload() { return JSON.stringify({ value: 7 }); }\n",
+      );
+      const httpPort = await allocateFreePort();
+      const wsPort = await allocateFreePort();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server-ws.mjs"),
+        `import crypto from "node:crypto";
+import http from "node:http";
+import { wsReply } from "./src/ws-reply.mjs";
+const WS_PORT = Number(process.env.WS_PORT);
+const srv = http.createServer((req, res) => {
+  res.writeHead(200);
+  res.end("ws-ok");
+});
+srv.on("upgrade", (req, socket) => {
+  const key = req.headers["sec-websocket-key"] || "";
+  const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  socket.write(
+    "HTTP/1.1 101 Switching Protocols\\r\\n" +
+      "Upgrade: websocket\\r\\n" +
+      "Connection: Upgrade\\r\\n" +
+      "Sec-WebSocket-Accept: " + accept + "\\r\\n\\r\\n"
+  );
+  socket.on("data", (buf) => {
+    if (buf.length < 2) return;
+    const opcode = buf[0] & 0x0f;
+    if (opcode === 0x8) { socket.end(); return; }
+    if (opcode !== 0x1) return;
+    const masked = (buf[1] & 0x80) !== 0;
+    const len = buf[1] & 0x7f;
+    let off = 2;
+    const mask = masked ? buf.subarray(off, off + 4) : null;
+    if (masked) off += 4;
+    const data = Buffer.from(buf.subarray(off, off + len));
+    if (mask) for (let i = 0; i < data.length; i++) data[i] ^= mask[i & 3];
+    const reply = Buffer.from(wsReply(data.toString("utf-8")), "utf-8");
+    const frame = Buffer.concat([Buffer.from([0x81, reply.length]), reply]);
+    socket.write(frame);
+  });
+});
+srv.listen(WS_PORT, "127.0.0.1");
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server-http.mjs"),
+        `import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { apiPayload } from "./src/api-handler.mjs";
+const PORT = Number(process.env.PORT);
+const WS_PORT = Number(process.env.WS_PORT);
+const INLINE_CODE = ${JSON.stringify(inlineBundle)};
+http.createServer((req, res) => {
+  const p = (req.url || "/").split("?")[0];
+  if (p === "/health") { res.writeHead(200); return res.end("ok"); }
+  if (p === "/ws-page") {
+    res.writeHead(200, { "content-type": "text/html" });
+    return res.end(
+      "<!doctype html><body><div id='ws-out'></div><script>" +
+      "const ws = new WebSocket('ws://127.0.0.1:" + WS_PORT + "/ws');" +
+      "ws.onopen = () => ws.send('hello');" +
+      "ws.onmessage = (e) => { document.getElementById('ws-out').textContent = e.data; ws.close(); };" +
+      "</script></body>"
+    );
+  }
+  if (p === "/inline-page") {
+    res.writeHead(200, { "content-type": "text/html" });
+    return res.end(
+      "<!doctype html><body><div id='inline-out'></div><script>" +
+      INLINE_CODE + "\\n//# sourceMappingURL=/assets/inline-app.js.map\\n</script></body>"
+    );
+  }
+  if (p === "/assets/inline-app.js.map") {
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(fs.readFileSync(path.resolve("dist/assets/inline-app.js.map")));
+  }
+  if (p === "/cache-page") {
+    res.writeHead(200, { "content-type": "text/html" });
+    return res.end("<!doctype html><body><div id='c-out'>ready</div></body>");
+  }
+  if (p === "/api/cached") {
+    res.writeHead(200, {
+      "content-type": "application/json",
+      "cache-control": "public, max-age=600",
+    });
+    return res.end(apiPayload());
+  }
+  res.writeHead(404);
+  res.end("404");
+}).listen(PORT, "127.0.0.1");
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  fullyParallel: false,
+  webServer: [
+    {
+      command: "WS_PORT=${wsPort} node server-ws.mjs",
+      url: "http://127.0.0.1:${wsPort}/",
+      reuseExistingServer: false,
+    },
+    {
+      command: "PORT=${httpPort} WS_PORT=${wsPort} node server-http.mjs",
+      url: "http://127.0.0.1:${httpPort}/health",
+      reuseExistingServer: false,
+    },
+  ],
+  use: { baseURL: "http://127.0.0.1:${httpPort}", browserName: "chromium" },
+};
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/cdp-domains.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+
+test("separate WS server receives __sfci_tid and attributes wsReply", async ({ page }) => {
+  await page.goto("/ws-page");
+  await expect(page.locator("#ws-out")).toHaveText("WS:hello");
+});
+
+test("inlined minified script inside HTML resolves external sourceMappingURL", async ({ page }) => {
+  await page.goto("/inline-page");
+  await expect(page.locator("#inline-out")).toHaveText("INLINE:ok");
+});
+
+test("repeat fetch with Cache-Control max-age=600 stays skippable", async ({ page }) => {
+  await page.goto("/cache-page");
+  const vals = await page.evaluate(async () => {
+    const a = await fetch("/api/cached").then((r) => r.json());
+    const b = await fetch("/api/cached").then((r) => r.json());
+    return [a.value, b.value];
+  });
+  expect(vals).toEqual([7, 7]);
+});
+`,
+      );
+      commitAll(dir, "init cdp domains regression");
+
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      await recordPlaywrightGraph(dir, graphPath);
+      const graph = new JsonGraphStore().load(graphPath);
+      assert.ok(graph);
+      assert.equal(graph.tests.length, 3);
+      for (const t of graph.tests) {
+        assert.equal(t.unskippable, false, `${t.name} must stay skippable: ${JSON.stringify(t)}`);
+      }
+      const wsTest = graph.tests.find((t) => t.name.includes("separate WS server"));
+      const inlineTest = graph.tests.find((t) => t.name.includes("inlined minified script"));
+      const cacheTest = graph.tests.find((t) => t.name.includes("Cache-Control"));
+      assert.ok(wsTest && inlineTest && cacheTest);
+
+      assert.ok(
+        wsTest.functions.includes("src/ws-reply.mjs::wsReply"),
+        `WS test must attribute src/ws-reply.mjs::wsReply, got ${JSON.stringify(wsTest.functions)}`,
+      );
+      assert.equal(
+        inlineTest.functions.includes("src/ws-reply.mjs::wsReply"),
+        false,
+        "non-WS test must not be smeared with wsReply",
+      );
+      assert.ok(
+        inlineTest.functions.includes("src/inline-fmt.ts::inlineFmt"),
+        `inline <script> test must attribute src/inline-fmt.ts::inlineFmt, got ${JSON.stringify(inlineTest.functions)}`,
+      );
+      assert.ok(
+        cacheTest.functions.includes("src/api-handler.mjs::apiPayload"),
+        `cached fetch test must attribute apiPayload, got ${JSON.stringify(cacheTest.functions)}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves vite.config.ts env, fs, and taint reads during vite preview resolveConfig while ignoring third-party plugin route scans", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-vite-preview-cfg-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.mkdirSync(NodePath.join(dir, "node_modules"), { recursive: true });
+      for (const entry of NodeFS.readdirSync(installedPwNodeModules)) {
+        NodeFS.symlinkSync(
+          NodePath.join(installedPwNodeModules, entry),
+          NodePath.join(dir, "node_modules", entry),
+        );
+      }
+      // Fake third-party plugin inside node_modules scanning src/routes/** during configResolved
+      NodeFS.mkdirSync(NodePath.join(dir, "node_modules/fake-route-scanner"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "node_modules/fake-route-scanner/package.json"),
+        JSON.stringify({ name: "fake-route-scanner", type: "module", main: "index.js" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "node_modules/fake-route-scanner/index.js"),
+        `import fs from "node:fs";
+import path from "node:path";
+export function fakeRouteScanner() {
+  return {
+    name: "fake-route-scanner",
+    configResolved(cfg) {
+      const routesDir = path.join(cfg.root, "src/routes");
+      if (fs.existsSync(routesDir)) {
+        for (const f of fs.readdirSync(routesDir)) {
+          fs.readFileSync(path.join(routesDir, f), "utf-8");
+        }
+      }
+    },
+  };
+}
+`,
+      );
+
+      NodeFS.mkdirSync(NodePath.join(dir, "src/routes"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "content"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "vite-preview-cfg-app", type: "module" }),
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "banner.json"), '{"banner":"HELLO-BANNER"}\n');
+      NodeFS.writeFileSync(NodePath.join(dir, "content/hello.md"), "# Hello Markdown\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/routes/unused-leaf.ts"),
+        "export const LEAF = 'unused';\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/main.ts"),
+        'Promise.all([fetch("/api/hello").then(r => r.text()), fetch("/api/banner").then(r => r.text())]).then(([h, b]) => { document.getElementById("out")!.textContent = h + "|" + b; });\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "index.html"),
+        '<!doctype html><html><body><div id="out"></div><script type="module" src="/src/main.ts"></script></body></html>\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vite.config.ts"),
+        `import fs from "node:fs";
+import path from "node:path";
+import { defineConfig } from "vite";
+import { fakeRouteScanner } from "fake-route-scanner";
+
+const greeting = process.env.APP_GREETING || "default-hi";
+let bannerVal = "";
+
+export default defineConfig({
+  build: { sourcemap: true, manifest: true },
+  plugins: [
+    fakeRouteScanner(),
+    {
+      name: "repo-config-plugin",
+      configResolved(cfg) {
+        const bannerRaw = fs.readFileSync(path.join(cfg.root, "banner.json"), "utf-8");
+        const mdRaw = fs.readFileSync(path.join(cfg.root, "content/hello.md"), "utf-8");
+        bannerVal = JSON.parse(bannerRaw).banner + ":" + mdRaw.trim();
+      },
+      configurePreviewServer(server) {
+        server.middlewares.use((req, res, next) => {
+          if (req.url === "/api/hello") {
+            res.setHeader("content-type", "text/plain");
+            res.end(greeting);
+            return;
+          }
+          if (req.url === "/api/banner") {
+            res.setHeader("content-type", "text/plain");
+            res.end(bannerVal);
+            return;
+          }
+          next();
+        });
+      },
+    },
+  ],
+});
+`,
+      );
+
+      const viteBin = NodePath.join(dir, "node_modules/.bin/vite");
+      const buildRes = spawnSync(viteBin, ["build"], { cwd: dir, encoding: "utf-8" });
+      assert.equal(buildRes.status, 0, `vite build failed: ${buildRes.stderr}`);
+
+      const port = await allocateFreePort();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  fullyParallel: false,
+  webServer: {
+    command: "APP_GREETING=hi-from-env ./node_modules/.bin/vite preview --host 127.0.0.1 --port ${port} --strictPort",
+    url: "http://127.0.0.1:${port}/",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/preview.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("serves config env and configResolved assets", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#out")).toHaveText("hi-from-env|HELLO-BANNER:# Hello Markdown");
+});
+`,
+      );
+      commitAll(dir, "init vite preview config test");
+
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      await recordPlaywrightGraph(dir, graphPath);
+      const graph = new JsonGraphStore().load(graphPath);
+      assert.ok(graph);
+      assert.equal(graph.tests.length, 1);
+      const t = graph.tests[0];
+      assert.ok(t);
+      assert.equal(t.unskippable, false, `expected skippable test, got ${JSON.stringify(t)}`);
+      assert.ok(
+        t.envKeys.includes("APP_GREETING"),
+        `expected APP_GREETING in envKeys, got ${JSON.stringify(t.envKeys)}`,
+      );
+      assert.ok(
+        t.assets.includes("banner.json"),
+        `expected banner.json in assets, got ${JSON.stringify(t.assets)}`,
+      );
+      assert.ok(
+        t.assets.includes("content/hello.md"),
+        `expected content/hello.md in assets, got ${JSON.stringify(t.assets)}`,
+      );
+      assert.equal(
+        t.assets.includes("src/routes/unused-leaf.ts"),
+        false,
+        `third-party plugin route scan must NOT taint assets: ${JSON.stringify(t.assets)}`,
+      );
+      assert.equal(
+        t.dirReads.includes("src/routes"),
+        false,
+        `third-party plugin route scan must NOT taint dirReads: ${JSON.stringify(t.dirReads)}`,
+      );
+
+      // Repro C: full-env / subprocess taint during vite.config.ts resolveConfig must NOT be dropped!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vite.config.ts"),
+        `import { defineConfig } from "vite";
+const _keys = Object.keys(process.env);
+export default defineConfig({
+  build: { sourcemap: true, manifest: true },
+  plugins: [
+    {
+      name: "taint-plugin",
+      configurePreviewServer(server) {
+        server.middlewares.use((req, res, next) => {
+          if (req.url === "/api/hello") { res.end("ok:" + _keys.length); return; }
+          if (req.url === "/api/banner") { res.end("b"); return; }
+          next();
+        });
+      },
+    },
+  ],
+});
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/preview.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("tainted resolveConfig marks test unskippable", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#out")).toContainText("ok:");
+});
+`,
+      );
+      commitAll(dir, "add full-env taint to vite.config.ts");
+
+      const graphPath2 = NodePath.join(dir, ".sfci/graph2.json");
+      await recordPlaywrightGraph(dir, graphPath2);
+      const graph2 = new JsonGraphStore().load(graphPath2);
+      assert.ok(graph2);
+      const t2 = graph2.tests[0];
+      assert.ok(t2);
+      assert.equal(t2.unskippable, true, "full-env during vite preview resolveConfig must taint");
+      assert.equal(t2.unskippableReason, "full-env");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates script-<hash>.json by full content hash so equal-length ?tenant=a and ?tenant=b bundles never collide", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-script-hash-dedup-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "tenant-dedup-app", type: "module" }),
+      );
+
+      // Equal-length source modules & bundles for tenant=a and tenant=b
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/tenant-a.ts"),
+        'export function runA(): string { return "TENANT-A"; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/tenant-b.ts"),
+        'export function runB(): string { return "TENANT-B"; }\n',
+      );
+      const codeA =
+        'function runA(){return"TENANT-A"}document.getElementById("out").textContent=runA();';
+      const codeB =
+        'function runB(){return"TENANT-B"}document.getElementById("out").textContent=runB();';
+      assert.equal(codeA.length, codeB.length, "bundles must have identical byte length");
+
+      const mapA = JSON.stringify({
+        version: 3,
+        sources: ["../src/tenant-a.ts"],
+        names: [],
+        mappings: "AAAA,SAAS",
+      });
+      const mapB = JSON.stringify({
+        version: 3,
+        sources: ["../src/tenant-b.ts"],
+        names: [],
+        mappings: "AAAA,SAAS",
+      });
+
+      // Unit check on PlaywrightBrowserTracer shardDir persistence (zero filename collision)
+      const tmpShardDir = NodePath.join(dir, ".sfci/tmp-shards");
+      const tracer = new PlaywrightBrowserTracer({
+        gitRoot: dir,
+        role: "worker",
+        workerId: "w0",
+        shardDir: tmpShardDir,
+      });
+      const hA = tracer.recordScriptSource(
+        "http://127.0.0.1:4100/bundle.js?tenant=a",
+        codeA,
+        "/a.js.map",
+        mapA,
+      );
+      const hB = tracer.recordScriptSource(
+        "http://127.0.0.1:4100/bundle.js?tenant=b",
+        codeB,
+        "/b.js.map",
+        mapB,
+      );
+      assert.notEqual(hA, hB, "equal-length different-content bundles must get distinct hashes");
+      assert.equal(
+        hA,
+        computeScriptSourceHash("http://127.0.0.1:4100/bundle.js", codeA, "/a.js.map", mapA),
+      );
+      const scriptFiles = NodeFS.readdirSync(tmpShardDir).filter((f) => f.startsWith("script-"));
+      assert.equal(
+        scriptFiles.length,
+        2,
+        `expected 2 script files, got ${JSON.stringify(scriptFiles)}`,
+      );
+      NodeFS.rmSync(tmpShardDir, { recursive: true, force: true });
+
+      // End-to-end Playwright + Chromium check with /bundle.js?tenant=a vs /bundle.js?tenant=b
+      const port = await allocateFreePort();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server.mjs"),
+        `import http from "node:http";
+const PORT = Number(process.env.PORT);
+const CODE_A = ${JSON.stringify(`${codeA}\n//# sourceMappingURL=/bundle-a.js.map\n`)};
+const CODE_B = ${JSON.stringify(`${codeB}\n//# sourceMappingURL=/bundle-b.js.map\n`)};
+const MAP_A = ${JSON.stringify(mapA)};
+const MAP_B = ${JSON.stringify(mapB)};
+http.createServer((req, res) => {
+  const u = new URL(req.url || "/", "http://127.0.0.1");
+  if (u.pathname === "/health") { res.writeHead(200); return res.end("ok"); }
+  if (u.pathname === "/page") {
+    const t = u.searchParams.get("tenant") || "a";
+    res.writeHead(200, { "content-type": "text/html" });
+    return res.end("<!doctype html><body><div id='out'></div><script src='/bundle.js?tenant=" + t + "'></script></body>");
+  }
+  if (u.pathname === "/bundle.js") {
+    const t = u.searchParams.get("tenant") || "a";
+    res.writeHead(200, { "content-type": "application/javascript" });
+    return res.end(t === "b" ? CODE_B : CODE_A);
+  }
+  if (u.pathname === "/bundle-a.js.map") {
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(MAP_A);
+  }
+  if (u.pathname === "/bundle-b.js.map") {
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(MAP_B);
+  }
+  res.writeHead(404);
+  res.end("404");
+}).listen(PORT, "127.0.0.1");
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  fullyParallel: false,
+  webServer: {
+    command: "PORT=${port} node server.mjs",
+    url: "http://127.0.0.1:${port}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/tenants.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("tenant A bundle", async ({ page }) => {
+  await page.goto("/page?tenant=a");
+  await expect(page.locator("#out")).toHaveText("TENANT-A");
+});
+test("tenant B bundle", async ({ page }) => {
+  await page.goto("/page?tenant=b");
+  await expect(page.locator("#out")).toHaveText("TENANT-B");
+});
+`,
+      );
+      commitAll(dir, "init tenant dedup e2e");
+
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      await recordPlaywrightGraph(dir, graphPath);
+      const graph = new JsonGraphStore().load(graphPath);
+      assert.ok(graph);
+      const tA = graph.tests.find((t) => t.name.includes("tenant A"));
+      const tB = graph.tests.find((t) => t.name.includes("tenant B"));
+      assert.ok(tA && tB);
+      assert.equal(tA.unskippable, false);
+      assert.equal(tB.unskippable, false);
+      assert.ok(
+        tA.modules.includes("src/tenant-a.ts") && !tA.modules.includes("src/tenant-b.ts"),
+        `tenant A must map only to src/tenant-a.ts, got ${JSON.stringify(tA.modules)}`,
+      );
+      assert.ok(
+        tB.modules.includes("src/tenant-b.ts") && !tB.modules.includes("src/tenant-a.ts"),
+        `tenant B must map only to src/tenant-b.ts, got ${JSON.stringify(tB.modules)}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("merges NDJSON buckets without overwriting and preserves tracer state if appendCompletedTestSync fails", () => {
+    const merged = mergeSerializedBuckets(
+      {
+        scripts: {
+          "http://127.0.0.1:3000/a.js": [
+            { functionName: "a", ranges: [{ startOffset: 0, endOffset: 5, count: 1 }] },
+          ],
+        },
+        scriptSourcemaps: { "http://127.0.0.1:3000/a.js": "a.js.map" },
+        scriptHashes: { "http://127.0.0.1:3000/a.js": "hash-a" },
+        assets: ["a.json"],
+        dirReads: ["dir-a"],
+        envKeys: ["ENV_A"],
+        unskippable: true,
+        unskippableReason: "subprocess",
+        contextsUsed: ["ctx-1"],
+        contextMutated: [],
+        contextClosed: [],
+        storageStateAssets: [],
+      },
+      {
+        scripts: {
+          "http://127.0.0.1:3000/b.js": [
+            { functionName: "b", ranges: [{ startOffset: 0, endOffset: 5, count: 1 }] },
+          ],
+        },
+        scriptSourcemaps: { "http://127.0.0.1:3000/b.js": "b.js.map" },
+        scriptHashes: { "http://127.0.0.1:3000/b.js": "hash-b" },
+        assets: ["b.json"],
+        dirReads: ["dir-b"],
+        envKeys: ["ENV_B"],
+        unskippable: false,
+        contextsUsed: ["ctx-2"],
+        contextMutated: ["ctx-2"],
+        contextClosed: ["ctx-1"],
+        storageStateAssets: ["auth.json"],
+      },
+    );
+    assert.deepEqual(Object.keys(merged.scripts).sort(), [
+      "http://127.0.0.1:3000/a.js",
+      "http://127.0.0.1:3000/b.js",
+    ]);
+    assert.deepEqual(merged.assets, ["a.json", "b.json"]);
+    assert.deepEqual(merged.dirReads, ["dir-a", "dir-b"]);
+    assert.deepEqual(merged.envKeys, ["ENV_A", "ENV_B"]);
+    assert.equal(merged.unskippable, true);
+    assert.equal(merged.unskippableReason, "subprocess");
+    assert.deepEqual(merged.scriptHashes, {
+      "http://127.0.0.1:3000/a.js": "hash-a",
+      "http://127.0.0.1:3000/b.js": "hash-b",
+    });
+
+    // Write-before-delete check: block shardDir with a regular file so appendFileSync fails
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-append-fail-"));
+    try {
+      const blockingFile = NodePath.join(dir, "not-a-dir");
+      NodeFS.writeFileSync(blockingFile, "block");
+      const tracer = new PlaywrightBrowserTracer({
+        gitRoot: dir,
+        role: "worker",
+        workerId: "w0",
+      });
+      tracer.recordEnvKey("KEEP_ME", "t-w0-0");
+      tracer.recordClientRequest("t-w0-0", "r-1", "127.0.0.1", 4000, true);
+      tracer.appendCompletedTestSync(blockingFile, "t-w0-0");
+      const shard = tracer.serializeShard();
+      assert.ok(
+        shard.buckets["t-w0-0"]?.envKeys.includes("KEEP_ME"),
+        "failed appendCompletedTestSync must preserve in-memory bucket",
+      );
+      assert.equal(
+        shard.clientRequests.length,
+        1,
+        "failed appendCompletedTestSync must preserve in-memory clientRequests",
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

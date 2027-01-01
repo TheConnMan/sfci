@@ -2230,6 +2230,191 @@ export const total = [path.sep, EXT, RATE, C, B].join(":");
       repo.cleanup();
     }
   });
+
+  it("attributes indirect sequence, conditional, logical, and member-alias callees in minified esbuild without smearing route tables", () => {
+    const repo = makeRepo();
+    try {
+      const esbuildBin = NodePath.resolve(
+        NodePath.dirname(fileURLToPath(import.meta.url)),
+        "../../node_modules/.bin/esbuild",
+      );
+      assert.ok(NodeFS.existsSync(esbuildBin), `expected esbuild binary at ${esbuildBin}`);
+
+      // Repro A: (0, fmt)("val") in a.ts with ["1","2"].map(fmt) in b.ts
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/fmt.ts"),
+        "export function fmt(x: string): string { return x; }\n" +
+          "export function unusedFmt(x: string): string { return x + '!'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/prod-fmt.ts"),
+        "export function prodFmt(x: string): string { return 'P:' + x; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/dbg-fmt.ts"),
+        "export function dbgFmt(x: string): string { return 'D:' + x; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/decoy.ts"),
+        "export function decoyRoute(): string { return 'decoy'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/a.ts"),
+        'import { fmt } from "./fmt.ts";\n' +
+          'export function runSeq(): string { return (0, fmt)("val-seq"); }\n' +
+          'export function runLog(): string { return (true && fmt)("val-log"); }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/cond.ts"),
+        'import { prodFmt } from "./prod-fmt.ts";\n' +
+          'import { dbgFmt } from "./dbg-fmt.ts";\n' +
+          "export function runCond(): string {\n" +
+          '  const chosen = process.env.NODE_ENV === "production" ? prodFmt : dbgFmt;\n' +
+          '  return chosen("val-cond");\n' +
+          "}\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/ns-user.ts"),
+        'import * as ns from "./fmt.ts";\n' +
+          "export function runAliasMember(): string {\n" +
+          "  const g = ns.fmt;\n" +
+          '  return g("val-mem");\n' +
+          "}\n" +
+          "export function runSeqMember(): string {\n" +
+          '  return (0, ns.fmt)("val-seq-mem");\n' +
+          "}\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/b.ts"),
+        'import { fmt } from "./fmt.ts";\n' +
+          'import { prodFmt } from "./prod-fmt.ts";\n' +
+          'export function runB(): string { return ["1", "2"].map(fmt).join(",") + ["3"].map(prodFmt).join(""); }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/entry.ts"),
+        'import { runSeq, runLog } from "./a.ts";\n' +
+          'import { runCond } from "./cond.ts";\n' +
+          'import { runAliasMember, runSeqMember } from "./ns-user.ts";\n' +
+          'import { runB } from "./b.ts";\n' +
+          'import { decoyRoute } from "./decoy.ts";\n' +
+          "export const ROUTES = { seq: runSeq, log: runLog, cond: runCond, mem: runAliasMember, seqMem: runSeqMember, b: runB, decoy: decoyRoute };\n" +
+          "(globalThis as Record<string, unknown>).__ROUTES = ROUTES;\n",
+      );
+
+      const build = spawnSync(
+        esbuildBin,
+        [
+          "src/entry.ts",
+          "--bundle",
+          "--minify",
+          "--sourcemap",
+          "--format=esm",
+          '--define:process.env.NODE_ENV="production"',
+          "--outfile=dist/app.js",
+        ],
+        { cwd: repo.dir, encoding: "utf-8" },
+      );
+      assert.equal(build.status, 0, `esbuild failed: ${build.stderr}`);
+
+      const bundleCode = NodeFS.readFileSync(NodePath.join(repo.dir, "dist/app.js"), "utf-8");
+      const mapText = NodeFS.readFileSync(NodePath.join(repo.dir, "dist/app.js.map"), "utf-8");
+      const resolver = new VlqSourceMapResolver(repo.dir);
+
+      const rangeForLiteral = (lit: string): { startOffset: number; endOffset: number } => {
+        const idx = bundleCode.indexOf(lit);
+        assert.ok(idx >= 0, `expected ${lit} in minified bundle:\n${bundleCode}`);
+        return { startOffset: idx, endOffset: idx + lit.length };
+      };
+
+      // 1. Sequence callee `(0, fmt)("val-seq")`
+      const seqRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"val-seq"'), functionName: "runSeq" }],
+      });
+      assert.ok(
+        seqRes.functions.includes("src/fmt.ts::fmt"),
+        `expected src/fmt.ts::fmt for (0, fmt)(), got ${JSON.stringify(seqRes.functions)}`,
+      );
+      assert.equal(seqRes.functions.includes("src/b.ts::runB"), false);
+      assert.equal(seqRes.functions.includes("src/decoy.ts::decoyRoute"), false);
+
+      // 2. Logical callee `(true && fmt)("val-log")`
+      const logRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"val-log"'), functionName: "runLog" }],
+      });
+      assert.ok(
+        logRes.functions.includes("src/fmt.ts::fmt"),
+        `expected src/fmt.ts::fmt for (true && fmt)(), got ${JSON.stringify(logRes.functions)}`,
+      );
+
+      // 3. Conditional alias `const chosen = process.env.NODE_ENV === "production" ? prodFmt : dbgFmt; return chosen("val-cond");`
+      const condRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"val-cond"'), functionName: "runCond" }],
+      });
+      assert.ok(
+        condRes.functions.includes("src/prod-fmt.ts::prodFmt"),
+        `expected src/prod-fmt.ts::prodFmt for conditional alias, got ${JSON.stringify(condRes.functions)}`,
+      );
+      assert.equal(condRes.functions.includes("src/decoy.ts::decoyRoute"), false);
+
+      // 4. Member alias `const g = ns.fmt; g("val-mem")` keeps namespace precision (no unusedFmt!)
+      const memRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"val-mem"'), functionName: "runAliasMember" }],
+      });
+      assert.ok(
+        memRes.functions.includes("src/fmt.ts::fmt"),
+        `expected src/fmt.ts::fmt for const g = ns.fmt; g(), got ${JSON.stringify(memRes.functions)}`,
+      );
+      assert.equal(
+        memRes.functions.includes("src/fmt.ts::unusedFmt"),
+        false,
+        `member alias must not smear unusedFmt: ${JSON.stringify(memRes.functions)}`,
+      );
+
+      // 5. Sequence member callee `(0, ns.fmt)("val-seq-mem")` keeps namespace precision
+      const seqMemRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"val-seq-mem"'), functionName: "runSeqMember" }],
+      });
+      assert.ok(
+        seqMemRes.functions.includes("src/fmt.ts::fmt"),
+        `expected src/fmt.ts::fmt for (0, ns.fmt)(), got ${JSON.stringify(seqMemRes.functions)}`,
+      );
+      assert.equal(seqMemRes.functions.includes("src/fmt.ts::unusedFmt"), false);
+
+      // 6. Inert route table in entry.ts must NOT smear runSeq/runCond/fmt into decoyRoute!
+      const decoyRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"decoy"'), functionName: "decoyRoute" }],
+      });
+      assert.ok(decoyRes.functions.includes("src/decoy.ts::decoyRoute"));
+      assert.equal(decoyRes.functions.includes("src/fmt.ts::fmt"), false);
+      assert.equal(decoyRes.functions.includes("src/prod-fmt.ts::prodFmt"), false);
+    } finally {
+      repo.cleanup();
+    }
+  });
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {

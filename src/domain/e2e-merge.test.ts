@@ -1254,4 +1254,80 @@ describe("mergeDistributedTraces", () => {
     assert.equal(redirTest.unskippable, true);
     assert.equal(redirTest.unskippableReason, "incomplete-server-trace");
   });
+
+  it("fails open on premature server close (completed: false) regardless of client finished flag for both tests and suite_setup", () => {
+    const merged = mergeDistributedTraces(
+      [makeTest("t-partial-unfin"), makeTest("t-partial-fin"), makeTest("t-setup-dep")],
+      [
+        {
+          kind: "suite_setup",
+          setupId: "__suite_setup__:file:setup.spec.ts",
+          dependentTestIds: ["t-setup-dep"],
+        },
+        {
+          kind: "server_request",
+          serverId: "srv",
+          host: "127.0.0.1",
+          port: 4601,
+          reqId: "r-unfin",
+          testToken: "tok-unfin",
+          completed: false,
+          modules: ["srv/partial.ts"],
+        },
+        {
+          kind: "server_request",
+          serverId: "srv",
+          host: "127.0.0.1",
+          port: 4601,
+          reqId: "r-fin",
+          testToken: "tok-fin",
+          completed: false,
+          modules: ["srv/partial.ts"],
+        },
+        {
+          kind: "server_request",
+          serverId: "srv",
+          host: "127.0.0.1",
+          port: 4601,
+          reqId: "r-setup",
+          testToken: "__suite_setup__:file:setup.spec.ts",
+          completed: false,
+          modules: ["srv/setup.ts"],
+        },
+      ],
+      [
+        {
+          testToken: "tok-unfin",
+          reqId: "r-unfin",
+          host: "127.0.0.1",
+          port: 4601,
+          finished: false,
+        },
+        {
+          testToken: "tok-fin",
+          reqId: "r-fin",
+          host: "127.0.0.1",
+          port: 4601,
+          finished: true,
+        },
+        {
+          testToken: "__suite_setup__:file:setup.spec.ts",
+          reqId: "r-setup",
+          host: "127.0.0.1",
+          port: 4601,
+          finished: false,
+        },
+      ],
+      {
+        "tok-unfin": { testId: "t-partial-unfin", workerId: "w0", order: 1 },
+        "tok-fin": { testId: "t-partial-fin", workerId: "w0", order: 2 },
+      },
+    );
+    for (const id of ["t-partial-unfin", "t-partial-fin", "t-setup-dep"]) {
+      const rec = merged.find((t) => t.id === id);
+      assert.ok(rec, `missing ${id}`);
+      assert.equal(rec.unskippable, true, `${id} must fail open on completed:false`);
+      assert.equal(rec.unskippableReason, "incomplete-server-trace");
+    }
+  });
 });

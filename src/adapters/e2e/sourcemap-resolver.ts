@@ -1245,10 +1245,164 @@ function collectAstIdentifierRefs(node: unknown, out: LocalSymbolInfo): void {
   }
 }
 
+interface LocalAliasTargets {
+  idents: Set<string>;
+  members: Array<{ obj: string; prop: string }>;
+}
+
+function unwrapRuntimeExpr(expr: unknown): unknown {
+  let cur = expr;
+  while (
+    isRecord(cur) &&
+    (cur["type"] === "ParenthesizedExpression" ||
+      cur["type"] === "ChainExpression" ||
+      (typeof cur["type"] === "string" && RUNTIME_TS_WRAPPER_TYPES.has(cur["type"])))
+  ) {
+    cur = cur["expression"];
+  }
+  return cur;
+}
+
+function extractMemberPropName(node: Record<string, unknown>): string | undefined {
+  const prop = node["property"];
+  if (!isRecord(prop)) return undefined;
+  if (node["computed"] !== true) {
+    return prop["type"] === "Identifier" && typeof prop["name"] === "string"
+      ? prop["name"]
+      : undefined;
+  }
+  return prop["type"] === "Literal" && typeof prop["value"] === "string"
+    ? prop["value"]
+    : undefined;
+}
+
+function collectAliasTargetsFromExpr(expr: unknown, target: LocalAliasTargets): void {
+  const cur = unwrapRuntimeExpr(expr);
+  if (!isRecord(cur)) return;
+  const t = typeof cur["type"] === "string" ? cur["type"] : "";
+  if (t === "Identifier") {
+    if (typeof cur["name"] === "string") target.idents.add(cur["name"]);
+    return;
+  }
+  if (t === "MemberExpression") {
+    const propName = extractMemberPropName(cur);
+    if (propName !== undefined) {
+      const objTargets: LocalAliasTargets = { idents: new Set(), members: [] };
+      collectAliasTargetsFromExpr(cur["object"], objTargets);
+      for (const objName of objTargets.idents) {
+        target.members.push({ obj: objName, prop: propName });
+      }
+      for (const mem of objTargets.members) {
+        target.members.push(mem);
+      }
+      return;
+    }
+    collectAliasTargetsFromExpr(cur["object"], target);
+    return;
+  }
+  if (t === "ConditionalExpression") {
+    collectAliasTargetsFromExpr(cur["consequent"], target);
+    collectAliasTargetsFromExpr(cur["alternate"], target);
+    return;
+  }
+  if (t === "LogicalExpression") {
+    if (cur["operator"] === "&&") {
+      collectAliasTargetsFromExpr(cur["right"], target);
+    } else {
+      collectAliasTargetsFromExpr(cur["left"], target);
+      collectAliasTargetsFromExpr(cur["right"], target);
+    }
+    return;
+  }
+  if (t === "SequenceExpression") {
+    const exprs = cur["expressions"];
+    if (Array.isArray(exprs) && exprs.length > 0) {
+      collectAliasTargetsFromExpr(exprs[exprs.length - 1], target);
+    }
+    return;
+  }
+  if (t === "AssignmentExpression") {
+    collectAliasTargetsFromExpr(cur["right"], target);
+  }
+}
+
+function mergeAliasTargets(
+  aliases: Map<string, LocalAliasTargets>,
+  name: string,
+  incoming: LocalAliasTargets,
+): void {
+  if (incoming.idents.size === 0 && incoming.members.length === 0) return;
+  let existing = aliases.get(name);
+  if (!existing) {
+    existing = { idents: new Set(), members: [] };
+    aliases.set(name, existing);
+  }
+  for (const id of incoming.idents) existing.idents.add(id);
+  for (const mem of incoming.members) {
+    if (!existing.members.some((m) => m.obj === mem.obj && m.prop === mem.prop)) {
+      existing.members.push(mem);
+    }
+  }
+}
+
+function expandAliasIdentNames(
+  name: string,
+  localAliases?: ReadonlyMap<string, LocalAliasTargets>,
+): Set<string> {
+  const seen = new Set<string>([name]);
+  if (!localAliases) return seen;
+  const queue = [name];
+  while (queue.length > 0) {
+    const cur = queue.pop();
+    if (!cur) continue;
+    const targets = localAliases.get(cur);
+    if (!targets) continue;
+    for (const tgt of targets.idents) {
+      if (!seen.has(tgt)) {
+        seen.add(tgt);
+        queue.push(tgt);
+      }
+    }
+  }
+  return seen;
+}
+
+function recordIdentCalleeTarget(
+  name: string,
+  out: LocalSymbolInfo,
+  localAliases?: ReadonlyMap<string, LocalAliasTargets>,
+): void {
+  out.refs.add(name);
+  out.directValueRefs.add(name);
+  if (!localAliases) return;
+  const seen = new Set<string>([name]);
+  const queue = [name];
+  while (queue.length > 0) {
+    const cur = queue.pop();
+    if (!cur) continue;
+    const targets = localAliases.get(cur);
+    if (!targets) continue;
+    for (const tgt of targets.idents) {
+      out.refs.add(tgt);
+      out.directValueRefs.add(tgt);
+      if (!seen.has(tgt)) {
+        seen.add(tgt);
+        queue.push(tgt);
+      }
+    }
+    for (const mem of targets.members) {
+      for (const objAlias of expandAliasIdentNames(mem.obj, localAliases)) {
+        out.refs.add(objAlias);
+        out.memberRefs.push({ obj: objAlias, prop: mem.prop });
+      }
+    }
+  }
+}
+
 function collectModuleCalleeRef(
   callee: unknown,
   out: LocalSymbolInfo,
-  localAliases?: ReadonlyMap<string, ReadonlySet<string>>,
+  localAliases?: ReadonlyMap<string, LocalAliasTargets>,
 ): void {
   if (!isRecord(callee)) return;
   const t = typeof callee["type"] === "string" ? callee["type"] : "";
@@ -1264,51 +1418,61 @@ function collectModuleCalleeRef(
   }
   if (t === "Identifier") {
     if (typeof callee["name"] === "string") {
-      const name = callee["name"];
-      out.refs.add(name);
-      out.directValueRefs.add(name);
-      if (localAliases) {
-        const seen = new Set<string>([name]);
-        const queue = [name];
-        while (queue.length > 0) {
-          const cur = queue.pop();
-          if (!cur) continue;
-          const targets = localAliases.get(cur);
-          if (!targets) continue;
-          for (const tgt of targets) {
-            out.refs.add(tgt);
-            out.directValueRefs.add(tgt);
-            if (!seen.has(tgt)) {
-              seen.add(tgt);
-              queue.push(tgt);
-            }
-          }
-        }
-      }
+      recordIdentCalleeTarget(callee["name"], out, localAliases);
     }
+    return;
+  }
+  if (t === "SequenceExpression") {
+    const exprs = callee["expressions"];
+    if (Array.isArray(exprs) && exprs.length > 0) {
+      for (let i = 0; i < exprs.length - 1; i++) {
+        collectInvokedRefs(exprs[i], out, false, localAliases);
+      }
+      collectModuleCalleeRef(exprs[exprs.length - 1], out, localAliases);
+    }
+    return;
+  }
+  if (t === "ConditionalExpression") {
+    collectInvokedRefs(callee["test"], out, false, localAliases);
+    collectModuleCalleeRef(callee["consequent"], out, localAliases);
+    collectModuleCalleeRef(callee["alternate"], out, localAliases);
+    return;
+  }
+  if (t === "LogicalExpression") {
+    if (callee["operator"] === "&&") {
+      collectInvokedRefs(callee["left"], out, false, localAliases);
+      collectModuleCalleeRef(callee["right"], out, localAliases);
+    } else {
+      collectModuleCalleeRef(callee["left"], out, localAliases);
+      collectModuleCalleeRef(callee["right"], out, localAliases);
+    }
+    return;
+  }
+  if (t === "AssignmentExpression") {
+    collectModuleCalleeRef(callee["right"], out, localAliases);
     return;
   }
   if (t === "MemberExpression") {
     const obj = callee["object"];
     const prop = callee["property"];
-    if (callee["computed"] !== true) {
-      if (
-        isRecord(obj) &&
-        obj["type"] === "Identifier" &&
-        typeof obj["name"] === "string" &&
-        isRecord(prop) &&
-        prop["type"] === "Identifier" &&
-        typeof prop["name"] === "string"
-      ) {
-        out.refs.add(obj["name"]);
-        out.memberRefs.push({ obj: obj["name"], prop: prop["name"] });
-        const aliases = localAliases?.get(obj["name"]);
-        if (aliases) {
-          for (const tgt of aliases) {
-            out.refs.add(tgt);
-            out.memberRefs.push({ obj: tgt, prop: prop["name"] });
+    const propName = extractMemberPropName(callee);
+    if (propName !== undefined) {
+      const objTargets: LocalAliasTargets = { idents: new Set(), members: [] };
+      collectAliasTargetsFromExpr(obj, objTargets);
+      if (objTargets.idents.size > 0 || objTargets.members.length > 0) {
+        for (const objName of objTargets.idents) {
+          for (const aliasObj of expandAliasIdentNames(objName, localAliases)) {
+            out.refs.add(aliasObj);
+            out.memberRefs.push({ obj: aliasObj, prop: propName });
           }
         }
+        for (const mem of objTargets.members) {
+          for (const aliasObj of expandAliasIdentNames(mem.obj, localAliases)) {
+            out.refs.add(aliasObj);
+            out.memberRefs.push({ obj: aliasObj, prop: mem.prop });
+          }
+        }
+        collectInvokedRefs(obj, out, false, localAliases);
         return;
       }
       collectModuleCalleeRef(obj, out, localAliases);
@@ -1321,59 +1485,68 @@ function collectModuleCalleeRef(
   collectInvokedRefs(callee, out, false, localAliases);
 }
 
-function collectLocalAliases(node: unknown, aliases: Map<string, Set<string>>): void {
+function collectLocalAliases(
+  node: unknown,
+  aliases: Map<string, LocalAliasTargets>,
+  skipNestedFunctions = false,
+): void {
   if (!node || typeof node !== "object") return;
   if (Array.isArray(node)) {
-    for (const item of node) collectLocalAliases(item, aliases);
+    for (const item of node) collectLocalAliases(item, aliases, skipNestedFunctions);
     return;
   }
   if (!isRecord(node)) return;
   const t = typeof node["type"] === "string" ? node["type"] : "";
   if (t.startsWith("TS") && !RUNTIME_TS_WRAPPER_TYPES.has(t)) return;
-  const unwrap = (expr: unknown): unknown => {
-    let cur = expr;
-    while (
-      isRecord(cur) &&
-      (cur["type"] === "ParenthesizedExpression" ||
-        (typeof cur["type"] === "string" && RUNTIME_TS_WRAPPER_TYPES.has(cur["type"])))
-    ) {
-      cur = cur["expression"];
-    }
-    return cur;
-  };
+  if (
+    skipNestedFunctions &&
+    (t === "FunctionDeclaration" ||
+      t === "FunctionExpression" ||
+      t === "ArrowFunctionExpression" ||
+      t === "ClassDeclaration" ||
+      t === "ClassExpression")
+  ) {
+    return;
+  }
   if (t === "VariableDeclarator") {
-    const id = astIdentOrStringName(node["id"]);
-    const init = unwrap(node["init"]);
-    if (id && isRecord(init) && init["type"] === "Identifier" && typeof init["name"] === "string") {
-      let set = aliases.get(id);
-      if (!set) {
-        set = new Set();
-        aliases.set(id, set);
+    const idNode = node["id"];
+    const id = astIdentOrStringName(idNode);
+    if (id) {
+      const targets: LocalAliasTargets = { idents: new Set(), members: [] };
+      collectAliasTargetsFromExpr(node["init"], targets);
+      mergeAliasTargets(aliases, id, targets);
+    } else if (
+      isRecord(idNode) &&
+      idNode["type"] === "ObjectPattern" &&
+      Array.isArray(idNode["properties"])
+    ) {
+      const initTargets: LocalAliasTargets = { idents: new Set(), members: [] };
+      collectAliasTargetsFromExpr(node["init"], initTargets);
+      if (initTargets.idents.size > 0) {
+        for (const prop of idNode["properties"]) {
+          if (!isRecord(prop) || prop["type"] !== "Property" || prop["computed"] === true) continue;
+          const propName = astPropertyKeyName(prop["key"]);
+          const localName = astIdentOrStringName(prop["value"]);
+          if (!propName || !localName) continue;
+          const destructured: LocalAliasTargets = { idents: new Set(), members: [] };
+          for (const objName of initTargets.idents) {
+            destructured.members.push({ obj: objName, prop: propName });
+          }
+          mergeAliasTargets(aliases, localName, destructured);
+        }
       }
-      set.add(init["name"]);
     }
   } else if (t === "AssignmentExpression") {
     const left = node["left"];
-    const right = unwrap(node["right"]);
-    if (
-      isRecord(left) &&
-      left["type"] === "Identifier" &&
-      typeof left["name"] === "string" &&
-      isRecord(right) &&
-      right["type"] === "Identifier" &&
-      typeof right["name"] === "string"
-    ) {
-      let set = aliases.get(left["name"]);
-      if (!set) {
-        set = new Set();
-        aliases.set(left["name"], set);
-      }
-      set.add(right["name"]);
+    if (isRecord(left) && left["type"] === "Identifier" && typeof left["name"] === "string") {
+      const targets: LocalAliasTargets = { idents: new Set(), members: [] };
+      collectAliasTargetsFromExpr(node["right"], targets);
+      mergeAliasTargets(aliases, left["name"], targets);
     }
   }
   for (const [k, v] of Object.entries(node)) {
     if (k === "type" || k === "start" || k === "end" || k === "loc" || k === "span") continue;
-    if (v && typeof v === "object") collectLocalAliases(v, aliases);
+    if (v && typeof v === "object") collectLocalAliases(v, aliases, skipNestedFunctions);
   }
 }
 
@@ -1381,7 +1554,7 @@ function collectInvokedRefs(
   node: unknown,
   out: LocalSymbolInfo,
   skipNestedFunctions: boolean,
-  localAliases?: ReadonlyMap<string, ReadonlySet<string>>,
+  localAliases?: ReadonlyMap<string, LocalAliasTargets>,
 ): void {
   if (!node || typeof node !== "object") return;
   if (Array.isArray(node)) {
@@ -1430,13 +1603,17 @@ function collectInvokedRefs(
 }
 
 function collectFunctionInvokedRefs(node: unknown, out: LocalSymbolInfo): void {
-  const aliases = new Map<string, Set<string>>();
-  collectLocalAliases(node, aliases);
+  const aliases = new Map<string, LocalAliasTargets>();
+  collectLocalAliases(node, aliases, false);
   collectInvokedRefs(node, out, false, aliases.size > 0 ? aliases : undefined);
 }
 
-function collectModuleInvokedRefs(node: unknown, out: LocalSymbolInfo): void {
-  collectInvokedRefs(node, out, true, undefined);
+function collectModuleInvokedRefs(
+  node: unknown,
+  out: LocalSymbolInfo,
+  moduleAliases?: ReadonlyMap<string, LocalAliasTargets>,
+): void {
+  collectInvokedRefs(node, out, true, moduleAliases);
 }
 
 function collectNestedFunctionNames(node: unknown, out: Set<string>): void {
@@ -1497,6 +1674,9 @@ function buildModuleSymbolIndex(relPath: string, code: string): ModuleSymbolInde
   let hasFunctions = false;
   const program: unknown = parsed.program;
   const body = isRecord(program) && Array.isArray(program["body"]) ? program["body"] : [];
+  const moduleAliases = new Map<string, LocalAliasTargets>();
+  collectLocalAliases(body, moduleAliases, true);
+  const effectiveModuleAliases = moduleAliases.size > 0 ? moduleAliases : undefined;
 
   const registerSymbol = (key: string, info: LocalSymbolInfo): void => {
     const prev = symbols.get(key);
@@ -1553,24 +1733,20 @@ function buildModuleSymbolIndex(relPath: string, code: string): ModuleSymbolInde
         const nested = new Set<string>();
         collectNestedFunctionNames(init, nested);
         if (nested.size > 0) hasFunctions = true;
-        collectModuleInvokedRefs(d["id"], moduleEntry);
-        collectModuleInvokedRefs(init, moduleEntry);
+        collectModuleInvokedRefs(d["id"], moduleEntry, effectiveModuleAliases);
+        collectModuleInvokedRefs(init, moduleEntry, effectiveModuleAliases);
         if (idName) {
-          const unwrappedInit = (() => {
-            let cur: unknown = init;
-            while (
-              isRecord(cur) &&
-              (cur["type"] === "ParenthesizedExpression" ||
-                (typeof cur["type"] === "string" && RUNTIME_TS_WRAPPER_TYPES.has(cur["type"])))
-            ) {
-              cur = cur["expression"];
-            }
-            return cur;
-          })();
+          const unwrappedInit = unwrapRuntimeExpr(init);
           const initType = isRecord(unwrappedInit) ? unwrappedInit["type"] : undefined;
-          if (initType === "Identifier" || initType === "MemberExpression") {
+          if (
+            initType === "Identifier" ||
+            initType === "MemberExpression" ||
+            initType === "ConditionalExpression" ||
+            initType === "LogicalExpression" ||
+            initType === "SequenceExpression"
+          ) {
             const info = makeLocalSymbolInfo();
-            collectAstIdentifierRefs(unwrappedInit, info);
+            collectModuleCalleeRef(unwrappedInit, info, effectiveModuleAliases);
             registerSymbol(idName, info);
           } else if (initType === "ObjectExpression") {
             const info = makeLocalSymbolInfo([...nested]);
@@ -1578,11 +1754,37 @@ function buildModuleSymbolIndex(relPath: string, code: string): ModuleSymbolInde
             registerSymbol(idName, info);
           } else {
             const info = makeLocalSymbolInfo();
-            collectModuleInvokedRefs(unwrappedInit, info);
+            collectModuleInvokedRefs(unwrappedInit, info, effectiveModuleAliases);
             registerSymbol(idName, info);
           }
           if (exportKind === "named") {
             exports.set(idName, { kind: "local", localName: idName });
+          }
+        } else if (
+          isRecord(d["id"]) &&
+          d["id"]["type"] === "ObjectPattern" &&
+          Array.isArray(d["id"]["properties"])
+        ) {
+          const initTargets: LocalAliasTargets = { idents: new Set(), members: [] };
+          collectAliasTargetsFromExpr(init, initTargets);
+          for (const prop of d["id"]["properties"]) {
+            if (!isRecord(prop) || prop["type"] !== "Property" || prop["computed"] === true) {
+              continue;
+            }
+            const propName = astPropertyKeyName(prop["key"]);
+            const localName = astIdentOrStringName(prop["value"]);
+            if (!propName || !localName) continue;
+            const info = makeLocalSymbolInfo();
+            for (const objName of initTargets.idents) {
+              for (const objAlias of expandAliasIdentNames(objName, effectiveModuleAliases)) {
+                info.refs.add(objAlias);
+                info.memberRefs.push({ obj: objAlias, prop: propName });
+              }
+            }
+            if (info.refs.size > 0) registerSymbol(localName, info);
+            if (exportKind === "named") {
+              exports.set(localName, { kind: "local", localName });
+            }
           }
         }
       }
@@ -1623,7 +1825,7 @@ function buildModuleSymbolIndex(relPath: string, code: string): ModuleSymbolInde
         if (nested.size > 0) hasFunctions = true;
         collectAstIdentifierRefs(member, classInfo);
         if (member["static"] === true) {
-          collectModuleInvokedRefs(member, moduleEntry);
+          collectModuleInvokedRefs(member, moduleEntry, effectiveModuleAliases);
         }
       }
       registerSymbol(className, classInfo);
@@ -1645,7 +1847,7 @@ function buildModuleSymbolIndex(relPath: string, code: string): ModuleSymbolInde
       if (nested.size > 0) hasFunctions = true;
       const info = makeLocalSymbolInfo([...nested]);
       collectAstIdentifierRefs(stmt, info);
-      collectModuleInvokedRefs(stmt, moduleEntry);
+      collectModuleInvokedRefs(stmt, moduleEntry, effectiveModuleAliases);
       registerSymbol("default", info);
       exports.set("default", { kind: "local", localName: "default" });
       return;
@@ -1654,7 +1856,7 @@ function buildModuleSymbolIndex(relPath: string, code: string): ModuleSymbolInde
     const nested = new Set<string>();
     collectNestedFunctionNames(stmt, nested);
     if (nested.size > 0) hasFunctions = true;
-    collectModuleInvokedRefs(stmt, moduleEntry);
+    collectModuleInvokedRefs(stmt, moduleEntry, effectiveModuleAliases);
   };
 
   for (const rawItem of body) {

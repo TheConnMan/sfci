@@ -862,6 +862,7 @@ export interface CapturedScriptSource {
 export interface SerializedBrowserBucket {
   scripts: Record<string, V8ExecutedFunctionEntry[]>;
   scriptSourcemaps: Record<string, string>;
+  scriptHashes?: Record<string, string> | undefined;
   nodeModules?: string[] | undefined;
   webUrls?: string[] | undefined;
   assets: string[];
@@ -898,11 +899,50 @@ export interface PlaywrightWorkerShard {
   buckets: Record<string, SerializedBrowserBucket>;
   clientRequests: ClientRequestRecord[];
   scriptSources: Record<string, CapturedScriptSource>;
+  scriptSourcesByHash?: Record<string, CapturedScriptSource> | undefined;
   moduleImportGraph?: Record<string, string[]> | undefined;
   projectDependencies?: Record<string, string[]> | undefined;
   projectStorageStates?: Record<string, string[]> | undefined;
   viteDevOrigins?: string[] | undefined;
   globalSetup?: string | undefined;
+}
+
+const SCRIPT_HASH_MARKER = "#sfci-h=";
+
+export function stripScriptHashKey(key: string): string {
+  const idx = key.indexOf(SCRIPT_HASH_MARKER);
+  return idx >= 0 ? key.slice(0, idx) : key;
+}
+
+export function extractScriptHashFromKey(key: string): string | undefined {
+  const idx = key.indexOf(SCRIPT_HASH_MARKER);
+  if (idx < 0) return undefined;
+  const h = key.slice(idx + SCRIPT_HASH_MARKER.length);
+  return h.length > 0 ? h : undefined;
+}
+
+function sanitizeScriptKey(rawKey: string): string {
+  const hash = extractScriptHashFromKey(rawKey);
+  const base = sanitizeBrowserUrl(stripScriptHashKey(rawKey));
+  return hash ? `${base}${SCRIPT_HASH_MARKER}${hash}` : base;
+}
+
+export function computeScriptSourceHash(
+  sanitizedUrl: string,
+  source: string,
+  sourceMapUrl?: string,
+  sourceMapText?: string,
+): string {
+  const h = NodeCrypto.createHash("sha256")
+    .update(sanitizedUrl, "utf-8")
+    .update("\0", "utf-8")
+    .update(source, "utf-8")
+    .update("\0", "utf-8")
+    .update(sourceMapUrl ?? "", "utf-8");
+  if (sourceMapText !== undefined) {
+    h.update("\0", "utf-8").update(sourceMapText, "utf-8");
+  }
+  return h.digest("hex").slice(0, 24);
 }
 
 // ---------------------------------------------------------------------------
@@ -930,6 +970,7 @@ export interface CdpOwner {
     token: string,
     scripts: Map<string, V8ExecutedFunctionEntry[]>,
     sourcemaps: Map<string, string>,
+    scriptHashes?: Map<string, string>,
   ): void;
   hasScriptSource(url: string): boolean;
   recordScriptSource(
@@ -937,7 +978,7 @@ export interface CdpOwner {
     code: string,
     sourceMapUrl?: string,
     sourceMapText?: string,
-  ): void;
+  ): unknown;
 }
 
 interface SessionInfo {
@@ -1184,7 +1225,9 @@ export class RawCdpClient {
   private flushChain: Promise<void> = Promise.resolve();
   private readonly scriptUrls = new Map<string, string>();
   private readonly scriptSourcemaps = new Map<string, string>();
-  private readonly responseMetaByUrl = new Map<
+  private readonly scriptV8Hashes = new Map<string, string>();
+  private readonly fetchedContentHashBySig = new Map<string, string>();
+  private readonly responseMetaByRawUrl = new Map<
     string,
     { sid: string; requestId: string; sourceMapHeader?: string | undefined }
   >();
@@ -1344,10 +1387,12 @@ export class RawCdpClient {
       const scriptId = typeof params["scriptId"] === "string" ? params["scriptId"] : "";
       const url = typeof params["url"] === "string" ? params["url"] : "";
       const smap = typeof params["sourceMapURL"] === "string" ? params["sourceMapURL"] : "";
+      const v8Hash = typeof params["hash"] === "string" ? params["hash"] : "";
       if (sid && scriptId) {
         const key = `${sid}\0${scriptId}`;
         if (url) this.scriptUrls.set(key, url);
         if (smap) this.scriptSourcemaps.set(key, smap);
+        if (v8Hash) this.scriptV8Hashes.set(key, v8Hash);
         const cleanUrl = url ? sanitizeBrowserUrl(url) : "";
         const parsedScript = parseNetworkUrl(url);
         if (
@@ -1374,10 +1419,7 @@ export class RawCdpClient {
           !(this.documentUrls.has(cleanUrl) && !smap)
         ) {
           sess.sawLocalScript = true;
-          if (
-            (sess.type === "worker" || sess.type === "shared_worker") &&
-            !this.owner.hasScriptSource(cleanUrl)
-          ) {
+          if (sess.type === "worker" || sess.type === "shared_worker") {
             void this.fetchAndCacheScriptSource(sid, scriptId, url, smap || undefined);
           }
         }
@@ -1418,32 +1460,35 @@ export class RawCdpClient {
       if (activeTok && this.sessions.size > 1) {
         const flushed = await this.flushCoverage(sid);
         if (flushed.scripts.size > 0 || flushed.sourcemaps.size > 0) {
-          this.owner.mergeCoverageIntoBucket(activeTok, flushed.scripts, flushed.sourcemaps);
+          this.owner.mergeCoverageIntoBucket(
+            activeTok,
+            flushed.scripts,
+            flushed.sourcemaps,
+            flushed.scriptHashes,
+          );
         }
       }
 
       // Chromium answers nothing on a paused `noopener` popup until it is resumed, so never
       // await a reply before sending `Runtime.runIfWaitingForDebugger`: CDP executes commands
-      // on one session in send order, keeping coverage and the test token ahead of page scripts.
-      // Enable `Debugger` only on worker targets (where Network domain may not capture the main
-      // worker script); page/iframe targets capture script text via `Network.getResponseBody` /
-      // loopback fetch / on-demand Debugger fallback, avoiding V8 debugger deopt on every page.
-      const isWorkerTarget = tType === "worker" || tType === "shared_worker";
+      // on one session in send order, keeping coverage, Debugger.scriptParsed, Page init scripts,
+      // and cache-disabling ahead of page scripts without stalling popups.
+      const isPageLike = tType === "page" || tType === "iframe";
+      this.debuggerEnabledSids.add(sid);
       const enabledCalls: Array<Promise<unknown>> = [
         this.tryRpc("Profiler.enable", {}, sid),
+        this.tryRpc("Debugger.enable", {}, sid),
+        this.tryRpc("Debugger.setSkipAllPauses", { skip: true }, sid),
         this.tryRpc("Network.enable", {}, sid),
       ];
-      if (isWorkerTarget) {
-        this.debuggerEnabledSids.add(sid);
-        enabledCalls.push(
-          this.tryRpc("Debugger.enable", {}, sid),
-          this.tryRpc("Debugger.setSkipAllPauses", { skip: true }, sid),
-        );
+      if (isPageLike) {
+        enabledCalls.push(this.tryRpc("Page.enable", {}, sid));
       }
       const enabled = Promise.all(enabledCalls);
 
       const batch2: Array<Promise<unknown>> = [
         this.tryRpc("Profiler.startPreciseCoverage", { callCount: true, detailed: true }, sid),
+        this.tryRpc("Network.setCacheDisabled", { cacheDisabled: true }, sid),
         this.tryRpc(
           "Target.setAutoAttach",
           { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
@@ -1451,28 +1496,20 @@ export class RawCdpClient {
         ),
       ];
 
-      if (tType === "page" || tType === "iframe") {
+      if (isPageLike) {
         const curTok = this.owner.getActiveToken();
         const targetUrl = typeof targetInfo["url"] === "string" ? targetInfo["url"] : "";
         const isBlank = !targetUrl || targetUrl === "about:blank";
-        if (curTok && isBlank) {
-          // Combine WS wrapper + initial test token into a single new-document script RPC.
-          const combined = `${WS_INIT_SCRIPT}\nwindow.__sfci_tid = ${JSON.stringify(curTok)};`;
-          batch2.push(
-            this.tryRpc("Page.addScriptToEvaluateOnNewDocument", { source: combined }, sid, 2_000),
-          );
-        } else {
-          batch2.push(
-            this.tryRpc(
-              "Page.addScriptToEvaluateOnNewDocument",
-              { source: WS_INIT_SCRIPT },
-              sid,
-              2_000,
-            ),
-          );
-          if (curTok) {
-            batch2.push(this.installTokenOnSession(sid, curTok, isBlank));
-          }
+        batch2.push(
+          this.tryRpc(
+            "Page.addScriptToEvaluateOnNewDocument",
+            { source: WS_INIT_SCRIPT },
+            sid,
+            2_000,
+          ),
+        );
+        if (curTok) {
+          batch2.push(this.installTokenOnSession(sid, curTok, isBlank));
         }
       }
 
@@ -1657,7 +1694,7 @@ export class RawCdpClient {
           }
         }
       }
-      this.responseMetaByUrl.set(cleanUrl, {
+      this.responseMetaByRawUrl.set(url, {
         sid,
         requestId: netId,
         ...(sourceMapHeader !== undefined ? { sourceMapHeader } : {}),
@@ -1769,15 +1806,33 @@ export class RawCdpClient {
     scriptId: string,
     url: string,
     smap: string | undefined,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     const cleanUrl = sanitizeBrowserUrl(url);
-    if (this.owner.hasScriptSource(cleanUrl)) return;
-    let code: string | undefined;
-    let effectiveSmap = smap;
+    const key = `${sid}\0${scriptId}`;
+    const v8Hash = this.scriptV8Hashes.get(key) ?? "";
+    const respMeta = this.responseMetaByRawUrl.get(url);
+    const effectiveSmap = smap ?? respMeta?.sourceMapHeader;
+    const cleanHintMap = sanitizeSourceMapRef(effectiveSmap);
+    const sig = v8Hash ? `${cleanUrl}\0${v8Hash}\0${cleanHintMap ?? ""}` : undefined;
+    if (sig) {
+      const cachedHash = this.fetchedContentHashBySig.get(sig);
+      if (cachedHash !== undefined) return cachedHash;
+    }
 
-    const respMeta = this.responseMetaByUrl.get(cleanUrl);
-    if (respMeta) {
-      if (!effectiveSmap && respMeta.sourceMapHeader) effectiveSmap = respMeta.sourceMapHeader;
+    let code: string | undefined;
+    const isInlineDocumentScript = this.documentUrls.has(cleanUrl);
+
+    if (scriptId) {
+      if (!this.debuggerEnabledSids.has(sid)) {
+        this.debuggerEnabledSids.add(sid);
+        await this.tryRpc("Debugger.enable", {}, sid, 2_000);
+        await this.tryRpc("Debugger.setSkipAllPauses", { skip: true }, sid, 2_000);
+      }
+      const srcRes = await this.tryRpc("Debugger.getScriptSource", { scriptId }, sid, 3_000);
+      code =
+        srcRes && typeof srcRes["scriptSource"] === "string" ? srcRes["scriptSource"] : undefined;
+    }
+    if (code === undefined && !isInlineDocumentScript && respMeta) {
       const bodyRes = await this.tryRpc(
         "Network.getResponseBody",
         { requestId: respMeta.requestId },
@@ -1795,23 +1850,14 @@ export class RawCdpClient {
       try {
         code = NodeFS.readFileSync(NodeURL.fileURLToPath(url), "utf-8");
       } catch {
-        // fall through to Debugger fallback
+        // ignore unreadable file:// script
       }
     }
-    if (code === undefined && !url.startsWith("file://")) {
+    if (code === undefined && !isInlineDocumentScript && !url.startsWith("file://")) {
       code = await rawLoopbackGetText(url, 2_000);
     }
-    if (code === undefined && scriptId) {
-      if (!this.debuggerEnabledSids.has(sid)) {
-        this.debuggerEnabledSids.add(sid);
-        await this.tryRpc("Debugger.enable", {}, sid, 2_000);
-        await this.tryRpc("Debugger.setSkipAllPauses", { skip: true }, sid, 2_000);
-      }
-      const srcRes = await this.tryRpc("Debugger.getScriptSource", { scriptId }, sid, 3_000);
-      code =
-        srcRes && typeof srcRes["scriptSource"] === "string" ? srcRes["scriptSource"] : undefined;
-    }
-    if (code === undefined) return;
+    if (code === undefined) return undefined;
+
     const parsedScript = parseNetworkUrl(url);
     if (
       parsedScript &&
@@ -1837,17 +1883,23 @@ export class RawCdpClient {
         // ignore unresolvable map URL; runner falls back to disk or missing-sourcemap
       }
     }
-    this.owner.recordScriptSource(cleanUrl, code, sanitizeSourceMapRef(mapRef), mapText);
+    const recorded = this.owner.recordScriptSource(
+      cleanUrl,
+      code,
+      sanitizeSourceMapRef(mapRef),
+      mapText,
+    );
+    const contentHash = typeof recorded === "string" && recorded.length > 0 ? recorded : undefined;
+    if (sig && contentHash !== undefined) {
+      this.fetchedContentHashBySig.set(sig, contentHash);
+    }
+    return contentHash;
   }
 
   async setActiveTokenOnPages(token: string | undefined): Promise<void> {
     const tasks: Array<Promise<unknown>> = [];
     for (const [sid, info] of this.sessions.entries()) {
       if (info.type === "page" || info.type === "iframe") {
-        // A page surviving across test boundaries belongs to a shared BrowserContext:
-        // disable browser HTTP cache on it so subsequent tests never read prior tests'
-        // cached HTTP responses without hitting the instrumented server.
-        tasks.push(this.tryRpc("Network.setCacheDisabled", { cacheDisabled: true }, sid, 2_000));
         tasks.push(this.installTokenOnSession(sid, token));
       }
     }
@@ -1857,11 +1909,13 @@ export class RawCdpClient {
   async flushCoverage(excludeSid?: string): Promise<{
     scripts: Map<string, V8ExecutedFunctionEntry[]>;
     sourcemaps: Map<string, string>;
+    scriptHashes: Map<string, string>;
   }> {
     let result: {
       scripts: Map<string, V8ExecutedFunctionEntry[]>;
       sourcemaps: Map<string, string>;
-    } = { scripts: new Map(), sourcemaps: new Map() };
+      scriptHashes: Map<string, string>;
+    } = { scripts: new Map(), sourcemaps: new Map(), scriptHashes: new Map() };
     const run = async (): Promise<void> => {
       result = await this.flushCoverageUnlocked(excludeSid);
     };
@@ -1874,9 +1928,11 @@ export class RawCdpClient {
   private async flushCoverageUnlocked(excludeSid?: string): Promise<{
     scripts: Map<string, V8ExecutedFunctionEntry[]>;
     sourcemaps: Map<string, string>;
+    scriptHashes: Map<string, string>;
   }> {
     const mergedScripts = new Map<string, V8ExecutedFunctionEntry[]>();
     const sourcemaps = new Map<string, string>();
+    const scriptHashes = new Map<string, string>();
     // When called outside setupSession (excludeSid === undefined), wait for any in-flight
     // Target.attachedToTarget setup so newly attached targets are never skipped silently.
     if (excludeSid === undefined && this.pendingSetups.size > 0) {
@@ -1890,19 +1946,21 @@ export class RawCdpClient {
       if (excludeSid !== undefined && sid === excludeSid) continue;
       if (info.profiled) targets.push({ sid, info });
     }
-    if (targets.length === 0) return { scripts: mergedScripts, sourcemaps };
+    if (targets.length === 0) return { scripts: mergedScripts, sourcemaps, scriptHashes };
 
     const results = await Promise.all(
       targets.map(({ sid }) => this.tryRpc("Profiler.takePreciseCoverage", {}, sid, 5_000)),
     );
 
-    const pendingSourceFetches: Array<{
-      sid: string;
-      scriptId: string;
-      url: string;
-      smap: string | undefined;
-    }> = [];
-    const queuedUrls = new Set<string>();
+    interface ExecutedScriptItem {
+      cleanUrl: string;
+      cleanSmap: string | undefined;
+      executedFuncs: V8ExecutedFunctionEntry[];
+      fetchKey?: string | undefined;
+      contentHash?: string | undefined;
+    }
+    const executedItems: ExecutedScriptItem[] = [];
+    const pendingFetchesByKey = new Map<string, Promise<string | undefined>>();
 
     for (let i = 0; i < targets.length; i++) {
       const target = targets[i];
@@ -1926,12 +1984,12 @@ export class RawCdpClient {
         if (!url) continue;
         const cleanUrl = sanitizeBrowserUrl(url);
         const smap =
-          this.scriptSourcemaps.get(key) ?? this.responseMetaByUrl.get(cleanUrl)?.sourceMapHeader;
+          this.scriptSourcemaps.get(key) ?? this.responseMetaByRawUrl.get(url)?.sourceMapHeader;
         const cleanSmap = sanitizeSourceMapRef(smap);
         // Inline <script> blocks inside HTML documents are produced by the already-traced
-        // server route/template (or file:// HTML asset), not standalone JS bundles.
+        // server route/template (or file:// HTML asset), not standalone JS bundles, UNLESS
+        // they declare a sourceMappingURL (captured via Debugger.scriptParsed).
         if (this.documentUrls.has(cleanUrl) && !smap) continue;
-        if (cleanSmap) sourcemaps.set(cleanUrl, cleanSmap);
 
         const funcs = Array.isArray(script["functions"]) ? script["functions"] : [];
         const rawEntries: V8ExecutedFunctionEntry[] = [];
@@ -1956,38 +2014,67 @@ export class RawCdpClient {
         }
         const executedFuncs = flattenV8ExecutedRanges(rawEntries);
         if (executedFuncs.length > 0) {
-          const list = mergedScripts.get(cleanUrl);
-          if (list) list.push(...executedFuncs);
-          else mergedScripts.set(cleanUrl, executedFuncs);
-
+          const item: ExecutedScriptItem = {
+            cleanUrl,
+            cleanSmap,
+            executedFuncs,
+          };
           const isLocalScript =
             url.startsWith("file://") ||
             (() => {
               const p = parseNetworkUrl(url);
               return p !== undefined && isLoopbackHost(p.host);
             })();
-          if (
-            isLocalScript &&
-            scriptId &&
-            !this.owner.hasScriptSource(cleanUrl) &&
-            !queuedUrls.has(cleanUrl)
-          ) {
-            queuedUrls.add(cleanUrl);
-            pendingSourceFetches.push({ sid, scriptId, url, smap });
+          if (isLocalScript && scriptId) {
+            const v8Hash = this.scriptV8Hashes.get(key) ?? "";
+            const sig = v8Hash ? `${cleanUrl}\0${v8Hash}\0${cleanSmap ?? ""}` : undefined;
+            const cachedHash = sig ? this.fetchedContentHashBySig.get(sig) : undefined;
+            if (cachedHash !== undefined) {
+              item.contentHash = cachedHash;
+            } else {
+              const fetchKey = sig ?? `${sid}\0${scriptId}`;
+              item.fetchKey = fetchKey;
+              if (!pendingFetchesByKey.has(fetchKey)) {
+                pendingFetchesByKey.set(
+                  fetchKey,
+                  this.fetchAndCacheScriptSource(sid, scriptId, url, smap),
+                );
+              }
+            }
           }
+          executedItems.push(item);
         }
       }
     }
 
-    if (pendingSourceFetches.length > 0) {
-      await Promise.all(
-        pendingSourceFetches.map(({ sid, scriptId, url, smap }) =>
-          this.fetchAndCacheScriptSource(sid, scriptId, url, smap),
-        ),
-      );
+    const resolvedHashes = new Map<string, string | undefined>();
+    if (pendingFetchesByKey.size > 0) {
+      const entries = [...pendingFetchesByKey.entries()];
+      const hashes = await Promise.all(entries.map(([, p]) => p));
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry) resolvedHashes.set(entry[0], hashes[i]);
+      }
     }
 
-    return { scripts: mergedScripts, sourcemaps };
+    for (const item of executedItems) {
+      const contentHash =
+        item.contentHash ?? (item.fetchKey ? resolvedHashes.get(item.fetchKey) : undefined);
+      let scriptKey = item.cleanUrl;
+      if (contentHash) {
+        const existingHash = scriptHashes.get(item.cleanUrl);
+        if (existingHash !== undefined && existingHash !== contentHash) {
+          scriptKey = `${item.cleanUrl}${SCRIPT_HASH_MARKER}${contentHash}`;
+        }
+        scriptHashes.set(scriptKey, contentHash);
+      }
+      const list = mergedScripts.get(scriptKey);
+      if (list) list.push(...item.executedFuncs);
+      else mergedScripts.set(scriptKey, [...item.executedFuncs]);
+      if (item.cleanSmap) sourcemaps.set(scriptKey, item.cleanSmap);
+    }
+
+    return { scripts: mergedScripts, sourcemaps, scriptHashes };
   }
 
   async close(): Promise<void> {
@@ -2007,6 +2094,7 @@ export class RawCdpClient {
 interface InternalBucket {
   scripts: Map<string, V8ExecutedFunctionEntry[]>;
   scriptSourcemaps: Map<string, string>;
+  scriptHashes: Map<string, string>;
   nodeModules: Set<string>;
   webUrls: Set<string>;
   assets: Set<string>;
@@ -2024,6 +2112,7 @@ function createInternalBucket(): InternalBucket {
   return {
     scripts: new Map(),
     scriptSourcemaps: new Map(),
+    scriptHashes: new Map(),
     nodeModules: new Set(),
     webUrls: new Set(),
     assets: new Set(),
@@ -2111,6 +2200,7 @@ export class PlaywrightBrowserTracer implements CdpOwner {
   private readonly clientRequests: ClientRequestRecord[] = [];
   private readonly contactedServers = new Map<string, { host: string; port: number }>();
   private readonly scriptSources = new Map<string, CapturedScriptSource>();
+  private readonly scriptSourcesByHash = new Map<string, CapturedScriptSource>();
   private readonly viteDevOrigins = new Set<string>();
   private readonly internalPorts = new Set<number>();
 
@@ -2134,7 +2224,7 @@ export class PlaywrightBrowserTracer implements CdpOwner {
   private readonly rawAppendFileSync = NodeFS.appendFileSync.bind(NodeFS);
   private readonly rawRenameSync = NodeFS.renameSync.bind(NodeFS);
   private readonly shardDir: string | undefined;
-  private readonly persistedScriptUrls = new Set<string>();
+  private readonly persistedScriptHashes = new Set<string>();
 
   constructor(options: {
     gitRoot: string;
@@ -2373,40 +2463,40 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     token: string,
     scripts: Map<string, V8ExecutedFunctionEntry[]>,
     sourcemaps: Map<string, string>,
+    scriptHashes?: Map<string, string>,
   ): void {
     const b = this.bucket(token);
-    for (const [rawUrl, funcs] of scripts.entries()) {
-      const url = sanitizeBrowserUrl(rawUrl);
-      const existing = b.scripts.get(url);
+    const mappedKeys = new Map<string, string>();
+    for (const [rawKey, funcs] of scripts.entries()) {
+      const incomingHash = scriptHashes?.get(rawKey) ?? extractScriptHashFromKey(rawKey);
+      const baseUrl = sanitizeBrowserUrl(stripScriptHashKey(rawKey));
+      let targetKey = baseUrl;
+      if (incomingHash) {
+        const existingHash = b.scriptHashes.get(baseUrl);
+        if (existingHash !== undefined && existingHash !== incomingHash) {
+          targetKey = `${baseUrl}${SCRIPT_HASH_MARKER}${incomingHash}`;
+        }
+        b.scriptHashes.set(targetKey, incomingHash);
+      }
+      mappedKeys.set(rawKey, targetKey);
+      const existing = b.scripts.get(targetKey);
       if (existing) existing.push(...funcs);
-      else b.scripts.set(url, [...funcs]);
+      else b.scripts.set(targetKey, [...funcs]);
     }
-    for (const [rawUrl, rawSmap] of sourcemaps.entries()) {
-      const url = sanitizeBrowserUrl(rawUrl);
+    for (const [rawKey, rawSmap] of sourcemaps.entries()) {
+      const targetKey = mappedKeys.get(rawKey) ?? sanitizeScriptKey(rawKey);
       const smap = sanitizeSourceMapRef(rawSmap);
-      if (smap) b.scriptSourcemaps.set(url, smap);
+      if (smap) b.scriptSourcemaps.set(targetKey, smap);
     }
   }
 
-  private scriptSourceFilePath(shardDir: string, cleanUrl: string): string {
-    const hash = NodeCrypto.createHash("sha256")
-      .update(cleanUrl, "utf-8")
-      .digest("hex")
-      .slice(0, 16);
-    return NodePath.join(shardDir, `script-${hash}.json`);
+  private scriptSourceFilePath(shardDir: string, contentHash: string): string {
+    return NodePath.join(shardDir, `script-${contentHash}.json`);
   }
 
   hasScriptSource(url: string): boolean {
     const cleanUrl = sanitizeBrowserUrl(url);
-    if (this.scriptSources.has(cleanUrl) || this.persistedScriptUrls.has(cleanUrl)) return true;
-    if (this.shardDir) {
-      const p = this.scriptSourceFilePath(this.shardDir, cleanUrl);
-      if (this.rawFs.existsSync(p)) {
-        this.persistedScriptUrls.add(cleanUrl);
-        return true;
-      }
-    }
-    return false;
+    return this.scriptSources.has(cleanUrl);
   }
 
   recordScriptSource(
@@ -2414,10 +2504,13 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     code: string,
     sourceMapUrl?: string,
     sourceMapText?: string,
-  ): void {
+  ): string {
     const cleanUrl = sanitizeBrowserUrl(url);
-    if (this.scriptSources.has(cleanUrl) || this.persistedScriptUrls.has(cleanUrl)) return;
     const cleanMapUrl = sanitizeSourceMapRef(sourceMapUrl);
+    const contentHash = computeScriptSourceHash(cleanUrl, code, cleanMapUrl, sourceMapText);
+    if (this.persistedScriptHashes.has(contentHash) || this.scriptSourcesByHash.has(contentHash)) {
+      return contentHash;
+    }
     const payload: CapturedScriptSource = {
       code,
       ...(cleanMapUrl !== undefined ? { sourceMapUrl: cleanMapUrl } : {}),
@@ -2426,19 +2519,27 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     if (this.shardDir) {
       try {
         this.rawFs.mkdirSync(this.shardDir, { recursive: true });
-        const outPath = this.scriptSourceFilePath(this.shardDir, cleanUrl);
+        const outPath = this.scriptSourceFilePath(this.shardDir, contentHash);
         if (!this.rawFs.existsSync(outPath)) {
           const tmpPath = `${outPath}.${process.pid}.tmp`;
-          this.rawWriteFileSync(tmpPath, JSON.stringify({ url: cleanUrl, ...payload }), "utf-8");
+          this.rawWriteFileSync(
+            tmpPath,
+            JSON.stringify({ url: cleanUrl, hash: contentHash, ...payload }),
+            "utf-8",
+          );
           this.rawRenameSync(tmpPath, outPath);
         }
-        this.persistedScriptUrls.add(cleanUrl);
-        return;
+        this.persistedScriptHashes.add(contentHash);
+        return contentHash;
       } catch {
         // fall through to in-memory shard map
       }
     }
-    this.scriptSources.set(cleanUrl, payload);
+    this.scriptSourcesByHash.set(contentHash, payload);
+    if (!this.scriptSources.has(cleanUrl)) {
+      this.scriptSources.set(cleanUrl, payload);
+    }
+    return contentHash;
   }
 
   recordConfigFromTestInfo(testInfo: Record<string, unknown>): void {
@@ -2550,8 +2651,8 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     for (const client of [...this.cdpClients]) {
       if (!client.hasProfiledSessions()) continue;
       try {
-        const { scripts, sourcemaps } = await client.flushCoverage();
-        this.mergeCoverageIntoBucket(tok, scripts, sourcemaps);
+        const { scripts, sourcemaps, scriptHashes } = await client.flushCoverage();
+        this.mergeCoverageIntoBucket(tok, scripts, sourcemaps, scriptHashes);
       } catch {
         this.markActiveUnskippable("unprofiled-target", tok);
       }
@@ -3650,23 +3751,29 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     const serializedBuckets: Record<string, SerializedBrowserBucket> = {};
     for (const [token, b] of this.buckets.entries()) {
       const scripts: Record<string, V8ExecutedFunctionEntry[]> = {};
-      for (const [rawUrl, entries] of b.scripts.entries()) {
-        const url = sanitizeBrowserUrl(rawUrl);
-        const existing = scripts[url];
+      for (const [rawKey, entries] of b.scripts.entries()) {
+        const key = sanitizeScriptKey(rawKey);
+        const existing = scripts[key];
         if (existing) existing.push(...entries);
-        else scripts[url] = [...entries];
+        else scripts[key] = [...entries];
       }
       const scriptSourcemaps: Record<string, string> = {};
-      for (const [rawUrl, rawSm] of b.scriptSourcemaps.entries()) {
-        const url = sanitizeBrowserUrl(rawUrl);
+      for (const [rawKey, rawSm] of b.scriptSourcemaps.entries()) {
+        const key = sanitizeScriptKey(rawKey);
         const sm = sanitizeSourceMapRef(rawSm);
-        if (sm) scriptSourcemaps[url] = sm;
+        if (sm) scriptSourcemaps[key] = sm;
+      }
+      const scriptHashes: Record<string, string> = {};
+      for (const [rawKey, hash] of b.scriptHashes.entries()) {
+        const key = sanitizeScriptKey(rawKey);
+        if (hash) scriptHashes[key] = hash;
       }
       const nodeMods = [...b.nodeModules].sort();
       const webUrls = [...new Set([...b.webUrls].map(sanitizeBrowserUrl))].sort();
       serializedBuckets[token] = {
         scripts,
         scriptSourcemaps,
+        ...(Object.keys(scriptHashes).length > 0 ? { scriptHashes } : {}),
         ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
         ...(webUrls.length > 0 ? { webUrls } : {}),
         assets: [...b.assets].sort(),
@@ -3692,6 +3799,15 @@ export class PlaywrightBrowserTracer implements CdpOwner {
         };
       }
     }
+    const scriptSourcesByHashObj: Record<string, CapturedScriptSource> = {};
+    for (const [hash, src] of this.scriptSourcesByHash.entries()) {
+      const cleanMapUrl = sanitizeSourceMapRef(src.sourceMapUrl);
+      scriptSourcesByHashObj[hash] = {
+        code: src.code,
+        ...(cleanMapUrl !== undefined ? { sourceMapUrl: cleanMapUrl } : {}),
+        ...(src.sourceMapText !== undefined ? { sourceMapText: src.sourceMapText } : {}),
+      };
+    }
     const moduleImportGraphObj: Record<string, string[]> = {};
     for (const [parent, children] of this.moduleImportGraph.entries()) {
       if (children.size > 0) moduleImportGraphObj[parent] = [...children].sort();
@@ -3706,6 +3822,9 @@ export class PlaywrightBrowserTracer implements CdpOwner {
       buckets: serializedBuckets,
       clientRequests: [...this.clientRequests],
       scriptSources: scriptSourcesObj,
+      ...(Object.keys(scriptSourcesByHashObj).length > 0
+        ? { scriptSourcesByHash: scriptSourcesByHashObj }
+        : {}),
       ...(Object.keys(moduleImportGraphObj).length > 0
         ? { moduleImportGraph: moduleImportGraphObj }
         : {}),
@@ -3725,12 +3844,12 @@ export class PlaywrightBrowserTracer implements CdpOwner {
       string,
       Array<[string, Array<[number, number] | [number, number, 1]>]>
     > = {};
-    for (const [rawUrl, entries] of b.scripts.entries()) {
-      const url = sanitizeBrowserUrl(rawUrl);
-      let list = compactScripts[url];
+    for (const [rawKey, entries] of b.scripts.entries()) {
+      const key = sanitizeScriptKey(rawKey);
+      let list = compactScripts[key];
       if (!list) {
         list = [];
-        compactScripts[url] = list;
+        compactScripts[key] = list;
       }
       for (const e of entries) {
         const ranges: Array<[number, number] | [number, number, 1]> = [];
@@ -3745,16 +3864,22 @@ export class PlaywrightBrowserTracer implements CdpOwner {
       }
     }
     const scriptSourcemaps: Record<string, string> = {};
-    for (const [rawUrl, rawSm] of b.scriptSourcemaps.entries()) {
-      const url = sanitizeBrowserUrl(rawUrl);
+    for (const [rawKey, rawSm] of b.scriptSourcemaps.entries()) {
+      const key = sanitizeScriptKey(rawKey);
       const sm = sanitizeSourceMapRef(rawSm);
-      if (sm) scriptSourcemaps[url] = sm;
+      if (sm) scriptSourcemaps[key] = sm;
+    }
+    const scriptHashes: Record<string, string> = {};
+    for (const [rawKey, hash] of b.scriptHashes.entries()) {
+      const key = sanitizeScriptKey(rawKey);
+      if (hash) scriptHashes[key] = hash;
     }
     const nodeMods = [...b.nodeModules].sort();
     const webUrls = [...new Set([...b.webUrls].map(sanitizeBrowserUrl))].sort();
     return {
       compactScripts,
       scriptSourcemaps,
+      ...(Object.keys(scriptHashes).length > 0 ? { scriptHashes } : {}),
       ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
       ...(webUrls.length > 0 ? { webUrls } : {}),
       assets: [...b.assets].sort(),
@@ -3772,17 +3897,15 @@ export class PlaywrightBrowserTracer implements CdpOwner {
   /**
    * O(1) per-test crash-safe append to `pw-<role>-<pid>.ndjson`, avoiding O(N^2)
    * full-shard re-serialization across long test suites. Evicts the flushed test's
-   * coverage bucket from memory once appended.
+   * coverage bucket from memory only AFTER the append succeeds.
    */
   appendCompletedTestSync(shardDir: string, testToken: string): void {
     try {
       this.rawFs.mkdirSync(shardDir, { recursive: true });
       const metaIdx = this.testMetas.findIndex((m) => m.token === testToken);
-      const meta = metaIdx >= 0 ? this.testMetas.splice(metaIdx, 1)[0] : undefined;
+      const meta = metaIdx >= 0 ? this.testMetas[metaIdx] : undefined;
       const tokMeta = this.tokenMap[testToken];
-      delete this.tokenMap[testToken];
       const bucketObj = this.buckets.get(testToken);
-      this.buckets.delete(testToken);
 
       const flushedReqs: ClientRequestRecord[] = [];
       const keptReqs: ClientRequestRecord[] = [];
@@ -3790,8 +3913,6 @@ export class PlaywrightBrowserTracer implements CdpOwner {
         if (cr.testToken === testToken && cr.finished === true) flushedReqs.push(cr);
         else keptReqs.push(cr);
       }
-      this.clientRequests.length = 0;
-      this.clientRequests.push(...keptReqs);
 
       const record = {
         kind: "test",
@@ -3806,8 +3927,15 @@ export class PlaywrightBrowserTracer implements CdpOwner {
       };
       const ndjsonPath = NodePath.join(shardDir, `pw-${this.role}-${process.pid}.ndjson`);
       this.rawAppendFileSync(ndjsonPath, `${JSON.stringify(record)}\n`, "utf-8");
+
+      // Only evict in-memory state after the NDJSON write succeeds.
+      if (metaIdx >= 0) this.testMetas.splice(metaIdx, 1);
+      delete this.tokenMap[testToken];
+      this.buckets.delete(testToken);
+      this.clientRequests.length = 0;
+      this.clientRequests.push(...keptReqs);
     } catch {
-      // never crash runner/worker on per-test flush
+      // never crash runner/worker on per-test flush; keep in-memory state for exit writeShardSync
     }
   }
 

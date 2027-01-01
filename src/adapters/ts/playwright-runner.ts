@@ -68,6 +68,8 @@ import {
   buildPreloadNodeOptions,
   type CapturedScriptSource,
   canonicalPlaywrightTestId,
+  computeScriptSourceHash,
+  extractScriptHashFromKey,
   flattenV8ExecutedRanges,
   isLoopbackHost,
   isViteClientScriptCode,
@@ -75,6 +77,7 @@ import {
   type PlaywrightWorkerShard,
   parseNetworkUrl,
   type SerializedBrowserBucket,
+  stripScriptHashKey,
   type V8ExecutedFunctionEntry,
 } from "./playwright-preload.ts";
 
@@ -1144,7 +1147,9 @@ export function resolveBrowserScriptCoverage(options: {
   scopeRoot?: string | undefined;
   bucketScripts: Readonly<Record<string, V8ExecutedFunctionEntry[]>>;
   bucketSourcemaps: Readonly<Record<string, string>>;
+  bucketScriptHashes?: Readonly<Record<string, string>> | undefined;
   scriptSources: Readonly<Record<string, CapturedScriptSource>>;
+  scriptSourcesByHash?: Readonly<Record<string, CapturedScriptSource>> | undefined;
   resolver: SourceMapResolverPort;
   hasher: OxcAstHasher;
   metafileText?: string | undefined;
@@ -1188,7 +1193,10 @@ export function resolveBrowserScriptCoverage(options: {
     return ok;
   };
 
-  for (const [url, rawFnEntries] of Object.entries(options.bucketScripts)) {
+  for (const [scriptKey, rawFnEntries] of Object.entries(options.bucketScripts)) {
+    const url = stripScriptHashKey(scriptKey);
+    const scriptHash =
+      options.bucketScriptHashes?.[scriptKey] ?? extractScriptHashFromKey(scriptKey);
     const parsedNet = parseNetworkUrl(url);
     const isLocalFile = url.startsWith("file://");
     if (!isLocalFile && (!parsedNet || !isLoopbackHost(parsedNet.host))) {
@@ -1219,7 +1227,10 @@ export function resolveBrowserScriptCoverage(options: {
       }
     }
 
-    const captured = options.scriptSources[url];
+    const captured =
+      (scriptHash !== undefined ? options.scriptSourcesByHash?.[scriptHash] : undefined) ??
+      options.scriptSources[scriptKey] ??
+      options.scriptSources[url];
     let diskRel: string | undefined;
     if (cache?.diskRelByUrl.has(url)) {
       diskRel = cache.diskRelByUrl.get(url) ?? undefined;
@@ -1276,6 +1287,7 @@ export function resolveBrowserScriptCoverage(options: {
 
     const mapRef =
       captured?.sourceMapUrl ??
+      options.bucketSourcemaps[scriptKey] ??
       options.bucketSourcemaps[url] ??
       extractSourceMappingUrl(bundleCode);
     let adjacentMapPath: string | undefined;
@@ -1543,6 +1555,12 @@ function parseSerializedBucket(bRaw: unknown): SerializedBrowserBucket | undefin
       if (typeof v === "string") scriptSourcemaps[k] = v;
     }
   }
+  const scriptHashes: Record<string, string> = {};
+  if (isRecord(bRaw["scriptHashes"])) {
+    for (const [k, v] of Object.entries(bRaw["scriptHashes"])) {
+      if (typeof v === "string" && v.length > 0) scriptHashes[k] = v;
+    }
+  }
   const strArr = (v: unknown): string[] =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
   const reason = parseUnskippableReason(bRaw["unskippableReason"]);
@@ -1551,6 +1569,7 @@ function parseSerializedBucket(bRaw: unknown): SerializedBrowserBucket | undefin
   return {
     scripts,
     scriptSourcemaps,
+    ...(Object.keys(scriptHashes).length > 0 ? { scriptHashes } : {}),
     ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
     ...(webUrls.length > 0 ? { webUrls } : {}),
     assets: strArr(bRaw["assets"]),
@@ -1562,6 +1581,51 @@ function parseSerializedBucket(bRaw: unknown): SerializedBrowserBucket | undefin
     contextMutated: strArr(bRaw["contextMutated"]),
     contextClosed: strArr(bRaw["contextClosed"]),
     storageStateAssets: strArr(bRaw["storageStateAssets"]),
+  };
+}
+
+export function mergeSerializedBuckets(
+  base: SerializedBrowserBucket,
+  incoming: SerializedBrowserBucket,
+): SerializedBrowserBucket {
+  const scripts: Record<string, V8ExecutedFunctionEntry[]> = {};
+  for (const [k, v] of Object.entries(base.scripts)) scripts[k] = [...v];
+  for (const [k, v] of Object.entries(incoming.scripts)) {
+    const existing = scripts[k];
+    if (existing) existing.push(...v);
+    else scripts[k] = [...v];
+  }
+  const scriptSourcemaps: Record<string, string> = {
+    ...base.scriptSourcemaps,
+    ...incoming.scriptSourcemaps,
+  };
+  const scriptHashes: Record<string, string> = {
+    ...(base.scriptHashes ?? {}),
+    ...(incoming.scriptHashes ?? {}),
+  };
+  const unionSort = (
+    a: readonly string[] | undefined,
+    b: readonly string[] | undefined,
+  ): string[] => [...new Set([...(a ?? []), ...(b ?? [])])].sort();
+  const nodeMods = unionSort(base.nodeModules, incoming.nodeModules);
+  const webUrls = unionSort(base.webUrls, incoming.webUrls);
+  const unskippable = base.unskippable || incoming.unskippable;
+  const unskippableReason = base.unskippableReason ?? incoming.unskippableReason;
+  return {
+    scripts,
+    scriptSourcemaps,
+    ...(Object.keys(scriptHashes).length > 0 ? { scriptHashes } : {}),
+    ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
+    ...(webUrls.length > 0 ? { webUrls } : {}),
+    assets: unionSort(base.assets, incoming.assets),
+    dirReads: unionSort(base.dirReads, incoming.dirReads),
+    envKeys: unionSort(base.envKeys, incoming.envKeys),
+    unskippable,
+    ...(unskippableReason !== undefined ? { unskippableReason } : {}),
+    contextsUsed: unionSort(base.contextsUsed, incoming.contextsUsed),
+    contextMutated: unionSort(base.contextMutated, incoming.contextMutated),
+    contextClosed: unionSort(base.contextClosed, incoming.contextClosed),
+    storageStateAssets: unionSort(base.storageStateAssets, incoming.storageStateAssets),
   };
 }
 
@@ -1652,6 +1716,20 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
       }
     }
   }
+  const scriptSourcesByHash: Record<string, CapturedScriptSource> = {};
+  if (isRecord(raw["scriptSourcesByHash"])) {
+    for (const [hash, src] of Object.entries(raw["scriptSourcesByHash"])) {
+      if (isRecord(src) && typeof src["code"] === "string") {
+        scriptSourcesByHash[hash] = {
+          code: src["code"],
+          ...(typeof src["sourceMapUrl"] === "string" ? { sourceMapUrl: src["sourceMapUrl"] } : {}),
+          ...(typeof src["sourceMapText"] === "string"
+            ? { sourceMapText: src["sourceMapText"] }
+            : {}),
+        };
+      }
+    }
+  }
   const projectDependencies: Record<string, string[]> = {};
   if (isRecord(raw["projectDependencies"])) {
     for (const [k, v] of Object.entries(raw["projectDependencies"])) {
@@ -1691,6 +1769,7 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
     buckets,
     clientRequests,
     scriptSources,
+    ...(Object.keys(scriptSourcesByHash).length > 0 ? { scriptSourcesByHash } : {}),
     ...(Object.keys(moduleImportGraph).length > 0 ? { moduleImportGraph } : {}),
     ...(Object.keys(projectDependencies).length > 0 ? { projectDependencies } : {}),
     ...(Object.keys(projectStorageStates).length > 0 ? { projectStorageStates } : {}),
@@ -1815,6 +1894,7 @@ export async function recordPlaywrightGraph(
     // Load all preload shards (final JSON summaries + incremental NDJSON per-test logs + deduped script sources)
     const shardsByKey = new Map<string, PlaywrightWorkerShard>();
     const dedupScriptSources: Record<string, CapturedScriptSource> = {};
+    const dedupScriptSourcesByHash: Record<string, CapturedScriptSource> = {};
     for (const name of NodeFS.readdirSync(shardDir).sort()) {
       if (name.startsWith("script-") && name.endsWith(".json")) {
         try {
@@ -1826,15 +1906,28 @@ export async function recordPlaywrightGraph(
             typeof parsed["url"] === "string" &&
             typeof parsed["code"] === "string"
           ) {
-            dedupScriptSources[parsed["url"]] = {
+            const sourceMapUrl =
+              typeof parsed["sourceMapUrl"] === "string" ? parsed["sourceMapUrl"] : undefined;
+            const sourceMapText =
+              typeof parsed["sourceMapText"] === "string" ? parsed["sourceMapText"] : undefined;
+            const entry: CapturedScriptSource = {
               code: parsed["code"],
-              ...(typeof parsed["sourceMapUrl"] === "string"
-                ? { sourceMapUrl: parsed["sourceMapUrl"] }
-                : {}),
-              ...(typeof parsed["sourceMapText"] === "string"
-                ? { sourceMapText: parsed["sourceMapText"] }
-                : {}),
+              ...(sourceMapUrl !== undefined ? { sourceMapUrl } : {}),
+              ...(sourceMapText !== undefined ? { sourceMapText } : {}),
             };
+            const contentHash =
+              typeof parsed["hash"] === "string" && parsed["hash"].length > 0
+                ? parsed["hash"]
+                : computeScriptSourceHash(
+                    parsed["url"],
+                    parsed["code"],
+                    sourceMapUrl,
+                    sourceMapText,
+                  );
+            dedupScriptSourcesByHash[contentHash] = entry;
+            if (!dedupScriptSources[parsed["url"]]) {
+              dedupScriptSources[parsed["url"]] = entry;
+            }
           }
         } catch {
           // ignore corrupt/partial script source file
@@ -1888,37 +1981,46 @@ export async function recordPlaywrightGraph(
             typeof meta["file"] === "string" &&
             typeof meta["name"] === "string"
           ) {
-            shard.tests.push({
-              token: meta["token"],
-              id: meta["id"],
-              file: meta["file"],
-              name: meta["name"],
-              ...(typeof meta["projectName"] === "string"
-                ? { projectName: meta["projectName"] }
-                : {}),
-              durationMs: typeof meta["durationMs"] === "number" ? meta["durationMs"] : 0,
-              workerId: typeof meta["workerId"] === "string" ? meta["workerId"] : workerId,
-              order: typeof meta["order"] === "number" ? meta["order"] : 0,
-              startedAtMs: typeof meta["startedAtMs"] === "number" ? meta["startedAtMs"] : 0,
-              endedAtMs: typeof meta["endedAtMs"] === "number" ? meta["endedAtMs"] : 0,
-              ...(typeof meta["status"] === "string" ? { status: meta["status"] } : {}),
-            });
+            if (!shard.tests.some((t) => t.token === meta["token"])) {
+              shard.tests.push({
+                token: meta["token"],
+                id: meta["id"],
+                file: meta["file"],
+                name: meta["name"],
+                ...(typeof meta["projectName"] === "string"
+                  ? { projectName: meta["projectName"] }
+                  : {}),
+                durationMs: typeof meta["durationMs"] === "number" ? meta["durationMs"] : 0,
+                workerId: typeof meta["workerId"] === "string" ? meta["workerId"] : workerId,
+                order: typeof meta["order"] === "number" ? meta["order"] : 0,
+                startedAtMs: typeof meta["startedAtMs"] === "number" ? meta["startedAtMs"] : 0,
+                endedAtMs: typeof meta["endedAtMs"] === "number" ? meta["endedAtMs"] : 0,
+                ...(typeof meta["status"] === "string" ? { status: meta["status"] } : {}),
+              });
+            }
           }
           const tmeta = rec["tokenMeta"];
           if (tok && isRecord(tmeta) && typeof tmeta["testId"] === "string") {
-            shard.tokenMap[tok] = {
-              testId: tmeta["testId"],
-              ...(typeof tmeta["workerId"] === "string" ? { workerId: tmeta["workerId"] } : {}),
-              ...(typeof tmeta["order"] === "number" ? { order: tmeta["order"] } : {}),
-              ...(typeof tmeta["startedAtMs"] === "number"
-                ? { startedAtMs: tmeta["startedAtMs"] }
-                : {}),
-              ...(typeof tmeta["endedAtMs"] === "number" ? { endedAtMs: tmeta["endedAtMs"] } : {}),
-            };
+            if (!shard.tokenMap[tok]) {
+              shard.tokenMap[tok] = {
+                testId: tmeta["testId"],
+                ...(typeof tmeta["workerId"] === "string" ? { workerId: tmeta["workerId"] } : {}),
+                ...(typeof tmeta["order"] === "number" ? { order: tmeta["order"] } : {}),
+                ...(typeof tmeta["startedAtMs"] === "number"
+                  ? { startedAtMs: tmeta["startedAtMs"] }
+                  : {}),
+                ...(typeof tmeta["endedAtMs"] === "number"
+                  ? { endedAtMs: tmeta["endedAtMs"] }
+                  : {}),
+              };
+            }
           }
           if (tok && rec["bucket"] !== undefined) {
             const parsedB = parseSerializedBucket(rec["bucket"]);
-            if (parsedB) shard.buckets[tok] = parsedB;
+            if (parsedB) {
+              const existingB = shard.buckets[tok];
+              shard.buckets[tok] = existingB ? mergeSerializedBuckets(existingB, parsedB) : parsedB;
+            }
           }
           if (Array.isArray(rec["clientRequests"])) {
             for (const cr of rec["clientRequests"]) {
@@ -1929,17 +2031,24 @@ export async function recordPlaywrightGraph(
                 typeof cr["host"] === "string" &&
                 typeof cr["port"] === "number"
               ) {
-                shard.clientRequests.push({
-                  testToken: cr["testToken"],
-                  reqId: cr["reqId"],
-                  host: cr["host"],
-                  port: cr["port"],
-                  ...(typeof cr["finished"] === "boolean" ? { finished: cr["finished"] } : {}),
-                  ...(typeof cr["startedAtMs"] === "number"
-                    ? { startedAtMs: cr["startedAtMs"] }
-                    : {}),
-                  ...(typeof cr["endedAtMs"] === "number" ? { endedAtMs: cr["endedAtMs"] } : {}),
-                });
+                if (
+                  !shard.clientRequests.some(
+                    (existing) =>
+                      existing.reqId === cr["reqId"] && existing.testToken === cr["testToken"],
+                  )
+                ) {
+                  shard.clientRequests.push({
+                    testToken: cr["testToken"],
+                    reqId: cr["reqId"],
+                    host: cr["host"],
+                    port: cr["port"],
+                    ...(typeof cr["finished"] === "boolean" ? { finished: cr["finished"] } : {}),
+                    ...(typeof cr["startedAtMs"] === "number"
+                      ? { startedAtMs: cr["startedAtMs"] }
+                      : {}),
+                    ...(typeof cr["endedAtMs"] === "number" ? { endedAtMs: cr["endedAtMs"] } : {}),
+                  });
+                }
               }
             }
           }
@@ -1977,6 +2086,9 @@ export async function recordPlaywrightGraph(
     let globalSetupRel = parsedReport?.configMeta.globalSetup;
 
     const allScriptSources: Record<string, CapturedScriptSource> = { ...dedupScriptSources };
+    const allScriptSourcesByHash: Record<string, CapturedScriptSource> = {
+      ...dedupScriptSourcesByHash,
+    };
     const allViteDevOrigins = new Set<string>();
     for (const [url, src] of Object.entries(dedupScriptSources)) {
       const parsedSrc = parseNetworkUrl(url);
@@ -2015,6 +2127,9 @@ export async function recordPlaywrightGraph(
         ) {
           allViteDevOrigins.add(parsedSrc.origin);
         }
+      }
+      for (const [hash, src] of Object.entries(shard.scriptSourcesByHash ?? {})) {
+        if (!allScriptSourcesByHash[hash]) allScriptSourcesByHash[hash] = src;
       }
       allClientRequests.push(...shard.clientRequests);
       for (const [tok, meta] of Object.entries(shard.tokenMap)) {
@@ -2147,7 +2262,9 @@ export async function recordPlaywrightGraph(
           scopeRoot: absScope,
           bucketScripts: bucket.scripts,
           bucketSourcemaps: bucket.scriptSourcemaps,
+          bucketScriptHashes: bucket.scriptHashes,
           scriptSources: allScriptSources,
+          scriptSourcesByHash: allScriptSourcesByHash,
           resolver,
           hasher: oxcHasher,
           metafileText,

@@ -48,7 +48,7 @@ PW_BIN = SFCI_ROOT / "node_modules" / ".bin" / "playwright"
 ESBUILD_BIN = SFCI_ROOT / "node_modules" / ".bin" / "esbuild"
 VITE_BIN = SFCI_ROOT / "node_modules" / ".bin" / "vite"
 
-EXPECTED_TS_E2E_CASES = 25
+EXPECTED_TS_E2E_CASES = 27
 GAUNTLET_HMAC_KEY = "sfci-ts-e2e-gauntlet-hmac-key-never-leak-32b"
 
 
@@ -3268,6 +3268,310 @@ def run_ts_e2e_cases() -> int:
                 extra_check=lambda _o, _s, _l, _gt: (
                     unskip_25 == 0,
                     f"expected 0 unskippable tests, got {unskip_25}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-26: MASKED minified esbuild indirect (0, fmt)() + conditional
+    #            define alias `const fn = process.env.NODE_ENV === "production" ? prodFmt : dbgFmt`
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-26-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "src").mkdir(parents=True)
+        (r / "tests").mkdir(parents=True)
+        (r / "package.json").write_text('{"name":"esbuild-indirect-inline","type":"module"}\n', encoding="utf-8")
+        (r / "src" / "fmt.ts").write_text(
+            "export function fmt(x: string): string { return x; }\n",
+            encoding="utf-8",
+        )
+        (r / "src" / "prod-fmt.ts").write_text(
+            'export function prodFmt(x: string): string { return "P:" + x; }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "dbg-fmt.ts").write_text(
+            'export function dbgFmt(x: string): string { return "D:" + x; }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "a.ts").write_text(
+            'import { fmt } from "./fmt.ts";\n'
+            'import { prodFmt } from "./prod-fmt.ts";\n'
+            'import { dbgFmt } from "./dbg-fmt.ts";\n'
+            "export function runA(): string {\n"
+            '  const chosen = process.env.NODE_ENV === "production" ? prodFmt : dbgFmt;\n'
+            '  return chosen((0, fmt)("val"));\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        (r / "src" / "b.ts").write_text(
+            'import { fmt } from "./fmt.ts";\n'
+            'import { prodFmt } from "./prod-fmt.ts";\n'
+            'export function runB(): string { return ["1", "2"].map(fmt).join(",") + "|" + ["3"].map(prodFmt).join(""); }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "c.ts").write_text(
+            'export function runC(): string { return "decoy"; }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "entry.ts").write_text(
+            'import { runA } from "./a.ts";\n'
+            'import { runB } from "./b.ts";\n'
+            'import { runC } from "./c.ts";\n'
+            'const ROUTES: Record<string, () => string> = { "/a": runA, "/b": runB, "/c": runC };\n'
+            'const el = document.getElementById("out");\n'
+            "const handler = ROUTES[window.location.pathname] ?? runC;\n"
+            "if (el) el.textContent = handler();\n",
+            encoding="utf-8",
+        )
+        (r / "index.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/entry.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (r / "server.mjs").write_text(
+            "import fs from 'node:fs';\n"
+            "import http from 'node:http';\n"
+            "import path from 'node:path';\n"
+            "const DIST = path.resolve('dist');\n"
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            "  const p = (req.url || '/').split('?')[0];\n"
+            "  if (p === '/health') { res.writeHead(200); return res.end('ok'); }\n"
+            "  let rel = p.replace(/^\\/+/, '');\n"
+            "  let fp = path.join(DIST, rel || 'index.html');\n"
+            "  if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) fp = path.join(DIST, 'index.html');\n"
+            "  const ct = fp.endsWith('.js') ? 'application/javascript' : fp.endsWith('.map') ? 'application/json' : 'text/html';\n"
+            "  res.writeHead(200, { 'content-type': ct });\n"
+            "  res.end(fs.readFileSync(fp));\n"
+            "}).listen(PORT, '127.0.0.1');\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "a.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('indirect sequence and conditional alias inlined calls', async ({ page }) => {\n"
+            "  await page.goto('/a');\n"
+            "  await expect(page.locator('#out')).toHaveText('P:val');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "b.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('value-ref call retains uninlined fmt copies', async ({ page }) => {\n"
+            "  await page.goto('/b');\n"
+            "  await expect(page.locator('#out')).toHaveText('1,2|P:3');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "c.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('unrelated decoy route', async ({ page }) => {\n"
+            "  await page.goto('/c');\n"
+            "  await expect(page.locator('#out')).toHaveText('decoy');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+
+        def build_26() -> None:
+            (r / "dist" / "assets").mkdir(parents=True, exist_ok=True)
+            (r / "dist" / ".vite").mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                [
+                    str(ESBUILD_BIN),
+                    "src/entry.ts",
+                    "--bundle",
+                    "--minify",
+                    "--sourcemap",
+                    "--format=esm",
+                    '--define:process.env.NODE_ENV="production"',
+                    "--outfile=dist/assets/app.js",
+                ],
+                cwd=str(r),
+                env=_clean_base_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert res.returncode == 0, f"esbuild build_26 failed: {res.stderr}"
+            (r / "dist" / "index.html").write_text(
+                "<!doctype html><html><body><div id='out'></div>"
+                "<script type='module' src='/assets/app.js'></script></body></html>\n",
+                encoding="utf-8",
+            )
+            (r / "dist" / ".vite" / "manifest.json").write_text(
+                json.dumps({"index.html": {"file": "assets/app.js", "src": "index.html", "isEntry": True}}) + "\n",
+                encoding="utf-8",
+            )
+
+        _init_git(r)
+        build_26()
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-26 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            unskip_26 = sum(1 for v in dec.values() if v["unskippable"])
+            base_reset = _make_resetter(r, gpath, raw_g)
+
+            def reset_26() -> None:
+                base_reset()
+                build_26()
+
+            verify_select_case(
+                label="TS-E2E-26. MASKED minified esbuild indirect (0,fmt)() and conditional define alias inlining",
+                root=r,
+                reset=reset_26,
+                mutate=lambda: (
+                    _edit(r, "src/fmt.ts", "return x;", 'return x === "val" ? "BAD" : x;'),
+                    build_26(),
+                ),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=30.0,
+                must_catch_substr={"a.spec.ts"},
+                must_not_catch_substr={"c.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    unskip_26 == 0,
+                    f"expected 0 unskippable tests, got {unskip_26}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-27: Separate HTTP server 1 + WebSocket server 2 (`Page.enable`
+    #            required for WS_INIT_SCRIPT to inject `__sfci_tid`)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-27-") as td:
+        r = Path(td)
+        http_port = _free_port()
+        ws_port = _free_port()
+        (r / "src").mkdir(parents=True)
+        (r / "tests").mkdir(parents=True)
+        (r / "package.json").write_text('{"name":"separate-ws-server","type":"module"}\n', encoding="utf-8")
+        (r / "src" / "ws-reply.mjs").write_text(
+            'export function wsReply(msg) { return "ECHO:" + msg; }\n',
+            encoding="utf-8",
+        )
+        (r / "server-ws.mjs").write_text(
+            "import crypto from 'node:crypto';\n"
+            "import http from 'node:http';\n"
+            "import { wsReply } from './src/ws-reply.mjs';\n"
+            "const WS_PORT = Number(process.env.WS_PORT);\n"
+            "const srv = http.createServer((_req, res) => { res.writeHead(200); res.end('ws'); });\n"
+            "srv.on('upgrade', (req, socket) => {\n"
+            "  const key = req.headers['sec-websocket-key'] || '';\n"
+            "  const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');\n"
+            "  socket.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept + '\\r\\n\\r\\n');\n"
+            "  socket.on('data', (buf) => {\n"
+            "    if (buf.length < 2) return;\n"
+            "    const op = buf[0] & 0x0f;\n"
+            "    if (op === 0x8) { socket.end(); return; }\n"
+            "    if (op !== 0x1) return;\n"
+            "    const masked = (buf[1] & 0x80) !== 0;\n"
+            "    const len = buf[1] & 0x7f;\n"
+            "    let off = 2;\n"
+            "    const mask = masked ? buf.subarray(off, off + 4) : null;\n"
+            "    if (masked) off += 4;\n"
+            "    const data = Buffer.from(buf.subarray(off, off + len));\n"
+            "    if (mask) for (let i = 0; i < data.length; i++) data[i] ^= mask[i & 3];\n"
+            "    const reply = Buffer.from(wsReply(data.toString('utf-8')), 'utf-8');\n"
+            "    socket.write(Buffer.concat([Buffer.from([0x81, reply.length]), reply]));\n"
+            "  });\n"
+            "});\n"
+            "srv.listen(WS_PORT, '127.0.0.1');\n",
+            encoding="utf-8",
+        )
+        (r / "server-http.mjs").write_text(
+            "import http from 'node:http';\n"
+            "const PORT = Number(process.env.PORT);\n"
+            "const WS_PORT = Number(process.env.WS_PORT);\n"
+            "http.createServer((req, res) => {\n"
+            "  const p = (req.url || '/').split('?')[0];\n"
+            "  if (p === '/health') { res.writeHead(200); return res.end('ok'); }\n"
+            "  if (p === '/ws-client') {\n"
+            "    res.writeHead(200, { 'content-type': 'text/html' });\n"
+            "    return res.end(`<!doctype html><body><div id='out'></div><script>const ws=new WebSocket('ws://127.0.0.1:${WS_PORT}/ws');ws.onopen=()=>ws.send('ping');ws.onmessage=e=>{document.getElementById('out').textContent=e.data;ws.close();};</script></body>`);\n"
+            "  }\n"
+            "  if (p === '/decoy') {\n"
+            "    res.writeHead(200, { 'content-type': 'text/html' });\n"
+            "    return res.end('<!doctype html><body><div id=\"out\">decoy</div></body>');\n"
+            "  }\n"
+            "  res.writeHead(404); res.end('404');\n"
+            "}).listen(PORT, '127.0.0.1');\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "ws.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('connects to separate WS server', async ({ page }) => {\n"
+            "  await page.goto('/ws-client');\n"
+            "  await expect(page.locator('#out')).toHaveText('ECHO:ping');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "decoy.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('decoy page without WS', async ({ page }) => {\n"
+            "  await page.goto('/decoy');\n"
+            "  await expect(page.locator('#out')).toHaveText('decoy');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            'import { defineConfig } from "@playwright/test";\n'
+            "export default defineConfig({\n"
+            '  testDir: "./tests",\n'
+            "  workers: 1,\n"
+            "  fullyParallel: false,\n"
+            "  webServer: [\n"
+            "    {\n"
+            f'      command: "WS_PORT={ws_port} node server-ws.mjs",\n'
+            f'      url: "http://127.0.0.1:{ws_port}/",\n'
+            "      reuseExistingServer: false,\n"
+            "    },\n"
+            "    {\n"
+            f'      command: "PORT={http_port} WS_PORT={ws_port} node server-http.mjs",\n'
+            f'      url: "http://127.0.0.1:{http_port}/health",\n'
+            "      reuseExistingServer: false,\n"
+            "    },\n"
+            "  ],\n"
+            "  use: {\n"
+            f'    baseURL: "http://127.0.0.1:{http_port}",\n'
+            '    browserName: "chromium",\n'
+            "  },\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-27 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            unskip_27 = sum(1 for v in dec.values() if v["unskippable"])
+            reset_27 = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-27. Separate HTTP server + WebSocket server __sfci_tid injection",
+                root=r,
+                reset=reset_27,
+                mutate=lambda: _edit(r, "src/ws-reply.mjs", '"ECHO:" + msg', '"BROKEN:" + msg'),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=40.0,
+                must_catch_substr={"ws.spec.ts"},
+                must_not_catch_substr={"decoy.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    unskip_27 == 0,
+                    f"expected 0 unskippable tests, got {unskip_27}",
                 ),
             )
 

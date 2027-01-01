@@ -10,6 +10,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeInspector from "node:inspector";
@@ -315,14 +316,47 @@ function rewriteHeaderMapForCors(
   return next;
 }
 
-function isNonServerCliProcess(): boolean {
-  const rawEntry = process.argv[1];
+const GLOBAL_PKG_MGR_PREFIX_RE =
+  /(?:^|\/)(?:\.local\/share\/pnpm|\.cache\/node\/corepack|\.nvm|\.volta|\.fnm|\.asdf|\.mise|corepack|homebrew|usr|opt)\//;
+
+export function isNonServerCliProcess(
+  argv: readonly string[] = process.argv,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const rawEntry = argv[1];
   if (!rawEntry) return false;
-  const norm = rawEntry.replaceAll("\\", "/");
+  const absEntry = NodePath.resolve(rawEntry);
+  const norm = absEntry.replaceAll("\\", "/");
   const base = NodePath.posix.basename(norm).toLowerCase();
+  const inNodeModules = norm.includes("/node_modules/") || norm.includes("/.pnpm/");
+
+  // NEVER skip a script residing inside the repository source tree outside node_modules/.pnpm
+  // (for example `<repo>/apps/npm/dist/server.js` or `<repo>/tools/yarn/bin/server.js`).
+  if (!inNodeModules) {
+    const repoRootRaw = env["SFCI_GIT_ROOT"] || env["SFCI_REPO_ROOT"] || process.cwd();
+    const repoRoot = NodePath.resolve(repoRootRaw);
+    const repoNorm = repoRoot.replaceAll("\\", "/");
+    if (norm === repoNorm || norm.startsWith(`${repoNorm}/`)) {
+      return false;
+    }
+    try {
+      const realRepo = NodeFS.existsSync(repoRoot)
+        ? NodeFS.realpathSync(repoRoot).replaceAll("\\", "/")
+        : repoNorm;
+      const realEntry = NodeFS.existsSync(absEntry)
+        ? NodeFS.realpathSync(absEntry).replaceAll("\\", "/")
+        : norm;
+      if (realEntry === realRepo || realEntry.startsWith(`${realRepo}/`)) {
+        return false;
+      }
+    } catch {
+      // keep lexical check above
+    }
+  }
+
   // Package managers and task runners never listen as application HTTP servers;
   // they spawn child commands that still inherit NODE_OPTIONS.
-  if (
+  const isKnownPkgMgrBin =
     base === "pnpm" ||
     base === "pnpm.cjs" ||
     base === "pnpm.mjs" ||
@@ -330,12 +364,14 @@ function isNonServerCliProcess(): boolean {
     base === "npx-cli.js" ||
     base === "yarn.js" ||
     base === "yarnpkg" ||
-    base === "corepack" ||
-    /(?:^|\/)(?:pnpm|npm|yarn|corepack)(?:\/bin\/|\/dist\/)/.test(norm)
-  ) {
+    base === "corepack";
+  const isPkgMgrSubdir = /(?:^|\/)(?:pnpm|npm|yarn|corepack)(?:\/bin\/|\/dist\/)/.test(norm);
+  if (isKnownPkgMgrBin) {
     return true;
   }
-  const inNodeModules = norm.includes("/node_modules/") || norm.includes("/.pnpm/");
+  if (isPkgMgrSubdir && (inNodeModules || GLOBAL_PKG_MGR_PREFIX_RE.test(norm))) {
+    return true;
+  }
   if (!inNodeModules) return false;
   if (
     base === "tsc" ||
@@ -350,10 +386,7 @@ function isNonServerCliProcess(): boolean {
   ) {
     return true;
   }
-  if (
-    (base === "vite.js" || base === "vite") &&
-    (process.argv[2] === "build" || process.argv[2] === "optimize")
-  ) {
+  if ((base === "vite.js" || base === "vite") && (argv[2] === "build" || argv[2] === "optimize")) {
     return true;
   }
   return false;
@@ -513,6 +546,46 @@ if (
   const isVitePreviewProcess = isViteCliProcess && process.argv[2] === "preview";
   let previewServerCreated = !isVitePreviewProcess;
   const inVitePreviewResolveConfig = (): boolean => isVitePreviewProcess && !previewServerCreated;
+  const scopeRoot = NodePath.resolve(
+    rawEnv["SFCI_REPO_ROOT"] || rawEnv["SFCI_GIT_ROOT"] || process.cwd(),
+  );
+  const realScopeRoot = mapper.realpathOrSelf(scopeRoot);
+  const scopeRootUrl = NodeURL.pathToFileURL(realScopeRoot).href;
+  const VITE_TEMP_STACK_RE = /[\\/]node_modules[\\/]\.vite-temp[\\/]/;
+  const callerIsScopeRepoCode = (): boolean => {
+    const stack = new Error().stack ?? "";
+    for (const line of stack.split("\n").slice(2, 20)) {
+      if (
+        line.includes("node-io-hooks.ts") ||
+        line.includes("node-server-preload.ts") ||
+        line.includes("node:internal") ||
+        line.includes("node:async_hooks")
+      ) {
+        continue;
+      }
+      if (VITE_TEMP_STACK_RE.test(line)) return true;
+      if (line.includes("node_modules")) continue;
+      if (line.includes(realScopeRoot) || line.includes(scopeRoot) || line.includes(scopeRootUrl)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const pendingPreviewResolveConfigAssets = new Set<string>();
+  const pendingPreviewResolveConfigDirs = new Set<string>();
+  const flushPendingPreviewResolveConfigReads = (): void => {
+    if (
+      pendingPreviewResolveConfigAssets.size === 0 &&
+      pendingPreviewResolveConfigDirs.size === 0
+    ) {
+      return;
+    }
+    for (const a of pendingPreviewResolveConfigAssets) bootBucket.assets.add(a);
+    for (const d of pendingPreviewResolveConfigDirs) bootBucket.dirReads.add(d);
+    pendingPreviewResolveConfigAssets.clear();
+    pendingPreviewResolveConfigDirs.clear();
+    bootDirty = true;
+  };
 
   const ESBUILD_ENV_CLONE_RE = /(?:^|\/)node_modules\/esbuild\//;
   const isEsbuildInternalEnvClone = (): boolean => {
@@ -1117,8 +1190,22 @@ if (
 
   const ioSink: NodeIoHookSink = {
     onAssetRead(rel) {
-      if (inInternalReqAls.getStore() === true || inVitePreviewResolveConfig()) return;
+      if (inInternalReqAls.getStore() === true) return;
       const { bucket, mode, req } = currentTargetBucket();
+      // During `vite preview`'s pre-server `resolveConfig`:
+      // 1. Skip reads whose stack has ZERO repo/config frames (third-party node_modules plugins).
+      // 2. Buffer reads from sibling monorepo workspace build plugins (outside `scopeRoot`,
+      //    e.g. `@tanstack/router-plugin` in a workspace monorepo scanning `src/routes/**`)
+      //    and flush them into `server_boot` ONLY if repo/config code registers preview
+      //    middleware (`configurePreviewServer`).
+      // 3. Always record reads originating from `scopeRoot` or `vite.config.*` immediately.
+      if (inVitePreviewResolveConfig()) {
+        if (!mapper.callerIsRepoCode()) return;
+        if (!callerIsScopeRepoCode()) {
+          pendingPreviewResolveConfigAssets.add(rel);
+          return;
+        }
+      }
       if (mode !== "request" && isViteDevToolingNonRepoStack()) return;
       bucket.assets.add(rel);
       if (req && (req.method === "GET" || req.method === "HEAD") && req.urlPath) {
@@ -1131,27 +1218,34 @@ if (
       }
     },
     onRepoWrite(rel) {
-      if (inInternalReqAls.getStore() === true || inVitePreviewResolveConfig()) return;
+      if (inInternalReqAls.getStore() === true) return;
       const { bucket } = currentTargetBucket();
       bucket.mutates.add(`fs:${rel}`);
       bucket.mutatesState = true;
     },
     onDirRead(rel) {
-      if (inInternalReqAls.getStore() === true || inVitePreviewResolveConfig()) return;
+      if (inInternalReqAls.getStore() === true) return;
       const { bucket, mode } = currentTargetBucket();
+      if (inVitePreviewResolveConfig()) {
+        if (!mapper.callerIsRepoCode()) return;
+        if (!callerIsScopeRepoCode()) {
+          pendingPreviewResolveConfigDirs.add(rel);
+          return;
+        }
+      }
       if (mode !== "request" && isViteDevToolingNonRepoStack()) return;
       bucket.dirReads.add(rel);
     },
     onSubprocess() {
-      if (inInternalReqAls.getStore() === true || inVitePreviewResolveConfig()) return;
+      if (inInternalReqAls.getStore() === true) return;
       markBucketUnskippable(currentTargetBucket().bucket, "subprocess");
     },
     onWorkerThread() {
-      if (inInternalReqAls.getStore() === true || inVitePreviewResolveConfig()) return;
+      if (inInternalReqAls.getStore() === true) return;
       markBucketUnskippable(currentTargetBucket().bucket, "background-worker");
     },
     onDlopen(kind) {
-      if (inInternalReqAls.getStore() === true || inVitePreviewResolveConfig()) return;
+      if (inInternalReqAls.getStore() === true) return;
       markBucketUnskippable(currentTargetBucket().bucket, kind);
     },
     isRequestContextActive() {
@@ -1159,7 +1253,7 @@ if (
       return active !== undefined && !active.finished;
     },
     onEnvRead(prop, strVal) {
-      if (inInternalReqAls.getStore() === true || inVitePreviewResolveConfig()) return;
+      if (inInternalReqAls.getStore() === true) return;
       const isDirectRepo = mapper.isDirectRepoCodeCaller();
       if (NODE_INTERNAL_ONLY_ENV_KEYS.has(prop) && !isDirectRepo) return;
       if (isSecretEnvKey(prop)) {
@@ -1194,15 +1288,15 @@ if (
       }
     },
     onEnvWrite(prop, val) {
-      if (inInternalReqAls.getStore() === true || inVitePreviewResolveConfig()) return;
+      if (inInternalReqAls.getStore() === true) return;
       secretProvenance.recordWrite(prop, val, mapper.isDirectTrackedTestOrFixtureWriter());
     },
     onEnvDelete(prop) {
-      if (inInternalReqAls.getStore() === true || inVitePreviewResolveConfig()) return;
+      if (inInternalReqAls.getStore() === true) return;
       secretProvenance.recordDelete(prop);
     },
     onFullEnvRead() {
-      if (inInternalReqAls.getStore() === true || inVitePreviewResolveConfig()) return;
+      if (inInternalReqAls.getStore() === true) return;
       if (!mapper.isDirectRepoCodeCaller()) return;
       markBucketUnskippable(currentTargetBucket().bucket, "full-env");
     },
@@ -1524,6 +1618,16 @@ if (
 
     bindEmitterToRequest(params.bodyEmitter, ctx, params.bodyEvents);
 
+    const computeCompleted = (): boolean => {
+      if (params.isWebSocket) return true;
+      if (!isRecord(params.completionTarget)) return false;
+      if (params.completionTarget["writableFinished"] !== true) return false;
+      if (params.completionTarget["aborted"] === true) return false;
+      const rstCode = params.completionTarget["rstCode"];
+      if (typeof rstCode === "number" && rstCode !== 0) return false;
+      return true;
+    };
+
     const finish = (): void => {
       if (ctx.finished) return;
       const statusRaw = isRecord(params.completionTarget)
@@ -1542,10 +1646,11 @@ if (
       if (statusCode !== undefined && statusCode >= 300 && statusCode < 400) {
         ctx.isRedirect = true;
       }
+      const completed = computeCompleted();
       drainCoverageSync();
       ctx.finished = true;
       activeRequests.delete(ctx);
-      finalizeAndEmitRequest(ctx, true);
+      finalizeAndEmitRequest(ctx, completed);
     };
     const onceFn = Reflect.get(params.completionTarget, "once");
     if (typeof onceFn === "function") {
@@ -1785,6 +1890,7 @@ if (
         patchMethod(arg, "use", (origUse) => (...uArgs) => {
           if (mapper.callerIsRepoCode()) {
             repoScriptCompiled = true;
+            flushPendingPreviewResolveConfigReads();
           }
           return origUse(...uArgs);
         });

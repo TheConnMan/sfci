@@ -34,6 +34,14 @@ import {
   runSelectedNodeTests,
 } from "./adapters/ts/node-test-runner.ts";
 import {
+  formatUnskippableSummaryLines,
+  hasPlaywrightConfig,
+  PlaywrightTestFailureError,
+  reconcilePlaywrightTests,
+  recordPlaywrightGraph,
+  runPlaywrightFiles,
+} from "./adapters/ts/playwright-runner.ts";
+import {
   reconcileVitestTests,
   recordVitestGraph,
   runVitestFiles,
@@ -51,7 +59,7 @@ import type {
 const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const PY_ADAPTER_DIR = NodePath.join(THIS_DIR, "adapters/python");
 
-type Lang = "python" | "vitest" | "node-test" | "rust";
+type Lang = "python" | "vitest" | "node-test" | "playwright" | "rust";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -172,7 +180,7 @@ function scanTestLanguages(scopeRoot: string): { hasPy: boolean; hasJs: boolean 
   return { hasPy, hasJs };
 }
 
-function preferVitestForJs(scopeRoot: string): boolean {
+function hasExplicitVitestConfig(scopeRoot: string): boolean {
   for (const cfg of [
     "vitest.config.ts",
     "vitest.config.mts",
@@ -181,6 +189,11 @@ function preferVitestForJs(scopeRoot: string): boolean {
   ]) {
     if (NodeFS.existsSync(NodePath.join(scopeRoot, cfg))) return true;
   }
+  return false;
+}
+
+function preferVitestForJs(scopeRoot: string): boolean {
+  if (hasExplicitVitestConfig(scopeRoot)) return true;
   const pkgPath = NodePath.join(scopeRoot, "package.json");
   if (!NodeFS.existsSync(pkgPath)) return false;
   try {
@@ -202,27 +215,39 @@ function detectLanguage(scopeRoot: string, requested: string): Lang {
   const norm = requested.toLowerCase();
   if (norm === "python" || norm === "pytest") return "python";
   if (norm === "vitest") return "vitest";
+  if (norm === "playwright" || norm === "pw") return "playwright";
   if (norm === "node" || norm === "node-test") return "node-test";
   if (norm === "rust" || norm === "cargo" || norm === "nextest" || norm === "cargo-nextest") {
     return "rust";
   }
   if (norm === "ts" || norm === "js") {
+    if (hasPlaywrightConfig(scopeRoot) && !hasExplicitVitestConfig(scopeRoot)) {
+      return "playwright";
+    }
     return preferVitestForJs(scopeRoot) ? "vitest" : "node-test";
   }
 
   const hasCargo = NodeFS.existsSync(NodePath.join(scopeRoot, "Cargo.toml"));
+  const hasPwConfig = hasPlaywrightConfig(scopeRoot);
+  const hasVitestCfg = hasExplicitVitestConfig(scopeRoot);
   const { hasPy, hasJs } = scanTestLanguages(scopeRoot);
-  if (hasCargo && (hasPy || hasJs)) {
+  if (hasCargo && (hasPy || hasJs || hasPwConfig)) {
     throw new Error(
-      `Ambiguous language: auto in ${scopeRoot} (found Cargo.toml alongside Python or JS/TS test files). Set language explicitly to rust, python, vitest, or node-test.`,
+      `Ambiguous language: auto in ${scopeRoot} (found Cargo.toml alongside Python or JS/TS test files). Set language explicitly to rust, python, vitest, playwright, or node-test.`,
     );
   }
-  if (hasPy && hasJs) {
+  if (hasPy && (hasJs || hasPwConfig)) {
     throw new Error(
-      `Ambiguous language: auto in ${scopeRoot} (found both Python and JS/TS test files). Set language explicitly to python, vitest, or node-test.`,
+      `Ambiguous language: auto in ${scopeRoot} (found both Python and JS/TS test files). Set language explicitly to python, vitest, playwright, or node-test.`,
+    );
+  }
+  if (hasPwConfig && hasVitestCfg) {
+    throw new Error(
+      `Ambiguous language: auto in ${scopeRoot} (found both playwright.config and vitest.config). Set language explicitly to playwright or vitest.`,
     );
   }
   if (hasCargo) return "rust";
+  if (hasPwConfig) return "playwright";
   if (hasPy) return "python";
   if (hasJs) return preferVitestForJs(scopeRoot) ? "vitest" : "node-test";
 
@@ -240,7 +265,7 @@ function detectLanguage(scopeRoot: string, requested: string): Lang {
   if (hasJsConfig) return preferVitestForJs(scopeRoot) ? "vitest" : "node-test";
   if (hasPyConfig) return "python";
   throw new Error(
-    `Could not detect test language in ${scopeRoot}. Set language explicitly to rust, python, vitest, or node-test.`,
+    `Could not detect test language in ${scopeRoot}. Set language explicitly to rust, python, vitest, playwright, or node-test.`,
   );
 }
 
@@ -1380,6 +1405,8 @@ async function runFullSuiteForAudit(
   extraPytestArgs: string[],
   extraNodeTestArgs: string[],
   extraCargoArgs: string[],
+  playwrightConfig: string | undefined,
+  extraPlaywrightArgs: string[],
 ): Promise<FullSuiteResult> {
   if (lang === "python") {
     const pyBin = resolvePythonBin(scopeRoot, gitRoot);
@@ -1433,6 +1460,21 @@ async function runFullSuiteForAudit(
     }
   }
 
+  if (lang === "playwright") {
+    const res = runPlaywrightFiles(
+      scopeRoot,
+      gitRoot,
+      undefined,
+      playwrightConfig,
+      extraPlaywrightArgs,
+    );
+    return {
+      exitCode: res.exitCode,
+      failures: res.failures,
+      totalTests: res.totalCount,
+    };
+  }
+
   if (lang === "rust") {
     const discovered = discoverRustTests(scopeRoot, gitRoot);
     const ws = loadCargoWorkspace(scopeRoot, gitRoot);
@@ -1475,6 +1517,8 @@ async function computeAuditSelection(
   vitestConfig: string | undefined,
   extraVitestArgs: string[],
   extraPytestArgs: string[],
+  playwrightConfig: string | undefined,
+  extraPlaywrightArgs: string[],
 ): Promise<AuditSelection> {
   if (lang === "python") {
     const pyBin = resolvePythonBin(scopeRoot, gitRoot);
@@ -1496,9 +1540,11 @@ async function computeAuditSelection(
   const discovered =
     lang === "vitest"
       ? reconcileVitestTests(scopeRoot, gitRoot, graph, vitestConfig, extraVitestArgs)
-      : lang === "rust"
-        ? discoverRustTests(scopeRoot, gitRoot)
-        : discoverNodeTestFiles(scopeRoot, gitRoot);
+      : lang === "playwright"
+        ? reconcilePlaywrightTests(scopeRoot, gitRoot, graph, playwrightConfig, extraPlaywrightArgs)
+        : lang === "rust"
+          ? discoverRustTests(scopeRoot, gitRoot)
+          : discoverNodeTestFiles(scopeRoot, gitRoot);
 
   let plan: SelectionPlan;
   if (graph.tests.length > 0 && discovered.length === 0) {
@@ -1512,7 +1558,13 @@ async function computeAuditSelection(
       fileLevelWouldRunCount: 0,
     };
   } else {
-    const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discovered, vitestConfig);
+    const snapshot = buildWorkspaceSnapshot(
+      graph,
+      scopeRoot,
+      discovered,
+      vitestConfig,
+      playwrightConfig,
+    );
     const hasher = new CompositeAstHasher(scopeRoot);
     plan = await selectAffectedTests(graph, snapshot, hasher);
   }
@@ -1526,7 +1578,7 @@ function emitAuditOutputs(
   cacheMissReason: string | undefined,
   wallS: string,
 ): void {
-  const fileGranular = lang === "vitest" || lang === "node-test";
+  const fileGranular = lang === "vitest" || lang === "node-test" || lang === "playwright";
   const escapes: FailedTest[] = [];
   if (selection && !selection.runAll) {
     for (const fail of suite.failures) {
@@ -1592,10 +1644,13 @@ async function main(): Promise<void> {
   const scope = process.env["SFCI_INPUT_SCOPE"] || ".";
   const graphRel = process.env["SFCI_INPUT_GRAPH_PATH"] || ".sfci/graph.json";
   const vitestConfig = process.env["SFCI_INPUT_VITEST_CONFIG"] || undefined;
+  const playwrightConfig = process.env["SFCI_INPUT_PLAYWRIGHT_CONFIG"] || undefined;
   const extraVitestArgs = parseExtraArgs(process.env["SFCI_INPUT_VITEST_ARGS"]);
+  const extraPlaywrightArgs = parseExtraArgs(process.env["SFCI_INPUT_PLAYWRIGHT_ARGS"]);
   const extraPytestArgs = parseExtraArgs(process.env["SFCI_INPUT_PYTEST_ARGS"]);
   const extraNodeTestArgs = parseExtraArgs(process.env["SFCI_INPUT_NODE_TEST_ARGS"]);
   const extraCargoArgs = parseExtraArgs(process.env["SFCI_INPUT_CARGO_ARGS"]);
+  const recordWorkers = process.env["SFCI_INPUT_RECORD_WORKERS"]?.trim() || undefined;
   const canaryRate = Math.max(
     0,
     Math.min(1, Number(process.env["SFCI_INPUT_CANARY_RATE"] || "0") || 0),
@@ -1617,6 +1672,8 @@ async function main(): Promise<void> {
     let totalTests = 0;
     let graphSaved = false;
     let incremental: IncrementalRecord | undefined;
+    let recordedGraph: DependencyGraph | undefined;
+    let missingSourcemapUrls: string[] = [];
     try {
       if (lang === "python") {
         const pyBin = resolvePythonBin(scopeRoot, gitRoot);
@@ -1637,9 +1694,43 @@ async function main(): Promise<void> {
           totalTests = incremental.totalTests;
         } else if (rc === 0 && graphSaved && NodeFS.existsSync(graphPath)) {
           const loaded = new JsonGraphStore().load(graphPath);
+          recordedGraph = loaded;
           totalTests = loaded ? loaded.tests.length : 0;
         } else if ("stats" in rec && rec.stats && rec.stats.totalTests > 0) {
           totalTests = rec.stats.totalTests;
+        }
+      } else if (lang === "playwright") {
+        try {
+          const rec = await recordPlaywrightGraph(scopeRoot, graphPath, {
+            explicitConfig: playwrightConfig,
+            extraArgs: extraPlaywrightArgs,
+            recordWorkers,
+          });
+          recordedGraph = rec.graph;
+          missingSourcemapUrls = rec.missingSourcemapUrls;
+          totalTests = rec.graph.tests.length;
+          graphSaved = NodeFS.existsSync(graphPath);
+        } catch (recErr) {
+          NodeFS.rmSync(graphPath, { force: true });
+          if (recErr instanceof PlaywrightTestFailureError) {
+            rc = recErr.exitCode;
+            totalTests = recErr.totalCount;
+            graphSaved = false;
+          } else {
+            process.stderr.write(
+              `sfci: Playwright recording failed (${recErr instanceof Error ? recErr.message : String(recErr)}); failing open to plain Playwright run (no cache save).\n`,
+            );
+            const plain = runPlaywrightFiles(
+              scopeRoot,
+              gitRoot,
+              undefined,
+              playwrightConfig,
+              extraPlaywrightArgs,
+            );
+            rc = plain.exitCode;
+            totalTests = plain.totalCount;
+            graphSaved = false;
+          }
         }
       } else if (lang === "vitest") {
         try {
@@ -1741,13 +1832,19 @@ async function main(): Promise<void> {
     setOutput("wall-seconds", wallS);
     setOutput("should-save-cache", shouldSave ? "true" : "false");
 
-    writeSummary([
+    const recordSummary = [
       "## sfci Summary",
       "",
       "| Mode | Language | Total Tests | Selected | Skipped | Wall Time | Cache Saved |",
       "| --- | --- | ---: | ---: | ---: | ---: | --- |",
       `| ${incremental ? "record (incremental)" : "record"} | ${lang} | ${totalTests} | ${selectedTests} | ${skippedTests} (${skipPct}%) | ${wallS}s | ${shouldSave ? "yes" : "no"} |`,
-    ]);
+    ];
+    if (recordedGraph) {
+      recordSummary.push(
+        ...formatUnskippableSummaryLines(recordedGraph.tests, missingSourcemapUrls),
+      );
+    }
+    writeSummary(recordSummary);
     process.exitCode = rc;
     return;
   }
@@ -1766,6 +1863,8 @@ async function main(): Promise<void> {
           vitestConfig,
           extraVitestArgs,
           extraPytestArgs,
+          playwrightConfig,
+          extraPlaywrightArgs,
         );
       } catch (err) {
         process.stderr.write(
@@ -1789,6 +1888,8 @@ async function main(): Promise<void> {
       extraPytestArgs,
       extraNodeTestArgs,
       extraCargoArgs,
+      playwrightConfig,
+      extraPlaywrightArgs,
     );
     const wallS = ((performance.now() - t0) / 1000).toFixed(2);
     emitAuditOutputs(
@@ -1859,18 +1960,23 @@ async function main(): Promise<void> {
     } else if (skippedTests === 0 && totalTests > 0) {
       summaryLines.push("", "Skip reason: all tests were selected by changed inputs.");
     }
+    if (graph) {
+      summaryLines.push(...formatUnskippableSummaryLines(graph.tests));
+    }
     writeSummary(summaryLines);
     process.exitCode = exitCode;
     return;
   }
 
-  // Vitest, node-test, or Rust selection
+  // Vitest, Playwright, node-test, or Rust selection
   const discovered =
     lang === "vitest"
       ? reconcileVitestTests(scopeRoot, gitRoot, graph, vitestConfig, extraVitestArgs)
-      : lang === "rust"
-        ? discoverRustTests(scopeRoot, gitRoot)
-        : discoverNodeTestFiles(scopeRoot, gitRoot);
+      : lang === "playwright"
+        ? reconcilePlaywrightTests(scopeRoot, gitRoot, graph, playwrightConfig, extraPlaywrightArgs)
+        : lang === "rust"
+          ? discoverRustTests(scopeRoot, gitRoot)
+          : discoverNodeTestFiles(scopeRoot, gitRoot);
 
   let plan: SelectionPlan;
   if (!graph) {
@@ -1896,7 +2002,13 @@ async function main(): Promise<void> {
       fileLevelWouldRunCount: 0,
     };
   } else {
-    const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discovered, vitestConfig);
+    const snapshot = buildWorkspaceSnapshot(
+      graph,
+      scopeRoot,
+      discovered,
+      vitestConfig,
+      playwrightConfig,
+    );
     const hasher = new CompositeAstHasher(scopeRoot);
     plan = await selectAffectedTests(graph, snapshot, hasher);
     plan = applyCanaryAudit(plan, discovered, canaryRate);
@@ -1909,7 +2021,62 @@ async function main(): Promise<void> {
   let reportedSelected = plan.selected.length;
   let reportedSkipped = plan.skippedCount;
 
-  if (lang === "vitest") {
+  if (lang === "playwright") {
+    if (plan.runAll) {
+      const res = runPlaywrightFiles(
+        scopeRoot,
+        gitRoot,
+        undefined,
+        playwrightConfig,
+        extraPlaywrightArgs,
+      );
+      rc = res.exitCode;
+      if (res.totalCount > 0) {
+        reportedTotal = res.totalCount;
+        reportedSelected = res.totalCount;
+        reportedSkipped = 0;
+      }
+      if (rc === 0 && res.executedCount === 0 && res.skippedCount === 0) {
+        process.stderr.write("sfci: Playwright executed 0 tests on full run; failing.\n");
+        rc = 1;
+      }
+    } else if (plan.selected.length > 0) {
+      // Execute whole selected Playwright test files (never -g regexes)
+      const selectedFiles = [...new Set(plan.selected.map((s) => s.file))].sort();
+      const selectedFileSet = new Set(selectedFiles);
+      const fileExpandedSelected = discovered.filter((t) => selectedFileSet.has(t.file)).length;
+      reportedSelected = Math.max(plan.selected.length, fileExpandedSelected);
+      reportedSkipped = Math.max(0, reportedTotal - reportedSelected);
+
+      const res = runPlaywrightFiles(
+        scopeRoot,
+        gitRoot,
+        selectedFiles,
+        playwrightConfig,
+        extraPlaywrightArgs,
+      );
+      if (res.exitCode === 0 && res.executedCount === 0) {
+        process.stderr.write(
+          "sfci: executed-count invariant violated (Playwright executed 0 tests for selected files); failing open to full suite.\n",
+        );
+        effectiveRunAll = true;
+        effectiveReason = "executed-count invariant violated (0 tests executed)";
+        const fallback = runPlaywrightFiles(
+          scopeRoot,
+          gitRoot,
+          undefined,
+          playwrightConfig,
+          extraPlaywrightArgs,
+        );
+        reportedSelected = fallback.totalCount > 0 ? fallback.totalCount : reportedTotal;
+        reportedTotal = Math.max(reportedTotal, reportedSelected);
+        reportedSkipped = 0;
+        rc = fallback.exitCode === 0 && fallback.executedCount === 0 ? 1 : fallback.exitCode;
+      } else {
+        rc = res.exitCode;
+      }
+    }
+  } else if (lang === "vitest") {
     if (plan.runAll) {
       const res = runVitestFiles(scopeRoot, gitRoot, undefined, vitestConfig, extraVitestArgs);
       rc = res.exitCode;
@@ -2031,6 +2198,9 @@ async function main(): Promise<void> {
     summaryLines.push("", `Selected sample: ${sampleReasons.join("; ")}`);
   } else if (reportedTotal > 0) {
     summaryLines.push("", "Skip reason: 0 tests affected by changed inputs.");
+  }
+  if (graph) {
+    summaryLines.push(...formatUnskippableSummaryLines(graph.tests));
   }
   writeSummary(summaryLines);
   process.exitCode = rc;

@@ -1,0 +1,1995 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { describe, it } from "node:test";
+import * as NodeURL from "node:url";
+import type { ClientRequestRecord } from "../../domain/e2e-merge.ts";
+import type { DependencyGraph, TestRecord, UnskippableReason } from "../../domain/types.ts";
+import {
+  FakeSourceMapResolver,
+  UNMAPPED_SYMBOL,
+  VlqSourceMapResolver,
+} from "../e2e/sourcemap-resolver.ts";
+import { JsonGraphStore } from "../store/json-store.ts";
+import { OxcAstHasher } from "./oxc-hasher.ts";
+import {
+  buildPreloadNodeOptions,
+  type CdpOwner,
+  canonicalPlaywrightTestId,
+  injectRemoteDebuggingArgs,
+  isLoopbackHost,
+  PlaywrightBrowserTracer,
+  parseNetworkUrl,
+  RawCdpClient,
+  WS_INIT_SCRIPT,
+} from "./playwright-preload.ts";
+import {
+  findPlaywrightConfig,
+  formatUnskippableSummaryLines,
+  hasPlaywrightConfig,
+  parsePlaywrightJsonReport,
+  resolveBrowserScriptCoverage,
+} from "./playwright-runner.ts";
+
+const REPO_ROOT = NodePath.resolve(
+  NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+  "../../..",
+);
+const ACTION_ENTRY = NodePath.join(REPO_ROOT, "src/action-entry.ts");
+const ACTION_YML = NodePath.join(REPO_ROOT, "action.yml");
+
+// ---------------------------------------------------------------------------
+// Test Helpers
+// ---------------------------------------------------------------------------
+
+function parseGitHubOutput(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const eq = line.indexOf("=");
+    if (eq > 0) out[line.slice(0, eq)] = line.slice(eq + 1);
+  }
+  return out;
+}
+
+function runAction(
+  cwd: string,
+  envOverrides: Record<string, string>,
+): {
+  status: number;
+  outputs: Record<string, string>;
+  summary: string;
+  stdout: string;
+  stderr: string;
+} {
+  const outDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-act-"));
+  const outputPath = NodePath.join(outDir, "github_output");
+  const summaryPath = NodePath.join(outDir, "github_summary");
+  NodeFS.writeFileSync(outputPath, "", "utf-8");
+  NodeFS.writeFileSync(summaryPath, "", "utf-8");
+  try {
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete cleanEnv["NODE_TEST_CONTEXT"];
+    const proc = spawnSync(process.execPath, [ACTION_ENTRY], {
+      cwd,
+      encoding: "utf-8",
+      env: {
+        ...cleanEnv,
+        GITHUB_OUTPUT: outputPath,
+        GITHUB_STEP_SUMMARY: summaryPath,
+        SFCI_NO_GIT_FETCH: "1",
+        ...envOverrides,
+      },
+    });
+    return {
+      status: proc.status ?? 1,
+      outputs: parseGitHubOutput(NodeFS.readFileSync(outputPath, "utf-8")),
+      summary: NodeFS.readFileSync(summaryPath, "utf-8"),
+      stdout: proc.stdout ?? "",
+      stderr: proc.stderr ?? "",
+    };
+  } finally {
+    NodeFS.rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
+function initGitRepo(dir: string): void {
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "ci@example.com"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "ci"], { cwd: dir });
+}
+
+function commitAll(dir: string, msg: string): void {
+  execFileSync("git", ["add", "."], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", msg], { cwd: dir });
+}
+
+function sha256(text: string): string {
+  return NodeCrypto.createHash("sha256").update(text, "utf-8").digest("hex");
+}
+
+function encodeVlq(value: number): string {
+  const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let n = (Math.abs(value) << 1) | (value < 0 ? 1 : 0);
+  let out = "";
+  do {
+    let digit = n & 31;
+    n >>>= 5;
+    if (n > 0) digit |= 32;
+    out += B64[digit] ?? "";
+  } while (n > 0);
+  return out;
+}
+
+function buildVlqMappings(
+  lines: Array<Array<{ genCol: number; src?: number; origLine?: number; origCol?: number }>>,
+): string {
+  let prevSrc = 0;
+  let prevLine = 0;
+  let prevCol = 0;
+  return lines
+    .map((segs) => {
+      let prevGen = 0;
+      return segs
+        .map((s) => {
+          let enc = encodeVlq(s.genCol - prevGen);
+          prevGen = s.genCol;
+          if (s.src !== undefined) {
+            enc += encodeVlq(s.src - prevSrc);
+            prevSrc = s.src;
+            enc += encodeVlq((s.origLine ?? 0) - prevLine);
+            prevLine = s.origLine ?? 0;
+            enc += encodeVlq((s.origCol ?? 0) - prevCol);
+            prevCol = s.origCol ?? 0;
+          }
+          return enc;
+        })
+        .join(",");
+    })
+    .join(";");
+}
+
+/**
+ * Minimal RFC 6455 WebSocket mock CDP server for deterministic protocol testing.
+ */
+async function startMockCdpServer(
+  onClientMessage: (
+    msg: Record<string, unknown>,
+    send: (payload: Record<string, unknown>) => void,
+  ) => void,
+): Promise<{
+  wsUrl: string;
+  port: number;
+  broadcast: (payload: Record<string, unknown>) => void;
+  close: () => Promise<void>;
+}> {
+  const sockets = new Set<import("node:stream").Duplex>();
+
+  const encodeServerTextFrame = (text: string): Buffer => {
+    const data = Buffer.from(text, "utf-8");
+    let header: Buffer;
+    if (data.length < 126) {
+      header = Buffer.from([0x81, data.length]);
+    } else if (data.length < 65536) {
+      header = Buffer.alloc(4);
+      header[0] = 0x81;
+      header[1] = 126;
+      header.writeUInt16BE(data.length, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[0] = 0x81;
+      header[1] = 127;
+      header.writeUInt32BE(Math.floor(data.length / 0x100000000), 2);
+      header.writeUInt32BE(data.length >>> 0, 6);
+    }
+    return Buffer.concat([header, data]);
+  };
+
+  const server = NodeHttp.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"];
+    if (typeof key !== "string") {
+      socket.destroy();
+      return;
+    }
+    const accept = NodeCrypto.createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    sockets.add(socket);
+
+    const send = (payload: Record<string, unknown>): void => {
+      if (!socket.destroyed) socket.write(encodeServerTextFrame(JSON.stringify(payload)));
+    };
+
+    let buf: Buffer = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const b0 = buf[0] ?? 0;
+        const b1 = buf[1] ?? 0;
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let len = b1 & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = buf.readUInt32BE(2) * 0x100000000 + buf.readUInt32BE(6);
+          off = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < off + maskLen + len) return;
+        const mask = masked ? buf.subarray(off, off + 4) : undefined;
+        let payload = buf.subarray(off + maskLen, off + maskLen + len);
+        buf = buf.subarray(off + maskLen + len);
+        if (mask) {
+          const out = Buffer.allocUnsafe(payload.length);
+          for (let i = 0; i < payload.length; i++) {
+            out[i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0);
+          }
+          payload = out;
+        }
+        if (opcode === 0x8) {
+          socket.end();
+          return;
+        }
+        if (opcode === 0x1) {
+          const parsed: unknown = JSON.parse(payload.toString("utf-8"));
+          if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+            onClientMessage(parsed as Record<string, unknown>, send);
+          }
+        }
+      }
+    });
+    socket.on("close", () => sockets.delete(socket));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  return {
+    wsUrl: `ws://127.0.0.1:${addr.port}/devtools/browser/mock`,
+    port: addr.port,
+    broadcast: (payload) => {
+      const frame = encodeServerTextFrame(JSON.stringify(payload));
+      for (const s of sockets) {
+        if (!s.destroyed) s.write(frame);
+      }
+    },
+    close: async () => {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+/**
+ * Locate an installed `@playwright/test` package if available on this runner
+ * (CI `verify` installs it via `npm install --no-save @playwright/test`).
+ */
+function findInstalledPlaywrightNodeModules(): string | undefined {
+  const candidates = [
+    process.env["SFCI_TEST_PLAYWRIGHT_DIR"]
+      ? NodePath.resolve(process.env["SFCI_TEST_PLAYWRIGHT_DIR"], "node_modules")
+      : undefined,
+    NodePath.join(REPO_ROOT, "node_modules"),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const nm of candidates) {
+    if (
+      NodeFS.existsSync(NodePath.join(nm, "@playwright/test/package.json")) &&
+      NodeFS.existsSync(NodePath.join(nm, ".bin/playwright"))
+    ) {
+      return nm;
+    }
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Preload & Utility Unit Tests
+// ---------------------------------------------------------------------------
+
+describe("Playwright preload helpers", () => {
+  it("preserves existing NODE_OPTIONS flags when injecting or swapping preloads", () => {
+    const pwUrl = "file:///opt/sfci/src/adapters/ts/playwright-preload.ts";
+    const srvUrl = "file:///opt/sfci/src/adapters/e2e/node-server-preload.ts";
+
+    const injected = buildPreloadNodeOptions(
+      "--max-old-space-size=4096 --enable-source-maps --import file:///user/hook.mjs",
+      pwUrl,
+      [pwUrl, srvUrl],
+    );
+    assert.ok(injected.includes("--max-old-space-size=4096"));
+    assert.ok(injected.includes("--enable-source-maps"));
+    assert.ok(injected.includes("--import file:///user/hook.mjs"));
+    assert.ok(injected.endsWith(`--import ${pwUrl}`));
+
+    // Swap from playwright-preload to node-server-preload for webServer without losing user flags
+    const swapped = buildPreloadNodeOptions(injected, srvUrl, [pwUrl, srvUrl]);
+    assert.ok(swapped.includes("--max-old-space-size=4096"));
+    assert.ok(swapped.includes("--import file:///user/hook.mjs"));
+    assert.ok(!swapped.includes(pwUrl));
+    assert.ok(swapped.includes(`--import ${srvUrl}`));
+
+    // Strip both preloads (for Playwright internal driver) while preserving user flags
+    const cleaned = buildPreloadNodeOptions(
+      `--max-old-space-size=2048 --import=${pwUrl}`,
+      undefined,
+      [pwUrl, srvUrl],
+    );
+    assert.equal(cleaned, "--max-old-space-size=2048");
+  });
+
+  it("injects --remote-debugging-port=0 with unique launch tag and respects explicit ports", () => {
+    const def = injectRemoteDebuggingArgs(["--disable-gpu"]);
+    assert.equal(def.explicitPort, undefined);
+    assert.ok(def.args.includes("--disable-gpu"));
+    assert.ok(def.args.includes("--remote-debugging-port=0"));
+    assert.ok(def.args.includes("--remote-debugging-address=127.0.0.1"));
+    assert.ok(def.launchTag?.startsWith("--sfci-launch-id="));
+
+    const explicit = injectRemoteDebuggingArgs(["--remote-debugging-port=9222"]);
+    assert.equal(explicit.explicitPort, 9222);
+    assert.equal(explicit.launchTag, undefined);
+    assert.ok(explicit.args.includes("--remote-debugging-port=9222"));
+    assert.ok(!explicit.args.includes("--remote-debugging-port=0"));
+  });
+
+  it("classifies loopback vs external hosts and parses network URLs cleanly", () => {
+    assert.equal(isLoopbackHost("127.0.0.1"), true);
+    assert.equal(isLoopbackHost("localhost"), true);
+    assert.equal(isLoopbackHost("::1"), true);
+    assert.equal(isLoopbackHost("[::1]"), true);
+    assert.equal(isLoopbackHost("127.0.1.9"), true);
+    assert.equal(isLoopbackHost("api.example.com"), false);
+    assert.equal(isLoopbackHost("10.0.0.1"), false);
+
+    assert.equal(parseNetworkUrl("file:///repo/test.html"), undefined);
+    assert.equal(parseNetworkUrl("data:text/plain,hi"), undefined);
+    const ws = parseNetworkUrl("ws://127.0.0.1:4123/chat?__sfci_tid=t-0-1&__sfci_rid=ws-1");
+    assert.ok(ws);
+    assert.equal(ws.host, "127.0.0.1");
+    assert.equal(ws.port, 4123);
+    assert.equal(ws.searchParams.get("__sfci_tid"), "t-0-1");
+    assert.ok(WS_INIT_SCRIPT.includes("__sfci_tid"));
+    assert.ok(WS_INIT_SCRIPT.includes('Object.defineProperty(ws, "url"'));
+  });
+
+  it("marks non-chromium browsers unskippable and strips X-SFCI headers on external APIRequestContext redirects", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-tracer-unit-"));
+    try {
+      const tracer = new PlaywrightBrowserTracer({
+        gitRoot: dir,
+        role: "worker",
+        workerId: "0",
+      });
+      await tracer.beginTest({
+        id: "e2e/ff.spec.ts::[firefox]::opens",
+        file: "e2e/ff.spec.ts",
+        name: "[firefox] opens",
+        projectName: "firefox",
+        workerId: "0",
+      });
+
+      class FakeBrowserContext {
+        async newPage(): Promise<object> {
+          return {};
+        }
+        async close(): Promise<void> {}
+        async storageState(): Promise<object> {
+          return {};
+        }
+        async addCookies(): Promise<void> {}
+        async clearCookies(): Promise<void> {}
+      }
+      class FakeBrowser {
+        private readonly bt: FakeBrowserType;
+        constructor(bt: FakeBrowserType) {
+          this.bt = bt;
+        }
+        browserType(): FakeBrowserType {
+          return this.bt;
+        }
+        async newContext(): Promise<FakeBrowserContext> {
+          return new FakeBrowserContext();
+        }
+        async close(): Promise<void> {}
+      }
+      class FakeBrowserType {
+        name(): string {
+          return "firefox";
+        }
+        async launch(): Promise<FakeBrowser> {
+          return new FakeBrowser(this);
+        }
+        async launchPersistentContext(): Promise<FakeBrowserContext> {
+          return new FakeBrowserContext();
+        }
+        async connect(): Promise<FakeBrowser> {
+          return new FakeBrowser(this);
+        }
+        async connectOverCDP(): Promise<FakeBrowser> {
+          return new FakeBrowser(this);
+        }
+      }
+
+      const seenFetches: Array<{ url: string; headers: Record<string, string> }> = [];
+      class FakeApiRequestContext {
+        async storageState(): Promise<object> {
+          return {};
+        }
+        async fetch(
+          url: string,
+          opts?: Record<string, unknown>,
+        ): Promise<{ status: () => number; headers: () => Record<string, string> }> {
+          const hdrs =
+            opts && typeof opts["headers"] === "object" && opts["headers"] !== null
+              ? (opts["headers"] as Record<string, string>)
+              : {};
+          seenFetches.push({ url, headers: { ...hdrs } });
+          if (url.startsWith("http://127.0.0.1:4000/redirect-ext")) {
+            return {
+              status: () => 302,
+              headers: () => ({ location: "https://external.example.com/landing" }),
+            };
+          }
+          return { status: () => 200, headers: () => ({}) };
+        }
+      }
+      class FakeApiRequest {
+        async newContext(): Promise<FakeApiRequestContext> {
+          return new FakeApiRequestContext();
+        }
+      }
+
+      const fakeFirefox = new FakeBrowserType();
+      const fakeRequest = new FakeApiRequest();
+
+      tracer.patchPlaywrightCore({ chromium: fakeFirefox, request: fakeRequest });
+
+      const br = await fakeFirefox.launch();
+      await br.newContext();
+      const shard1 = tracer.serializeShard();
+      assert.equal(shard1.buckets["t-0-0"]?.unskippable, true);
+      assert.equal(shard1.buckets["t-0-0"]?.unskippableReason, "non-chromium");
+
+      await tracer.beginTest({
+        id: "e2e/api.spec.ts::[chromium]::redirect",
+        file: "e2e/api.spec.ts",
+        name: "[chromium] redirect",
+        projectName: "chromium",
+        workerId: "0",
+      });
+      const reqCtx = await fakeRequest.newContext();
+      await reqCtx.fetch("http://127.0.0.1:4000/redirect-ext", {
+        headers: { Authorization: "Bearer ok" },
+      });
+
+      assert.equal(seenFetches.length, 2);
+      assert.equal(seenFetches[0]?.headers["X-SFCI-Test-Id"], "t-0-1");
+      assert.ok(seenFetches[0]?.headers["X-SFCI-Req-Id"]);
+      assert.equal(seenFetches[1]?.url, "https://external.example.com/landing");
+      assert.equal(seenFetches[1]?.headers["X-SFCI-Test-Id"], undefined);
+      assert.equal(seenFetches[1]?.headers["X-SFCI-Req-Id"], undefined);
+      const shard2 = tracer.serializeShard();
+      assert.equal(shard2.buckets["t-0-1"]?.unskippable, true);
+      assert.equal(shard2.buckets["t-0-1"]?.unskippableReason, "external-socket");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Raw CDP WebSocket Client Protocol Tests
+// ---------------------------------------------------------------------------
+
+describe("RawCdpClient protocol over RFC 6455 WebSocket", () => {
+  it("auto-attaches page/worker/OOPIF, injects loopback headers only, merges V8 deltas, and fails open on service workers and external origins", async () => {
+    const receivedMethods: Array<{
+      method: string;
+      sessionId?: string | undefined;
+      params: Record<string, unknown>;
+    }> = [];
+    const continuedRequests: Array<{ requestId: string; headers?: unknown }> = [];
+
+    const mock = await startMockCdpServer((msg, send) => {
+      const id = typeof msg["id"] === "number" ? msg["id"] : 0;
+      const method = typeof msg["method"] === "string" ? msg["method"] : "";
+      const sessionId = typeof msg["sessionId"] === "string" ? msg["sessionId"] : undefined;
+      const params =
+        typeof msg["params"] === "object" && msg["params"] !== null
+          ? (msg["params"] as Record<string, unknown>)
+          : {};
+      receivedMethods.push({ method, sessionId, params });
+
+      if (method === "Fetch.continueRequest") {
+        continuedRequests.push({
+          requestId: String(params["requestId"] ?? ""),
+          headers: params["headers"],
+        });
+        send({ id, result: {} });
+        return;
+      }
+      if (method === "Profiler.takePreciseCoverage") {
+        if (sessionId === "sess-page") {
+          send({
+            id,
+            result: {
+              result: [
+                {
+                  scriptId: "s-1",
+                  url: "http://127.0.0.1:3000/dist/app.js",
+                  functions: [
+                    {
+                      functionName: "render",
+                      ranges: [{ startOffset: 10, endOffset: 40, count: 1 }],
+                    },
+                  ],
+                },
+              ],
+            },
+          });
+          return;
+        }
+        if (sessionId === "sess-worker") {
+          send({
+            id,
+            result: {
+              result: [
+                {
+                  scriptId: "s-2",
+                  url: "http://127.0.0.1:3000/dist/worker.js",
+                  functions: [
+                    {
+                      functionName: "compute",
+                      ranges: [{ startOffset: 0, endOffset: 25, count: 1 }],
+                    },
+                  ],
+                },
+              ],
+            },
+          });
+          return;
+        }
+      }
+      if (method === "Debugger.getScriptSource") {
+        const scId = String(params["scriptId"] ?? "");
+        send({
+          id,
+          result: {
+            scriptSource:
+              scId === "s-1"
+                ? "export function render() { return 1; }\n"
+                : "export function compute() { return 2; }\n",
+          },
+        });
+        return;
+      }
+      if (method === "Page.enable" && sessionId === "sess-worker") {
+        // Workers reject Page.enable; RawCdpClient must tolerate per-domain errors
+        send({ id, error: { code: -32601, message: "Page.enable not supported on worker" } });
+        return;
+      }
+      send({ id, result: {} });
+    });
+
+    const unskippableReasons: UnskippableReason[] = [];
+    const clientRequests: ClientRequestRecord[] = [];
+    const capturedSources = new Map<string, string>();
+    let reqSeq = 0;
+
+    const owner: CdpOwner = {
+      getActiveToken: () => "t-0-1",
+      nextReqId: () => `r-mock-${++reqSeq}`,
+      isInternalPort: (p) => p === mock.port,
+      markActiveUnskippable: (reason) => {
+        unskippableReasons.push(reason);
+      },
+      recordFileAsset: () => undefined,
+      recordContactedServer: () => undefined,
+      recordClientRequest: (testToken, reqId, host, port, finished) => {
+        const rec: ClientRequestRecord = { testToken, reqId, host, port, finished };
+        clientRequests.push(rec);
+        return rec;
+      },
+      mergeCoverageIntoBucket: () => undefined,
+      hasScriptSource: (url) => capturedSources.has(url),
+      recordScriptSource: (url, code) => {
+        capturedSources.set(url, code);
+      },
+    };
+
+    const client = new RawCdpClient(mock.wsUrl, owner);
+    try {
+      await client.start();
+
+      // Verify browser-level Fetch.enable (loopback only) + Target.setAutoAttach
+      assert.ok(receivedMethods.some((m) => m.method === "Fetch.enable" && !m.sessionId));
+      assert.ok(
+        receivedMethods.some(
+          (m) =>
+            m.method === "Target.setAutoAttach" &&
+            !m.sessionId &&
+            m.params["autoAttach"] === true &&
+            m.params["waitForDebuggerOnStart"] === true &&
+            m.params["flatten"] === true,
+        ),
+      );
+
+      // Attach a page target and a worker target
+      mock.broadcast({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "sess-page",
+          targetInfo: { type: "page", targetId: "t-page", url: "http://127.0.0.1:3000/" },
+        },
+      });
+      mock.broadcast({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "sess-worker",
+          targetInfo: {
+            type: "worker",
+            targetId: "t-worker",
+            url: "http://127.0.0.1:3000/dist/worker.js",
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.ok(
+        receivedMethods.some(
+          (m) => m.method === "Target.setAutoAttach" && m.sessionId === "sess-page",
+        ),
+      );
+      assert.ok(
+        receivedMethods.some(
+          (m) => m.method === "Runtime.runIfWaitingForDebugger" && m.sessionId === "sess-worker",
+        ),
+      );
+
+      // Loopback Fetch pause injects X-SFCI-Test-Id and X-SFCI-Req-Id
+      mock.broadcast({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "f-loopback",
+          networkId: "n-1",
+          request: { url: "http://127.0.0.1:3000/api/items", method: "GET", headers: {} },
+        },
+      });
+      // External Fetch pause MUST NOT inject X-SFCI-* headers and MUST mark external-socket
+      mock.broadcast({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "f-ext",
+          networkId: "n-2",
+          request: { url: "https://api.example.com/v1/data", method: "GET", headers: {} },
+        },
+      });
+      // Service Worker target MUST mark unprofiled-target
+      mock.broadcast({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "sess-sw",
+          targetInfo: {
+            type: "service_worker",
+            targetId: "t-sw",
+            url: "http://127.0.0.1:3000/sw.js",
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      const loopCont = continuedRequests.find((c) => c.requestId === "f-loopback");
+      assert.ok(loopCont && Array.isArray(loopCont.headers));
+      const loopHdrs = loopCont.headers as Array<{ name: string; value: string }>;
+      assert.ok(loopHdrs.some((h) => h.name === "X-SFCI-Test-Id" && h.value === "t-0-1"));
+      assert.ok(loopHdrs.some((h) => h.name === "X-SFCI-Req-Id" && h.value.startsWith("r-mock-")));
+
+      const extCont = continuedRequests.find((c) => c.requestId === "f-ext");
+      assert.ok(extCont);
+      assert.equal(
+        extCont.headers,
+        undefined,
+        "external requests must never receive X-SFCI headers",
+      );
+      assert.ok(unskippableReasons.includes("external-socket"));
+      assert.ok(unskippableReasons.includes("unprofiled-target"));
+
+      // Network.loadingFinished marks client request finished
+      mock.broadcast({ method: "Network.loadingFinished", params: { requestId: "n-1" } });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(clientRequests[0]?.finished, true);
+
+      // Flush merges V8 coverage across both page and worker sessions + fetches script sources
+      const flushed = await client.flushCoverage();
+      assert.ok(flushed.scripts.has("http://127.0.0.1:3000/dist/app.js"));
+      assert.ok(flushed.scripts.has("http://127.0.0.1:3000/dist/worker.js"));
+      assert.ok(capturedSources.has("http://127.0.0.1:3000/dist/app.js"));
+      assert.ok(capturedSources.has("http://127.0.0.1:3000/dist/worker.js"));
+    } finally {
+      await client.close();
+      await mock.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Playwright JSON Report Discovery & Canonical Project IDs
+// ---------------------------------------------------------------------------
+
+describe("parsePlaywrightJsonReport and canonical project IDs", () => {
+  it("preserves Playwright project names in canonical test IDs and extracts project dependencies", () => {
+    const repo = "/tmp/fake-repo";
+    const report = {
+      config: {
+        configFile: `${repo}/playwright.config.ts`,
+        rootDir: `${repo}/e2e`,
+        globalSetup: `${repo}/e2e/global-setup.ts`,
+        filteredProjects: [
+          { name: "setup", dependencies: [], use: {} },
+          {
+            name: "chromium",
+            dependencies: ["setup"],
+            use: { storageState: `${repo}/e2e/.auth/user.json` },
+          },
+          { name: "firefox", dependencies: ["setup"], use: {} },
+        ],
+      },
+      suites: [
+        {
+          title: "auth.setup.ts",
+          file: "auth.setup.ts",
+          specs: [
+            {
+              title: "authenticate",
+              file: "auth.setup.ts",
+              tests: [
+                {
+                  projectName: "setup",
+                  status: "expected",
+                  results: [{ status: "passed" }],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          title: "checkout.spec.ts",
+          file: "checkout.spec.ts",
+          suites: [
+            {
+              title: "Cart",
+              file: "checkout.spec.ts",
+              specs: [
+                {
+                  title: "adds item",
+                  file: "checkout.spec.ts",
+                  tests: [
+                    {
+                      projectName: "chromium",
+                      status: "expected",
+                      results: [{ status: "passed" }],
+                    },
+                    {
+                      projectName: "firefox",
+                      status: "unexpected",
+                      results: [{ status: "failed" }],
+                    },
+                  ],
+                },
+                {
+                  title: "skipped test",
+                  file: "checkout.spec.ts",
+                  tests: [
+                    {
+                      projectName: "chromium",
+                      status: "skipped",
+                      results: [{ status: "skipped" }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const parsed = parsePlaywrightJsonReport(report, repo, repo);
+    assert.deepEqual(
+      parsed.tests.map((t) => t.id),
+      [
+        "e2e/auth.setup.ts::[setup]::authenticate",
+        "e2e/checkout.spec.ts::[chromium]::Cart > adds item",
+        "e2e/checkout.spec.ts::[chromium]::Cart > skipped test",
+        "e2e/checkout.spec.ts::[firefox]::Cart > adds item",
+      ],
+    );
+    assert.equal(parsed.executedCount, 3);
+    assert.equal(parsed.passedCount, 2);
+    assert.equal(parsed.failedCount, 1);
+    assert.equal(parsed.skippedCount, 1);
+    assert.equal(parsed.failures.length, 1);
+    assert.equal(parsed.failures[0]?.id, "e2e/checkout.spec.ts::[firefox]::Cart > adds item");
+    assert.deepEqual(parsed.configMeta.projectDependencies["chromium"], ["setup"]);
+    assert.deepEqual(parsed.configMeta.projectStorageStates["chromium"], ["e2e/.auth/user.json"]);
+    assert.equal(parsed.configMeta.globalSetup, "e2e/global-setup.ts");
+
+    assert.deepEqual(
+      canonicalPlaywrightTestId("e2e/checkout.spec.ts", "chromium", ["Cart", "adds item"]),
+      {
+        id: "e2e/checkout.spec.ts::[chromium]::Cart > adds item",
+        file: "e2e/checkout.spec.ts",
+        name: "[chromium] Cart > adds item",
+      },
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Browser V8 Coverage Resolution via SourceMapResolverPort
+// ---------------------------------------------------------------------------
+
+describe("resolveBrowserScriptCoverage through SourceMapResolverPort", () => {
+  it("resolves bundled TSX via VLQ sourcemap with all sources[] module edges, esbuild metafile, Vite moduleGraph, and fails open on missing sourcemaps", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-smap-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "public"), { recursive: true });
+
+      const constCode = "export const API_PREFIX = '/api';\n";
+      const appCode =
+        "export function renderTotal(a: number, b: number): number { return a + b; }\n" +
+        "export function unusedHelper(): number { return 0; }\n";
+      const unbundledCode = "export function greet(name) { return 'hi ' + name; }\n";
+      NodeFS.writeFileSync(NodePath.join(dir, "src/constants.ts"), constCode);
+      NodeFS.writeFileSync(NodePath.join(dir, "src/App.tsx"), appCode);
+      NodeFS.writeFileSync(NodePath.join(dir, "public/unbundled.js"), unbundledCode);
+
+      const bundleCode = "const API_PREFIX='/api';function renderTotal(a,b){return a+b}\n";
+      const returnIdx = bundleCode.indexOf("return a+b");
+      const origReturnCol = appCode.indexOf("return a + b");
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["../src/constants.ts", "../src/App.tsx"],
+        names: [],
+        mappings: buildVlqMappings([
+          [
+            { genCol: 0, src: 0, origLine: 0, origCol: 0 },
+            { genCol: returnIdx, src: 1, origLine: 0, origCol: origReturnCol },
+          ],
+        ]),
+      });
+      const inlineBundle =
+        `${bundleCode}//# sourceMappingURL=data:application/json;base64,` +
+        `${Buffer.from(mapText, "utf-8").toString("base64")}\n`;
+
+      const hasher = new OxcAstHasher(dir);
+      const vlqResolver = new VlqSourceMapResolver(dir, { hasher });
+
+      // 1. Inline base64 VLQ sourcemap (like Vite dev TSX)
+      const vlqRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:5173/src/App.tsx": [
+            {
+              functionName: "renderTotal",
+              ranges: [{ startOffset: returnIdx, endOffset: returnIdx + 10, count: 1 }],
+            },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:5173/src/App.tsx": { code: inlineBundle },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(vlqRes.missingSourcemap, false);
+      assert.deepEqual(vlqRes.modules, ["src/App.tsx", "src/constants.ts"]);
+      assert.deepEqual(vlqRes.functions, ["src/App.tsx::renderTotal"]);
+
+      // 2. Byte-bound esbuild metafile fallback (no .js.map)
+      const metaBundle = "function bundled(){return 123}\n";
+      NodeFS.writeFileSync(NodePath.join(dir, "dist/app.js"), metaBundle);
+      const metafileText = JSON.stringify({
+        outputs: {
+          "dist/app.js": {
+            bytes: Buffer.byteLength(metaBundle, "utf-8"),
+            inputs: {
+              "src/App.tsx": { bytesInOutput: 20 },
+              "src/constants.ts": { bytesInOutput: 10 },
+            },
+          },
+        },
+      });
+      const metaRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/dist/app.js": [
+            { functionName: "bundled", ranges: [{ startOffset: 0, endOffset: 20, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: { "http://127.0.0.1:4173/dist/app.js": { code: metaBundle } },
+        resolver: vlqResolver,
+        hasher,
+        metafileText,
+      });
+      assert.equal(metaRes.missingSourcemap, false);
+      assert.deepEqual(metaRes.modules, ["src/App.tsx", "src/constants.ts"]);
+      assert.ok(metaRes.functions.includes(`src/App.tsx::${UNMAPPED_SYMBOL}`));
+
+      // 3. Hash-bound Vite moduleGraph fallback (no .js.map)
+      const viteCode = "export const v = 1;\n";
+      const moduleGraphText = JSON.stringify({
+        "/src/App.tsx": {
+          servedSha256: sha256(viteCode),
+          imports: ["src/constants.ts"],
+        },
+      });
+      const graphRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:5173/src/App.tsx": [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: 10, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: { "http://127.0.0.1:5173/src/App.tsx": { code: viteCode } },
+        resolver: vlqResolver,
+        hasher,
+        moduleGraphText,
+      });
+      assert.equal(graphRes.missingSourcemap, false);
+      assert.deepEqual(graphRes.modules, ["src/App.tsx", "src/constants.ts"]);
+
+      // 4. Missing sourcemap fail-open when bundled chunk has no map/metafile/moduleGraph
+      const noMapRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/dist/app.js": [
+            { functionName: "bundled", ranges: [{ startOffset: 0, endOffset: 20, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: { "http://127.0.0.1:4173/dist/app.js": { code: metaBundle } },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(noMapRes.missingSourcemap, true);
+      assert.deepEqual(noMapRes.missingSourcemapUrls, ["http://127.0.0.1:4173/dist/app.js"]);
+
+      // 5. Unbundled repo static JS served verbatim attributes directly via OxcAstHasher
+      const greetStart = unbundledCode.indexOf("return 'hi '");
+      const unbundledRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:3000/public/unbundled.js": [
+            {
+              functionName: "greet",
+              ranges: [{ startOffset: greetStart, endOffset: greetStart + 12, count: 1 }],
+            },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:3000/public/unbundled.js": { code: unbundledCode },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(unbundledRes.missingSourcemap, false);
+      assert.deepEqual(unbundledRes.modules, ["public/unbundled.js"]);
+      assert.deepEqual(unbundledRes.functions, ["public/unbundled.js::greet"]);
+
+      // 6. Injectable SourceMapResolverPort fake works cleanly
+      const fake = new FakeSourceMapResolver({
+        modules: ["src/App.tsx"],
+        functions: ["src/App.tsx::renderTotal"],
+        missingSourcemap: false,
+        diagnostics: [],
+      });
+      const fakeRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/dist/app.js": [
+            { functionName: "renderTotal", ranges: [{ startOffset: 0, endOffset: 5, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: { "http://127.0.0.1:4173/dist/app.js": { code: metaBundle } },
+        resolver: fake,
+        hasher,
+      });
+      assert.equal(fake.calls.length, 1);
+      assert.deepEqual(fakeRes.modules, ["src/App.tsx"]);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Step Summary Diagnostics & action.yml Contract
+// ---------------------------------------------------------------------------
+
+describe("Step Summary unskippableReason diagnostics and action.yml wiring", () => {
+  it("formats unskippableReason breakdown table with actionable missing-sourcemap fix hint", () => {
+    const tests: TestRecord[] = [
+      {
+        id: "t1",
+        file: "e2e/a.spec.ts",
+        name: "a",
+        durationMs: 10,
+        modules: [],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+      },
+      {
+        id: "t2",
+        file: "e2e/b.spec.ts",
+        name: "b",
+        durationMs: 10,
+        modules: [],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: true,
+        unskippableReason: "missing-sourcemap",
+      },
+      {
+        id: "t3",
+        file: "e2e/c.spec.ts",
+        name: "c",
+        durationMs: 10,
+        modules: [],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: true,
+        unskippableReason: "missing-sourcemap",
+      },
+      {
+        id: "t4",
+        file: "e2e/d.spec.ts",
+        name: "d",
+        durationMs: 10,
+        modules: [],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: true,
+        unskippableReason: "non-chromium",
+      },
+    ];
+    const lines = formatUnskippableSummaryLines(tests, ["http://127.0.0.1:4173/assets/index.js"]);
+    const text = lines.join("\n");
+    assert.match(text, /Unskippable Test Breakdown \(3 of 4\)/);
+    assert.match(text, /`missing-sourcemap` \| 2 \|/);
+    assert.match(text, /build: \{ sourcemap: true \}/);
+    assert.match(text, /`non-chromium` \| 1 \|/);
+    assert.match(text, /http:\/\/127\.0\.0\.1:4173\/assets\/index\.js/);
+
+    assert.deepEqual(formatUnskippableSummaryLines([tests[0] as TestRecord]), []);
+  });
+
+  it("exposes playwright language, record-workers, playwright-config, and playwright-args in action.yml", () => {
+    const yml = NodeFS.readFileSync(ACTION_YML, "utf-8");
+    assert.match(yml, /auto, python, vitest, node-test, playwright, ts, or rust/);
+    assert.match(yml, /^\s+record-workers:/m);
+    assert.match(yml, /^\s+playwright-config:/m);
+    assert.match(yml, /^\s+playwright-args:/m);
+    assert.match(yml, /SFCI_INPUT_RECORD_WORKERS:\s*\$\{\{\s*inputs\.record-workers\s*\}\}/);
+    assert.match(yml, /SFCI_INPUT_PLAYWRIGHT_CONFIG:\s*\$\{\{\s*inputs\.playwright-config\s*\}\}/);
+    assert.match(yml, /SFCI_INPUT_PLAYWRIGHT_ARGS:\s*\$\{\{\s*inputs\.playwright-args\s*\}\}/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. action-entry.ts Integration Tests (Auto-Detect, record-workers, 0-Exec Invariant, Audit)
+// ---------------------------------------------------------------------------
+
+describe("action-entry.ts Playwright integration (shim-driven, always runs)", () => {
+  function createShimPlaywrightRepo(configName = "playwright.config.ts"): string {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-shim-"));
+    initGitRepo(dir);
+    NodeFS.mkdirSync(NodePath.join(dir, "node_modules/.bin"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+
+    NodeFS.writeFileSync(
+      NodePath.join(dir, "package.json"),
+      JSON.stringify({ name: "pw-shim-app", type: "module" }),
+    );
+    NodeFS.writeFileSync(NodePath.join(dir, configName), "export default { testDir: './e2e' };\n");
+    NodeFS.writeFileSync(
+      NodePath.join(dir, "src/alpha.ts"),
+      "export function alpha(): number { return 1; }\n",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dir, "src/beta.ts"),
+      "export function beta(): number { return 2; }\n",
+    );
+    NodeFS.writeFileSync(NodePath.join(dir, "e2e/alpha.spec.ts"), "// alpha spec\n");
+    NodeFS.writeFileSync(NodePath.join(dir, "e2e/beta.spec.ts"), "// beta spec\n");
+
+    // Local shim playwright CLI writing JSON reports + worker shard files
+    const shimScript = `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+const cwd = process.cwd();
+const jsonOut = process.env.PLAYWRIGHT_JSON_OUTPUT_NAME;
+const shardDir = process.env.SFCI_PW_SHARD_DIR;
+const logFile = process.env.SFCI_SHIM_LOG;
+if (logFile) {
+  fs.appendFileSync(logFile, JSON.stringify({ args, nodeOptions: process.env.NODE_OPTIONS || "" }) + "\\n");
+}
+
+const isList = args.includes("--list");
+const fileArgs = args.filter((a) => a.endsWith(".spec.ts") || a.endsWith(".spec.mjs"));
+const allFiles = ["alpha.spec.ts", "beta.spec.ts"];
+const selectedFiles = fileArgs.length > 0
+  ? allFiles.filter((f) => fileArgs.some((fa) => fa.endsWith(f)))
+  : allFiles;
+
+const zeroExecOnSubset = process.env.SFCI_SHIM_ZERO_EXEC_SUBSET === "1" && fileArgs.length > 0;
+const failAlpha = process.env.SFCI_SHIM_FAIL_ALPHA === "1";
+const failBeta = process.env.SFCI_SHIM_FAIL_BETA === "1";
+
+const buildSuite = (file) => {
+  const isAlpha = file === "alpha.spec.ts";
+  const shouldFail = (isAlpha && failAlpha) || (!isAlpha && failBeta);
+  const results = isList || zeroExecOnSubset
+    ? []
+    : [{ status: shouldFail ? "failed" : "passed" }];
+  return {
+    title: file,
+    file,
+    specs: [
+      {
+        title: isAlpha ? "renders alpha" : "renders beta",
+        file,
+        tests: [
+          {
+            projectName: "chromium",
+            status: isList || zeroExecOnSubset ? "skipped" : (shouldFail ? "unexpected" : "expected"),
+            results,
+          },
+        ],
+      },
+    ],
+  };
+};
+
+const suites = zeroExecOnSubset ? [] : selectedFiles.map(buildSuite);
+const report = {
+  config: {
+    configFile: path.join(cwd, ${JSON.stringify(configName)}),
+    rootDir: path.join(cwd, "e2e"),
+    filteredProjects: [{ name: "chromium", dependencies: [], use: {} }],
+  },
+  suites,
+};
+if (jsonOut) {
+  fs.mkdirSync(path.dirname(jsonOut), { recursive: true });
+  fs.writeFileSync(jsonOut, JSON.stringify(report), "utf-8");
+}
+
+if (!isList && shardDir) {
+  const alphaCode = fs.readFileSync(path.join(cwd, "src/alpha.ts"), "utf-8");
+  const betaCode = fs.readFileSync(path.join(cwd, "src/beta.ts"), "utf-8");
+  const shard = {
+    pid: process.pid,
+    role: "worker",
+    workerId: "0",
+    tests: [
+      {
+        token: "t-0-0",
+        id: "e2e/alpha.spec.ts::[chromium]::renders alpha",
+        file: "e2e/alpha.spec.ts",
+        name: "[chromium] renders alpha",
+        projectName: "chromium",
+        durationMs: 12,
+        workerId: "0",
+        order: 0,
+        startedAtMs: 1000,
+        endedAtMs: 1012,
+        status: "passed",
+      },
+      {
+        token: "t-0-1",
+        id: "e2e/beta.spec.ts::[chromium]::renders beta",
+        file: "e2e/beta.spec.ts",
+        name: "[chromium] renders beta",
+        projectName: "chromium",
+        durationMs: 15,
+        workerId: "0",
+        order: 1,
+        startedAtMs: 1020,
+        endedAtMs: 1035,
+        status: "passed",
+      },
+    ],
+    tokenMap: {
+      "t-0-0": { testId: "e2e/alpha.spec.ts::[chromium]::renders alpha", workerId: "0", order: 0 },
+      "t-0-1": { testId: "e2e/beta.spec.ts::[chromium]::renders beta", workerId: "0", order: 1 },
+    },
+    buckets: {
+      "t-0-0": {
+        scripts: {
+          "http://127.0.0.1:3000/src/alpha.ts": [
+            { functionName: "alpha", ranges: [{ startOffset: alphaCode.indexOf("return 1"), endOffset: alphaCode.indexOf("return 1") + 8, count: 1 }] },
+          ],
+        },
+        scriptSourcemaps: {},
+        assets: [],
+        dirReads: [],
+        envKeys: [],
+        unskippable: false,
+        contextsUsed: ["ctx-1"],
+        contextMutated: [],
+        contextClosed: ["ctx-1"],
+        storageStateAssets: [],
+      },
+      "t-0-1": {
+        scripts: {
+          "http://127.0.0.1:3000/src/beta.ts": [
+            { functionName: "beta", ranges: [{ startOffset: betaCode.indexOf("return 2"), endOffset: betaCode.indexOf("return 2") + 8, count: 1 }] },
+          ],
+        },
+        scriptSourcemaps: {},
+        assets: [],
+        dirReads: [],
+        envKeys: [],
+        unskippable: process.env.SFCI_SHIM_UNSKIPPABLE_BETA === "1",
+        ...(process.env.SFCI_SHIM_UNSKIPPABLE_BETA === "1" ? { unskippableReason: "missing-sourcemap" } : {}),
+        contextsUsed: ["ctx-2"],
+        contextMutated: [],
+        contextClosed: ["ctx-2"],
+        storageStateAssets: [],
+      },
+    },
+    clientRequests: [],
+    scriptSources: {
+      "http://127.0.0.1:3000/src/alpha.ts": { code: alphaCode },
+      "http://127.0.0.1:3000/src/beta.ts": { code: betaCode },
+    },
+  };
+  fs.mkdirSync(shardDir, { recursive: true });
+  fs.writeFileSync(path.join(shardDir, "pw-worker-0.json"), JSON.stringify(shard), "utf-8");
+}
+
+const anyFailed = !isList && !zeroExecOnSubset && (
+  (selectedFiles.includes("alpha.spec.ts") && failAlpha) ||
+  (selectedFiles.includes("beta.spec.ts") && failBeta)
+);
+process.exit(anyFailed ? 1 : 0);
+`;
+    const binPath = NodePath.join(dir, "node_modules/.bin/playwright");
+    NodeFS.writeFileSync(binPath, shimScript, "utf-8");
+    NodeFS.chmodSync(binPath, 0o755);
+
+    commitAll(dir, "init");
+    return dir;
+  }
+
+  it("auto-detects playwright.config.{ts,js,mjs}, honors record-workers, selects whole files, enforces executedCount > 0, and detects audit escapes", () => {
+    for (const cfg of ["playwright.config.ts", "playwright.config.js", "playwright.config.mjs"]) {
+      const probeDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-detect-"));
+      try {
+        NodeFS.writeFileSync(NodePath.join(probeDir, cfg), "export default {};\n");
+        assert.equal(hasPlaywrightConfig(probeDir), true);
+        assert.equal(findPlaywrightConfig(probeDir), NodePath.join(probeDir, cfg));
+      } finally {
+        NodeFS.rmSync(probeDir, { recursive: true, force: true });
+      }
+    }
+
+    const dir = createShimPlaywrightRepo("playwright.config.ts");
+    const logDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-shim-log-"));
+    const logFile = NodePath.join(logDir, "shim.log");
+    try {
+      // 1. Record with language=auto and record-workers=1
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "auto",
+        SFCI_INPUT_LANGUAGE: "auto",
+        SFCI_INPUT_RECORD_WORKERS: "1",
+        SFCI_SHIM_LOG: logFile,
+        SFCI_SHIM_UNSKIPPABLE_BETA: "1",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, rec.stderr);
+      assert.equal(rec.outputs["language"], "playwright");
+      assert.equal(rec.outputs["mode"], "record");
+      assert.equal(rec.outputs["total-tests"], "2");
+      assert.equal(rec.outputs["should-save-cache"], "true");
+      assert.match(rec.summary, /Unskippable Test Breakdown \(1 of 2\)/);
+      assert.match(rec.summary, /`missing-sourcemap` \| 1 \|/);
+
+      const recLogLines = NodeFS.readFileSync(logFile, "utf-8").trim().split("\n");
+      const recCall = JSON.parse(recLogLines[0] ?? "{}") as { args: string[]; nodeOptions: string };
+      assert.ok(
+        recCall.args.includes("--workers=1"),
+        "record-workers must pass --workers=1 on record",
+      );
+      assert.ok(recCall.nodeOptions.includes("playwright-preload.ts"));
+
+      const graph = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(dir, ".sfci/graph.json"), "utf-8"),
+      ) as DependencyGraph;
+      assert.equal(graph.version, 3);
+      assert.equal(graph.language, "playwright");
+      assert.equal(graph.meta.e2eMode, true);
+
+      // Re-record clean (both skippable) for select + audit tests
+      NodeFS.writeFileSync(logFile, "", "utf-8");
+      const recClean = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "auto",
+        SFCI_INPUT_RECORD_WORKERS: "1",
+        SFCI_SHIM_LOG: logFile,
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(recClean.status, 0, recClean.stderr);
+
+      // 2. Edit src/alpha.ts -> select runs ONLY alpha.spec.ts (skips beta.spec.ts), without --workers=1
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/alpha.ts"),
+        "export function alpha(): number { return 10; }\n",
+      );
+      commitAll(dir, "edit alpha");
+      NodeFS.writeFileSync(logFile, "", "utf-8");
+      const sel = runAction(dir, {
+        SFCI_INPUT_MODE: "auto",
+        SFCI_INPUT_LANGUAGE: "auto",
+        SFCI_INPUT_RECORD_WORKERS: "1",
+        SFCI_SHIM_LOG: logFile,
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.equal(sel.status, 0, sel.stderr);
+      assert.equal(sel.outputs["mode"], "select");
+      assert.equal(sel.outputs["run-all"], "false");
+      assert.equal(sel.outputs["selected-tests"], "1");
+      assert.equal(sel.outputs["skipped-tests"], "1");
+      const selCalls = NodeFS.readFileSync(logFile, "utf-8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { args: string[] });
+      const runCall = selCalls.find((c) => !c.args.includes("--list"));
+      assert.ok(runCall);
+      assert.ok(runCall.args.includes("e2e/alpha.spec.ts"));
+      assert.ok(!runCall.args.includes("e2e/beta.spec.ts"));
+      assert.ok(
+        !runCall.args.some((a) => a.startsWith("--workers")),
+        "record-workers must not be passed in select mode",
+      );
+
+      // 3. Silent 0-execution filter failure triggers fail-open to full suite
+      NodeFS.writeFileSync(logFile, "", "utf-8");
+      const zeroExec = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_SHIM_LOG: logFile,
+        SFCI_SHIM_ZERO_EXEC_SUBSET: "1",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.equal(zeroExec.status, 0, zeroExec.stderr);
+      assert.equal(zeroExec.outputs["run-all"], "true");
+      assert.match(zeroExec.summary, /executed-count invariant violated/);
+
+      // 4. merge_group auto -> mode: audit catches failure in selected alpha (0 escapes)
+      const auditCaught = runAction(dir, {
+        SFCI_INPUT_MODE: "auto",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_SHIM_FAIL_ALPHA: "1",
+        GITHUB_EVENT_NAME: "merge_group",
+      });
+      assert.notEqual(auditCaught.status, 0);
+      assert.equal(auditCaught.outputs["mode"], "audit");
+      assert.equal(auditCaught.outputs["audit-escapes"], "0");
+      assert.equal(auditCaught.outputs["audit-passed"], "true");
+
+      // 5. mode: audit detects escape when unselected beta fails!
+      const auditEscape = runAction(dir, {
+        SFCI_INPUT_MODE: "audit",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_SHIM_FAIL_BETA: "1",
+        GITHUB_EVENT_NAME: "merge_group",
+      });
+      assert.notEqual(auditEscape.status, 0);
+      assert.equal(auditEscape.outputs["mode"], "audit");
+      assert.equal(auditEscape.outputs["audit-escapes"], "1");
+      assert.equal(auditEscape.outputs["audit-passed"], "false");
+      assert.match(auditEscape.summary, /e2e\/beta\.spec\.ts::\[chromium\]::renders beta/);
+
+      // 6. Ambiguous auto-detection when both playwright.config.ts and vitest.config.ts exist
+      NodeFS.writeFileSync(NodePath.join(dir, "vitest.config.ts"), "export default {};\n");
+      const ambig = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "auto",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.notEqual(ambig.status, 0);
+      assert.match(ambig.stderr, /Ambiguous language: auto/);
+    } finally {
+      NodeFS.rmSync(logDir, { recursive: true, force: true });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Real @playwright/test + Chromium Headless Shell E2E Tests
+// ---------------------------------------------------------------------------
+
+const installedPwNodeModules = findInstalledPlaywrightNodeModules();
+
+describe("Real @playwright/test + Chromium + Node webServer E2E suite", {
+  skip: installedPwNodeModules === undefined,
+}, () => {
+  it("records and selects full-stack bundled TSX + page.request + globalSetup/storageState/setup-project + 4 workers + WS + setInputFiles + audit", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-real-e2e-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "server"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "fixtures"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e/.auth"), { recursive: true });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "real-pw-e2e", type: "module" }),
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "fixtures/upload.txt"), "hello-upload\n");
+
+      // Frontend TypeScript modules bundled with a real VLQ .js.map
+      const calcTs =
+        "export function computeTotal(a: number, b: number): number { return a + b; }\n" +
+        "export function unusedCalc(): number { return 999; }\n";
+      const bannerTs = "export const BANNER = 'SFCI-APP';\n";
+      NodeFS.writeFileSync(NodePath.join(dir, "src/calc.ts"), calcTs);
+      NodeFS.writeFileSync(NodePath.join(dir, "src/banner.ts"), bannerTs);
+
+      const bundleJs =
+        "const BANNER='SFCI-APP';\n" +
+        "function computeTotal(a,b){return a+b;}\n" +
+        "window.renderApp=function(){document.getElementById('out').textContent=BANNER+':'+computeTotal(2,3);};\n";
+      const retIdx = bundleJs.split("\n")[1]?.indexOf("return a+b") ?? 0;
+      const origRetCol = calcTs.indexOf("return a + b");
+      const bundleMap = JSON.stringify({
+        version: 3,
+        sources: ["../src/banner.ts", "../src/calc.ts"],
+        names: [],
+        mappings: buildVlqMappings([
+          [{ genCol: 0, src: 0, origLine: 0, origCol: 0 }],
+          [{ genCol: retIdx, src: 1, origLine: 0, origCol: origRetCol }],
+          [],
+        ]),
+      });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "dist/app.js"),
+        `${bundleJs}//# sourceMappingURL=app.js.map\n`,
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "dist/app.js.map"), bundleMap);
+      // Second bundle with NO sourcemap to prove missing-sourcemap fail-open
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "dist/nomap.js"),
+        "window.noMapRun=function(){return 42;};\n",
+      );
+
+      // Backend Node HTTP server with two independent route handlers + auth endpoint
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/alpha.mjs"),
+        "export function getAlpha() { return { alpha: 100 }; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/beta.mjs"),
+        "export function getBeta() { return { beta: 200 }; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/app.mjs"),
+        `import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { getAlpha } from "./alpha.mjs";
+import { getBeta } from "./beta.mjs";
+
+const port = Number(process.env.APP_PORT || "0");
+const root = process.cwd();
+const server = http.createServer((req, res) => {
+  const urlPath = (req.url || "/").split("?")[0];
+  if (urlPath === "/health") {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("ok");
+    return;
+  }
+  if (urlPath === "/api/login") {
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Set-Cookie": "sid=demo-session; Path=/",
+    });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (urlPath === "/api/alpha") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(getAlpha()));
+    return;
+  }
+  if (urlPath === "/api/beta") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(getBeta()));
+    return;
+  }
+  if (urlPath === "/dist/app.js" || urlPath === "/dist/app.js.map" || urlPath === "/dist/nomap.js") {
+    const filePath = path.join(root, urlPath.slice(1));
+    res.writeHead(200, { "Content-Type": "application/javascript" });
+    res.end(fs.readFileSync(filePath, "utf-8"));
+    return;
+  }
+  if (urlPath === "/nomap") {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end('<!doctype html><body><script src="/dist/nomap.js"></script><script>window.noMapRun();</script></body>');
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "text/html" });
+  res.end('<!doctype html><body><div id="out"></div><input id="f" type="file" /><script src="/dist/app.js"></script><script>window.renderApp();</script></body>');
+});
+server.listen(port, "127.0.0.1", () => {
+  console.log("READY:" + server.address().port);
+});
+`,
+      );
+
+      // Allocate an ephemeral port for webServer
+      const probeSrv = NodeHttp.createServer();
+      await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+      const addr = probeSrv.address();
+      assert.ok(addr && typeof addr === "object");
+      const appPort = addr.port;
+      await new Promise<void>((r) => probeSrv.close(() => r()));
+
+      // globalSetup writes a marker file; setup project authenticates and writes storageState
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/global-setup.mjs"),
+        `export default async function globalSetup() {
+  await fetch("http://127.0.0.1:${appPort}/health");
+}\n`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 4,
+  globalSetup: "./e2e/global-setup.mjs",
+  webServer: {
+    command: "APP_PORT=${appPort} node server/app.mjs",
+    url: "http://127.0.0.1:${appPort}/health",
+    reuseExistingServer: false,
+  },
+  use: {
+    baseURL: "http://127.0.0.1:${appPort}",
+  },
+  projects: [
+    { name: "setup", testMatch: /.*\\.setup\\.mjs/ },
+    {
+      name: "chromium",
+      dependencies: ["setup"],
+      testMatch: /.*\\.spec\\.mjs/,
+      use: {
+        browserName: "chromium",
+        storageState: "e2e/.auth/user.json",
+      },
+    },
+  ],
+};
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/auth.setup.mjs"),
+        `import { test, expect } from "@playwright/test";
+test("authenticate", async ({ page }) => {
+  const res = await page.request.get("/api/login");
+  expect(res.ok()).toBeTruthy();
+  await page.context().storageState({ path: "e2e/.auth/user.json" });
+});
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/ui-alpha.spec.mjs"),
+        `import { test, expect } from "@playwright/test";
+test("renders bundled app and hits alpha", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#out")).toHaveText("SFCI-APP:5");
+  await page.locator("#f").setInputFiles("fixtures/upload.txt");
+  const resp = await page.request.get("/api/alpha");
+  const data = await resp.json();
+  expect(data.alpha).toBe(100);
+});
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/api-beta.spec.mjs"),
+        `import { test, expect } from "@playwright/test";
+test("hits beta API only", async ({ request }) => {
+  const resp = await request.get("/api/beta");
+  const data = await resp.json();
+  expect(data.beta).toBeGreaterThanOrEqual(200);
+  expect(data.beta).toBeLessThan(500);
+});
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/nomap.spec.mjs"),
+        `import { test } from "@playwright/test";
+test("loads bundle without sourcemap", async ({ page }) => {
+  await page.goto("/nomap");
+});
+`,
+      );
+
+      commitAll(dir, "init full-stack playwright app");
+
+      const testHmacKey = "test-playwright-hmac-key-0123456789abcdef";
+
+      // 1. Record through real action-entry.ts (language: auto detects playwright.config.mjs)
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "auto",
+        SFCI_INPUT_LANGUAGE: "auto",
+        SFCI_INPUT_RECORD_WORKERS: "1",
+        SFCI_HMAC_KEY: testHmacKey,
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `record failed:\nSTDOUT:\n${rec.stdout}\nSTDERR:\n${rec.stderr}`);
+      assert.equal(rec.outputs["language"], "playwright");
+      assert.equal(rec.outputs["mode"], "record");
+      assert.equal(rec.outputs["total-tests"], "4");
+      assert.equal(
+        rec.outputs["should-save-cache"],
+        "true",
+        `graph was not saved!\nSTDOUT:\n${rec.stdout}\nSTDERR:\n${rec.stderr}`,
+      );
+
+      const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      assert.ok(graph);
+      assert.equal(graph.version, 3);
+      assert.equal(graph.language, "playwright");
+      assert.equal(graph.meta.e2eMode, true);
+
+      const byId = new Map(graph.tests.map((t) => [t.id, t]));
+      const uiAlpha = byId.get(
+        "e2e/ui-alpha.spec.mjs::[chromium]::renders bundled app and hits alpha",
+      );
+      const apiBeta = byId.get("e2e/api-beta.spec.mjs::[chromium]::hits beta API only");
+      const noMap = byId.get("e2e/nomap.spec.mjs::[chromium]::loads bundle without sourcemap");
+      assert.ok(uiAlpha, `missing uiAlpha in ${[...byId.keys()].join(", ")}`);
+      assert.ok(apiBeta, `missing apiBeta in ${[...byId.keys()].join(", ")}`);
+      assert.ok(noMap, `missing noMap in ${[...byId.keys()].join(", ")}`);
+
+      // Proven attribution: uiAlpha has bundled TSX sources, backend alpha.mjs, upload fixture, storageState, and is skippable!
+      assert.equal(
+        uiAlpha.unskippable,
+        false,
+        `uiAlpha unexpectedly unskippable: ${uiAlpha.unskippableReason}\nSUMMARY:\n${rec.summary}\nUIALPHA:\n${JSON.stringify(uiAlpha)}`,
+      );
+      assert.ok(
+        uiAlpha.modules.includes("src/calc.ts"),
+        `expected src/calc.ts in ${uiAlpha.modules}`,
+      );
+      assert.ok(
+        uiAlpha.modules.includes("src/banner.ts"),
+        `expected src/banner.ts in ${uiAlpha.modules}`,
+      );
+      assert.ok(
+        uiAlpha.functions.includes("src/calc.ts::computeTotal"),
+        `expected computeTotal in ${uiAlpha.functions}`,
+      );
+      assert.ok(
+        uiAlpha.modules.includes("server/alpha.mjs"),
+        `expected server/alpha.mjs in ${uiAlpha.modules}`,
+      );
+      assert.ok(
+        uiAlpha.assets.includes("fixtures/upload.txt"),
+        `expected fixtures/upload.txt in ${uiAlpha.assets}`,
+      );
+      assert.ok(
+        uiAlpha.assets.includes("e2e/.auth/user.json"),
+        `expected storageState in ${uiAlpha.assets}`,
+      );
+
+      // apiBeta has server/beta.mjs::getBeta and NOT server/alpha.mjs::getAlpha or src/calc.ts, and is skippable!
+      assert.equal(
+        apiBeta.unskippable,
+        false,
+        `apiBeta unexpectedly unskippable: ${apiBeta.unskippableReason}`,
+      );
+      assert.ok(apiBeta.modules.includes("server/beta.mjs"));
+      assert.ok(apiBeta.functions.includes("server/beta.mjs::getBeta"));
+      assert.ok(!apiBeta.functions.includes("server/alpha.mjs::getAlpha"));
+      assert.ok(!apiBeta.modules.includes("src/calc.ts"));
+
+      // noMap failed open with missing-sourcemap and Step Summary printed the fix hint
+      assert.equal(noMap.unskippable, true);
+      assert.equal(noMap.unskippableReason, "missing-sourcemap");
+      assert.match(rec.summary, /`missing-sourcemap` \| 1 \|/);
+      assert.match(rec.summary, /build: \{ sourcemap: true \}/);
+
+      // 2. Edit server/beta.mjs -> PR select skips ui-alpha.spec.mjs and runs api-beta + nomap!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/beta.mjs"),
+        "export function getBeta() { return { beta: 201 }; }\n",
+      );
+      execFileSync("git", ["add", "server/beta.mjs"], { cwd: dir });
+      execFileSync("git", ["commit", "-q", "-m", "touch beta handler"], { cwd: dir });
+
+      const sel = runAction(dir, {
+        SFCI_INPUT_MODE: "auto",
+        SFCI_INPUT_LANGUAGE: "auto",
+        SFCI_HMAC_KEY: testHmacKey,
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.equal(sel.status, 0, `select failed:\n${sel.stdout}\n${sel.stderr}`);
+      assert.equal(sel.outputs["mode"], "select");
+      assert.equal(sel.outputs["run-all"], "false", `unexpected run-all:\n${sel.summary}`);
+      assert.ok(
+        Number(sel.outputs["skipped-tests"]) >= 1,
+        `expected skipped >= 1, got ${JSON.stringify(sel.outputs)}\nSUMMARY:\n${sel.summary}`,
+      );
+
+      // 3. Break server/beta.mjs -> merge_group mode: auto runs audit and catches with 0 escapes
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/beta.mjs"),
+        "export function getBeta() { return { beta: 999 }; }\n",
+      );
+      const auditRes = runAction(dir, {
+        SFCI_INPUT_MODE: "auto",
+        SFCI_INPUT_LANGUAGE: "auto",
+        SFCI_HMAC_KEY: testHmacKey,
+        GITHUB_EVENT_NAME: "merge_group",
+      });
+      assert.notEqual(auditRes.status, 0);
+      assert.equal(auditRes.outputs["mode"], "audit");
+      assert.equal(auditRes.outputs["audit-escapes"], "0");
+      assert.equal(auditRes.outputs["audit-passed"], "true");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates shared BrowserContext closure, captures file:// assets, and keeps loopback WS ws.url clean under 4 workers", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-ws-ctx-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "server"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "fixtures"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "ws-ctx-app", type: "module" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "fixtures/local.html"),
+        "<!doctype html><body><div id='local'>local-ok</div></body>\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/ws-handler.mjs"),
+        "export function formatReply(msg) { return 'echo:' + msg; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/ws-server.mjs"),
+        `import crypto from "node:crypto";
+import http from "node:http";
+import { formatReply } from "./ws-handler.mjs";
+
+const port = Number(process.env.WS_PORT || "0");
+const server = http.createServer((req, res) => {
+  const urlPath = (req.url || "/").split("?")[0];
+  if (urlPath === "/health") {
+    res.writeHead(200);
+    res.end("ok");
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "text/html" });
+  res.end(\`<!doctype html><body><div id="ws-out"></div><div id="ws-url"></div><script>
+    const ws = new WebSocket("ws://127.0.0.1:\${port}/ws");
+    document.getElementById("ws-url").textContent = ws.url;
+    ws.onopen = () => ws.send("ping");
+    ws.onmessage = (ev) => { document.getElementById("ws-out").textContent = ev.data; };
+  </script></body>\`);
+});
+
+server.on("upgrade", (req, socket) => {
+  const key = req.headers["sec-websocket-key"];
+  if (!key) { socket.destroy(); return; }
+  const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  socket.write(
+    "HTTP/1.1 101 Switching Protocols\\r\\n" +
+    "Upgrade: websocket\\r\\n" +
+    "Connection: Upgrade\\r\\n" +
+    "Sec-WebSocket-Accept: " + accept + "\\r\\n\\r\\n"
+  );
+  socket.on("data", (buf) => {
+    if (buf.length < 2) return;
+    const opcode = buf[0] & 0x0f;
+    if (opcode === 0x8) { socket.end(); return; }
+    if (opcode !== 0x1) return;
+    const masked = (buf[1] & 0x80) !== 0;
+    const len = buf[1] & 0x7f;
+    const off = 2;
+    const mask = masked ? buf.subarray(off, off + 4) : null;
+    const payload = Buffer.from(buf.subarray(off + (masked ? 4 : 0), off + (masked ? 4 : 0) + len));
+    if (mask) {
+      for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+    }
+    const reply = Buffer.from(formatReply(payload.toString("utf-8")), "utf-8");
+    socket.write(Buffer.concat([Buffer.from([0x81, reply.length]), reply]));
+  });
+});
+
+server.listen(port, "127.0.0.1");
+`,
+      );
+
+      const probeSrv = NodeHttp.createServer();
+      await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+      const addr = probeSrv.address();
+      assert.ok(addr && typeof addr === "object");
+      const wsPort = addr.port;
+      await new Promise<void>((r) => probeSrv.close(() => r()));
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 4,
+  webServer: {
+    command: "WS_PORT=${wsPort} node server/ws-server.mjs",
+    url: "http://127.0.0.1:${wsPort}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${wsPort}", browserName: "chromium" },
+};
+`,
+      );
+
+      const localHtmlUrl = NodeURL.pathToFileURL(NodePath.join(dir, "fixtures/local.html")).href;
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/ws-and-file.spec.mjs"),
+        `import { test, expect } from "@playwright/test";
+
+test("loopback WebSocket keeps clean ws.url and attributes backend handler", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#ws-url")).toHaveText("ws://127.0.0.1:${wsPort}/ws");
+  await expect(page.locator("#ws-out")).toHaveText("echo:ping");
+});
+
+test("file:// navigation records local asset", async ({ page }) => {
+  await page.goto(${JSON.stringify(localHtmlUrl)});
+  await expect(page.locator("#local")).toHaveText("local-ok");
+});
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/shared-ctx.spec.mjs"),
+        `import { test, expect } from "@playwright/test";
+
+test.describe.configure({ mode: "serial" });
+let sharedCtx;
+let sharedPage;
+
+test.beforeAll(async ({ browser }) => {
+  sharedCtx = await browser.newContext();
+  sharedPage = await sharedCtx.newPage();
+});
+
+test.afterAll(async () => {
+  await sharedCtx.close();
+});
+
+test("first sets state on shared context", async () => {
+  await sharedPage.goto(${JSON.stringify(localHtmlUrl)});
+  await sharedPage.evaluate(() => { window.__sharedVal = "from-first"; });
+});
+
+test("second reads state from shared context", async () => {
+  const val = await sharedPage.evaluate(() => window.__sharedVal);
+  expect(val).toBe("from-first");
+});
+`,
+      );
+
+      commitAll(dir, "init ws and shared context suite");
+
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: "ws-ctx-hmac-key-0123456789abcdef",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `record failed:\n${rec.stdout}\n${rec.stderr}`);
+      assert.equal(rec.outputs["should-save-cache"], "true");
+
+      const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      assert.ok(graph);
+      const byId = new Map(graph.tests.map((t) => [t.id, t]));
+
+      const wsTest = byId.get(
+        "e2e/ws-and-file.spec.mjs::loopback WebSocket keeps clean ws.url and attributes backend handler",
+      );
+      const fileTest = byId.get("e2e/ws-and-file.spec.mjs::file:// navigation records local asset");
+      const secondShared = byId.get(
+        "e2e/shared-ctx.spec.mjs::second reads state from shared context",
+      );
+
+      assert.ok(wsTest, `missing wsTest in ${[...byId.keys()].join(", ")}`);
+      assert.equal(wsTest.unskippable, false, `wsTest unskippable: ${wsTest.unskippableReason}`);
+      assert.ok(wsTest.modules.includes("server/ws-handler.mjs"));
+      assert.ok(wsTest.functions.includes("server/ws-handler.mjs::formatReply"));
+
+      assert.ok(fileTest);
+      assert.equal(fileTest.unskippable, false);
+      assert.ok(fileTest.assets.includes("fixtures/local.html"));
+
+      // Shared BrowserContext closure propagated first test's fixtures/local.html asset into second test!
+      assert.ok(secondShared);
+      assert.ok(
+        secondShared.assets.includes("fixtures/local.html"),
+        `expected shared context closure to propagate fixtures/local.html into secondShared, got ${JSON.stringify(secondShared.assets)}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

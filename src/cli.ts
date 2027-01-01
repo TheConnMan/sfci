@@ -1,29 +1,8 @@
 #!/usr/bin/env node
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { type ExecutedRange, VlqSourceMapResolver } from "./adapters/e2e/sourcemap-resolver.ts";
-import {
-  applyTraceCollectionTaints,
-  NdjsonTraceCollector,
-} from "./adapters/e2e/trace-collector.ts";
-import { PythonAstHasher } from "./adapters/python/py-hasher-port.ts";
-import { discoverRustTests, recordRustGraph } from "./adapters/rust/cargo-runner.ts";
-import {
-  buildWorkspaceSnapshot,
-  CompositeAstHasher,
-  validateGraphProvenance,
-} from "./adapters/shared/runtime.ts";
-import { JsonGraphStore } from "./adapters/store/json-store.ts";
-import { OxcAstHasher } from "./adapters/ts/oxc-hasher.ts";
-import { reconcileVitestTests, recordVitestGraph } from "./adapters/ts/vitest-runner.ts";
-import { GitVcsAdapter } from "./adapters/vcs/git-vcs.ts";
-import {
-  type ClientRequestRecord,
-  mergeDistributedTraces,
-  type TestTokenMeta,
-  type TokenMap,
-} from "./domain/e2e-merge.ts";
-import { selectAffectedTests } from "./domain/selector.ts";
+import type { ExecutedRange } from "./adapters/e2e/sourcemap-resolver.ts";
+import type { ClientRequestRecord, TestTokenMeta, TokenMap } from "./domain/e2e-merge.ts";
 import {
   type DiscoveredTest,
   type FileHashes,
@@ -31,7 +10,6 @@ import {
   UNSKIPPABLE_REASONS,
   type UnskippableReason,
 } from "./domain/types.ts";
-import { runLintCli } from "./lint-entry.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -274,6 +252,14 @@ async function cmdSelect(args: string[]): Promise<number> {
     return 2;
   }
 
+  const [{ JsonGraphStore }, { GitVcsAdapter }, runtimeMod, { selectAffectedTests }] =
+    await Promise.all([
+      import("./adapters/store/json-store.ts"),
+      import("./adapters/vcs/git-vcs.ts"),
+      import("./adapters/shared/runtime.ts"),
+      import("./domain/selector.ts"),
+    ]);
+
   const graph = new JsonGraphStore().load(NodePath.resolve(graphPath));
   if (!graph) {
     process.stderr.write(`Graph file not found: ${graphPath}\n`);
@@ -289,7 +275,7 @@ async function cmdSelect(args: string[]): Promise<number> {
   const vcs = new GitVcsAdapter();
   const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
   const scopeRel = NodePath.relative(gitRoot, scopeRoot).replaceAll("\\", "/") || ".";
-  const provErr = validateGraphProvenance(graph, undefined, scopeRel);
+  const provErr = runtimeMod.validateGraphProvenance(graph, undefined, scopeRel);
   if (provErr) {
     const targets = (discoveredTests ?? graph.tests).map((t) => ({
       testId: t.id,
@@ -315,22 +301,27 @@ async function cmdSelect(args: string[]): Promise<number> {
     return 0;
   }
 
-  const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discoveredTests);
+  const snapshot = runtimeMod.buildWorkspaceSnapshot(graph, scopeRoot, discoveredTests);
 
   // Batch-hash all changed known .py source files in one python3 invocation
   const changedPyFiles = snapshot.changedFiles.filter(
     (rel) => rel.endsWith(".py") && Object.hasOwn(graph.fileHashes, rel),
   );
-  const pyBatch =
-    changedPyFiles.length > 0 ? PythonAstHasher.batchHashFiles(gitRoot, changedPyFiles) : undefined;
+  let pyBatch: Map<string, FileHashes> | undefined;
+  if (changedPyFiles.length > 0) {
+    const { PythonAstHasher } = await import("./adapters/python/py-hasher-port.ts");
+    pyBatch = PythonAstHasher.batchHashFiles(gitRoot, changedPyFiles);
+  }
 
-  const hasher = new CompositeAstHasher(scopeRoot, pyBatch);
+  const hasher = new runtimeMod.CompositeAstHasher(scopeRoot, pyBatch);
   const alwaysRunPrefixes = alwaysRunRaw ? alwaysRunRaw.split(",").filter(Boolean) : undefined;
 
   const plan = await selectAffectedTests(graph, snapshot, hasher, { alwaysRunPrefixes });
   process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
   return 0;
 }
+
+const JS_TS_HASH_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"]);
 
 async function cmdHash(args: string[]): Promise<number> {
   const repoRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
@@ -339,7 +330,10 @@ async function cmdHash(args: string[]): Promise<number> {
     process.stderr.write("Usage: sfci hash [--repo <dir>] <file...>\n");
     return 2;
   }
-  const hasher = new CompositeAstHasher(repoRoot);
+  const allJsTs = files.every((rel) => JS_TS_HASH_EXTS.has(NodePath.extname(rel).toLowerCase()));
+  const hasher = allJsTs
+    ? new (await import("./adapters/ts/oxc-hasher.ts")).OxcAstHasher(repoRoot)
+    : new (await import("./adapters/shared/runtime.ts")).CompositeAstHasher(repoRoot);
   const out: Record<string, FileHashes> = {};
   for (const rel of files) {
     const full = NodePath.resolve(repoRoot, rel);
@@ -396,6 +390,12 @@ async function cmdMergeE2e(args: string[]): Promise<number> {
     };
   }
 
+  const [{ applyTraceCollectionTaints, NdjsonTraceCollector }, { mergeDistributedTraces }] =
+    await Promise.all([
+      import("./adapters/e2e/trace-collector.ts"),
+      import("./domain/e2e-merge.ts"),
+    ]);
+
   const collection = new NdjsonTraceCollector().load(spansDirAbs);
   applyTraceCollectionTaints(tests, collection, clientRequests, tokenMap);
 
@@ -427,6 +427,7 @@ async function cmdRecordVitest(args: string[]): Promise<number> {
     parseFlag(args, "--graph") ?? NodePath.join(scopeRoot, ".sfci/graph.json"),
   );
   const configPath = parseFlag(args, "--config");
+  const { recordVitestGraph } = await import("./adapters/ts/vitest-runner.ts");
   const graph = await recordVitestGraph(scopeRoot, graphPath, configPath);
   process.stdout.write(
     `${JSON.stringify({ recorded: graph.tests.length, graphPath, baseCommit: graph.baseCommit }, null, 2)}\n`,
@@ -437,6 +438,11 @@ async function cmdRecordVitest(args: string[]): Promise<number> {
 async function cmdDiscoverVitest(args: string[]): Promise<number> {
   const scopeRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
   const graphPath = parseFlag(args, "--graph");
+  const [{ GitVcsAdapter }, { JsonGraphStore }, { reconcileVitestTests }] = await Promise.all([
+    import("./adapters/vcs/git-vcs.ts"),
+    import("./adapters/store/json-store.ts"),
+    import("./adapters/ts/vitest-runner.ts"),
+  ]);
   const vcs = new GitVcsAdapter();
   const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
   const graph = graphPath ? new JsonGraphStore().load(NodePath.resolve(graphPath)) : undefined;
@@ -450,6 +456,7 @@ async function cmdRecordRust(args: string[]): Promise<number> {
   const graphPath = NodePath.resolve(
     parseFlag(args, "--graph") ?? NodePath.join(scopeRoot, ".sfci/graph.json"),
   );
+  const { recordRustGraph } = await import("./adapters/rust/cargo-runner.ts");
   const graph = await recordRustGraph(scopeRoot, graphPath);
   process.stdout.write(
     `${JSON.stringify({ recorded: graph.tests.length, graphPath, baseCommit: graph.baseCommit }, null, 2)}\n`,
@@ -459,6 +466,10 @@ async function cmdRecordRust(args: string[]): Promise<number> {
 
 async function cmdDiscoverRust(args: string[]): Promise<number> {
   const scopeRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
+  const [{ GitVcsAdapter }, { discoverRustTests }] = await Promise.all([
+    import("./adapters/vcs/git-vcs.ts"),
+    import("./adapters/rust/cargo-runner.ts"),
+  ]);
   const vcs = new GitVcsAdapter();
   const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
   const tests = discoverRustTests(scopeRoot, gitRoot);
@@ -487,6 +498,10 @@ async function cmdResolveSourcemap(args: string[]): Promise<number> {
 
   const bundleAbs = NodePath.resolve(bundlePath);
   const bundleCode = NodeFS.readFileSync(bundleAbs, "utf-8");
+  const [{ VlqSourceMapResolver }, { OxcAstHasher }] = await Promise.all([
+    import("./adapters/e2e/sourcemap-resolver.ts"),
+    import("./adapters/ts/oxc-hasher.ts"),
+  ]);
   const resolver = new VlqSourceMapResolver(repoRoot, { hasher: new OxcAstHasher(repoRoot) });
   const resolution = resolver.resolve({
     bundleCode,
@@ -523,6 +538,7 @@ async function main(): Promise<void> {
   if (cmd === "select") {
     code = await cmdSelect(rest);
   } else if (cmd === "lint") {
+    const { runLintCli } = await import("./lint-entry.ts");
     code = await runLintCli(rest);
   } else if (cmd === "hash") {
     code = await cmdHash(rest);

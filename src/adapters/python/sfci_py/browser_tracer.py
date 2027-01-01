@@ -288,6 +288,11 @@ class _RawWebSocket:
             timeout=timeout,
         )
         sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         _register_hermetic_socket(sock)
 
         key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
@@ -344,7 +349,13 @@ class _RawWebSocket:
             header.extend(struct.pack("!Q", n))
         mask = secrets.token_bytes(4)
         header.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        if n:
+            mask_rep = (mask * ((n // 4) + 1))[:n]
+            masked = (
+                int.from_bytes(payload, "little") ^ int.from_bytes(mask_rep, "little")
+            ).to_bytes(n, "little")
+        else:
+            masked = b""
         self._writer.write(bytes(header) + masked)
         await self._writer.drain()
 
@@ -703,28 +714,40 @@ class RawCdpClient:
     async def _install_token_on_session(self, sid: str, token: str | None) -> None:
         expr = f"window.__sfci_tid = {json.dumps(token)};"
         prev_id = self._doc_script_ids.pop(sid, None)
+        tasks: list[Any] = []
         if prev_id:
-            await self._try_rpc(
-                "Page.removeScriptToEvaluateOnNewDocument",
-                {"identifier": prev_id},
-                session_id=sid,
-                timeout=2.0,
+            tasks.append(
+                self._try_rpc(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": prev_id},
+                    session_id=sid,
+                    timeout=2.0,
+                )
             )
+        add_idx: int | None = None
         if token:
-            res = await self._try_rpc(
-                "Page.addScriptToEvaluateOnNewDocument",
-                {"source": expr},
+            add_idx = len(tasks)
+            tasks.append(
+                self._try_rpc(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": expr},
+                    session_id=sid,
+                    timeout=2.0,
+                )
+            )
+        tasks.append(
+            self._try_rpc(
+                "Runtime.evaluate",
+                {"expression": expr},
                 session_id=sid,
                 timeout=2.0,
             )
+        )
+        results = await asyncio.gather(*tasks)
+        if add_idx is not None:
+            res = results[add_idx]
             if res and isinstance(res.get("identifier"), str):
                 self._doc_script_ids[sid] = res["identifier"]
-        await self._try_rpc(
-            "Runtime.evaluate",
-            {"expression": expr},
-            session_id=sid,
-            timeout=2.0,
-        )
 
     async def _handle_fetch_paused(self, sid: str | None, params: dict[str, Any]) -> None:
         fetch_req_id = params.get("requestId")
@@ -829,6 +852,12 @@ class RawCdpClient:
         elif not self._owner.is_internal_port(port):
             self._owner.record_contacted_server(host, port)
 
+    def has_page_sessions(self) -> bool:
+        return any(info.get("type") in ("page", "iframe") for info in list(self._sessions.values()))
+
+    def has_profiled_sessions(self) -> bool:
+        return any(bool(info and info.get("profiled")) for info in list(self._sessions.values()))
+
     async def set_active_token_on_pages(self, token: str | None) -> None:
         for sid, info in list(self._sessions.items()):
             if info.get("type") in ("page", "iframe"):
@@ -925,6 +954,15 @@ class PlaywrightRunServerManager:
 
     @staticmethod
     def _find_playwright_bin() -> list[str]:
+        try:
+            from playwright._impl._driver import compute_driver_executable
+
+            driver_exe, driver_cli = compute_driver_executable()
+            exe_s, cli_s = str(driver_exe), str(driver_cli)
+            if os.path.isfile(exe_s) and os.path.isfile(cli_s):
+                return [exe_s, cli_s]
+        except Exception:
+            pass
         sibling = Path(sys.executable).parent / "playwright"
         if sibling.is_file():
             return [str(sibling)]
@@ -1031,6 +1069,7 @@ class PlaywrightRunServerManager:
         ]
         self._proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -1047,7 +1086,7 @@ class PlaywrightRunServerManager:
                     ready = True
                     break
             except OSError:
-                time.sleep(0.05)
+                time.sleep(0.015)
         if not ready:
             self.stop()
             raise RuntimeError(f"Timed out waiting for playwright run-server on {self.host}:{self._backend_port}")
@@ -1080,6 +1119,11 @@ class PlaywrightRunServerManager:
         self._proc = None
         if proc is None:
             return
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError, OSError):
@@ -1401,6 +1445,8 @@ class BrowserTracer:
             self._buckets.setdefault(token, _BrowserTestBucket())
             clients = list(self._cdp_clients)
         for client in clients:
+            if not client.has_page_sessions():
+                continue
             try:
                 self._loop_thread.run_coro(client.set_active_token_on_pages(token), timeout=5.0)
             except Exception:
@@ -1487,6 +1533,8 @@ class BrowserTracer:
         with self._lock:
             clients = list(self._cdp_clients)
         for client in clients:
+            if not client.has_profiled_sessions():
+                continue
             try:
                 scripts, smaps = self._loop_thread.run_coro(client.flush_coverage(), timeout=8.0)
             except Exception:
@@ -1906,7 +1954,7 @@ class BrowserTracer:
                         setattr(req_ctx, "_sfci_base_url", base_url)
                     except Exception:
                         pass
-            if not non_chrom:
+            if not non_chrom and not tracer._cdp_clients:
                 try:
                     await ctx.add_init_script(_WS_INIT_SCRIPT, None)
                 except Exception:

@@ -267,25 +267,26 @@ AMBIENT_ENV_SENTINEL = "__SFCI_AMBIENT_ENV__"
 _AMBIENT_NOISE = json.loads(AMBIENT_NOISE_PATH.read_text(encoding="utf-8"))
 
 
-def ambient_env_material() -> tuple[str, list[str]]:
+def ambient_env_material(env: dict[str, str] | None = None) -> tuple[str, list[str]]:
     """Return (canonical non-secret ambient env, ambient secret-like key names).
 
     Mirrors ambientEnvMaterial in shared/crypto.ts byte for byte. Secret-like variables contribute
     only their names, so a secret that first appears at select time still reruns the test.
     """
+    source = _AMBIENT_ENV if env is None else env
     exact = set(_AMBIENT_NOISE["exact"])
     harness = tuple(_AMBIENT_NOISE["harnessPrefixes"])
     volatile = tuple(_AMBIENT_NOISE["volatilePrefixes"])
     parts: list[str] = []
     secret_keys: list[str] = []
-    for key in sorted(_AMBIENT_ENV):
+    for key in sorted(source):
         if key in exact or key.startswith(harness):
             continue
         if is_secret_env_key(key):
             secret_keys.append(key)
             parts.append(f"{key}\0")
         elif not key.startswith(volatile):
-            parts.append(f"{key}={_AMBIENT_ENV[key]}\0")
+            parts.append(f"{key}={source[key]}\0")
     return "".join(parts), secret_keys
 
 
@@ -909,6 +910,7 @@ class PythonTracer:
         self._cached_prop_dep_cache: dict[tuple[int, int], dict[str, Any]] = {}
         self._dep_frame_stack: list[dict[str, Any]] = []
         self.repo_package_names: set[str] = self._discover_repo_packages()
+        self._non_repo_prefixes: tuple[str, ...] = self._build_non_repo_prefixes()
         self._mod_strace_idx = 0
         self._mod_strace_markers: dict[str, str] = {}
         self._conftest_strace_markers: list[str] = []
@@ -1229,8 +1231,36 @@ class PythonTracer:
             return False
         return False
 
+    def _build_non_repo_prefixes(self) -> tuple[str, ...]:
+        raw_cands = {
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/etc",
+            "/proc",
+            "/sys",
+            sys.prefix,
+            sys.base_prefix,
+        }
+        prefixes: set[str] = set()
+        root_sep = self.root_str + os.sep
+        for c in raw_cands:
+            if not c:
+                continue
+            for variant in (c, os.path.realpath(c)):
+                if not variant or not variant.startswith(os.sep):
+                    continue
+                p = variant.rstrip(os.sep) + os.sep
+                if self.root_str == variant.rstrip(os.sep) or self.root_str.startswith(p) or p.startswith(root_sep):
+                    continue
+                prefixes.add(p)
+        return tuple(sorted(prefixes))
+
     def _rel(self, p: Path, *, resolve_symlinks: bool = True) -> str | None:
         try:
+            raw_s = os.fspath(p)
+            if raw_s.startswith(self._non_repo_prefixes) and ".." not in raw_s:
+                return None
             if resolve_symlinks:
                 target = p.resolve()
             else:
@@ -2262,6 +2292,37 @@ class PythonTracer:
         return scrub_secret_values_in_graph(graph)
 
 
+_STRACE_USABLE_CACHE: bool | None = None
+_STRACE_SECCOMP_CACHE: bool | None = None
+
+
+def _is_strace_usable(disable_flag: str | None) -> bool:
+    global _STRACE_USABLE_CACHE
+    if sys.platform != "linux" or disable_flag == "1":
+        return False
+    if _STRACE_USABLE_CACHE is None:
+        import shutil
+
+        _STRACE_USABLE_CACHE = (
+            shutil.which("strace") is not None
+            and subprocess.run(["strace", "-e", "trace=none", "--", "true"], capture_output=True).returncode == 0
+        )
+    return _STRACE_USABLE_CACHE
+
+
+def _is_strace_seccomp_usable() -> bool:
+    global _STRACE_SECCOMP_CACHE
+    if _STRACE_SECCOMP_CACHE is None:
+        _STRACE_SECCOMP_CACHE = (
+            subprocess.run(
+                ["strace", "-f", "--seccomp-bpf", "-e", "trace=none", "--", "true"],
+                capture_output=True,
+            ).returncode
+            == 0
+        )
+    return _STRACE_SECCOMP_CACHE
+
+
 def run_pytest_with_strace(
     scope_root: Path,
     graph_path: Path,
@@ -2303,12 +2364,7 @@ def run_pytest_with_strace(
     run_env["SFCI_SCOPE_ROOT"] = str(scope_abs)
     run_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
-    strace_usable = (
-        sys.platform == "linux"
-        and run_env.get("SFCI_DISABLE_STRACE") != "1"
-        and shutil.which("strace") is not None
-        and subprocess.run(["strace", "-e", "trace=none", "--", "true"], capture_output=True).returncode == 0
-    )
+    strace_usable = _is_strace_usable(run_env.get("SFCI_DISABLE_STRACE"))
 
     with tempfile.TemporaryDirectory(prefix="sfci-runner-") as td:
         td_path = Path(td)
@@ -2346,8 +2402,11 @@ def run_pytest_with_strace(
 
         try:
             if want_run_server and strace_usable:
-                pw_sibling = Path(py_exe).parent / "playwright"
-                pw_bin: list[str] | None = [str(pw_sibling)] if pw_sibling.is_file() else None
+                pw_bin: list[str] | None = None
+                if Path(py_exe).resolve() != Path(sys.executable).resolve():
+                    pw_sibling = Path(py_exe).parent / "playwright"
+                    if pw_sibling.is_file():
+                        pw_bin = [str(pw_sibling)]
                 mgr = PlaywrightRunServerManager(playwright_bin=pw_bin)
                 mgr.start()
                 run_env["SFCI_PW_WS_ENDPOINT"] = mgr.ws_endpoint
@@ -2358,11 +2417,7 @@ def run_pytest_with_strace(
                 run_env["SFCI_STRACE_MARKER_MAP"] = str(marker_map)
                 run_env.setdefault("SFCI_STRACE_E2E_COLLECTOR_DIR", str(collector_dir))
                 strace_cmd = ["strace", "-f"]
-                seccomp = subprocess.run(
-                    ["strace", "-f", "--seccomp-bpf", "-e", "trace=none", "--", "true"],
-                    capture_output=True,
-                )
-                if seccomp.returncode == 0:
+                if _is_strace_seccomp_usable():
                     strace_cmd.append("--seccomp-bpf")
                 strace_cmd.extend(["-y", "-e", f"trace={SYSCALL_SPEC}", "-s", "256", "-o", str(trace_log), "--"])
                 proc = subprocess.run(
@@ -2373,31 +2428,22 @@ def run_pytest_with_strace(
                     text=True,
                     timeout=timeout,
                 )
+                if mgr is not None:
+                    mgr.stop()
+                    mgr = None
                 if proc.returncode == 0 and tmp_graph.is_file() and marker_map.is_file():
-                    merge_env = dict(run_env)
-                    if exempt_addrs:
-                        merge_env["SFCI_STRACE_EXEMPT_DRIVER_ADDRS"] = json.dumps(
-                            [[h, p] for h, p in sorted(exempt_addrs)]
+                    try:
+                        merge_strace_into_graph(
+                            trace_log,
+                            marker_map,
+                            tmp_graph,
+                            git_abs,
+                            scope_abs,
+                            trace_collector_dir=collector_dir,
+                            exempt_driver_addrs=exempt_addrs or None,
+                            env=run_env,
                         )
-                    merge_proc = subprocess.run(
-                        [
-                            py_exe,
-                            "-m",
-                            "sfci_py.strace_tracer",
-                            "--merge",
-                            str(trace_log),
-                            str(marker_map),
-                            str(tmp_graph),
-                            str(git_abs),
-                            str(scope_abs),
-                        ],
-                        cwd=scope_abs,
-                        env=merge_env,
-                        capture_output=True,
-                        text=True,
-                        timeout=60.0,
-                    )
-                    if merge_proc.returncode != 0:
+                    except Exception:
                         tmp_graph.unlink(missing_ok=True)
             else:
                 proc = subprocess.run(

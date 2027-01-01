@@ -164,6 +164,8 @@ def _reassemble_strace_lines(log_text: str) -> list[tuple[str, str, str, str]]:
 
 def _join(base: Path, raw: str) -> str:
     """Absolute form of raw with `..` intact, for PathResolver to interpret."""
+    if raw.startswith("/"):
+        return raw
     return os.path.join(str(base), raw)
 
 
@@ -860,12 +862,15 @@ class _TracedFiles:
                 break
             raw = _unescape(m.group(1))
             if raw:
-                base = (
-                    _resolve_dirfd_cwd(rest, tgid, tgid_cwd, self._base_cwd, fds)
-                    if syscall in _DIRFD_SYSCALLS
-                    else tgid_cwd.get(tgid, self._base_cwd)
-                )
-                out.append(_join(base, raw))
+                if raw.startswith("/"):
+                    out.append(raw)
+                else:
+                    base = (
+                        _resolve_dirfd_cwd(rest, tgid, tgid_cwd, self._base_cwd, fds)
+                        if syscall in _DIRFD_SYSCALLS
+                        else tgid_cwd.get(tgid, self._base_cwd)
+                    )
+                    out.append(_join(base, raw))
             rest = rest[m.end() :].lstrip(", ")
         return out
 
@@ -1529,7 +1534,7 @@ def _merge_io_into_test(
         test_entry["unskippable"] = True
 
 
-def _seal_ambient_env(graph: dict) -> None:
+def _seal_ambient_env(graph: dict, env: dict[str, str] | None = None) -> None:
     """Digest the environment every exec'd child inherited, or fail open when that is impossible.
 
     A child can read any variable without us seeing it. Non-secret values are covered by one keyed
@@ -1538,8 +1543,9 @@ def _seal_ambient_env(graph: dict) -> None:
     spawning = [t for t in graph.get("tests", []) if AMBIENT_ENV_SENTINEL in t["envKeys"]]
     if not spawning:
         return
-    hmac_key = os.environ.get("SFCI_HMAC_KEY", "")
-    material, secret_keys = ambient_env_material()
+    env_map = os.environ if env is None else env
+    hmac_key = env_map.get("SFCI_HMAC_KEY", "")
+    material, secret_keys = ambient_env_material(env)
     if not hmac_key or secret_keys:
         for t in spawning:
             for record in (t, t.get("mutatorEdges")):
@@ -1561,10 +1567,12 @@ def merge_strace_into_graph(
     expected_nonce: str | None = None,
     exempt_driver_addrs: set[tuple] | None = None,
     defer_loopback_sockets: bool = False,
+    env: dict[str, str] | None = None,
 ) -> None:
     """Merge per-test, per-fixture, per-file, and per-module OS-boundary strace IO into graph.json."""
     # Under strace the pytest plugin leaves subprocess taint to this merge, so a missing input
     # must raise and discard the graph instead of leaving it silently incomplete.
+    env_map = os.environ if env is None else env
     log_text = log_path.read_text(encoding="utf-8", errors="ignore")
     marker_meta: dict = json.loads(marker_map_path.read_text(encoding="utf-8"))
     policy = ChildPathPolicy(
@@ -1572,14 +1580,14 @@ def merge_strace_into_graph(
     )
     eff_collector_dir = trace_collector_dir
     if eff_collector_dir is None:
-        env_cdir = os.environ.get("SFCI_TRACE_COLLECTOR_DIR") or marker_meta.get("traceCollectorDir")
+        env_cdir = env_map.get("SFCI_TRACE_COLLECTOR_DIR") or marker_meta.get("traceCollectorDir")
         if env_cdir:
             eff_collector_dir = Path(str(env_cdir))
     eff_nonce = expected_nonce if expected_nonce is not None else (
-        os.environ.get("SFCI_TRACE_NONCE") or str(marker_meta.get("traceNonce") or "")
+        env_map.get("SFCI_TRACE_NONCE") or str(marker_meta.get("traceNonce") or "")
     )
     eff_exempt_addrs: set[tuple] = set(exempt_driver_addrs or ())
-    raw_env_exempt = os.environ.get("SFCI_STRACE_EXEMPT_DRIVER_ADDRS")
+    raw_env_exempt = env_map.get("SFCI_STRACE_EXEMPT_DRIVER_ADDRS")
     if raw_env_exempt:
         try:
             parsed_env_exempt = json.loads(raw_env_exempt)
@@ -1712,7 +1720,7 @@ def merge_strace_into_graph(
                 if mkey in per_scope:
                     _merge_io_into_test(t["mutatorEdges"], per_scope[mkey], new_assets, new_dirs, e2e_ast_files)
 
-    _seal_ambient_env(graph)
+    _seal_ambient_env(graph, env=env)
 
     asset_hashes = graph.setdefault("assetHashes", {})
     for rel in sorted(new_assets):

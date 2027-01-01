@@ -350,6 +350,8 @@ class ServerTracer:
         self._is_server = False
         self.client_requests: list[dict[str, Any]] = []
         self._client_req_seq = 0
+        self._ndjson_fh: Any = None
+        self._client_req_fh: Any = None
 
         self._active = False
         self._installed = False
@@ -359,6 +361,7 @@ class ServerTracer:
         self._state_lock = threading.Lock()
 
         self._filename_cache: dict[str, str | None] = {}
+        self._non_repo_prefixes: tuple[str, ...] = self._build_non_repo_prefixes()
         try:
             self._stdlib_os_path = str((Path(sysconfig.get_path("stdlib")) / "os.py").resolve())
         except Exception:
@@ -430,8 +433,36 @@ class ServerTracer:
         self._filename_cache[co_filename] = rel
         return rel
 
+    def _build_non_repo_prefixes(self) -> tuple[str, ...]:
+        raw_cands = {
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/etc",
+            "/proc",
+            "/sys",
+            sys.prefix,
+            sys.base_prefix,
+        }
+        prefixes: set[str] = set()
+        root_sep = self.root_str + os.sep
+        for c in raw_cands:
+            if not c:
+                continue
+            for variant in (c, os.path.realpath(c)):
+                if not variant or not variant.startswith(os.sep):
+                    continue
+                p = variant.rstrip(os.sep) + os.sep
+                if self.root_str == variant.rstrip(os.sep) or self.root_str.startswith(p) or p.startswith(root_sep):
+                    continue
+                prefixes.add(p)
+        return tuple(sorted(prefixes))
+
     def _rel_path(self, p: Path, *, resolve_symlinks: bool = True) -> str | None:
         try:
+            raw_s = os.fspath(p)
+            if raw_s.startswith(self._non_repo_prefixes) and ".." not in raw_s:
+                return None
             if resolve_symlinks:
                 target = p.resolve()
             else:
@@ -609,11 +640,17 @@ class ServerTracer:
         with self._write_lock:
             self.emitted_spans.append(span)
             if self.ndjson_path is not None:
-                self.ndjson_path.parent.mkdir(parents=True, exist_ok=True)
-                line = json.dumps(span, separators=(",", ":")) + "\n"
-                with open(self.ndjson_path, "a", encoding="utf-8") as fh:
-                    fh.write(line)
-                    fh.flush()
+                prev_hook = getattr(self._in_hook, "active", False)
+                self._in_hook.active = True
+                try:
+                    if self._ndjson_fh is None or self._ndjson_fh.closed:
+                        self.ndjson_path.parent.mkdir(parents=True, exist_ok=True)
+                        self._ndjson_fh = open(self.ndjson_path, "a", encoding="utf-8")
+                    line = json.dumps(span, separators=(",", ":")) + "\n"
+                    self._ndjson_fh.write(line)
+                    self._ndjson_fh.flush()
+                finally:
+                    self._in_hook.active = prev_hook
 
     def register_endpoint(self, host: str, port: int) -> None:
         if host and port > 0:
@@ -724,10 +761,16 @@ class ServerTracer:
         with self._write_lock:
             self.client_requests.append(rec)
             if self.client_requests_path is not None:
-                self.client_requests_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(self.client_requests_path, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
-                    fh.flush()
+                prev_hook = getattr(self._in_hook, "active", False)
+                self._in_hook.active = True
+                try:
+                    if self._client_req_fh is None or self._client_req_fh.closed:
+                        self.client_requests_path.parent.mkdir(parents=True, exist_ok=True)
+                        self._client_req_fh = open(self.client_requests_path, "a", encoding="utf-8")
+                    self._client_req_fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                    self._client_req_fh.flush()
+                finally:
+                    self._in_hook.active = prev_hook
 
     # ------------------------------------------------------------------
     # Request Lifecycle
@@ -2219,6 +2262,15 @@ class ServerTracer:
         self._hooked_frameworks.clear()
         uninstall_sqlite_hooks()
         uninstall_pg_hooks()
+        with self._write_lock:
+            for attr in ("_ndjson_fh", "_client_req_fh"):
+                fh = getattr(self, attr, None)
+                setattr(self, attr, None)
+                if fh is not None:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
         self._installed = False
 
 

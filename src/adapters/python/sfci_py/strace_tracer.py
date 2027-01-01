@@ -758,6 +758,7 @@ class _ProcessTree:
                 self._spawn_index[child_pid] = idx
 
         self._exec_index: dict[str, int] = {}
+        self.pw_driver_pids: set[str] = set()
         marker_tgids: set[str] = set()
         all_tgids: dict[str, None] = {}
         for idx, (pid, syscall, args_str, ret_str) in enumerate(lines):
@@ -765,6 +766,12 @@ class _ProcessTree:
             all_tgids.setdefault(tgid)
             if _is_exec_success(syscall, ret_str):
                 self._exec_index.setdefault(tgid, idx)
+                if (
+                    "/playwright/driver/node" in args_str
+                    and "/playwright/driver/package/cli.js" in args_str
+                    and '"run-driver"' in args_str
+                ):
+                    self.pw_driver_pids.add(tgid)
             elif syscall in _STAT_SYSCALLS and _PUSH_MARKER_PREFIX in args_str:
                 marker_tgids.add(tgid)
 
@@ -1248,6 +1255,7 @@ def parse_strace_per_scope(
         if cached is not None:
             return cached
         allowed = set(collector_dir_spellings)
+        allowed.update(resolver.spellings(str(trace_collector_dir.parent)))
         for fname in (f"{pid_str}.ndjson", f"{pid_str}.client_requests.ndjson"):
             allowed.update(resolver.spellings(str(trace_collector_dir / fname)))
         verified_exempt_cache[pid_str] = allowed
@@ -1322,7 +1330,12 @@ def parse_strace_per_scope(
         exec_traced = tree.is_exec_traced(tgid)
         scopes = active_scopes(tgid)
         if observed_repo_paths is not None:
-            if files.record_observed_repo_paths(
+            is_exempt_pw_driver_iouring = (
+                syscall == "io_uring_setup"
+                and bool(sock_state["exempt_driver_addrs"])
+                and tgid in tree.pw_driver_pids
+            )
+            if not is_exempt_pw_driver_iouring and files.record_observed_repo_paths(
                 syscall,
                 args_str,
                 ret_str,
@@ -1342,22 +1355,30 @@ def parse_strace_per_scope(
             is_verified_complete = tgid in complete_pids
             # Before the cwd update, so a relative chdir resolves against the old directory
             if scopes:
-                files.record_child(
-                    syscall,
-                    args_str,
-                    ret_str,
-                    child_io,
-                    tgid,
-                    tgid_cwd,
-                    fd_to_abs,
-                    exempt_exact_paths=_verified_self_paths(tgid) if is_verified_boot else None,
+                is_exempt_pw_driver_iouring = (
+                    syscall == "io_uring_setup"
+                    and bool(sock_state["exempt_driver_addrs"])
+                    and tgid in tree.pw_driver_pids
                 )
+                if not is_exempt_pw_driver_iouring:
+                    files.record_child(
+                        syscall,
+                        args_str,
+                        ret_str,
+                        child_io,
+                        tgid,
+                        tgid_cwd,
+                        fd_to_abs,
+                        exempt_exact_paths=_verified_self_paths(tgid) if is_verified_boot else None,
+                    )
                 if is_verified_complete:
                     # Verified complete server PIDs attribute .py files per-request via
                     # sys.monitoring; keep non-.py repo reads as a backstop.
                     child_io["assets"] = {a for a in child_io["assets"] if not a.endswith(".py")}
-            # Release coarse ambient-env exec seal ONLY for the exact verified server PID.
-            child_io["execs"] = _is_exec_success(syscall, ret_str) and not is_verified_boot
+            # Release coarse ambient-env exec seal ONLY for the exact verified server PID
+            # (or Playwright's own internal run-driver when managed run-server is active).
+            is_pw_driver = bool(sock_state["exempt_driver_addrs"]) and tgid in tree.pw_driver_pids
+            child_io["execs"] = _is_exec_success(syscall, ret_str) and not is_verified_boot and not is_pw_driver
         _update_cwd_and_fds(tgid, syscall, args_str, ret_str, base_cwd, tgid_cwd, fd_to_abs, resolver)
 
         child_pid = _spawned_child_pid(syscall, ret_str)
@@ -1443,9 +1464,21 @@ def parse_strace_per_scope(
                 )
 
         if exec_traced:
-            for key in scopes:
-                _merge_bucket(per_scope[key], child_io)
-            children.record(tgid, open_scopes(tgid), child_io)
+            is_verified_complete = tgid in complete_pids
+            is_pw_driver = bool(sock_state["exempt_driver_addrs"]) and tgid in tree.pw_driver_pids
+            if is_verified_complete or is_pw_driver:
+                # A verified complete server (or Playwright's internal run-driver when
+                # browser_tracer owns file uploads/file:// URLs) attributes per-request
+                # reads to the active test; never smear back into closed session fixtures.
+                live = open_scopes(tgid)
+                target_scopes = [live[-1]] if live else scopes
+            else:
+                target_scopes = scopes
+            for key in target_scopes:
+                if key in per_scope:
+                    _merge_bucket(per_scope[key], child_io)
+            if not is_pw_driver:
+                children.record(tgid, open_scopes(tgid), child_io)
 
     if tree.orphans:
         # A process whose spawn was never logged cannot be tied to the scope that started it
@@ -1469,10 +1502,24 @@ def parse_strace_per_scope(
     }
 
 
-def _merge_io_into_test(test_entry: dict, io_data: dict, new_assets: set[str], new_dirs: set[str]) -> None:
+def _merge_io_into_test(
+    test_entry: dict,
+    io_data: dict,
+    new_assets: set[str],
+    new_dirs: set[str],
+    e2e_ast_files: set[str] | None = None,
+) -> None:
     if io_data["assets"]:
-        test_entry["assets"] = sorted(set(test_entry["assets"]) | set(io_data["assets"]))
-        new_assets.update(io_data["assets"])
+        if e2e_ast_files:
+            mod_set = set(test_entry.get("modules") or ())
+            filtered = [
+                a for a in io_data["assets"] if not (a in e2e_ast_files and a in mod_set)
+            ]
+        else:
+            filtered = list(io_data["assets"])
+        if filtered:
+            test_entry["assets"] = sorted(set(test_entry["assets"]) | set(filtered))
+            new_assets.update(filtered)
     if io_data["dirReads"]:
         test_entry["dirReads"] = sorted(set(test_entry["dirReads"]) | set(io_data["dirReads"]))
         new_dirs.update(io_data["dirReads"])
@@ -1525,10 +1572,28 @@ def merge_strace_into_graph(
     )
     eff_collector_dir = trace_collector_dir
     if eff_collector_dir is None:
-        env_cdir = os.environ.get("SFCI_TRACE_COLLECTOR_DIR")
+        env_cdir = os.environ.get("SFCI_TRACE_COLLECTOR_DIR") or marker_meta.get("traceCollectorDir")
         if env_cdir:
-            eff_collector_dir = Path(env_cdir)
-    eff_nonce = expected_nonce if expected_nonce is not None else os.environ.get("SFCI_TRACE_NONCE", "")
+            eff_collector_dir = Path(str(env_cdir))
+    eff_nonce = expected_nonce if expected_nonce is not None else (
+        os.environ.get("SFCI_TRACE_NONCE") or str(marker_meta.get("traceNonce") or "")
+    )
+    eff_exempt_addrs: set[tuple] = set(exempt_driver_addrs or ())
+    raw_env_exempt = os.environ.get("SFCI_STRACE_EXEMPT_DRIVER_ADDRS")
+    if raw_env_exempt:
+        try:
+            parsed_env_exempt = json.loads(raw_env_exempt)
+            if isinstance(parsed_env_exempt, list):
+                for pair in parsed_env_exempt:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        eff_exempt_addrs.add((str(pair[0]), int(pair[1])))
+        except (json.JSONDecodeError, ValueError, TypeError):
+            pass
+    raw_marker_exempt = marker_meta.get("exemptDriverAddrs")
+    if isinstance(raw_marker_exempt, list):
+        for pair in raw_marker_exempt:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                eff_exempt_addrs.add((str(pair[0]), int(pair[1])))
     verified_pids = (
         load_verified_server_pids(eff_collector_dir, eff_nonce)
         if eff_collector_dir is not None and eff_nonce
@@ -1550,7 +1615,7 @@ def merge_strace_into_graph(
         io_uring_flag=io_uring_flag,
         verified_server_pids=verified_pids,
         complete_server_pids=complete_pids,
-        exempt_driver_addrs=exempt_driver_addrs,
+        exempt_driver_addrs=eff_exempt_addrs or None,
         defer_loopback_sockets=defer_loopback_sockets,
         trace_collector_dir=eff_collector_dir,
     )
@@ -1617,26 +1682,35 @@ def merge_strace_into_graph(
                 ios.append(io_data)
         return ios
 
+    e2e_ast_files = (
+        {
+            rel
+            for rel in graph.get("fileHashes", {})
+            if rel.endswith((".js", ".ts", ".tsx", ".mjs", ".jsx"))
+        }
+        if graph.get("meta", {}).get("e2eMode")
+        else set()
+    )
     new_assets: set[str] = set()
     new_dirs: set[str] = set()
     for t in graph.get("tests", []):
         nid = t["id"]
         if nid in nid_to_io:
-            _merge_io_into_test(t, nid_to_io[nid], new_assets, new_dirs)
+            _merge_io_into_test(t, nid_to_io[nid], new_assets, new_dirs, e2e_ast_files)
         for io_data in file_to_io.get(t.get("file", ""), ()):
-            _merge_io_into_test(t, io_data, new_assets, new_dirs)
+            _merge_io_into_test(t, io_data, new_assets, new_dirs, e2e_ast_files)
         for mod in t.get("modules", ()):
             for io_data in mod_to_io.get(mod, ()):
-                _merge_io_into_test(t, io_data, new_assets, new_dirs)
+                _merge_io_into_test(t, io_data, new_assets, new_dirs, e2e_ast_files)
         for io_data in _conftest_ios_for(t.get("file", "")):
-            _merge_io_into_test(t, io_data, new_assets, new_dirs)
+            _merge_io_into_test(t, io_data, new_assets, new_dirs, e2e_ast_files)
         for fix_mkey in test_fixtures.get(nid, ()):
             if fix_mkey in per_scope:
-                _merge_io_into_test(t, per_scope[fix_mkey], new_assets, new_dirs)
+                _merge_io_into_test(t, per_scope[fix_mkey], new_assets, new_dirs, e2e_ast_files)
         if "mutatorEdges" in t:
             for mkey in t["mutatorEdges"].pop("scopes"):
                 if mkey in per_scope:
-                    _merge_io_into_test(t["mutatorEdges"], per_scope[mkey], new_assets, new_dirs)
+                    _merge_io_into_test(t["mutatorEdges"], per_scope[mkey], new_assets, new_dirs, e2e_ast_files)
 
     _seal_ambient_env(graph)
 

@@ -19,6 +19,8 @@ from .path_resolver import PathResolver
 # The rest of /etc holds application config that can change behavior, so it is never exempt.
 _ETC_LOOKUPS = (
     "/etc/alternatives",
+    "/etc/apache/mime.types",
+    "/etc/apache2/mime.types",
     "/etc/ca-certificates",
     "/etc/default/locale",
     "/etc/fonts",
@@ -27,6 +29,8 @@ _ETC_LOOKUPS = (
     "/etc/group",
     "/etc/host.conf",
     "/etc/hosts",
+    "/etc/httpd/conf/mime.types",
+    "/etc/httpd/mime.types",
     "/etc/ld.so.cache",
     "/etc/ld.so.conf",
     "/etc/ld.so.conf.d",
@@ -35,6 +39,7 @@ _ETC_LOOKUPS = (
     "/etc/localtime",
     "/etc/magic",
     "/etc/mime.types",
+    "/etc/netsvc.conf",
     "/etc/nsswitch.conf",
     "/etc/os-release",
     "/etc/passwd",
@@ -44,6 +49,7 @@ _ETC_LOOKUPS = (
     "/etc/selinux",
     "/etc/services",
     "/etc/ssl",
+    "/etc/svc.conf",
     "/etc/terminfo",
     "/etc/timezone",
 )
@@ -57,6 +63,7 @@ _OS_ROOTS = (
     "/proc",
     "/sys",
     "/dev",
+    "/run/WSL",
     "/run/systemd",
     "/var/run/nscd",
     "/var/cache/fontconfig",

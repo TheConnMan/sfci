@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import importlib
 import importlib.machinery
+import importlib.util
 import json
 import os
 import platform
@@ -94,11 +95,15 @@ IGNORED_ENV_KEYS = {
     "SFCI_SCOPE_ROOT",
     "SFCI_DISABLE_STRACE",
     "SFCI_DEFAULT_BRANCH",
+    "SFCI_E2E",
+    "SFCI_PW_WS_ENDPOINT",
+    "UV_USE_IO_URING",
 }
 
 IGNORED_ENV_PREFIXES = (
     "SFCI_INPUT_",
     "SFCI_STRACE_",
+    "SFCI_TRACE_",
     "SFCI_VITEST_",
     "SFCI_NODE_",
 )
@@ -2255,6 +2260,162 @@ class PythonTracer:
             "tests": recorded_tests,
         }
         return scrub_secret_values_in_graph(graph)
+
+
+def run_pytest_with_strace(
+    scope_root: Path,
+    graph_path: Path,
+    pytest_args: list[str] | None = None,
+    *,
+    git_root: Path | None = None,
+    python_bin: str | None = None,
+    env: dict[str, str] | None = None,
+    use_run_server: bool | None = None,
+    e2e_mode: str = "auto",
+    timeout: float = 120.0,
+) -> subprocess.CompletedProcess[str]:
+    """
+    Run pytest under strace + pytest_sfci and merge strace IO into graph_path.
+
+    When E2E Playwright tracing is active under strace (and `use_run_server` is not False),
+    starts `PlaywrightRunServerManager` outside strace so Chromium avoids ptrace overhead,
+    passes its single exact `(host, port)` driver address into `strace_tracer`'s
+    `exempt_driver_addrs`, and terminates its entire process group on exit.
+    """
+    import shutil
+
+    from .browser_tracer import PlaywrightRunServerManager
+    from .strace_tracer import SYSCALL_SPEC, merge_strace_into_graph
+
+    scope_abs = scope_root.resolve()
+    git_abs = (git_root or get_git_root(scope_abs)).resolve()
+    py_exe = python_bin or sys.executable
+    py_adapter_dir = str(Path(__file__).resolve().parents[1])
+
+    run_env = dict(os.environ if env is None else env)
+    cur_pp = run_env.get("PYTHONPATH", "")
+    pp_parts = [p for p in cur_pp.split(os.pathsep) if p]
+    for needed in (py_adapter_dir, str(scope_abs)):
+        if needed not in pp_parts:
+            pp_parts.insert(0, needed)
+    run_env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+    run_env["SFCI_GIT_ROOT"] = str(git_abs)
+    run_env["SFCI_SCOPE_ROOT"] = str(scope_abs)
+    run_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
+    strace_usable = (
+        sys.platform == "linux"
+        and run_env.get("SFCI_DISABLE_STRACE") != "1"
+        and shutil.which("strace") is not None
+        and subprocess.run(["strace", "-e", "trace=none", "--", "true"], capture_output=True).returncode == 0
+    )
+
+    with tempfile.TemporaryDirectory(prefix="sfci-runner-") as td:
+        td_path = Path(td)
+        tmp_graph = td_path / "graph.json"
+        trace_log = td_path / "trace.log"
+        marker_map = td_path / "markers.json"
+        collector_dir = td_path / "e2e-spans"
+        collector_dir.mkdir(parents=True, exist_ok=True)
+
+        extra_args = list(pytest_args or ())
+        cmd_pytest = [
+            py_exe,
+            "-m",
+            "pytest",
+            "-p",
+            "sfci_py.pytest_sfci",
+            f"--sfci-record={tmp_graph}",
+            *([] if e2e_mode == "auto" else [f"--sfci-e2e={e2e_mode}"]),
+            *extra_args,
+        ]
+
+        mgr: PlaywrightRunServerManager | None = None
+        exempt_addrs: set[tuple[str, int]] = set()
+        want_run_server = use_run_server
+        if want_run_server is None:
+            want_run_server = (
+                strace_usable
+                and e2e_mode != "false"
+                and not run_env.get("SFCI_PW_WS_ENDPOINT")
+                and (
+                    e2e_mode == "true"
+                    or importlib.util.find_spec("playwright") is not None
+                )
+            )
+
+        try:
+            if want_run_server and strace_usable:
+                pw_sibling = Path(py_exe).parent / "playwright"
+                pw_bin: list[str] | None = [str(pw_sibling)] if pw_sibling.is_file() else None
+                mgr = PlaywrightRunServerManager(playwright_bin=pw_bin)
+                mgr.start()
+                run_env["SFCI_PW_WS_ENDPOINT"] = mgr.ws_endpoint
+                exempt_addrs.add(mgr.driver_addr)
+
+            if strace_usable:
+                run_env["SFCI_STRACE_MARKERS"] = "1"
+                run_env["SFCI_STRACE_MARKER_MAP"] = str(marker_map)
+                run_env.setdefault("SFCI_STRACE_E2E_COLLECTOR_DIR", str(collector_dir))
+                strace_cmd = ["strace", "-f"]
+                seccomp = subprocess.run(
+                    ["strace", "-f", "--seccomp-bpf", "-e", "trace=none", "--", "true"],
+                    capture_output=True,
+                )
+                if seccomp.returncode == 0:
+                    strace_cmd.append("--seccomp-bpf")
+                strace_cmd.extend(["-y", "-e", f"trace={SYSCALL_SPEC}", "-s", "256", "-o", str(trace_log), "--"])
+                proc = subprocess.run(
+                    [*strace_cmd, *cmd_pytest],
+                    cwd=scope_abs,
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+                if proc.returncode == 0 and tmp_graph.is_file() and marker_map.is_file():
+                    merge_env = dict(run_env)
+                    if exempt_addrs:
+                        merge_env["SFCI_STRACE_EXEMPT_DRIVER_ADDRS"] = json.dumps(
+                            [[h, p] for h, p in sorted(exempt_addrs)]
+                        )
+                    merge_proc = subprocess.run(
+                        [
+                            py_exe,
+                            "-m",
+                            "sfci_py.strace_tracer",
+                            "--merge",
+                            str(trace_log),
+                            str(marker_map),
+                            str(tmp_graph),
+                            str(git_abs),
+                            str(scope_abs),
+                        ],
+                        cwd=scope_abs,
+                        env=merge_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60.0,
+                    )
+                    if merge_proc.returncode != 0:
+                        tmp_graph.unlink(missing_ok=True)
+            else:
+                proc = subprocess.run(
+                    cmd_pytest,
+                    cwd=scope_abs,
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+
+            if proc.returncode == 0 and tmp_graph.is_file():
+                graph_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(tmp_graph, graph_path)
+            return proc
+        finally:
+            if mgr is not None:
+                mgr.stop()
 
 
 def select_via_cli(

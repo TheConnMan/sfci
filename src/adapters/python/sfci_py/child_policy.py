@@ -22,6 +22,7 @@ _ETC_LOOKUPS = (
     "/etc/apache/mime.types",
     "/etc/apache2/mime.types",
     "/etc/ca-certificates",
+    "/etc/crypto-policies",
     "/etc/default/locale",
     "/etc/fonts",
     "/etc/gai.conf",
@@ -52,6 +53,7 @@ _ETC_LOOKUPS = (
     "/etc/svc.conf",
     "/etc/terminfo",
     "/etc/timezone",
+    "/etc/ubuntu-fips",
 )
 _OS_ROOTS = (
     *_ETC_LOOKUPS,

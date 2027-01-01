@@ -99,6 +99,13 @@ IGNORED_ENV_KEYS = {
     "SFCI_E2E",
     "SFCI_PW_WS_ENDPOINT",
     "UV_USE_IO_URING",
+    # Ephemeral per-job GitHub Actions file-command paths probed internally by
+    # Playwright/tools; never ignore repo-facing CI metadata like GITHUB_BASE_REF.
+    "GITHUB_OUTPUT",
+    "GITHUB_ENV",
+    "GITHUB_PATH",
+    "GITHUB_STATE",
+    "GITHUB_STEP_SUMMARY",
 }
 
 IGNORED_ENV_PREFIXES = (
@@ -147,18 +154,6 @@ RUNTIME_ENV_PREFIXES = (
 
 def is_secret_env_key(name: str) -> bool:
     return any(p.search(name) for p in SECRET_ENV_PATTERNS)
-
-
-# Align with the shared ambient noise list: CI runner bookkeeping keys (for
-# example GITHUB_OUTPUT, read by Playwright on launch with a fresh path per
-# job) must never become per-test env dependencies. Runtime keys keep their
-# globalHashes fail-open recording, and secret-like keys stay on the strict
-# provenance path, so neither is ignored here.
-IGNORED_ENV_KEYS.update(
-    key
-    for key in _AMBIENT_NOISE["exact"]
-    if key not in RUNTIME_ENV_KEYS and not is_secret_env_key(key)
-)
 
 
 _MIN_HMAC_KEY_BYTES = 32
@@ -437,9 +432,9 @@ def _normalized_arch() -> str:
 _URL_CRED_RE = re.compile(r"://[^/\s@\"'\\]+:[^/\s@\"'\\]+@")
 
 
-def _collect_secret_needles() -> list[tuple[str, str]]:
-    """Return (needle, env_key_name) pairs for all active secret-like env vars, longest first."""
-    needles: dict[str, str] = {}
+def _collect_secret_needles() -> list[tuple[str, set[str]]]:
+    """Return (needle, env_key_names) pairs for all active secret-like env vars, longest first."""
+    needles: dict[str, set[str]] = {}
     for k, v in os.environ.items():
         if not v:
             continue
@@ -456,8 +451,8 @@ def _collect_secret_needles() -> list[tuple[str, str]]:
 
         def add_variants(raw: str, key_name: str = k) -> None:
             for cand in (raw, json.dumps(raw)[1:-1], repr(raw)[1:-1]):
-                if len(cand) >= min_len and cand not in needles:
-                    needles[cand] = key_name
+                if len(cand) >= min_len:
+                    needles.setdefault(cand, set()).add(key_name)
 
         add_variants(v)
         if "\n" in v or "\r" in v:
@@ -477,31 +472,47 @@ def scrub_secret_values_in_graph(graph: dict) -> dict:
         if len(os.environ.get("SFCI_HMAC_KEY", "").encode("utf-8")) >= _MIN_HMAC_KEY_BYTES
         else set()
     )
+    st = graph.get("stringTable")
 
-    def redact_str(text: str) -> tuple[str, bool, set[str]]:
+    def redact_str(text: str) -> tuple[str, bool, list[set[str]], bool]:
         changed = False
-        keys: set[str] = set()
+        matched_key_sets: list[set[str]] = []
+        url_cred_redacted = False
         out = text
-        for sv, key_name in needles:
+        for sv, key_names in needles:
             if sv in out:
                 out = out.replace(sv, f"<redacted:{sha16(sv)[:8]}>")
                 changed = True
-                keys.add(key_name)
+                matched_key_sets.append(key_names)
         if _URL_CRED_RE.search(out):
             out = _URL_CRED_RE.sub("://<redacted>@", out)
             changed = True
-        return out, changed, keys
+            url_cred_redacted = True
+        return out, changed, matched_key_sets, url_cred_redacted
 
     for t in graph.get("tests", []):
-        new_id, c1, k1 = redact_str(t.get("id", ""))
-        new_name, c2, k2 = redact_str(t.get("name", ""))
+        new_id, c1, k1, u1 = redact_str(t.get("id", ""))
+        new_name, c2, k2, u2 = redact_str(t.get("name", ""))
         if c1 or c2:
             t["id"] = new_id
             t["name"] = new_name
-            # A redacted parameter of an opt-in hmac-tracked key stays skippable:
-            # the placeholder is deterministic and the env digest guards changes.
-            redacted_keys = k1 | k2
-            if not (redacted_keys and redacted_keys <= tracked):
+            # Preserve skippability ONLY when every redacted substring in the test ID/name
+            # corresponds to an opt-in hmac-tracked-env-keys entry actually present in
+            # this test's envKeys, and no URL credentials or untracked secrets were redacted.
+            test_env_keys: set[str] = set()
+            for item in t.get("envKeys") or ():
+                if isinstance(item, str):
+                    test_env_keys.add(item)
+                elif isinstance(item, int) and isinstance(st, list) and 0 <= item < len(st):
+                    test_env_keys.add(str(st[item]))
+            tracked_and_recorded = tracked & test_env_keys
+            matched_sets = k1 + k2
+            all_accounted = (
+                not (u1 or u2)
+                and bool(matched_sets)
+                and all(bool(ks) and ks <= tracked_and_recorded for ks in matched_sets)
+            )
+            if not all_accounted:
                 t["unskippable"] = True
                 if not t.get("unskippableReason"):
                     t["unskippableReason"] = "redacted-secret"
@@ -510,7 +521,7 @@ def scrub_secret_values_in_graph(graph: dict) -> dict:
     if isinstance(global_hashes, dict):
         for gk, gv in list(global_hashes.items()):
             if isinstance(gv, str):
-                new_gv, c, _ = redact_str(gv)
+                new_gv, c, _, _ = redact_str(gv)
                 if c:
                     global_hashes[gk] = new_gv
 
@@ -518,7 +529,7 @@ def scrub_secret_values_in_graph(graph: dict) -> dict:
     if isinstance(meta, dict):
         for mk, mv in list(meta.items()):
             if isinstance(mv, str):
-                new_mv, c, _ = redact_str(mv)
+                new_mv, c, _, _ = redact_str(mv)
                 if c:
                     meta[mk] = new_mv
 
@@ -529,9 +540,9 @@ def find_leaked_secret_in_json(serialized: str) -> str | None:
     """Return the offending env key name (or 'URL_CREDENTIALS') if serialized JSON leaks a secret."""
     if _URL_CRED_RE.search(serialized):
         return "URL_CREDENTIALS"
-    for sv, key_name in _collect_secret_needles():
+    for sv, key_names in _collect_secret_needles():
         if sv in serialized:
-            return key_name
+            return sorted(key_names)[0]
     return None
 
 

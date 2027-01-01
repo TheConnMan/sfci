@@ -358,8 +358,8 @@ class ServerTracer:
         self._installed = False
         self._in_hook = threading.local()
         self._tool_id: int | None = None
-        self._write_lock = threading.Lock()
-        self._state_lock = threading.Lock()
+        self._write_lock = threading.RLock()
+        self._state_lock = threading.RLock()
 
         self._filename_cache: dict[str, str | None] = {}
         self._non_repo_prefixes: tuple[str, ...] = self._build_non_repo_prefixes()
@@ -752,7 +752,7 @@ class ServerTracer:
         signal.signal(sigterm, _handler)
 
     def _on_sigterm(self, signum: int, frame: Any, prev: Any) -> None:
-        if not self._sigterm_flush_active:
+        if os.getpid() == self.pid and not self._sigterm_flush_active:
             self._sigterm_flush_active = True
             try:
                 self.flush()
@@ -771,12 +771,12 @@ class ServerTracer:
     def _restore_sigterm_flush(self) -> None:
         if self._sigterm_handler is None:
             return
+        if threading.current_thread() is not threading.main_thread():
+            return
         handler = self._sigterm_handler
         prev = self._prev_sigterm_handler
         self._sigterm_handler = None
         self._prev_sigterm_handler = None
-        if threading.current_thread() is not threading.main_thread():
-            return
         sigterm = getattr(signal, "SIGTERM", None)
         if sigterm is None:
             return

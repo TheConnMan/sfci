@@ -175,6 +175,13 @@ def _resolve_repo_rel(raw_path: str | os.PathLike[str], git_root: Path) -> str |
     return rel
 
 
+def _node_cli_env() -> dict[str, str]:
+    """Build env for internal `node src/cli.ts` helpers without tripping strace io_uring."""
+    env = dict(os.environ)
+    env["UV_USE_IO_URING"] = "0"
+    return env
+
+
 def hash_polyglot_files(git_root: Path, rel_paths: list[str] | set[str]) -> dict[str, Any]:
     """Batch-hash .js/.ts/.tsx/.mjs/.jsx files via `node src/cli.ts hash`."""
     candidates = sorted(
@@ -188,7 +195,9 @@ def hash_polyglot_files(git_root: Path, rel_paths: list[str] | set[str]) -> dict
         return {}
     cmd = ["node", str(CLI_SCRIPT), "hash", "--repo", str(git_root.resolve()), *candidates]
     try:
-        out = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE, timeout=60)
+        out = subprocess.check_output(
+            cmd, text=True, stderr=subprocess.PIPE, timeout=60, env=_node_cli_env()
+        )
         parsed = json.loads(out)
         return parsed if isinstance(parsed, dict) else {}
     except Exception:
@@ -216,7 +225,9 @@ def resolve_sourcemap_via_cli(
             str(ranges_path),
         ]
         try:
-            out = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE, timeout=60)
+            out = subprocess.check_output(
+                cmd, text=True, stderr=subprocess.PIPE, timeout=60, env=_node_cli_env()
+            )
             parsed = json.loads(out)
             return parsed if isinstance(parsed, dict) else None
         except Exception:
@@ -255,7 +266,9 @@ def merge_e2e_via_cli(
             "--out",
             str(out_path),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=120, env=_node_cli_env()
+        )
         if proc.returncode != 0:
             raise RuntimeError(f"merge-e2e failed (exit {proc.returncode}): {proc.stderr.strip()}")
         return json.loads(out_path.read_text(encoding="utf-8"))

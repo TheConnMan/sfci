@@ -33,6 +33,7 @@ from .path_resolver import PathResolver
 from .runner import (
     _DEBUG_TAINT_PATH,
     AMBIENT_ENV_SENTINEL,
+    CLI_SCRIPT,
     PythonTracer,
     _is_excluded_rel,
     ambient_env_material,
@@ -761,6 +762,8 @@ class _ProcessTree:
 
         self._exec_index: dict[str, int] = {}
         self.pw_driver_pids: set[str] = set()
+        cli_script_str = str(CLI_SCRIPT.resolve())
+        cli_candidate_pids: set[str] = set()
         marker_tgids: set[str] = set()
         all_tgids: dict[str, None] = {}
         for idx, (pid, syscall, args_str, ret_str) in enumerate(lines):
@@ -774,6 +777,8 @@ class _ProcessTree:
                     and '"run-driver"' in args_str
                 ):
                     self.pw_driver_pids.add(tgid)
+                elif cli_script_str in _quoted_paths(args_str):
+                    cli_candidate_pids.add(tgid)
             elif syscall in _STAT_SYSCALLS and _PUSH_MARKER_PREFIX in args_str:
                 marker_tgids.add(tgid)
 
@@ -781,6 +786,9 @@ class _ProcessTree:
         # pytest that a test itself spawns also emits markers but is an ordinary child process.
         self.harness = {t for t in marker_tgids if not marker_tgids.intersection(self._ancestors(t))}
         self.harness.update(list(all_tgids)[:1])
+        self.sfci_cli_pids: set[str] = {
+            t for t in cli_candidate_pids if self.parent_tgid(t) in self.harness
+        }
         self.orphans = {t for t in all_tgids if t not in self.parent_of and t not in self.harness}
         self._exec_traced: dict[str, bool] = {}
 
@@ -1169,16 +1177,17 @@ class _LongLivedChildren:
         bucket = self.buckets.get(self.key(root))
         if bucket is None:
             return
-        # Release smearing ONLY for the exact PID that emitted a verified complete trace
-        # (never inherited by uninstrumented descendants via root). Its per-request
-        # and boot reads are attributed by server spans, and strace direct scope
-        # attribution already credits the live test, so recording served files
-        # here would only smear them into every later linked scope.
-        if tgid in self._complete_server_pids:
-            return
+        # Release served-asset smearing ONLY for the exact PID that emitted a verified
+        # complete trace (never inherited by uninstrumented descendants via root).
+        # Preserve dirReads, unskippable, execs, and deferredLoopbackConnects on the
+        # long-lived child backstop.
+        is_complete = tgid in self._complete_server_pids
         if set(self._origin[root]).intersection(open_scopes):
-            _merge_bucket(bucket, io)
-        else:
+            if is_complete:
+                _merge_bucket(bucket, {**io, "assets": set()})
+            else:
+                _merge_bucket(bucket, io)
+        elif not is_complete:
             bucket["assets"].update(a for a in io["assets"] if a.endswith(".py"))
 
 
@@ -1331,12 +1340,11 @@ def parse_strace_per_scope(
         exec_traced = tree.is_exec_traced(tgid)
         scopes = active_scopes(tgid)
         if observed_repo_paths is not None:
-            is_exempt_pw_driver_iouring = (
-                syscall == "io_uring_setup"
-                and bool(sock_state["exempt_driver_addrs"])
-                and tgid in tree.pw_driver_pids
+            is_exempt_iouring = syscall == "io_uring_setup" and (
+                (bool(sock_state["exempt_driver_addrs"]) and tgid in tree.pw_driver_pids)
+                or tgid in tree.sfci_cli_pids
             )
-            if not is_exempt_pw_driver_iouring and files.record_observed_repo_paths(
+            if not is_exempt_iouring and files.record_observed_repo_paths(
                 syscall,
                 args_str,
                 ret_str,
@@ -1356,12 +1364,11 @@ def parse_strace_per_scope(
             is_verified_complete = tgid in complete_pids
             # Before the cwd update, so a relative chdir resolves against the old directory
             if scopes:
-                is_exempt_pw_driver_iouring = (
-                    syscall == "io_uring_setup"
-                    and bool(sock_state["exempt_driver_addrs"])
-                    and tgid in tree.pw_driver_pids
+                is_exempt_iouring = syscall == "io_uring_setup" and (
+                    (bool(sock_state["exempt_driver_addrs"]) and tgid in tree.pw_driver_pids)
+                    or tgid in tree.sfci_cli_pids
                 )
-                if not is_exempt_pw_driver_iouring:
+                if not is_exempt_iouring:
                     files.record_child(
                         syscall,
                         args_str,
@@ -1444,6 +1451,12 @@ def parse_strace_per_scope(
                 if bound is None:
                     continue
                 if syscall in ("bind", "getsockname"):
+                    # For a verified complete server, once its bound endpoint has been
+                    # attributed to its origin scope (bind or initial port-0 getsockname),
+                    # per-request getsockname() calls must not attach later test scopes
+                    # to addr_scopes or smear one test's assets into subsequent tests.
+                    if syscall == "getsockname" and tgid in complete_pids and bound in addr_scopes:
+                        continue
                     addr_scopes.setdefault(bound, set()).update(scopes)
                     continue
                 for key in scopes:
@@ -1479,7 +1492,10 @@ def parse_strace_per_scope(
                 if key in per_scope:
                     _merge_bucket(per_scope[key], child_io)
             if not is_pw_driver:
-                children.record(tgid, open_scopes(tgid), child_io)
+                record_io = (
+                    {**child_io, "assets": set()} if is_verified_complete else child_io
+                )
+                children.record(tgid, open_scopes(tgid), record_io)
 
     if tree.orphans:
         # A process whose spawn was never logged cannot be tied to the scope that started it
@@ -1512,9 +1528,12 @@ def _merge_io_into_test(
 ) -> None:
     if io_data["assets"]:
         if e2e_ast_files:
-            # AST-tracked JS/TS files keep their module/function edges; a raw
-            # asset edge from serving must never re-enter any test.
-            filtered = [a for a in io_data["assets"] if a not in e2e_ast_files]
+            # Strip AST-tracked JS/TS files from assets ONLY when this specific test
+            # has a module/AST edge to that file; preserve direct non-browser reads.
+            mod_set = set(test_entry.get("modules") or ())
+            filtered = [
+                a for a in io_data["assets"] if not (a in e2e_ast_files and a in mod_set)
+            ]
         else:
             filtered = list(io_data["assets"])
         if filtered:

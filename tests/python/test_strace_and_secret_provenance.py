@@ -426,28 +426,41 @@ class TestStrictSecretEnvProvenance:
 
 
 class TestAmbientNoiseAlignment:
-    def test_github_runner_keys_ignored_runtime_and_secret_keys_not(self, tmp_path: Path) -> None:
-        noise = json.loads(
-            (REPO_ROOT / "src" / "adapters" / "shared" / "ambient-env-noise.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        for key in noise["exact"]:
-            if key in RUNTIME_ENV_KEYS or is_secret_env_key(key):
-                assert key not in IGNORED_ENV_KEYS, key
-            else:
-                assert key in IGNORED_ENV_KEYS, key
-        assert "GITHUB_OUTPUT" in IGNORED_ENV_KEYS
-        assert "GITHUB_TOKEN" not in IGNORED_ENV_KEYS
-        assert "HOME" not in IGNORED_ENV_KEYS
+    def test_only_ephemeral_github_file_command_keys_ignored(self, tmp_path: Path) -> None:
+        ephemeral_gh_keys = {
+            "GITHUB_OUTPUT",
+            "GITHUB_ENV",
+            "GITHUB_PATH",
+            "GITHUB_STATE",
+            "GITHUB_STEP_SUMMARY",
+        }
+        for key in ephemeral_gh_keys:
+            assert key in IGNORED_ENV_KEYS, key
+
+        # Repo-facing CI metadata, runtime keys, and secret keys must NEVER be ignored.
+        for must_track in (
+            "GITHUB_BASE_REF",
+            "GITHUB_REF",
+            "GITHUB_REF_NAME",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_ACTIONS",
+            "ImageOS",
+            "GITHUB_TOKEN",
+            "HOME",
+        ):
+            assert must_track not in IGNORED_ENV_KEYS, must_track
 
         tracer = PythonTracer(tmp_path, git_root=tmp_path)
         tracer._active = True
         tracer.reset_current()
-        tracer._record_env_key("GITHUB_OUTPUT", "/tmp/ghout-run-1")
+        for key in ephemeral_gh_keys:
+            tracer._record_env_key(key, f"/tmp/{key.lower()}")
         assert tracer._current_env == set()
         assert tracer._current_unskippable is False
-        assert "GITHUB_OUTPUT" not in tracer._runtime_env_keys
+
+        tracer._record_env_key("GITHUB_BASE_REF", "main")
+        assert "GITHUB_BASE_REF" in tracer._current_env
+        assert tracer._current_unskippable is False
 
 
 class TestSecretEnvReasonPropagation:
@@ -560,18 +573,112 @@ class TestVerifiedCompleteNoSmear:
         assert "static/features.js" in unverified["test:2"]["assets"]
         assert "app.py" in unverified["test:2"]["assets"]
 
-    def test_promoted_js_never_merged_as_raw_asset(self) -> None:
-        entry = {"assets": [], "envKeys": [], "dirReads": [], "modules": [], "unskippable": False}
+    def test_complete_server_preserves_dir_reads_taint_and_execs_backstop(self, tmp_path: Path) -> None:
+        (tmp_path / "static").mkdir()
+        (tmp_path / "static" / "app.js").write_text("export const x = 1;\n", encoding="utf-8")
+        (tmp_path / "migrations").mkdir()
+        ext_file = tmp_path.parent / f"ext-{tmp_path.name}.cfg"
+        ext_file.write_text("k=v\n", encoding="utf-8")
+        try:
+            log_text = "\n".join(
+                [
+                    '[pid 100] lstat("/__sfci_scope_push__/test:1", 0x1) = -1 ENOENT',
+                    '[pid 100] clone(child_stack=NULL, flags=SIGCHLD) = 200',
+                    '[pid 200] execve("/usr/bin/python3", ["python3", "app.py"], 0x1) = 0',
+                    f'[pid 200] openat(AT_FDCWD, "{tmp_path / "static" / "app.js"}", O_RDONLY) = 4',
+                    f'[pid 200] openat(AT_FDCWD, "{tmp_path / "migrations"}", O_RDONLY|O_DIRECTORY) = 5',
+                    '[pid 200] getdents64(5, 0x1, 32768) = 48',
+                    f'[pid 200] openat(AT_FDCWD, "{ext_file}", O_RDONLY) = 6',
+                    '[pid 200] connect(7, {sa_family=AF_INET, sin_port=htons(5432), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                    '[pid 100] lstat("/__sfci_scope_pop__/test:1", 0x1) = -1 ENOENT',
+                    '[pid 100] lstat("/__sfci_scope_push__/test:2", 0x1) = -1 ENOENT',
+                    '[pid 100] lstat("/__sfci_scope_pop__/test:2", 0x1) = -1 ENOENT',
+                ]
+            )
+            res = parse_strace_per_scope(
+                log_text,
+                tmp_path,
+                complete_server_pids={"200"},
+                defer_loopback_sockets=True,
+            )
+            # Served asset stays with test:1 and does not smear into test:2.
+            assert "static/app.js" in res["test:1"]["assets"]
+            assert "static/app.js" not in res["test:2"]["assets"]
+            # Non-asset backstop signals (dirReads, unskippable, execs, deferred loopback)
+            # MUST still carry into test:2 via _LongLivedChildren.
+            assert "migrations" in res["test:2"]["dirReads"]
+            assert res["test:2"]["unskippable"] is True
+            assert res["test:2"]["execs"] is True
+            assert ("200", "127.0.0.1", 5432) in res["test:2"]["deferredLoopbackConnects"]
+        finally:
+            ext_file.unlink(missing_ok=True)
+
+    def test_complete_server_per_request_getsockname_does_not_link_later_tests(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "static").mkdir()
+        (tmp_path / "static" / "app.js").write_text("export const x = 1;\n", encoding="utf-8")
+        log_text = "\n".join(
+            [
+                '[pid 100] lstat("/__sfci_scope_push__/fix:server", 0x1) = -1 ENOENT',
+                '[pid 100] clone(child_stack=NULL, flags=SIGCHLD) = 200',
+                '[pid 200] execve("/usr/bin/python3", ["python3", "app.py"], 0x1) = 0',
+                '[pid 200] bind(3, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '[pid 100] lstat("/__sfci_scope_pop__/fix:server", 0x1) = -1 ENOENT',
+                '[pid 100] lstat("/__sfci_scope_push__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] connect(4, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '[pid 200] getsockname(5, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, [16]) = 0',
+                f'[pid 200] openat(AT_FDCWD, "{tmp_path / "static" / "app.js"}", O_RDONLY) = 6',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] lstat("/__sfci_scope_push__/test:2", 0x1) = -1 ENOENT',
+                '[pid 100] connect(7, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '[pid 200] getsockname(8, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, [16]) = 0',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:2", 0x1) = -1 ENOENT',
+            ]
+        )
+        res = parse_strace_per_scope(
+            log_text,
+            tmp_path,
+            verified_server_pids={"200"},
+            complete_server_pids={"200"},
+        )
+        assert "static/app.js" in res["test:1"]["assets"]
+        assert "static/app.js" not in res["test:2"]["assets"]
+
+    def test_promoted_js_stripped_only_when_test_has_module_edge(self) -> None:
         io_data = {
             "assets": ["static/features.js", "data.json"],
             "dirReads": [],
             "unskippable": False,
             "execs": False,
         }
-        new_assets: set[str] = set()
-        _merge_io_into_test(entry, io_data, new_assets, set(), {"static/features.js"})
-        assert entry["assets"] == ["data.json"]
-        assert new_assets == {"data.json"}
+        browser_entry = {
+            "assets": [],
+            "envKeys": [],
+            "dirReads": [],
+            "modules": ["static/features.js"],
+            "unskippable": False,
+        }
+        new_assets_browser: set[str] = set()
+        _merge_io_into_test(
+            browser_entry, io_data, new_assets_browser, set(), {"static/features.js"}
+        )
+        assert browser_entry["assets"] == ["data.json"]
+        assert new_assets_browser == {"data.json"}
+
+        contract_entry = {
+            "assets": [],
+            "envKeys": [],
+            "dirReads": [],
+            "modules": [],
+            "unskippable": False,
+        }
+        new_assets_contract: set[str] = set()
+        _merge_io_into_test(
+            contract_entry, io_data, new_assets_contract, set(), {"static/features.js"}
+        )
+        assert contract_entry["assets"] == ["data.json", "static/features.js"]
+        assert new_assets_contract == {"data.json", "static/features.js"}
 
 
 class TestScrubTrackedParam:
@@ -585,7 +692,12 @@ class TestScrubTrackedParam:
         monkeypatch.setenv("SFCI_HMAC_KEY", "k" * 32)
         graph = {
             "tests": [
-                {"id": f"t.py::test_p[{val}]", "name": "test_p", "unskippable": False}
+                {
+                    "id": f"t.py::test_p[{val}]",
+                    "name": "test_p",
+                    "envKeys": ["MY_API_TOKEN"],
+                    "unskippable": False,
+                }
             ]
         }
         scrub_secret_values_in_graph(graph)
@@ -594,6 +706,49 @@ class TestScrubTrackedParam:
         assert "<redacted:" in t["id"]
         assert t["unskippable"] is False
         assert "unskippableReason" not in t
+
+    def test_tracked_secret_with_url_cred_untracked_secret_or_missing_env_key_taints(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tracked_val = "sk_live_tracked_value_445566"
+        untracked_val = "sk_live_untracked_value_998877"
+        monkeypatch.setenv("MY_API_TOKEN", tracked_val)
+        monkeypatch.setenv("OTHER_SECRET_TOKEN", untracked_val)
+        monkeypatch.setenv("SFCI_HMAC_TRACKED_ENV_KEYS", "MY_API_TOKEN")
+        monkeypatch.delenv("SFCI_INPUT_HMAC_TRACKED_ENV_KEYS", raising=False)
+        monkeypatch.setenv("SFCI_HMAC_KEY", "k" * 32)
+        graph = {
+            "tests": [
+                # Tracked secret + URL credential in same test ID -> MUST taint!
+                {
+                    "id": f"t.py::test_url[{tracked_val}-https://user:pass123@db.local/app]",
+                    "name": "test_url",
+                    "envKeys": ["MY_API_TOKEN"],
+                    "unskippable": False,
+                },
+                # Tracked secret + untracked secret in same test ID -> MUST taint!
+                {
+                    "id": f"t.py::test_both[{tracked_val}-{untracked_val}]",
+                    "name": "test_both",
+                    "envKeys": ["MY_API_TOKEN"],
+                    "unskippable": False,
+                },
+                # Tracked secret in ID but NOT in test's envKeys -> MUST taint!
+                {
+                    "id": f"t.py::test_missing_env[{tracked_val}]",
+                    "name": "test_missing_env",
+                    "envKeys": [],
+                    "unskippable": False,
+                },
+            ]
+        }
+        scrub_secret_values_in_graph(graph)
+        for t in graph["tests"]:
+            assert tracked_val not in t["id"]
+            assert untracked_val not in t["id"]
+            assert "user:pass123@" not in t["id"]
+            assert t["unskippable"] is True, t
+            assert t["unskippableReason"] == "redacted-secret", t
 
     def test_untracked_redacted_param_taints_preserving_earlier_reason(
         self, monkeypatch: pytest.MonkeyPatch

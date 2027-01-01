@@ -345,8 +345,11 @@ def merge_xdist_shards(
                     if mt["id"] in mutator_by_id:
                         mt["mutatorEdges"] = mutator_by_id[mt["id"]]
                     if all_promoted_js_files:
+                        mod_set = set(mt.get("modules") or ())
                         mt["assets"] = [
-                            a for a in mt.get("assets", ()) if a not in all_promoted_js_files
+                            a
+                            for a in mt.get("assets", ())
+                            if not (a in all_promoted_js_files and a in mod_set)
                         ]
                     mt["envKeys"] = [
                         k for k in mt.get("envKeys", ()) if not str(k).startswith("SFCI_TRACE_")
@@ -1397,8 +1400,11 @@ class SfciPytestPlugin:
                             if mt["id"] in mutator_by_id:
                                 mt["mutatorEdges"] = mutator_by_id[mt["id"]]
                             if promoted_js_files:
+                                mod_set = set(mt.get("modules") or ())
                                 mt["assets"] = [
-                                    a for a in mt.get("assets", ()) if a not in promoted_js_files
+                                    a
+                                    for a in mt.get("assets", ())
+                                    if not (a in promoted_js_files and a in mod_set)
                                 ]
                             mt["envKeys"] = [
                                 k for k in mt.get("envKeys", ()) if not str(k).startswith("SFCI_TRACE_")

@@ -1251,15 +1251,48 @@ export function wrapPostgresExport(exported: unknown, sink: DbHookSink): unknown
             }
           : undefined;
 
+      const CHAINABLE_QUERY_METHODS = new Set<string | symbol>([
+        "values",
+        "raw",
+        "simple",
+        "describe",
+        "readable",
+        "writable",
+        "forEach",
+        "execute",
+      ]);
+
       // Return a Proxy over queryObj so chainable Query methods (.values, .cursor, .raw,
-      // .simple, .execute) remain intact AND V8 `await` always invokes patchedQueryThen
-      // even when the underlying driver returns a native Promise instance.
-      const queryProxy = new Proxy(queryObj, {
+      // .simple, .execute) remain intact, keep returning the proxy when chaining, AND V8
+      // `await` always invokes patchedQueryThen even on native Promise subclasses.
+      const queryProxy: object = new Proxy(queryObj, {
         get(target, prop, receiver) {
           if (prop === "then" && wrappedThen) return wrappedThen;
           if (prop === "cursor" && wrappedCursor) return wrappedCursor;
+          if (prop === "catch" && wrappedThen) {
+            return (onRejected?: unknown) => wrappedThen(undefined, onRejected);
+          }
+          if (prop === "finally" && wrappedThen) {
+            return (onFinally?: unknown) =>
+              wrappedThen().finally(
+                typeof onFinally === "function"
+                  ? () => Reflect.apply(onFinally, undefined, [])
+                  : undefined,
+              );
+          }
           const val: unknown = Reflect.get(target, prop, receiver);
-          return typeof val === "function" ? val.bind(target) : val;
+          if (typeof val !== "function") return val;
+          return function wrappedQueryChainMethod(...mArgs: unknown[]) {
+            const ret: unknown = Reflect.apply(val, target, mArgs);
+            if (ret === target) return queryProxy;
+            if (prop === "execute" && isThenable(ret)) {
+              return runBeforeAndAfter(() => Promise.resolve(ret));
+            }
+            if (CHAINABLE_QUERY_METHODS.has(prop) && isObject(ret) && isThenable(ret)) {
+              return instrumentQueryObject(ret, sqlText);
+            }
+            return ret;
+          };
         },
       });
       postgresFragmentSql.set(queryProxy, sqlText);

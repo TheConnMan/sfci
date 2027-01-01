@@ -994,7 +994,8 @@ describe("node-server-preload DB driver wrappers", () => {
       "hookedDbConnectAls must not leak into user callback",
     );
 
-    // Finding #13: postgres wrapper preserves chainable Query methods (.values, .cursor, .raw) on first cold query
+    // Finding #13: postgres wrapper preserves chainable Query methods (.values, .cursor, .raw, .simple, .execute)
+    // AND awaiting chained calls must still record DB events (Round 2 finding #1).
     class FakePostgresQuery extends Promise<unknown[]> {
       constructor(
         executor: (
@@ -1007,6 +1008,8 @@ describe("node-server-preload DB driver wrappers", () => {
       values = () => this;
       cursor = async () => [];
       raw = () => this;
+      simple = () => this;
+      execute = () => this;
     }
     const fakeChainablePostgres = (_url?: string) => {
       const tag = (_strings: TemplateStringsArray, ..._vals: unknown[]) => new FakePostgresQuery();
@@ -1018,13 +1021,35 @@ describe("node-server-preload DB driver wrappers", () => {
       sink,
     ) as typeof fakeChainablePostgres;
     const coldSql = wrappedChainable("postgres://127.0.0.1:5432/chain_db");
-    const firstQ = coldSql`SELECT * FROM widgets`;
-    assert.equal(typeof firstQ.values, "function");
-    assert.equal(typeof firstQ.cursor, "function");
-    assert.equal(typeof firstQ.raw, "function");
-    await firstQ;
+
+    // Cold chained .values() must record DB read (not bypass proxy then)
+    const chainedValuesQ = coldSql`SELECT * FROM widgets_values`.values();
+    assert.equal(typeof chainedValuesQ.raw, "function");
+    assert.equal(typeof chainedValuesQ.cursor, "function");
+    await chainedValuesQ;
     assert.ok(
-      events.some((e) => e.dbId === "pg:127.0.0.1:5432/chain_db" && e.tables.includes("widgets")),
+      events.some(
+        (e) => e.dbId === "pg:127.0.0.1:5432/chain_db" && e.tables.includes("widgets_values"),
+      ),
+      "awaiting cold sql`...`.values() must record DB read",
+    );
+
+    // Chained .raw().simple().execute() must record DB read
+    await coldSql`SELECT * FROM widgets_raw`.raw().simple().execute();
+    assert.ok(
+      events.some(
+        (e) => e.dbId === "pg:127.0.0.1:5432/chain_db" && e.tables.includes("widgets_raw"),
+      ),
+      "awaiting sql`...`.raw().simple().execute() must record DB read",
+    );
+
+    // Chained .values().cursor() must record DB read
+    await coldSql`SELECT * FROM widgets_cursor`.values().cursor();
+    assert.ok(
+      events.some(
+        (e) => e.dbId === "pg:127.0.0.1:5432/chain_db" && e.tables.includes("widgets_cursor"),
+      ),
+      "awaiting sql`...`.values().cursor() must record DB read",
     );
   });
 });

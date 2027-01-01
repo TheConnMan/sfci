@@ -27,9 +27,11 @@ export type SqlResetKind = "drop_schema_cascade" | "truncate" | "fresh_schema";
 export interface SqlResetEvent {
   readonly kind: SqlResetKind;
   readonly tables: string[];
+  readonly cascade?: boolean | undefined;
 }
 
-export type SqlTxControl = "begin" | "commit" | "rollback";
+export type SqlTxControl =
+  "begin" | "commit" | "rollback" | "savepoint" | "rollback_to_savepoint" | "release_savepoint";
 
 export interface SqlParseResult {
   readonly reads: string[];
@@ -39,6 +41,7 @@ export interface SqlParseResult {
   readonly wildcardWrite: boolean;
   readonly isDdl: boolean;
   readonly txControl?: SqlTxControl | undefined;
+  readonly savepointName?: string | undefined;
 }
 
 interface MutableParseResult {
@@ -49,6 +52,7 @@ interface MutableParseResult {
   wildcardWrite: boolean;
   isDdl: boolean;
   txControl: SqlTxControl | undefined;
+  savepointName: string | undefined;
 }
 
 class SqlLexError extends Error {
@@ -923,6 +927,7 @@ function emptyMutableResult(): MutableParseResult {
     wildcardWrite: false,
     isDdl: false,
     txControl: undefined,
+    savepointName: undefined,
   };
 }
 
@@ -935,18 +940,32 @@ function freezeResult(m: MutableParseResult): SqlParseResult {
     wildcardWrite: m.wildcardWrite,
     isDdl: m.isDdl,
     ...(m.txControl !== undefined ? { txControl: m.txControl } : {}),
+    ...(m.savepointName !== undefined ? { savepointName: m.savepointName } : {}),
   };
+}
+
+interface SqlParserOptions {
+  readonly plpgsqlMode?: boolean | undefined;
+  readonly allowRaiseFunc?: boolean | undefined;
 }
 
 class SqlParser {
   private readonly tokens: readonly SqlToken[];
   private pos = 0;
   private readonly n: number;
+  private readonly plpgsqlMode: boolean;
+  private readonly allowRaiseFunc: boolean;
   readonly result: MutableParseResult = emptyMutableResult();
 
-  constructor(tokens: readonly SqlToken[]) {
+  constructor(tokens: readonly SqlToken[], options?: SqlParserOptions) {
     this.tokens = tokens;
     this.n = tokens.length;
+    this.plpgsqlMode = options?.plpgsqlMode === true;
+    this.allowRaiseFunc = options?.allowRaiseFunc === true;
+  }
+
+  private get childOptions(): SqlParserOptions {
+    return { plpgsqlMode: this.plpgsqlMode, allowRaiseFunc: this.allowRaiseFunc };
   }
 
   private peek(offset = 0): SqlToken | undefined {
@@ -1051,7 +1070,10 @@ class SqlParser {
     if (other.wildcardRead) this.result.wildcardRead = true;
     if (other.wildcardWrite) this.result.wildcardWrite = true;
     if (other.isDdl) this.result.isDdl = true;
-    if (other.txControl !== undefined) this.result.txControl = other.txControl;
+    if (other.txControl !== undefined) {
+      this.result.txControl = other.txControl;
+      this.result.savepointName = other.savepointName;
+    }
   }
 
   parseStatements(): MutableParseResult[] {
@@ -1076,7 +1098,7 @@ class SqlParser {
         stmtTokens.push(tok);
       }
       if (stmtTokens.length > 0) {
-        const sub = new SqlParser(stmtTokens);
+        const sub = new SqlParser(stmtTokens, this.childOptions);
         sub.parseStatement(new Set());
         results.push(sub.result);
         this.mergeResult(sub.result);
@@ -1090,6 +1112,11 @@ class SqlParser {
     return this.result;
   }
 
+  scanExpression(): MutableParseResult {
+    this.scanExprUntilEnd(new Set());
+    return this.result;
+  }
+
   private parseStatement(outerCtes: ReadonlySet<string>): void {
     const tok = this.peek();
     if (!tok) return;
@@ -1097,7 +1124,7 @@ class SqlParser {
     if (tok.kind === "PUNCT" && tok.value === "(") {
       const inner = this.extractBalancedParens();
       if (inner !== undefined) {
-        const sub = new SqlParser(inner);
+        const sub = new SqlParser(inner, this.childOptions);
         sub.parseStatement(new Set(outerCtes));
         this.mergeResult(sub.result);
         this.parseSetOps(outerCtes);
@@ -1159,15 +1186,17 @@ class SqlParser {
         this.result.txControl = "commit";
         return;
       case "rollback":
-        // ROLLBACK TO [SAVEPOINT] name does not roll back the whole transaction.
-        if (this.atWord("to", 1)) return;
-        this.result.txControl = "rollback";
+        this.parseRollback();
         return;
       case "abort":
         this.result.txControl = "rollback";
         return;
       case "savepoint":
+        this.parseSavepoint();
+        return;
       case "release":
+        this.parseRelease();
+        return;
       case "set":
       case "reset":
       case "show":
@@ -1189,6 +1218,58 @@ class SqlParser {
         // REFRESH, LISTEN, NOTIFY, and any unknown syntax fail open with '*'.
         this.markWildcard();
     }
+  }
+
+  private parseSavepoint(): void {
+    this.next(); // SAVEPOINT
+    const nameTok = this.next();
+    if (this.isIdent(nameTok) && this.pos === this.n) {
+      this.result.txControl = "savepoint";
+      this.result.savepointName = nameTok.lower;
+      return;
+    }
+    this.result.txControl = "savepoint";
+    this.result.savepointName = undefined;
+    this.markWildcard();
+  }
+
+  private parseRollback(): void {
+    this.next(); // ROLLBACK
+    if (this.atWord("work") || this.atWord("transaction")) {
+      this.next();
+    }
+    if (this.matchWord("to")) {
+      this.matchWord("savepoint");
+      const nameTok = this.next();
+      if (this.isIdent(nameTok) && this.pos === this.n) {
+        this.result.txControl = "rollback_to_savepoint";
+        this.result.savepointName = nameTok.lower;
+        return;
+      }
+      // Ambiguous or malformed ROLLBACK TO: fail open by leaving savepointName undefined
+      // so the transaction tracker discards buffered resets instead of falsely resetting.
+      this.result.txControl = "rollback_to_savepoint";
+      this.result.savepointName = undefined;
+      return;
+    }
+    if (this.atWord("prepared")) {
+      this.markWildcard();
+      return;
+    }
+    this.result.txControl = "rollback";
+  }
+
+  private parseRelease(): void {
+    this.next(); // RELEASE
+    this.matchWord("savepoint");
+    const nameTok = this.next();
+    if (this.isIdent(nameTok) && this.pos === this.n) {
+      this.result.txControl = "release_savepoint";
+      this.result.savepointName = nameTok.lower;
+      return;
+    }
+    this.result.txControl = "release_savepoint";
+    this.result.savepointName = undefined;
   }
 
   private parsePragma(): void {
@@ -1280,7 +1361,7 @@ class SqlParser {
       if (isRecursive) {
         ctes.add(cteName);
       }
-      const sub = new SqlParser(body);
+      const sub = new SqlParser(body, this.childOptions);
       sub.parseStatement(new Set(ctes));
       this.mergeResult(sub.result);
       ctes.add(cteName);
@@ -1310,6 +1391,41 @@ class SqlParser {
     while (this.pos < this.n) {
       if (this.atWord("into")) {
         this.next();
+        const nextAfterInto = this.peek();
+        const isDdlInto =
+          nextAfterInto !== undefined &&
+          nextAfterInto.kind === "WORD" &&
+          (nextAfterInto.lower === "temporary" ||
+            nextAfterInto.lower === "temp" ||
+            nextAfterInto.lower === "unlogged" ||
+            nextAfterInto.lower === "table");
+        if (this.plpgsqlMode && !isDdlInto) {
+          // PL/pgSQL `SELECT expr INTO [STRICT] var1, var2 FROM ...` assigns into local
+          // variables rather than creating a new table.
+          this.matchWord("strict");
+          while (this.pos < this.n) {
+            const cur = this.peek();
+            if (!cur) break;
+            if (
+              cur.kind === "WORD" &&
+              (cur.lower === "from" ||
+                cur.lower === "where" ||
+                cur.lower === "group" ||
+                cur.lower === "having" ||
+                cur.lower === "order" ||
+                cur.lower === "limit" ||
+                cur.lower === "offset" ||
+                cur.lower === "union" ||
+                cur.lower === "intersect" ||
+                cur.lower === "except")
+            ) {
+              break;
+            }
+            this.next();
+          }
+          prevWasDistinct = false;
+          continue;
+        }
         while (this.pos < this.n) {
           const cur = this.peek();
           if (
@@ -1437,7 +1553,7 @@ class SqlParser {
     if (this.atPunct("(")) {
       const inner = this.extractBalancedParens();
       if (inner !== undefined) {
-        const sub = new SqlParser(inner);
+        const sub = new SqlParser(inner, this.childOptions);
         const first = inner[0];
         if (
           first &&
@@ -1465,7 +1581,7 @@ class SqlParser {
       if (!SAFE_SET_RETURNING_FUNCS.has(name)) {
         this.markWildcard();
       } else if (argsTokens && argsTokens.length > 0) {
-        const sub = new SqlParser(argsTokens);
+        const sub = new SqlParser(argsTokens, this.childOptions);
         sub.scanExprUntilEnd(new Set(ctes));
         this.mergeResult(sub.result);
       }
@@ -1766,16 +1882,14 @@ class SqlParser {
         this.next();
       }
     }
-    if (cascade) {
-      this.result.wildcardWrite = true;
-    }
     if (tables.length > 0) {
-      // Scope reset barrier strictly to explicitly named tables (never '*' on CASCADE).
-      // Non-CASCADE TRUNCATE is a pure reset barrier (do not emit a write on the truncated
-      // table itself, which would otherwise defeat the barrier in causal timeline merging).
+      // Do not unconditionally widen TRUNCATE ... CASCADE to '*' here; catalog-backed
+      // callers expand CASCADE across recursive FK children and trigger targets and only
+      // emit '*' when catalog metadata is unavailable/incomplete or a trigger is '*'.
       this.result.resets.push({
         kind: "truncate",
         tables: [...new Set(tables)].sort(),
+        ...(cascade ? { cascade: true } : {}),
       });
     } else {
       this.result.wildcardWrite = true;
@@ -1836,7 +1950,7 @@ class SqlParser {
             if (!SAFE_SET_RETURNING_FUNCS.has(tblName)) {
               this.markWildcard();
             } else if (argsInner && argsInner.length > 0) {
-              const sub = new SqlParser(argsInner);
+              const sub = new SqlParser(argsInner, this.childOptions);
               sub.scanExprUntilEnd(new Set(ctes));
               this.mergeResult(sub.result);
             }
@@ -1851,7 +1965,7 @@ class SqlParser {
     if (tok.kind === "PUNCT" && tok.value === "(") {
       const inner = this.extractBalancedParens();
       if (inner && inner.length > 0) {
-        const sub = new SqlParser(inner);
+        const sub = new SqlParser(inner, this.childOptions);
         const first = inner[0];
         if (
           first &&
@@ -1881,7 +1995,7 @@ class SqlParser {
           this.markWildcard();
         }
         if (argsInner && argsInner.length > 0) {
-          const sub = new SqlParser(argsInner);
+          const sub = new SqlParser(argsInner, this.childOptions);
           sub.scanExprUntilEnd(new Set(ctes));
           this.mergeResult(sub.result);
         }
@@ -1896,11 +2010,13 @@ class SqlParser {
         }
         this.next(); // fn name
         const argsInner = this.extractBalancedParens();
-        if (!SAFE_BUILTIN_FUNCS.has(fnName)) {
+        const isSafeFunc =
+          SAFE_BUILTIN_FUNCS.has(fnName) || (this.allowRaiseFunc && fnName === "raise");
+        if (!isSafeFunc) {
           this.markWildcard();
         }
         if (argsInner && argsInner.length > 0) {
-          const sub = new SqlParser(argsInner);
+          const sub = new SqlParser(argsInner, this.childOptions);
           sub.scanExprUntilEnd(new Set(ctes));
           this.mergeResult(sub.result);
         }
@@ -2028,6 +2144,684 @@ export const MYSQL_FK_CONSTRAINTS_QUERY =
 
 const FK_CHILD_MUTATING_RULES = new Set(["CASCADE", "SET NULL", "SET DEFAULT"]);
 
+const TRIGGER_DML_STARTERS = new Set([
+  "select",
+  "with",
+  "insert",
+  "replace",
+  "update",
+  "delete",
+  "merge",
+  "truncate",
+  "values",
+  "table",
+]);
+
+const TRIGGER_RAISE_LEVELS = new Set(["debug", "log", "info", "notice", "warning", "exception"]);
+
+export interface ParsedTriggerBody {
+  readonly reads: string[];
+  readonly writes: string[];
+  readonly wildcard: boolean;
+}
+
+class TriggerBodyParser {
+  private readonly tokens: readonly SqlToken[];
+  private pos = 0;
+  private readonly n: number;
+  readonly reads = new Set<string>();
+  readonly writes = new Set<string>();
+  wildcard = false;
+
+  constructor(tokens: readonly SqlToken[]) {
+    this.tokens = tokens;
+    this.n = tokens.length;
+  }
+
+  private peek(offset = 0): SqlToken | undefined {
+    const idx = this.pos + offset;
+    return idx >= 0 && idx < this.n ? this.tokens[idx] : undefined;
+  }
+
+  private next(): SqlToken | undefined {
+    const tok = this.peek();
+    if (tok !== undefined) this.pos += 1;
+    return tok;
+  }
+
+  private atWord(word: string, offset = 0): boolean {
+    const tok = this.peek(offset);
+    return tok !== undefined && tok.kind === "WORD" && tok.lower === word;
+  }
+
+  private atOp(op: string, offset = 0): boolean {
+    const tok = this.peek(offset);
+    return tok !== undefined && tok.kind === "OP" && tok.value === op;
+  }
+
+  private atPunct(ch: string, offset = 0): boolean {
+    const tok = this.peek(offset);
+    return tok !== undefined && tok.kind === "PUNCT" && tok.value === ch;
+  }
+
+  private matchWord(word: string): boolean {
+    if (this.atWord(word)) {
+      this.pos += 1;
+      return true;
+    }
+    return false;
+  }
+
+  private matchPunct(ch: string): boolean {
+    if (this.atPunct(ch)) {
+      this.pos += 1;
+      return true;
+    }
+    return false;
+  }
+
+  private skipLabel(): void {
+    while (this.atOp("<", 0) && this.atOp("<", 1)) {
+      this.pos += 2;
+      while (this.pos < this.n) {
+        if (this.atOp(">", 0) && this.atOp(">", 1)) {
+          this.pos += 2;
+          break;
+        }
+        this.pos += 1;
+      }
+    }
+  }
+
+  private mergeSqlResult(res: MutableParseResult): void {
+    for (const r of res.reads) this.reads.add(r);
+    for (const w of res.writes) this.writes.add(w);
+    if (res.wildcardRead || res.wildcardWrite || res.isDdl) {
+      this.wildcard = true;
+    }
+  }
+
+  private parseSqlTokens(tokens: readonly SqlToken[], allowRaiseFunc: boolean): void {
+    if (tokens.length === 0) return;
+    const parser = new SqlParser(tokens, { plpgsqlMode: true, allowRaiseFunc });
+    this.mergeSqlResult(parser.parseAll());
+  }
+
+  private scanExprTokens(tokens: readonly SqlToken[], allowRaiseFunc = false): void {
+    if (tokens.length === 0) return;
+    const parser = new SqlParser(tokens, { plpgsqlMode: true, allowRaiseFunc });
+    this.mergeSqlResult(parser.scanExpression());
+  }
+
+  private collectUntilSemicolon(): SqlToken[] {
+    const out: SqlToken[] = [];
+    let parenDepth = 0;
+    while (this.pos < this.n) {
+      const tok = this.next();
+      if (!tok) break;
+      if (tok.kind === "PUNCT" && tok.value === "(") {
+        parenDepth += 1;
+      } else if (tok.kind === "PUNCT" && tok.value === ")") {
+        parenDepth = Math.max(0, parenDepth - 1);
+      } else if (tok.kind === "PUNCT" && tok.value === ";" && parenDepth === 0) {
+        break;
+      }
+      out.push(tok);
+    }
+    return out;
+  }
+
+  private collectUntilKeyword(stopWords: ReadonlySet<string>): SqlToken[] | undefined {
+    const out: SqlToken[] = [];
+    let parenDepth = 0;
+    let caseDepth = 0;
+    while (this.pos < this.n) {
+      const tok = this.peek();
+      if (!tok) break;
+      if (parenDepth === 0 && caseDepth === 0 && tok.kind === "WORD" && stopWords.has(tok.lower)) {
+        return out;
+      }
+      this.next();
+      if (tok.kind === "PUNCT" && tok.value === "(") parenDepth += 1;
+      else if (tok.kind === "PUNCT" && tok.value === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (parenDepth === 0 && tok.kind === "WORD" && tok.lower === "case") caseDepth += 1;
+      else if (parenDepth === 0 && tok.kind === "WORD" && tok.lower === "end" && caseDepth > 0) {
+        caseDepth -= 1;
+      }
+      out.push(tok);
+    }
+    return undefined;
+  }
+
+  parse(): void {
+    // 1. SQLite `CREATE [TEMP|TEMPORARY|OR REPLACE] TRIGGER ... [WHEN expr] BEGIN ... END`
+    if (this.atWord("create")) {
+      this.parseSqliteCreateTrigger();
+      return;
+    }
+
+    this.skipLabel();
+
+    // 2. PL/pgSQL or MySQL compound block (`[DECLARE ...] BEGIN ... END`)
+    if (this.atWord("declare") || this.atWord("begin")) {
+      this.parseBlock();
+      while (this.matchPunct(";")) {
+        // trailing semicolons
+      }
+      if (this.pos < this.n) {
+        this.wildcard = true;
+      }
+      return;
+    }
+
+    // 3. Single or multi-statement raw SQL / MySQL trigger body (e.g. `INSERT INTO ...` or `SET NEW.x = NOW()`)
+    const first = this.peek();
+    if (
+      first &&
+      first.kind === "WORD" &&
+      (TRIGGER_DML_STARTERS.has(first.lower) || first.lower === "set")
+    ) {
+      while (this.pos < this.n && !this.wildcard) {
+        while (this.matchPunct(";")) {
+          // skip empty
+        }
+        if (this.pos >= this.n) break;
+        const cur = this.peek();
+        if (cur?.kind !== "WORD") {
+          this.wildcard = true;
+          return;
+        }
+        if (cur.lower === "set") {
+          const stmtToks = this.collectUntilSemicolon();
+          const eqIdx = stmtToks.findIndex((t) => t.kind === "OP" && t.value === "=");
+          if (eqIdx !== -1) this.scanExprTokens(stmtToks.slice(eqIdx + 1));
+          continue;
+        }
+        if (TRIGGER_DML_STARTERS.has(cur.lower)) {
+          this.parseSqlTokens(this.collectUntilSemicolon(), false);
+          continue;
+        }
+        this.wildcard = true;
+        return;
+      }
+      return;
+    }
+
+    // Unrecognized trigger source (e.g. bare C function symbol like `tsvector_update_trigger`)
+    this.wildcard = true;
+  }
+
+  private parseSqliteCreateTrigger(): void {
+    this.next(); // CREATE
+    while (
+      this.matchWord("temp") ||
+      this.matchWord("temporary") ||
+      this.matchWord("or") ||
+      this.matchWord("replace")
+    ) {
+      // skip modifiers
+    }
+    if (!this.matchWord("trigger")) {
+      this.wildcard = true;
+      return;
+    }
+    // Scan trigger header until top-level BEGIN, capturing optional WHEN <expr>
+    let parenDepth = 0;
+    let inWhen = false;
+    const whenTokens: SqlToken[] = [];
+    let foundBegin = false;
+    while (this.pos < this.n) {
+      const tok = this.next();
+      if (!tok) break;
+      if (tok.kind === "PUNCT" && tok.value === "(") {
+        parenDepth += 1;
+        if (inWhen) whenTokens.push(tok);
+      } else if (tok.kind === "PUNCT" && tok.value === ")") {
+        parenDepth = Math.max(0, parenDepth - 1);
+        if (inWhen) whenTokens.push(tok);
+      } else if (parenDepth === 0 && tok.kind === "WORD" && tok.lower === "when" && !inWhen) {
+        inWhen = true;
+      } else if (parenDepth === 0 && tok.kind === "WORD" && tok.lower === "begin") {
+        foundBegin = true;
+        break;
+      } else if (inWhen) {
+        whenTokens.push(tok);
+      }
+    }
+    if (!foundBegin) {
+      this.wildcard = true;
+      return;
+    }
+    if (whenTokens.length > 0) {
+      this.scanExprTokens(whenTokens, true);
+    }
+    // Extract tokens inside SQLite BEGIN ... END (respecting nested CASE ... END)
+    const bodyTokens: SqlToken[] = [];
+    let caseDepth = 0;
+    let bodyParen = 0;
+    let closed = false;
+    while (this.pos < this.n) {
+      const tok = this.next();
+      if (!tok) break;
+      if (tok.kind === "PUNCT" && tok.value === "(") {
+        bodyParen += 1;
+      } else if (tok.kind === "PUNCT" && tok.value === ")") {
+        bodyParen = Math.max(0, bodyParen - 1);
+      } else if (bodyParen === 0 && tok.kind === "WORD" && tok.lower === "case") {
+        caseDepth += 1;
+      } else if (bodyParen === 0 && tok.kind === "WORD" && tok.lower === "end") {
+        if (caseDepth > 0) {
+          caseDepth -= 1;
+        } else {
+          closed = true;
+          break;
+        }
+      }
+      bodyTokens.push(tok);
+    }
+    if (!closed) {
+      this.wildcard = true;
+      return;
+    }
+    this.parseSqlTokens(bodyTokens, true);
+  }
+
+  private parseDeclareSection(): void {
+    this.next(); // DECLARE
+    while (this.pos < this.n && !this.wildcard) {
+      if (this.atWord("begin")) return;
+      const declTokens = this.collectUntilSemicolon();
+      if (declTokens.length === 0) continue;
+      // Check cursor query: `c CURSOR FOR SELECT ...`
+      const forIdx = declTokens.findIndex((t) => t.kind === "WORD" && t.lower === "for");
+      if (forIdx !== -1 && forIdx + 1 < declTokens.length) {
+        const afterFor = declTokens[forIdx + 1];
+        if (
+          afterFor &&
+          afterFor.kind === "WORD" &&
+          (afterFor.lower === "select" || afterFor.lower === "with" || afterFor.lower === "values")
+        ) {
+          this.parseSqlTokens(declTokens.slice(forIdx + 1), false);
+          continue;
+        }
+      }
+      // Check initializer expression after `:=`, `=`, or `DEFAULT`
+      for (let i = 0; i < declTokens.length; i++) {
+        const t = declTokens[i];
+        const nxt = declTokens[i + 1];
+        if (t?.kind === "OP" && t.value === ":" && nxt?.kind === "OP" && nxt.value === "=") {
+          this.scanExprTokens(declTokens.slice(i + 2));
+          break;
+        }
+        if (
+          (t?.kind === "OP" && t.value === "=") ||
+          (t?.kind === "WORD" && t.lower === "default")
+        ) {
+          this.scanExprTokens(declTokens.slice(i + 1));
+          break;
+        }
+      }
+    }
+  }
+
+  private parseBlock(): void {
+    if (this.atWord("declare")) {
+      this.parseDeclareSection();
+    }
+    if (!this.matchWord("begin")) {
+      this.wildcard = true;
+      return;
+    }
+    const stopSet = new Set(["end", "exception"]);
+    this.parseStmtList(stopSet);
+    if (this.matchWord("exception")) {
+      while (this.pos < this.n && !this.wildcard && !this.atWord("end")) {
+        if (!this.matchWord("when")) {
+          this.wildcard = true;
+          return;
+        }
+        const cond = this.collectUntilKeyword(new Set(["then"]));
+        if (cond === undefined || !this.matchWord("then")) {
+          this.wildcard = true;
+          return;
+        }
+        this.parseStmtList(new Set(["when", "end"]));
+      }
+    }
+    if (!this.matchWord("end")) {
+      this.wildcard = true;
+      return;
+    }
+    // Optional block label before `;`
+    const afterEnd = this.peek();
+    if (
+      afterEnd &&
+      (afterEnd.kind === "WORD" || afterEnd.kind === "QUOTED") &&
+      afterEnd.lower !== "if" &&
+      afterEnd.lower !== "loop" &&
+      afterEnd.lower !== "case"
+    ) {
+      this.next();
+    }
+    this.matchPunct(";");
+  }
+
+  private parseStmtList(stopWords: ReadonlySet<string>): void {
+    while (this.pos < this.n && !this.wildcard) {
+      while (this.matchPunct(";")) {
+        // skip empty statements
+      }
+      if (this.pos >= this.n) break;
+      const tok = this.peek();
+      if (!tok) break;
+      if (tok.kind === "WORD" && stopWords.has(tok.lower)) return;
+      this.parseBlockStmt();
+    }
+  }
+
+  private parseBlockStmt(): void {
+    this.skipLabel();
+    const tok = this.peek();
+    if (!tok) return;
+
+    if (tok.kind === "WORD") {
+      switch (tok.lower) {
+        case "declare":
+        case "begin":
+          this.parseBlock();
+          return;
+        case "if":
+          this.parseIfStmt();
+          return;
+        case "case":
+          this.parseCaseStmt();
+          return;
+        case "for":
+        case "foreach":
+          this.parseForLoop();
+          return;
+        case "while":
+          this.parseWhileLoop();
+          return;
+        case "loop":
+          this.parsePlainLoop();
+          return;
+        case "return":
+          this.parseReturnStmt();
+          return;
+        case "perform": {
+          this.next(); // PERFORM
+          const rest = this.collectUntilSemicolon();
+          const selectTok: SqlToken = { kind: "WORD", value: "SELECT", lower: "select" };
+          this.parseSqlTokens([selectTok, ...rest], false);
+          return;
+        }
+        case "raise": {
+          this.next(); // RAISE
+          const rest = this.collectUntilSemicolon();
+          let startIdx = 0;
+          const firstArg = rest[0];
+          if (firstArg && firstArg.kind === "WORD" && TRIGGER_RAISE_LEVELS.has(firstArg.lower)) {
+            startIdx = 1;
+          }
+          this.scanExprTokens(rest.slice(startIdx));
+          return;
+        }
+        case "null":
+          this.collectUntilSemicolon();
+          return;
+        case "exit":
+        case "continue": {
+          const rest = this.collectUntilSemicolon();
+          const whenIdx = rest.findIndex((t) => t.kind === "WORD" && t.lower === "when");
+          if (whenIdx !== -1) this.scanExprTokens(rest.slice(whenIdx + 1));
+          return;
+        }
+        case "assert": {
+          this.next();
+          this.scanExprTokens(this.collectUntilSemicolon());
+          return;
+        }
+        case "set": {
+          const stmtToks = this.collectUntilSemicolon();
+          const eqIdx = stmtToks.findIndex((t) => t.kind === "OP" && t.value === "=");
+          if (eqIdx !== -1) this.scanExprTokens(stmtToks.slice(eqIdx + 1));
+          return;
+        }
+        case "execute":
+        case "call":
+        case "open":
+        case "create":
+        case "alter":
+        case "drop":
+          this.wildcard = true;
+          this.collectUntilSemicolon();
+          return;
+        default:
+          if (TRIGGER_DML_STARTERS.has(tok.lower)) {
+            this.parseSqlTokens(this.collectUntilSemicolon(), false);
+            return;
+          }
+          break;
+      }
+    }
+
+    // PL/pgSQL variable/field assignment: `NEW.updated_at := expr;` or `NEW.x = expr;`
+    const stmtToks = this.collectUntilSemicolon();
+    if (this.tryParseAssignment(stmtToks)) return;
+    this.wildcard = true;
+  }
+
+  private tryParseAssignment(stmtToks: readonly SqlToken[]): boolean {
+    if (stmtToks.length < 3) return false;
+    const first = stmtToks[0];
+    if (!first || (first.kind !== "WORD" && first.kind !== "QUOTED")) return false;
+    let i = 1;
+    // Consume dotted/indexed LHS: `NEW.col`, `rec.a.b`, `arr[1]`
+    while (i < stmtToks.length) {
+      const cur = stmtToks[i];
+      if (!cur) break;
+      if (cur.kind === "PUNCT" && cur.value === ".") {
+        const fld = stmtToks[i + 1];
+        if (!fld || (fld.kind !== "WORD" && fld.kind !== "QUOTED")) return false;
+        i += 2;
+        continue;
+      }
+      if (cur.kind === "OP" && cur.value === "[") {
+        let depth = 1;
+        i += 1;
+        const idxExpr: SqlToken[] = [];
+        while (i < stmtToks.length && depth > 0) {
+          const t = stmtToks[i];
+          i += 1;
+          if (!t) break;
+          if (t.kind === "OP" && t.value === "[") depth += 1;
+          else if (t.kind === "OP" && t.value === "]") depth -= 1;
+          if (depth > 0) idxExpr.push(t);
+        }
+        this.scanExprTokens(idxExpr);
+        continue;
+      }
+      break;
+    }
+    const op0 = stmtToks[i];
+    const op1 = stmtToks[i + 1];
+    if (op0?.kind === "OP" && op0.value === ":" && op1?.kind === "OP" && op1.value === "=") {
+      this.scanExprTokens(stmtToks.slice(i + 2));
+      return true;
+    }
+    if (op0?.kind === "OP" && op0.value === "=") {
+      this.scanExprTokens(stmtToks.slice(i + 1));
+      return true;
+    }
+    return false;
+  }
+
+  private parseReturnStmt(): void {
+    this.next(); // RETURN
+    const rest = this.collectUntilSemicolon();
+    if (rest.length === 0) return;
+    if (rest[0]?.kind === "WORD" && rest[0].lower === "query") {
+      const sub = rest.slice(1);
+      if (sub.length === 0 || (sub[0]?.kind === "WORD" && sub[0].lower === "execute")) {
+        this.wildcard = true;
+        return;
+      }
+      this.parseSqlTokens(sub, false);
+      return;
+    }
+    const exprStart = rest[0]?.kind === "WORD" && rest[0].lower === "next" ? 1 : 0;
+    this.scanExprTokens(rest.slice(exprStart));
+  }
+
+  private parseIfStmt(): void {
+    this.next(); // IF
+    const cond = this.collectUntilKeyword(new Set(["then"]));
+    if (cond === undefined || !this.matchWord("then")) {
+      this.wildcard = true;
+      return;
+    }
+    this.scanExprTokens(cond);
+    const branchStop = new Set(["elsif", "elseif", "else", "end"]);
+    this.parseStmtList(branchStop);
+    while (this.atWord("elsif") || this.atWord("elseif")) {
+      this.next();
+      const elifCond = this.collectUntilKeyword(new Set(["then"]));
+      if (elifCond === undefined || !this.matchWord("then")) {
+        this.wildcard = true;
+        return;
+      }
+      this.scanExprTokens(elifCond);
+      this.parseStmtList(branchStop);
+    }
+    if (this.matchWord("else")) {
+      this.parseStmtList(new Set(["end"]));
+    }
+    if (!this.matchWord("end") || !this.matchWord("if")) {
+      this.wildcard = true;
+      return;
+    }
+    this.matchPunct(";");
+  }
+
+  private parseCaseStmt(): void {
+    this.next(); // CASE
+    const header = this.collectUntilKeyword(new Set(["when"]));
+    if (header === undefined) {
+      this.wildcard = true;
+      return;
+    }
+    if (header.length > 0) this.scanExprTokens(header);
+    while (this.matchWord("when")) {
+      const whenExpr = this.collectUntilKeyword(new Set(["then"]));
+      if (whenExpr === undefined || !this.matchWord("then")) {
+        this.wildcard = true;
+        return;
+      }
+      this.scanExprTokens(whenExpr);
+      this.parseStmtList(new Set(["when", "else", "end"]));
+    }
+    if (this.matchWord("else")) {
+      this.parseStmtList(new Set(["end"]));
+    }
+    if (!this.matchWord("end") || !this.matchWord("case")) {
+      this.wildcard = true;
+      return;
+    }
+    this.matchPunct(";");
+  }
+
+  private parseForLoop(): void {
+    this.next(); // FOR / FOREACH
+    const header = this.collectUntilKeyword(new Set(["loop"]));
+    if (header === undefined || !this.matchWord("loop")) {
+      this.wildcard = true;
+      return;
+    }
+    const inIdx = header.findIndex((t) => t.kind === "WORD" && t.lower === "in");
+    if (inIdx !== -1) {
+      let querySlice = header.slice(inIdx + 1);
+      if (querySlice[0]?.kind === "WORD" && querySlice[0].lower === "reverse") {
+        querySlice = querySlice.slice(1);
+      }
+      const firstQ = querySlice[0];
+      if (firstQ && firstQ.kind === "WORD" && firstQ.lower === "execute") {
+        this.wildcard = true;
+      } else if (firstQ && firstQ.kind === "WORD" && TRIGGER_DML_STARTERS.has(firstQ.lower)) {
+        this.parseSqlTokens(querySlice, false);
+      } else {
+        this.scanExprTokens(querySlice);
+      }
+    }
+    this.parseStmtList(new Set(["end"]));
+    if (!this.matchWord("end") || !this.matchWord("loop")) {
+      this.wildcard = true;
+      return;
+    }
+    const lbl = this.peek();
+    if (lbl && (lbl.kind === "WORD" || lbl.kind === "QUOTED")) this.next();
+    this.matchPunct(";");
+  }
+
+  private parseWhileLoop(): void {
+    this.next(); // WHILE
+    const cond = this.collectUntilKeyword(new Set(["loop"]));
+    if (cond === undefined || !this.matchWord("loop")) {
+      this.wildcard = true;
+      return;
+    }
+    this.scanExprTokens(cond);
+    this.parseStmtList(new Set(["end"]));
+    if (!this.matchWord("end") || !this.matchWord("loop")) {
+      this.wildcard = true;
+      return;
+    }
+    const lbl = this.peek();
+    if (lbl && (lbl.kind === "WORD" || lbl.kind === "QUOTED")) this.next();
+    this.matchPunct(";");
+  }
+
+  private parsePlainLoop(): void {
+    this.next(); // LOOP
+    this.parseStmtList(new Set(["end"]));
+    if (!this.matchWord("end") || !this.matchWord("loop")) {
+      this.wildcard = true;
+      return;
+    }
+    const lbl = this.peek();
+    if (lbl && (lbl.kind === "WORD" || lbl.kind === "QUOTED")) this.next();
+    this.matchPunct(";");
+  }
+}
+
+export function parseTriggerBody(prosrc: string): ParsedTriggerBody {
+  if (typeof prosrc !== "string" || prosrc.trim() === "") {
+    return { reads: [], writes: [], wildcard: true };
+  }
+  let tokens: SqlToken[];
+  try {
+    tokens = tokenizeSql(prosrc);
+  } catch (err) {
+    if (err instanceof SqlLexError) {
+      return { reads: [], writes: [], wildcard: true };
+    }
+    throw err;
+  }
+  if (tokens.length === 0) {
+    return { reads: [], writes: [], wildcard: true };
+  }
+  const parser = new TriggerBodyParser(tokens);
+  parser.parse();
+  if (parser.wildcard) {
+    return { reads: ["*"], writes: ["*"], wildcard: true };
+  }
+  return {
+    reads: [...parser.reads].sort(),
+    writes: [...parser.writes].sort(),
+    wildcard: false,
+  };
+}
+
 /**
  * Pure model of SQL view, trigger, and FK cascade/SET NULL/SET DEFAULT/parent dependencies.
  * Used for PostgreSQL, SQLite, and MySQL catalog expansion.
@@ -2036,7 +2830,9 @@ const FK_CHILD_MUTATING_RULES = new Set(["CASCADE", "SET NULL", "SET DEFAULT"]);
 export class PgCatalogMetadata {
   readonly viewDeps = new Map<string, Set<string>>();
   readonly triggerTables = new Map<string, Set<string>>();
+  readonly triggerReadTables = new Map<string, Set<string>>();
   readonly fkCascadeChildren = new Map<string, Set<string>>();
+  readonly fkAllChildren = new Map<string, Set<string>>();
   readonly fkParents = new Map<string, Set<string>>();
   incomplete = false;
 
@@ -2050,13 +2846,37 @@ export class PgCatalogMetadata {
   addTriggerRow(schema: string, tableName: string, prosrc: string): void {
     const tkey = normalizeTableName([schema, tableName]);
     if (!tkey) return;
-    if (prosrc.trim().length > 0) {
+    const parsed = parseTriggerBody(prosrc);
+    if (parsed.wildcard) {
       let targets = this.triggerTables.get(tkey);
       if (!targets) {
         targets = new Set<string>();
         this.triggerTables.set(tkey, targets);
       }
       targets.add("*");
+      let reads = this.triggerReadTables.get(tkey);
+      if (!reads) {
+        reads = new Set<string>();
+        this.triggerReadTables.set(tkey, reads);
+      }
+      reads.add("*");
+      return;
+    }
+    if (parsed.writes.length > 0) {
+      let targets = this.triggerTables.get(tkey);
+      if (!targets) {
+        targets = new Set<string>();
+        this.triggerTables.set(tkey, targets);
+      }
+      for (const w of parsed.writes) targets.add(w);
+    }
+    if (parsed.reads.length > 0) {
+      let reads = this.triggerReadTables.get(tkey);
+      if (!reads) {
+        reads = new Set<string>();
+        this.triggerReadTables.set(tkey, reads);
+      }
+      for (const r of parsed.reads) reads.add(r);
     }
   }
 
@@ -2077,6 +2897,12 @@ export class PgCatalogMetadata {
       this.fkParents.set(child, parents);
     }
     parents.add(parent);
+    let allChildren = this.fkAllChildren.get(parent);
+    if (!allChildren) {
+      allChildren = new Set<string>();
+      this.fkAllChildren.set(parent, allChildren);
+    }
+    allChildren.add(child);
     if (
       FK_CHILD_MUTATING_RULES.has(updateRule.toUpperCase()) ||
       FK_CHILD_MUTATING_RULES.has(deleteRule.toUpperCase())
@@ -2154,6 +2980,19 @@ export class PgCatalogMetadata {
         }
       }
 
+      const trigReads = this.triggerReadTables.get(t);
+      if (trigReads) {
+        for (const r of trigReads) {
+          if (r === "*") {
+            wildcard = true;
+          } else {
+            const expR = this.expandReads([r]);
+            if (expR.wildcard) wildcard = true;
+            else for (const rt of expR.tables) extraReads.add(rt);
+          }
+        }
+      }
+
       const cascadeChildren = this.fkCascadeChildren.get(t);
       if (cascadeChildren) {
         for (const child of cascadeChildren) {
@@ -2180,6 +3019,99 @@ export class PgCatalogMetadata {
       writes: wildcard ? ["*"] : [...expandedWrites].sort(),
       extraReads: wildcard ? ["*"] : [...extraReads].sort(),
       wildcard,
+    };
+  }
+
+  /**
+   * Expand a TRUNCATE (plain or CASCADE) against catalog metadata.
+   * For CASCADE, recursively follows ALL foreign-key child references (regardless of
+   * ON DELETE rule, matching PostgreSQL TRUNCATE ... CASCADE semantics) and inspects
+   * triggers on every affected table. Emits wildcard '*' ONLY when catalog metadata is
+   * incomplete or a trigger target itself is '*'.
+   */
+  expandTruncate(
+    tables: readonly string[],
+    cascade: boolean,
+  ): {
+    resetTables: string[];
+    writes: string[];
+    extraReads: string[];
+    wildcard: boolean;
+  } {
+    const baseTables = [...new Set(tables)].sort();
+    if (this.incomplete) {
+      return {
+        resetTables: baseTables,
+        writes: ["*"],
+        extraReads: ["*"],
+        wildcard: true,
+      };
+    }
+
+    const truncated = new Set<string>();
+    const queue = [...baseTables];
+    while (queue.length > 0) {
+      const t = queue.pop();
+      if (!t || truncated.has(t)) continue;
+      truncated.add(t);
+      if (cascade) {
+        const children = this.fkAllChildren.get(t);
+        if (children) {
+          for (const child of children) {
+            if (!truncated.has(child)) queue.push(child);
+          }
+        }
+      }
+    }
+
+    const trigWrites = new Set<string>();
+    const trigReads = new Set<string>();
+    let wildcard = false;
+    for (const t of truncated) {
+      const tw = this.triggerTables.get(t);
+      if (tw) {
+        for (const target of tw) {
+          if (target === "*") wildcard = true;
+          else trigWrites.add(target);
+        }
+      }
+      const tr = this.triggerReadTables.get(t);
+      if (tr) {
+        for (const r of tr) {
+          if (r === "*") wildcard = true;
+          else trigReads.add(r);
+        }
+      }
+    }
+
+    const resetTables = [...truncated].sort();
+    if (wildcard) {
+      return { resetTables, writes: ["*"], extraReads: ["*"], wildcard: true };
+    }
+
+    const finalWrites = new Set<string>();
+    const finalReads = new Set<string>();
+    if (trigWrites.size > 0) {
+      const expW = this.expandWrites([...trigWrites]);
+      if (expW.wildcard) {
+        return { resetTables, writes: ["*"], extraReads: ["*"], wildcard: true };
+      }
+      for (const w of expW.writes) finalWrites.add(w);
+      for (const r of expW.extraReads) finalReads.add(r);
+    }
+    if (trigReads.size > 0) {
+      const expR = this.expandReads([...trigReads]);
+      if (expR.wildcard) {
+        return { resetTables, writes: ["*"], extraReads: ["*"], wildcard: true };
+      }
+      for (const r of expR.tables) finalReads.add(r);
+    }
+
+    return {
+      resetTables,
+      writes: [...finalWrites].sort(),
+      extraReads: [...finalReads].sort(),
+      wildcard: false,
     };
   }
 }

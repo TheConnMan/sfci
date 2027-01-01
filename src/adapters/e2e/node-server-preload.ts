@@ -925,8 +925,9 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       markBucketUnskippable(currentTargetBucket().bucket, kind);
     },
     onEnvRead(prop, strVal) {
-      const { bucket } = currentTargetBucket();
       if (isSecretEnvKey(prop)) {
+        if (!mapper.isDirectRepoCodeCaller()) return;
+        const { bucket } = currentTargetBucket();
         const decision = secretProvenance.classifySecretRead(
           prop,
           strVal,
@@ -936,7 +937,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
         if (decision === "hmac_tracked") bucket.envKeys.add(prop);
         else if (decision === "unskippable") markBucketUnskippable(bucket, "secret-env");
       } else {
-        bucket.envKeys.add(prop);
+        currentTargetBucket().bucket.envKeys.add(prop);
       }
     },
     onEnvWrite(prop, val) {

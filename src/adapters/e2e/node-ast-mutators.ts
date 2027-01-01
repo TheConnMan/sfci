@@ -40,6 +40,81 @@ const OBJECT_MUTATOR_STATICS = new Set([
 
 const REFLECT_MUTATOR_STATICS = new Set(["set", "deleteProperty", "defineProperty"]);
 
+const PURE_GLOBAL_FUNCS = new Set([
+  "String",
+  "Number",
+  "Boolean",
+  "BigInt",
+  "Symbol",
+  "parseInt",
+  "parseFloat",
+  "isNaN",
+  "isFinite",
+  "encodeURI",
+  "encodeURIComponent",
+  "decodeURI",
+  "decodeURIComponent",
+  "structuredClone",
+]);
+
+const PURE_STATIC_METHODS: Readonly<Record<string, ReadonlySet<string>>> = {
+  JSON: new Set(["stringify", "parse"]),
+  Object: new Set([
+    "keys",
+    "values",
+    "entries",
+    "hasOwn",
+    "getOwnPropertyNames",
+    "getOwnPropertySymbols",
+    "getOwnPropertyDescriptor",
+    "getOwnPropertyDescriptors",
+    "getPrototypeOf",
+    "is",
+    "isFrozen",
+    "isSealed",
+    "isExtensible",
+    "fromEntries",
+  ]),
+  Array: new Set(["isArray"]),
+  Reflect: new Set([
+    "get",
+    "has",
+    "ownKeys",
+    "getOwnPropertyDescriptor",
+    "getPrototypeOf",
+    "isExtensible",
+  ]),
+  Buffer: new Set(["from", "isBuffer", "byteLength"]),
+  Promise: new Set(["resolve"]),
+};
+
+const PURE_STATIC_NAMESPACES = new Set(["Math", "Number", "console"]);
+
+const READONLY_LOOKUP_METHODS = new Set(["get", "has", "includes", "indexOf", "lastIndexOf", "at"]);
+
+const ITERATION_CALLBACK_METHODS = new Set([
+  "forEach",
+  "map",
+  "filter",
+  "find",
+  "findIndex",
+  "some",
+  "every",
+  "flatMap",
+]);
+
+const HTTP_RESPONSE_NAMES = new Set(["res", "reply", "response"]);
+const HTTP_RESPONSE_SINK_METHODS = new Set([
+  "end",
+  "write",
+  "send",
+  "json",
+  "status",
+  "setHeader",
+  "appendHeader",
+  "writeHead",
+]);
+
 const SKIP_AST_KEYS = new Set([
   "start",
   "end",
@@ -54,6 +129,18 @@ const SKIP_AST_KEYS = new Set([
 export interface StateTarget {
   readonly moduleSpec: string;
   readonly binding: string;
+}
+
+interface DeferredGetterRef {
+  readonly source: string;
+  readonly calleeName: string;
+}
+
+interface DeferredCallArgMutation {
+  readonly source: string;
+  readonly calleeName: string;
+  readonly argIdx: number;
+  readonly targets: readonly StateTarget[];
 }
 
 export interface StateSpanRange {
@@ -78,6 +165,10 @@ export interface AnalyzedModuleAst {
   readonly topLevelValueImports: readonly string[];
   readonly symbolValueImports: ReadonlyMap<string, readonly string[]>;
   readonly staticImports: readonly string[];
+  /** Cross-file interprocedural summaries for imported getters and helper parameter mutations. */
+  readonly analyzedFunctions: ReadonlySet<string>;
+  readonly getterReturns: ReadonlyMap<string, readonly { stateKey: string; modTarget: string }[]>;
+  readonly mutatedParamIndices: ReadonlyMap<string, ReadonlySet<number>>;
 }
 
 function readString(obj: Record<string, unknown>, key: string): string | undefined {
@@ -145,35 +236,156 @@ function collectPatternIdentifiers(node: unknown, out: Set<string>): void {
   }
 }
 
-function rootIdentifierOfExpr(
-  node: unknown,
-): { kind: "id"; name: string } | { kind: "this" } | undefined {
-  let cur: unknown = node;
+function unwrapExpr(node: unknown): unknown {
+  let cur = node;
   while (isRecord(cur)) {
     const t = cur["type"];
-    if (t === "Identifier") {
-      const name = readString(cur, "name");
-      return name ? { kind: "id", name } : undefined;
-    }
-    if (t === "ThisExpression") {
-      return { kind: "this" };
-    }
-    if (t === "MemberExpression" || t === "ChainExpression") {
-      cur = t === "ChainExpression" ? cur["expression"] : cur["object"];
-      continue;
-    }
     if (
       t === "TSAsExpression" ||
       t === "TSNonNullExpression" ||
       t === "TSSatisfiesExpression" ||
-      t === "ParenthesizedExpression"
+      t === "ParenthesizedExpression" ||
+      t === "ChainExpression"
     ) {
       cur = cur["expression"];
       continue;
     }
+    if (t === "AwaitExpression") {
+      cur = cur["argument"];
+      continue;
+    }
     break;
   }
-  return undefined;
+  return cur;
+}
+
+function getStaticMemberProp(memberNode: Record<string, unknown>): string | undefined {
+  if (memberNode["computed"] === true) {
+    const prop = memberNode["property"];
+    if (isRecord(prop) && prop["type"] === "Literal") {
+      const v = prop["value"];
+      if (typeof v === "string" || typeof v === "number") return String(v);
+    }
+    return undefined;
+  }
+  return getPropertyKeyName(memberNode["property"]);
+}
+
+const PRIMITIVE_RETURNING_FUNCS = new Set([
+  "String",
+  "Number",
+  "Boolean",
+  "BigInt",
+  "Symbol",
+  "parseInt",
+  "parseFloat",
+  "isNaN",
+  "isFinite",
+  "encodeURI",
+  "encodeURIComponent",
+  "decodeURI",
+  "decodeURIComponent",
+]);
+
+function isImmutablePrimitiveExpr(
+  node: unknown,
+  nodeBuiltinImports?: ReadonlySet<string>,
+): boolean {
+  const unwrapped = unwrapExpr(node);
+  if (!isRecord(unwrapped)) return false;
+  const t = unwrapped["type"];
+  if (t === "Literal" || t === "TemplateLiteral") return true;
+  if (t === "Identifier" && unwrapped["name"] === "undefined") return true;
+  if (t === "UnaryExpression") {
+    const op = readString(unwrapped, "operator");
+    return op === "-" || op === "+" || op === "!" || op === "~" || op === "typeof" || op === "void";
+  }
+  if (t === "BinaryExpression") return true;
+  if (t === "ConditionalExpression") {
+    return (
+      isImmutablePrimitiveExpr(unwrapped["consequent"], nodeBuiltinImports) &&
+      isImmutablePrimitiveExpr(unwrapped["alternate"], nodeBuiltinImports)
+    );
+  }
+  if (t === "LogicalExpression") {
+    return (
+      isImmutablePrimitiveExpr(unwrapped["left"], nodeBuiltinImports) &&
+      isImmutablePrimitiveExpr(unwrapped["right"], nodeBuiltinImports)
+    );
+  }
+  if (t === "CallExpression") {
+    const callee = unwrapExpr(unwrapped["callee"]);
+    if (isRecord(callee) && callee["type"] === "Identifier") {
+      const name = readString(callee, "name");
+      if (name && PRIMITIVE_RETURNING_FUNCS.has(name)) return true;
+    }
+    if (isRecord(callee) && callee["type"] === "MemberExpression") {
+      const objName = getIdentifierName(unwrapExpr(callee["object"]));
+      const propName = getStaticMemberProp(callee);
+      if (objName === "JSON" && propName === "stringify") return true;
+      if (objName === "Math" || objName === "Number") return true;
+      if (objName === "Date" && propName === "now") return true;
+      if (objName === "process" && propName === "cwd") return true;
+      if (objName && nodeBuiltinImports?.has(objName)) {
+        if (
+          propName === "join" ||
+          propName === "resolve" ||
+          propName === "dirname" ||
+          propName === "basename" ||
+          propName === "extname" ||
+          propName === "relative" ||
+          propName === "normalize" ||
+          propName === "tmpdir"
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isArg0OnlyMutatorStatic(callee: unknown, locals: ReadonlySet<string>): boolean {
+  const c = unwrapExpr(callee);
+  if (!isRecord(c) || c["type"] !== "MemberExpression") return false;
+  const objName = getIdentifierName(unwrapExpr(c["object"]));
+  const propName = getStaticMemberProp(c);
+  if (!objName || !propName || locals.has(objName)) return false;
+  if (objName === "Object" && OBJECT_MUTATOR_STATICS.has(propName)) return true;
+  if (objName === "Reflect" && REFLECT_MUTATOR_STATICS.has(propName)) return true;
+  return false;
+}
+
+function isPureReadonlyCall(
+  callee: unknown,
+  locals: ReadonlySet<string>,
+  argCount: number,
+  stateAliasLocals?: ReadonlySet<string>,
+): boolean {
+  const c = unwrapExpr(callee);
+  if (!isRecord(c)) return false;
+  if (c["type"] === "Identifier") {
+    const name = readString(c, "name");
+    return name !== undefined && !locals.has(name) && PURE_GLOBAL_FUNCS.has(name);
+  }
+  if (c["type"] === "MemberExpression") {
+    const objName = getIdentifierName(unwrapExpr(c["object"]));
+    const propName = getStaticMemberProp(c);
+    if (!objName || !propName) return false;
+    if (!locals.has(objName)) {
+      if (PURE_STATIC_NAMESPACES.has(objName)) return true;
+      const methods = PURE_STATIC_METHODS[objName];
+      if (methods?.has(propName)) return true;
+      if (objName === "Array" && propName === "from" && argCount <= 1) return true;
+    } else if (
+      HTTP_RESPONSE_NAMES.has(objName) &&
+      HTTP_RESPONSE_SINK_METHODS.has(propName) &&
+      !stateAliasLocals?.has(objName)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function collectLocalDecls(node: unknown, locals: Set<string>): void {
@@ -224,6 +436,8 @@ interface RawStateRange {
   start: number;
   end: number;
   targets: StateTarget[];
+  deferredGetters?: DeferredGetterRef[] | undefined;
+  deferredCallArgs?: DeferredCallArgMutation[] | undefined;
 }
 
 interface RawAnalysis {
@@ -236,6 +450,40 @@ interface RawAnalysis {
   topLevelValueImports: Set<string>;
   symbolValueImports: Map<string, Set<string>>;
   staticImports: string[];
+  analyzedFunctions: Set<string>;
+  getterReturns: Map<string, StateTarget[]>;
+  mutatedParamIndices: Map<string, Set<number>>;
+  deferredGetterMutations: Map<string, DeferredGetterRef[]>;
+  deferredCallArgMutations: Map<string, DeferredCallArgMutation[]>;
+}
+
+interface ExprResolution {
+  targets: StateTarget[];
+  paramIndices: Set<number>;
+  nsSource?: string | undefined;
+  deferredGetters: DeferredGetterRef[];
+}
+
+function mergeUniqueTargets(dest: StateTarget[], src: readonly StateTarget[]): boolean {
+  let changed = false;
+  for (const t of src) {
+    if (!dest.some((e) => e.moduleSpec === t.moduleSpec && e.binding === t.binding)) {
+      dest.push(t);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function mergeUniqueGetters(dest: DeferredGetterRef[], src: readonly DeferredGetterRef[]): boolean {
+  let changed = false;
+  for (const g of src) {
+    if (!dest.some((e) => e.source === g.source && e.calleeName === g.calleeName)) {
+      dest.push(g);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
@@ -248,6 +496,11 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
   const topLevelValueImports = new Set<string>();
   const symbolValueImports = new Map<string, Set<string>>();
   const staticImportSet = new Set<string>();
+  const analyzedFunctions = new Set<string>();
+  const getterReturns = new Map<string, StateTarget[]>();
+  const mutatedParamIndices = new Map<string, Set<number>>();
+  const deferredGetterMutations = new Map<string, DeferredGetterRef[]>();
+  const deferredCallArgMutations = new Map<string, DeferredCallArgMutation[]>();
 
   if (!isRecord(program) || !Array.isArray(program["body"])) {
     return {
@@ -260,12 +513,27 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       topLevelValueImports,
       symbolValueImports,
       staticImports: [],
+      analyzedFunctions,
+      getterReturns,
+      mutatedParamIndices,
+      deferredGetterMutations,
+      deferredCallArgMutations,
     };
   }
 
   const moduleBindings = new Set<string>();
-  const importBindings = new Map<string, { source: string; importedName: string }>();
+  const localFunctionBindings = new Set<string>();
+  const immutablePrimitiveBindings = new Set<string>();
+  const nodeBuiltinImports = new Set<string>();
+  const importBindings = new Map<
+    string,
+    { source: string; importedName: string; isNamespace: boolean }
+  >();
   const localExportAliases = new Map<string, Set<string>>();
+  const localFunctions = new Map<
+    string,
+    { fnNode: Record<string, unknown>; thisBinding: string | undefined }
+  >();
 
   const addExportAlias = (localName: string, exportedName: string): void => {
     if (localName === exportedName) return;
@@ -275,6 +543,55 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       localExportAliases.set(localName, set);
     }
     set.add(exportedName);
+  };
+
+  const registerLocalFunc = (
+    name: string,
+    fnNode: Record<string, unknown>,
+    thisBinding: string | undefined,
+  ): void => {
+    localFunctions.set(name, { fnNode, thisBinding });
+    analyzedFunctions.add(name);
+    const aliases = localExportAliases.get(name);
+    if (aliases) {
+      for (const a of aliases) analyzedFunctions.add(a);
+    }
+  };
+
+  const registerClassMethods = (clsNode: Record<string, unknown>, isDefault: boolean): void => {
+    const className = getIdentifierName(clsNode["id"]) ?? (isDefault ? "default" : undefined);
+    const thisKey = className ?? "*";
+    const bodyNode = clsNode["body"];
+    const members = isRecord(bodyNode) && Array.isArray(bodyNode["body"]) ? bodyNode["body"] : [];
+    for (const member of members) {
+      if (!isRecord(member)) continue;
+      if (
+        (member["type"] === "MethodDefinition" || member["type"] === "PropertyDefinition") &&
+        isRecord(member["value"]) &&
+        isFunctionLike(member["value"])
+      ) {
+        const mname = getPropertyKeyName(member["key"]);
+        if (!mname) continue;
+        const tb =
+          member["type"] === "MethodDefinition" && mname === "constructor" ? undefined : thisKey;
+        if (className) registerLocalFunc(`${className}.${mname}`, member["value"], tb);
+      }
+    }
+  };
+
+  const registerObjectSingletonMethods = (
+    objName: string | undefined,
+    objNode: Record<string, unknown>,
+  ): void => {
+    if (!Array.isArray(objNode["properties"])) return;
+    const thisKey = objName ?? "*";
+    for (const prop of objNode["properties"]) {
+      if (!isRecord(prop) || prop["type"] !== "Property") continue;
+      if (!isRecord(prop["value"]) || !isFunctionLike(prop["value"])) continue;
+      const mname = getPropertyKeyName(prop["key"]);
+      if (!mname) continue;
+      if (objName) registerLocalFunc(`${objName}.${mname}`, prop["value"], thisKey);
+    }
   };
 
   for (const rawItem of program["body"]) {
@@ -289,14 +606,17 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
             const localName = getIdentifierName(spec["local"]);
             if (!localName) continue;
             let importedName = localName;
+            let isNamespace = false;
             if (spec["type"] === "ImportDefaultSpecifier") {
               importedName = "default";
             } else if (spec["type"] === "ImportNamespaceSpecifier") {
               importedName = "*";
+              isNamespace = true;
             } else if (spec["type"] === "ImportSpecifier") {
               importedName = getPropertyKeyName(spec["imported"]) ?? localName;
             }
-            importBindings.set(localName, { source: src, importedName });
+            importBindings.set(localName, { source: src, importedName, isNamespace });
+            if (src.startsWith("node:")) nodeBuiltinImports.add(localName);
           }
         }
       }
@@ -324,12 +644,12 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
         if (loc && exp) addExportAlias(loc, exp);
       }
     }
+    const isDefault = rawItem["type"] === "ExportDefaultDeclaration";
     const decl =
-      rawItem["type"] === "ExportNamedDeclaration" || rawItem["type"] === "ExportDefaultDeclaration"
-        ? rawItem["declaration"]
-        : rawItem;
+      rawItem["type"] === "ExportNamedDeclaration" || isDefault ? rawItem["declaration"] : rawItem;
     if (!isRecord(decl)) continue;
     if (decl["type"] === "VariableDeclaration" && Array.isArray(decl["declarations"])) {
+      const isConst = decl["kind"] === "const";
       for (const d of decl["declarations"]) {
         if (!isRecord(d)) continue;
         const reqSpec = readRequireSpecifier(d["init"]);
@@ -338,15 +658,52 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
           const reqIds = new Set<string>();
           collectPatternIdentifiers(d["id"], reqIds);
           for (const id of reqIds) {
-            importBindings.set(id, { source: reqSpec, importedName: id });
+            importBindings.set(id, { source: reqSpec, importedName: id, isNamespace: false });
+            if (reqSpec.startsWith("node:")) nodeBuiltinImports.add(id);
           }
         } else {
           collectPatternIdentifiers(d["id"], moduleBindings);
+          const idName = getIdentifierName(d["id"]);
+          if (idName) {
+            if (isRecord(d["init"]) && isFunctionLike(d["init"])) {
+              if (isConst) localFunctionBindings.add(idName);
+              registerLocalFunc(idName, d["init"], undefined);
+            } else if (isConst && isImmutablePrimitiveExpr(d["init"], nodeBuiltinImports)) {
+              immutablePrimitiveBindings.add(idName);
+            } else if (isRecord(d["init"]) && d["init"]["type"] === "ObjectExpression") {
+              registerObjectSingletonMethods(idName, d["init"]);
+            }
+          }
         }
       }
-    } else if (decl["type"] === "ClassDeclaration" || decl["type"] === "FunctionDeclaration") {
+    } else if (decl["type"] === "FunctionDeclaration") {
+      const name = getIdentifierName(decl["id"]) ?? (isDefault ? "default" : undefined);
+      if (name) {
+        moduleBindings.add(name);
+        localFunctionBindings.add(name);
+        registerLocalFunc(name, decl, undefined);
+      }
+    } else if (
+      decl["type"] === "ClassDeclaration" ||
+      (isDefault && decl["type"] === "ClassExpression")
+    ) {
       const name = getIdentifierName(decl["id"]);
-      if (name) moduleBindings.add(name);
+      if (name) {
+        moduleBindings.add(name);
+        localFunctionBindings.add(name);
+      }
+      registerClassMethods(decl, isDefault);
+    } else if (isDefault && isFunctionLike(decl)) {
+      registerLocalFunc("default", decl, undefined);
+    } else if (isDefault && decl["type"] === "ObjectExpression") {
+      registerObjectSingletonMethods("default", decl);
+    }
+  }
+
+  // Propagate export aliases into analyzedFunctions
+  for (const [loc, aliases] of localExportAliases.entries()) {
+    if (analyzedFunctions.has(loc)) {
+      for (const a of aliases) analyzedFunctions.add(a);
     }
   }
 
@@ -359,6 +716,32 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       out.push({ moduleSpec: relPath, binding: alias });
     }
     return out;
+  };
+
+  const isNodeBuiltinCall = (callee: unknown, locals: ReadonlySet<string>): boolean => {
+    const c = unwrapExpr(callee);
+    if (!isRecord(c)) return false;
+    if (c["type"] === "Identifier") {
+      const name = readString(c, "name");
+      return name !== undefined && !locals.has(name) && nodeBuiltinImports.has(name);
+    }
+    if (c["type"] === "MemberExpression") {
+      const objName = getIdentifierName(unwrapExpr(c["object"]));
+      return objName !== undefined && !locals.has(objName) && nodeBuiltinImports.has(objName);
+    }
+    return false;
+  };
+
+  const isMutableArgTarget = (target: StateTarget): boolean => {
+    if (target.moduleSpec === relPath) {
+      if (
+        localFunctionBindings.has(target.binding) ||
+        immutablePrimitiveBindings.has(target.binding)
+      ) {
+        return false;
+      }
+    }
+    return true;
   };
 
   const recordMutation = (symbol: string, target: StateTarget): void => {
@@ -376,6 +759,24 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       mutatorTargets.set(symbol, list);
     }
     for (const t of expandTargetAliases(target)) list.push(t);
+  };
+
+  const recordDeferredGetterMutation = (symbol: string, ref: DeferredGetterRef): void => {
+    let list = deferredGetterMutations.get(symbol);
+    if (!list) {
+      list = [];
+      deferredGetterMutations.set(symbol, list);
+    }
+    list.push(ref);
+  };
+
+  const recordDeferredCallArgMutation = (symbol: string, item: DeferredCallArgMutation): void => {
+    let list = deferredCallArgMutations.get(symbol);
+    if (!list) {
+      list = [];
+      deferredCallArgMutations.set(symbol, list);
+    }
+    list.push(item);
   };
 
   const recordReadTarget = (symbol: string, target: StateTarget): void => {
@@ -398,37 +799,654 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     }
   };
 
-  const resolveRootTarget = (
-    root: { kind: "id"; name: string } | { kind: "this" } | undefined,
-    locals: ReadonlySet<string>,
+  interface FunctionAliasEnv {
+    locals: Set<string>;
+    localAliases: Map<string, StateTarget[]>;
+    localParamAliases: Map<string, Set<number>>;
+    localNsAliases: Map<string, string>;
+    localDeferredGetters: Map<string, DeferredGetterRef[]>;
+    resolveExpr: (node: unknown, includeContainers?: boolean) => ExprResolution;
+  }
+
+  const buildFunctionAliasEnv = (
+    fnNode: Record<string, unknown>,
     thisBinding: string | undefined,
-  ): StateTarget | undefined => {
-    if (!root) return undefined;
-    if (root.kind === "this") {
-      return thisBinding !== undefined ? { moduleSpec: relPath, binding: thisBinding } : undefined;
+    inheritedLocals: ReadonlySet<string>,
+    inheritedAliases?: ReadonlyMap<string, StateTarget[]>,
+    inheritedNsAliases?: ReadonlyMap<string, string>,
+    inheritedDeferredGetters?: ReadonlyMap<string, DeferredGetterRef[]>,
+    extraParamAliasTargets?: readonly StateTarget[],
+  ): FunctionAliasEnv => {
+    const locals = new Set<string>(inheritedLocals);
+    const localAliases = new Map<string, StateTarget[]>();
+    const localParamAliases = new Map<string, Set<number>>();
+    const localNsAliases = new Map<string, string>();
+    const localDeferredGetters = new Map<string, DeferredGetterRef[]>();
+
+    if (inheritedAliases) {
+      for (const [k, v] of inheritedAliases.entries()) localAliases.set(k, [...v]);
     }
-    if (locals.has(root.name)) return undefined;
-    if (root.name === "globalThis" || root.name === "global") {
-      return { moduleSpec: "__global__", binding: "*" };
+    if (inheritedNsAliases) {
+      for (const [k, v] of inheritedNsAliases.entries()) localNsAliases.set(k, v);
     }
-    if (moduleBindings.has(root.name)) {
-      return { moduleSpec: relPath, binding: root.name };
+    if (inheritedDeferredGetters) {
+      for (const [k, v] of inheritedDeferredGetters.entries()) localDeferredGetters.set(k, [...v]);
     }
-    const imp = importBindings.get(root.name);
-    if (imp !== undefined) {
-      return { moduleSpec: imp.source, binding: imp.importedName };
+
+    if (Array.isArray(fnNode["params"])) {
+      for (let idx = 0; idx < fnNode["params"].length; idx++) {
+        const p = fnNode["params"][idx];
+        const pIds = new Set<string>();
+        collectPatternIdentifiers(p, pIds);
+        for (const id of pIds) {
+          locals.add(id);
+          // Shadow inherited aliases when param redeclares the same identifier
+          localAliases.delete(id);
+          localNsAliases.delete(id);
+          localDeferredGetters.delete(id);
+          let set = localParamAliases.get(id);
+          if (!set) {
+            set = new Set<number>();
+            localParamAliases.set(id, set);
+          }
+          set.add(idx);
+          if (idx === 0 && extraParamAliasTargets && extraParamAliasTargets.length > 0) {
+            localAliases.set(id, [...extraParamAliasTargets]);
+          }
+        }
+      }
     }
-    return undefined;
+
+    const ownLocals = new Set<string>();
+    collectLocalDecls(fnNode["body"], ownLocals);
+    for (const id of ownLocals) {
+      locals.add(id);
+      localAliases.delete(id);
+      localNsAliases.delete(id);
+      localDeferredGetters.delete(id);
+    }
+
+    const resolveExpr = (rawNode: unknown, includeContainers = false): ExprResolution => {
+      const node = unwrapExpr(rawNode);
+      const empty = (): ExprResolution => ({
+        targets: [],
+        paramIndices: new Set<number>(),
+        deferredGetters: [],
+      });
+      if (!isRecord(node)) return empty();
+      const t = node["type"];
+
+      if (t === "ThisExpression") {
+        const res = empty();
+        if (thisBinding !== undefined) {
+          res.targets.push({ moduleSpec: relPath, binding: thisBinding });
+        }
+        return res;
+      }
+
+      if (t === "Identifier") {
+        const name = readString(node, "name");
+        if (!name) return empty();
+        if (localNsAliases.has(name)) {
+          return {
+            targets: [],
+            paramIndices: new Set<number>(),
+            nsSource: localNsAliases.get(name),
+            deferredGetters: [],
+          };
+        }
+        if (
+          localAliases.has(name) ||
+          localParamAliases.has(name) ||
+          localDeferredGetters.has(name)
+        ) {
+          return {
+            targets: [...(localAliases.get(name) ?? [])],
+            paramIndices: new Set<number>(localParamAliases.get(name) ?? []),
+            deferredGetters: [...(localDeferredGetters.get(name) ?? [])],
+          };
+        }
+        if (locals.has(name)) return empty();
+        if (name === "globalThis" || name === "global") {
+          return {
+            targets: [{ moduleSpec: "__global__", binding: "*" }],
+            paramIndices: new Set<number>(),
+            deferredGetters: [],
+          };
+        }
+        if (moduleBindings.has(name)) {
+          return {
+            targets: [{ moduleSpec: relPath, binding: name }],
+            paramIndices: new Set<number>(),
+            deferredGetters: [],
+          };
+        }
+        const imp = importBindings.get(name);
+        if (imp !== undefined) {
+          if (imp.isNamespace) {
+            return {
+              targets: [],
+              paramIndices: new Set<number>(),
+              nsSource: imp.source,
+              deferredGetters: [],
+            };
+          }
+          return {
+            targets: [{ moduleSpec: imp.source, binding: imp.importedName }],
+            paramIndices: new Set<number>(),
+            deferredGetters: [],
+          };
+        }
+        return empty();
+      }
+
+      if (t === "MemberExpression") {
+        const objRes = resolveExpr(node["object"], false);
+        if (objRes.nsSource !== undefined) {
+          const staticProp = getStaticMemberProp(node);
+          return {
+            targets: [
+              {
+                moduleSpec: objRes.nsSource,
+                binding: staticProp ?? "*",
+              },
+            ],
+            paramIndices: new Set<number>(),
+            deferredGetters: [],
+          };
+        }
+        return objRes;
+      }
+
+      if (t === "CallExpression") {
+        const callee = unwrapExpr(node["callee"]);
+        const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+        if (isRecord(callee) && callee["type"] === "Identifier") {
+          const fnName = readString(callee, "name");
+          if (fnName && !locals.has(fnName)) {
+            const ret = getterReturns.get(fnName);
+            if (ret && ret.length > 0) {
+              return {
+                targets: [...ret],
+                paramIndices: new Set<number>(),
+                deferredGetters: [],
+              };
+            }
+            const imp = importBindings.get(fnName);
+            if (imp && !imp.isNamespace && imp.source.startsWith(".")) {
+              return {
+                targets: [],
+                paramIndices: new Set<number>(),
+                deferredGetters: [{ source: imp.source, calleeName: imp.importedName }],
+              };
+            }
+          }
+          return empty();
+        }
+        if (isRecord(callee) && callee["type"] === "MemberExpression") {
+          const objNode = unwrapExpr(callee["object"]);
+          const objName = getIdentifierName(objNode);
+          const staticProp = getStaticMemberProp(callee);
+
+          if (
+            objName === "Object" &&
+            !locals.has("Object") &&
+            (staticProp === "values" || staticProp === "entries") &&
+            args[0] !== undefined
+          ) {
+            return resolveExpr(args[0], false);
+          }
+          if (isPureReadonlyCall(callee, locals, args.length)) {
+            return empty();
+          }
+          const objRes = resolveExpr(objNode, false);
+          if (objRes.nsSource !== undefined && staticProp !== undefined) {
+            if (objRes.nsSource.startsWith(".")) {
+              return {
+                targets: [],
+                paramIndices: new Set<number>(),
+                deferredGetters: [{ source: objRes.nsSource, calleeName: staticProp }],
+              };
+            }
+            return empty();
+          }
+          if (objName && staticProp) {
+            const methodRet = getterReturns.get(`${objName}.${staticProp}`);
+            if (methodRet && methodRet.length > 0) {
+              return {
+                targets: [...methodRet],
+                paramIndices: new Set<number>(),
+                deferredGetters: [],
+              };
+            }
+          }
+          // Method call on a state target/param (e.g. `cache.get(k)`, `store.getItems()`, `this.getItems()`)
+          if (
+            objRes.targets.length > 0 ||
+            objRes.paramIndices.size > 0 ||
+            objRes.deferredGetters.length > 0
+          ) {
+            return objRes;
+          }
+        }
+        return empty();
+      }
+
+      if (t === "ConditionalExpression") {
+        const res = empty();
+        for (const branch of [node["consequent"], node["alternate"]]) {
+          const br = resolveExpr(branch, includeContainers);
+          mergeUniqueTargets(res.targets, br.targets);
+          for (const p of br.paramIndices) res.paramIndices.add(p);
+          mergeUniqueGetters(res.deferredGetters, br.deferredGetters);
+        }
+        return res;
+      }
+
+      if (t === "LogicalExpression") {
+        const res = empty();
+        for (const branch of [node["left"], node["right"]]) {
+          const br = resolveExpr(branch, includeContainers);
+          mergeUniqueTargets(res.targets, br.targets);
+          for (const p of br.paramIndices) res.paramIndices.add(p);
+          mergeUniqueGetters(res.deferredGetters, br.deferredGetters);
+        }
+        return res;
+      }
+
+      if (t === "SequenceExpression" && Array.isArray(node["expressions"])) {
+        const last = node["expressions"][node["expressions"].length - 1];
+        return resolveExpr(last, includeContainers);
+      }
+
+      if (includeContainers) {
+        if (t === "ObjectExpression" && Array.isArray(node["properties"])) {
+          const res = empty();
+          for (const prop of node["properties"]) {
+            if (!isRecord(prop)) continue;
+            const valNode = prop["type"] === "SpreadElement" ? prop["argument"] : prop["value"];
+            const sub = resolveExpr(valNode, true);
+            if (sub.nsSource !== undefined) {
+              mergeUniqueTargets(res.targets, [{ moduleSpec: sub.nsSource, binding: "*" }]);
+            }
+            mergeUniqueTargets(res.targets, sub.targets);
+            for (const p of sub.paramIndices) res.paramIndices.add(p);
+            mergeUniqueGetters(res.deferredGetters, sub.deferredGetters);
+          }
+          return res;
+        }
+        if (t === "ArrayExpression" && Array.isArray(node["elements"])) {
+          const res = empty();
+          for (const el of node["elements"]) {
+            if (!isRecord(el)) continue;
+            const valNode = el["type"] === "SpreadElement" ? el["argument"] : el;
+            const sub = resolveExpr(valNode, true);
+            if (sub.nsSource !== undefined) {
+              mergeUniqueTargets(res.targets, [{ moduleSpec: sub.nsSource, binding: "*" }]);
+            }
+            mergeUniqueTargets(res.targets, sub.targets);
+            for (const p of sub.paramIndices) res.paramIndices.add(p);
+            mergeUniqueGetters(res.deferredGetters, sub.deferredGetters);
+          }
+          return res;
+        }
+      }
+
+      return empty();
+    };
+
+    const bindAliasResult = (id: string, res: ExprResolution): boolean => {
+      let changed = false;
+      if (res.nsSource !== undefined && localNsAliases.get(id) !== res.nsSource) {
+        localNsAliases.set(id, res.nsSource);
+        changed = true;
+      }
+      if (res.targets.length > 0) {
+        let arr = localAliases.get(id);
+        if (!arr) {
+          arr = [];
+          localAliases.set(id, arr);
+        }
+        if (mergeUniqueTargets(arr, res.targets)) changed = true;
+      }
+      if (res.paramIndices.size > 0) {
+        let set = localParamAliases.get(id);
+        if (!set) {
+          set = new Set<number>();
+          localParamAliases.set(id, set);
+        }
+        for (const p of res.paramIndices) {
+          if (!set.has(p)) {
+            set.add(p);
+            changed = true;
+          }
+        }
+      }
+      if (res.deferredGetters.length > 0) {
+        let arr = localDeferredGetters.get(id);
+        if (!arr) {
+          arr = [];
+          localDeferredGetters.set(id, arr);
+        }
+        if (mergeUniqueGetters(arr, res.deferredGetters)) changed = true;
+      }
+      return changed;
+    };
+
+    const bindPatternFromInit = (pat: unknown, init: unknown): boolean => {
+      if (!isRecord(pat)) return false;
+      const initRes = resolveExpr(init, false);
+      if (pat["type"] === "Identifier") {
+        const id = readString(pat, "name");
+        return id && locals.has(id) ? bindAliasResult(id, initRes) : false;
+      }
+      if (pat["type"] === "ObjectPattern" && initRes.nsSource !== undefined) {
+        let changed = false;
+        const props = Array.isArray(pat["properties"]) ? pat["properties"] : [];
+        for (const prop of props) {
+          if (!isRecord(prop)) continue;
+          const ids = new Set<string>();
+          if (prop["type"] === "RestElement") {
+            collectPatternIdentifiers(prop["argument"], ids);
+            for (const id of ids) {
+              if (
+                locals.has(id) &&
+                bindAliasResult(id, {
+                  targets: [{ moduleSpec: initRes.nsSource, binding: "*" }],
+                  paramIndices: new Set<number>(),
+                  deferredGetters: [],
+                })
+              ) {
+                changed = true;
+              }
+            }
+          } else {
+            const propName =
+              prop["computed"] === true ? undefined : getPropertyKeyName(prop["key"]);
+            collectPatternIdentifiers(prop["value"], ids);
+            for (const id of ids) {
+              if (
+                locals.has(id) &&
+                bindAliasResult(id, {
+                  targets: [{ moduleSpec: initRes.nsSource, binding: propName ?? "*" }],
+                  paramIndices: new Set<number>(),
+                  deferredGetters: [],
+                })
+              ) {
+                changed = true;
+              }
+            }
+          }
+        }
+        return changed;
+      }
+      if (pat["type"] === "ObjectPattern" || pat["type"] === "ArrayPattern") {
+        const ids = new Set<string>();
+        collectPatternIdentifiers(pat, ids);
+        let changed = false;
+        for (const id of ids) {
+          if (locals.has(id) && bindAliasResult(id, initRes)) changed = true;
+        }
+        return changed;
+      }
+      return false;
+    };
+
+    const collectAliasesPass = (node: unknown): boolean => {
+      if (!node || typeof node !== "object") return false;
+      if (Array.isArray(node)) {
+        let changed = false;
+        for (const item of node) {
+          if (collectAliasesPass(item)) changed = true;
+        }
+        return changed;
+      }
+      if (!isRecord(node)) return false;
+      const t = node["type"];
+      if (isFunctionLike(node) || t === "ClassDeclaration" || t === "ClassExpression") {
+        return false;
+      }
+      let changed = false;
+      if (t === "VariableDeclarator" && node["init"] !== null && node["init"] !== undefined) {
+        if (bindPatternFromInit(node["id"], node["init"])) changed = true;
+      } else if (t === "AssignmentExpression" && node["operator"] === "=") {
+        if (bindPatternFromInit(node["left"], node["right"])) changed = true;
+      } else if (t === "ForOfStatement") {
+        const left = node["left"];
+        const pat =
+          isRecord(left) &&
+          left["type"] === "VariableDeclaration" &&
+          Array.isArray(left["declarations"]) &&
+          isRecord(left["declarations"][0])
+            ? left["declarations"][0]["id"]
+            : left;
+        if (bindPatternFromInit(pat, node["right"])) changed = true;
+      }
+      for (const [k, v] of Object.entries(node)) {
+        if (SKIP_AST_KEYS.has(k)) continue;
+        if (v && typeof v === "object") {
+          if (collectAliasesPass(v)) changed = true;
+        }
+      }
+      return changed;
+    };
+
+    for (let iter = 0; iter < 4; iter++) {
+      if (!collectAliasesPass(fnNode["body"])) break;
+    }
+
+    return {
+      locals,
+      localAliases,
+      localParamAliases,
+      localNsAliases,
+      localDeferredGetters,
+      resolveExpr,
+    };
   };
 
+  // Pass 1: Fixed-point computation of same-file getter return targets (`function getState() { return state; }`).
+  const collectReturnedTargets = (
+    node: unknown,
+    resolveExpr: FunctionAliasEnv["resolveExpr"],
+    out: StateTarget[],
+  ): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectReturnedTargets(item, resolveExpr, out);
+      return;
+    }
+    if (!isRecord(node)) return;
+    const t = node["type"];
+    if (isFunctionLike(node) || t === "ClassDeclaration" || t === "ClassExpression") return;
+    if (t === "ReturnStatement" && node["argument"]) {
+      const res = resolveExpr(node["argument"], false);
+      mergeUniqueTargets(out, res.targets);
+      if (res.nsSource !== undefined) {
+        mergeUniqueTargets(out, [{ moduleSpec: res.nsSource, binding: "*" }]);
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (SKIP_AST_KEYS.has(k)) continue;
+      if (v && typeof v === "object") collectReturnedTargets(v, resolveExpr, out);
+    }
+  };
+
+  for (let iter = 0; iter < 4; iter++) {
+    let changed = false;
+    for (const [fnName, { fnNode, thisBinding }] of localFunctions.entries()) {
+      const env = buildFunctionAliasEnv(fnNode, thisBinding, new Set());
+      const body = fnNode["body"];
+      const found: StateTarget[] = [];
+      if (isRecord(body) && body["type"] !== "BlockStatement") {
+        // Concise arrow function `() => state`
+        const res = env.resolveExpr(body, false);
+        mergeUniqueTargets(found, res.targets);
+        if (res.nsSource !== undefined) {
+          mergeUniqueTargets(found, [{ moduleSpec: res.nsSource, binding: "*" }]);
+        }
+      } else {
+        collectReturnedTargets(body, env.resolveExpr, found);
+      }
+      if (found.length > 0) {
+        let existing = getterReturns.get(fnName);
+        if (!existing) {
+          existing = [];
+          getterReturns.set(fnName, existing);
+        }
+        if (mergeUniqueTargets(existing, found)) changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Pass 2: Fixed-point computation of which parameter indices each same-file function mutates.
+  const collectParamMutationsInFn = (
+    fnNode: Record<string, unknown>,
+    thisBinding: string | undefined,
+    out: Set<number>,
+  ): boolean => {
+    const env = buildFunctionAliasEnv(fnNode, thisBinding, new Set());
+    let changed = false;
+    const markParams = (indices: ReadonlySet<number>): void => {
+      for (const idx of indices) {
+        if (!out.has(idx)) {
+          out.add(idx);
+          changed = true;
+        }
+      }
+    };
+    const stateAliasNames = new Set<string>([
+      ...env.localAliases.keys(),
+      ...env.localParamAliases.keys(),
+    ]);
+
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+        return;
+      }
+      if (!isRecord(node)) return;
+      const t = node["type"];
+      if (t === "ClassDeclaration" || t === "ClassExpression") return;
+      if (isFunctionLike(node) && node !== fnNode) {
+        // Walk inner callbacks sharing outer params
+        walk(node["body"]);
+        return;
+      }
+
+      if (t === "AssignmentExpression") {
+        const left = node["left"];
+        if (isRecord(left) && left["type"] === "MemberExpression") {
+          markParams(env.resolveExpr(left, false).paramIndices);
+        }
+      } else if (t === "UpdateExpression") {
+        const arg = node["argument"];
+        if (isRecord(arg) && arg["type"] === "MemberExpression") {
+          markParams(env.resolveExpr(arg, false).paramIndices);
+        }
+      } else if (t === "UnaryExpression" && node["operator"] === "delete") {
+        const arg = node["argument"];
+        if (isRecord(arg) && arg["type"] === "MemberExpression") {
+          markParams(env.resolveExpr(arg, false).paramIndices);
+        }
+      } else if (t === "CallExpression") {
+        const callee = unwrapExpr(node["callee"]);
+        const argsList = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+        if (isRecord(callee) && callee["type"] === "MemberExpression") {
+          const propName = getStaticMemberProp(callee);
+          if (isArg0OnlyMutatorStatic(callee, env.locals)) {
+            if (argsList[0] !== undefined) {
+              markParams(env.resolveExpr(argsList[0], false).paramIndices);
+            }
+          } else if (propName && MUTATOR_METHOD_NAMES.has(propName)) {
+            markParams(env.resolveExpr(callee["object"], false).paramIndices);
+          } else if (
+            !isPureReadonlyCall(callee, env.locals, argsList.length, stateAliasNames) &&
+            !isNodeBuiltinCall(callee, env.locals) &&
+            !(propName && READONLY_LOOKUP_METHODS.has(propName)) &&
+            !(propName && ITERATION_CALLBACK_METHODS.has(propName))
+          ) {
+            const objName = getIdentifierName(unwrapExpr(callee["object"]));
+            const localMethodKey = objName && propName ? `${objName}.${propName}` : undefined;
+            for (let idx = 0; idx < argsList.length; idx++) {
+              const argRes = env.resolveExpr(argsList[idx], true);
+              if (argRes.paramIndices.size === 0) continue;
+              if (localMethodKey && localFunctions.has(localMethodKey)) {
+                if (mutatedParamIndices.get(localMethodKey)?.has(idx)) {
+                  markParams(argRes.paramIndices);
+                }
+              } else {
+                markParams(argRes.paramIndices);
+              }
+            }
+          }
+        } else if (
+          !isPureReadonlyCall(callee, env.locals, argsList.length, stateAliasNames) &&
+          !isNodeBuiltinCall(callee, env.locals)
+        ) {
+          const calleeName = getIdentifierName(callee);
+          for (let idx = 0; idx < argsList.length; idx++) {
+            const argRes = env.resolveExpr(argsList[idx], true);
+            if (argRes.paramIndices.size === 0) continue;
+            if (calleeName && !env.locals.has(calleeName) && localFunctions.has(calleeName)) {
+              if (mutatedParamIndices.get(calleeName)?.has(idx)) {
+                markParams(argRes.paramIndices);
+              }
+            } else {
+              markParams(argRes.paramIndices);
+            }
+          }
+        }
+      }
+
+      for (const [k, v] of Object.entries(node)) {
+        if (SKIP_AST_KEYS.has(k)) continue;
+        if (v && typeof v === "object") walk(v);
+      }
+    };
+
+    walk(fnNode["body"]);
+    return changed;
+  };
+
+  for (let iter = 0; iter < 4; iter++) {
+    let changed = false;
+    for (const [fnName, { fnNode, thisBinding }] of localFunctions.entries()) {
+      let set = mutatedParamIndices.get(fnName);
+      if (!set) {
+        set = new Set<number>();
+        mutatedParamIndices.set(fnName, set);
+      }
+      if (collectParamMutationsInFn(fnNode, thisBinding, set)) changed = true;
+    }
+    if (!changed) break;
+  }
+
+  // Copy local export aliases for getterReturns & mutatedParamIndices
+  for (const [loc, aliases] of localExportAliases.entries()) {
+    const gr = getterReturns.get(loc);
+    if (gr) {
+      for (const a of aliases) getterReturns.set(a, [...gr]);
+    }
+    const mp = mutatedParamIndices.get(loc);
+    if (mp) {
+      for (const a of aliases) mutatedParamIndices.set(a, new Set(mp));
+    }
+  }
+
   /**
-   * Collect non-call value references to module bindings, imported bindings, `globalThis`,
-   * and singleton `this` while ignoring unexecuted direct function call references (`routeB()`)
-   * in router switchboards.
+   * Collect non-call value references to module bindings, imported bindings (with exact
+   * MemberExpression property precision for `import * as ns` namespace imports), `globalThis`,
+   * and singleton `this` while ignoring unexecuted direct function call references (`routeB()`
+   * or `ns.routeB()`) in router switchboards.
    */
   const collectValueAndStateReads = (
     node: unknown,
     locals: ReadonlySet<string>,
+    localNsAliases: ReadonlyMap<string, string>,
     thisBinding: string | undefined,
     onImportSpec: (spec: string) => void,
     onStateRead?: (target: StateTarget) => void,
@@ -437,7 +1455,15 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
       for (const item of node) {
-        collectValueAndStateReads(item, locals, thisBinding, onImportSpec, onStateRead, false);
+        collectValueAndStateReads(
+          item,
+          locals,
+          localNsAliases,
+          thisBinding,
+          onImportSpec,
+          onStateRead,
+          false,
+        );
       }
       return;
     }
@@ -446,6 +1472,44 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     if (isFunctionLike(node) || t === "ClassDeclaration" || t === "ClassExpression") {
       return;
     }
+
+    const resolveNsIdent = (expr: unknown): string | undefined => {
+      const idName = getIdentifierName(unwrapExpr(expr));
+      if (!idName) return undefined;
+      if (localNsAliases.has(idName)) return localNsAliases.get(idName);
+      if (locals.has(idName)) return undefined;
+      const imp = importBindings.get(idName);
+      return imp?.isNamespace ? imp.source : undefined;
+    };
+
+    // Local alias or static destructuring of a namespace import (`const s = ns` / `const { a } = ns`):
+    // do not treat the RHS namespace identifier as an escaping whole-object read.
+    if (t === "VariableDeclarator" && node["init"] !== null && node["init"] !== undefined) {
+      const nsSrc = resolveNsIdent(node["init"]);
+      if (nsSrc !== undefined) {
+        const id = node["id"];
+        if (isRecord(id) && id["type"] === "Identifier") {
+          return;
+        }
+        if (isRecord(id) && id["type"] === "ObjectPattern" && Array.isArray(id["properties"])) {
+          onImportSpec(nsSrc);
+          for (const prop of id["properties"]) {
+            if (!isRecord(prop)) continue;
+            if (prop["type"] === "RestElement") {
+              if (onStateRead) onStateRead({ moduleSpec: nsSrc, binding: "*" });
+            } else {
+              const propName =
+                prop["computed"] === true ? undefined : getPropertyKeyName(prop["key"]);
+              if (onStateRead) {
+                onStateRead({ moduleSpec: nsSrc, binding: propName ?? "*" });
+              }
+            }
+          }
+          return;
+        }
+      }
+    }
+
     if (t === "ThisExpression") {
       if (thisBinding !== undefined && onStateRead) {
         onStateRead({ moduleSpec: relPath, binding: thisBinding });
@@ -455,15 +1519,23 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     if (t === "Identifier") {
       if (!isDirectCallCallee) {
         const name = readString(node, "name");
-        if (name && !locals.has(name)) {
-          const imp = importBindings.get(name);
-          if (imp) {
-            onImportSpec(imp.source);
-            if (onStateRead) onStateRead({ moduleSpec: imp.source, binding: imp.importedName });
-          } else if (moduleBindings.has(name) && onStateRead) {
-            onStateRead({ moduleSpec: relPath, binding: name });
-          } else if ((name === "globalThis" || name === "global") && onStateRead) {
-            onStateRead({ moduleSpec: "__global__", binding: "*" });
+        if (name) {
+          const localNs = localNsAliases.get(name);
+          if (localNs !== undefined) {
+            onImportSpec(localNs);
+            if (onStateRead) onStateRead({ moduleSpec: localNs, binding: "*" });
+            return;
+          }
+          if (!locals.has(name)) {
+            const imp = importBindings.get(name);
+            if (imp) {
+              onImportSpec(imp.source);
+              if (onStateRead) onStateRead({ moduleSpec: imp.source, binding: imp.importedName });
+            } else if (moduleBindings.has(name) && onStateRead) {
+              onStateRead({ moduleSpec: relPath, binding: name });
+            } else if ((name === "globalThis" || name === "global") && onStateRead) {
+              onStateRead({ moduleSpec: "__global__", binding: "*" });
+            }
           }
         }
       }
@@ -473,6 +1545,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       collectValueAndStateReads(
         node["callee"],
         locals,
+        localNsAliases,
         thisBinding,
         onImportSpec,
         onStateRead,
@@ -481,6 +1554,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       collectValueAndStateReads(
         node["arguments"],
         locals,
+        localNsAliases,
         thisBinding,
         onImportSpec,
         onStateRead,
@@ -489,9 +1563,34 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       return;
     }
     if (t === "MemberExpression") {
+      const nsSrc = resolveNsIdent(node["object"]);
+      if (nsSrc !== undefined) {
+        const staticProp = getStaticMemberProp(node);
+        if (staticProp !== undefined) {
+          if (!isDirectCallCallee) {
+            onImportSpec(nsSrc);
+            if (onStateRead) onStateRead({ moduleSpec: nsSrc, binding: staticProp });
+          }
+          return;
+        }
+        // Computed/dynamic property on namespace (`ns[k]`) -> fall back to `<rel>::*`
+        onImportSpec(nsSrc);
+        if (onStateRead) onStateRead({ moduleSpec: nsSrc, binding: "*" });
+        collectValueAndStateReads(
+          node["property"],
+          locals,
+          localNsAliases,
+          thisBinding,
+          onImportSpec,
+          onStateRead,
+          false,
+        );
+        return;
+      }
       collectValueAndStateReads(
         node["object"],
         locals,
+        localNsAliases,
         thisBinding,
         onImportSpec,
         onStateRead,
@@ -501,6 +1600,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
         collectValueAndStateReads(
           node["property"],
           locals,
+          localNsAliases,
           thisBinding,
           onImportSpec,
           onStateRead,
@@ -514,6 +1614,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
         collectValueAndStateReads(
           node["key"],
           locals,
+          localNsAliases,
           thisBinding,
           onImportSpec,
           onStateRead,
@@ -523,6 +1624,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       collectValueAndStateReads(
         node["value"],
         locals,
+        localNsAliases,
         thisBinding,
         onImportSpec,
         onStateRead,
@@ -533,7 +1635,15 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     for (const [k, v] of Object.entries(node)) {
       if (SKIP_AST_KEYS.has(k)) continue;
       if (v && typeof v === "object") {
-        collectValueAndStateReads(v, locals, thisBinding, onImportSpec, onStateRead, false);
+        collectValueAndStateReads(
+          v,
+          locals,
+          localNsAliases,
+          thisBinding,
+          onImportSpec,
+          onStateRead,
+          false,
+        );
       }
     }
   };
@@ -545,15 +1655,32 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     inheritedLocals: ReadonlySet<string>,
     mutRangeCollector?: StateTarget[],
     readRangeCollector?: StateTarget[],
+    inheritedAliases?: ReadonlyMap<string, StateTarget[]>,
+    inheritedNsAliases?: ReadonlyMap<string, string>,
+    inheritedDeferredGetters?: ReadonlyMap<string, DeferredGetterRef[]>,
+    extraParamAliasTargets?: readonly StateTarget[],
+    deferredGetterRangeCollector?: DeferredGetterRef[],
+    deferredCallArgRangeCollector?: DeferredCallArgMutation[],
   ): void => {
-    const locals = new Set<string>(inheritedLocals);
-    if (Array.isArray(fnNode["params"])) {
-      for (const p of fnNode["params"]) collectPatternIdentifiers(p, locals);
-    }
-    collectLocalDecls(fnNode["body"], locals);
+    const env = buildFunctionAliasEnv(
+      fnNode,
+      thisBinding,
+      inheritedLocals,
+      inheritedAliases,
+      inheritedNsAliases,
+      inheritedDeferredGetters,
+      extraParamAliasTargets,
+    );
+    const { locals, localAliases, localNsAliases, localDeferredGetters, resolveExpr } = env;
+    const stateAliasNames = new Set<string>([
+      ...localAliases.keys(),
+      ...localDeferredGetters.keys(),
+    ]);
+
     collectValueAndStateReads(
       fnNode["body"],
       locals,
+      localNsAliases,
       thisBinding,
       (spec) => recordSymbolValueImport(symbols, spec),
       (target) => {
@@ -565,6 +1692,39 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     const hitTarget = (target: StateTarget): void => {
       for (const sym of symbols) recordMutation(sym, target);
       if (mutRangeCollector) mutRangeCollector.push(target);
+    };
+
+    const hitDeferredGetter = (ref: DeferredGetterRef): void => {
+      for (const sym of symbols) recordDeferredGetterMutation(sym, ref);
+      if (deferredGetterRangeCollector) deferredGetterRangeCollector.push(ref);
+    };
+
+    const hitDeferredCallArg = (item: DeferredCallArgMutation): void => {
+      for (const sym of symbols) recordDeferredCallArgMutation(sym, item);
+      if (deferredCallArgRangeCollector) deferredCallArgRangeCollector.push(item);
+    };
+
+    const hitResolution = (res: ExprResolution): void => {
+      for (const target of res.targets) hitTarget(target);
+      if (res.nsSource !== undefined) {
+        hitTarget({ moduleSpec: res.nsSource, binding: "*" });
+      }
+      for (const dg of res.deferredGetters) hitDeferredGetter(dg);
+    };
+
+    const resolveDirectBinding = (name: string): StateTarget | undefined => {
+      if (!name || locals.has(name)) return undefined;
+      if (name === "globalThis" || name === "global") {
+        return { moduleSpec: "__global__", binding: "*" };
+      }
+      if (moduleBindings.has(name)) {
+        return { moduleSpec: relPath, binding: name };
+      }
+      const imp = importBindings.get(name);
+      if (imp !== undefined) {
+        return { moduleSpec: imp.source, binding: imp.importedName };
+      }
+      return undefined;
     };
 
     const walk = (node: unknown): void => {
@@ -583,39 +1743,62 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       if (t === "FunctionDeclaration") {
         const innerName = getIdentifierName(node["id"]);
         if (innerName) {
-          inspectFnBody([innerName], node, undefined, locals);
+          inspectFnBody(
+            [innerName],
+            node,
+            undefined,
+            locals,
+            undefined,
+            undefined,
+            localAliases,
+            localNsAliases,
+            localDeferredGetters,
+          );
           return;
         }
       }
       if (t === "VariableDeclarator" && isRecord(node["init"]) && isFunctionLike(node["init"])) {
         const innerName = getIdentifierName(node["id"]);
         if (innerName) {
-          inspectFnBody([innerName], node["init"], undefined, locals);
+          inspectFnBody(
+            [innerName],
+            node["init"],
+            undefined,
+            locals,
+            undefined,
+            undefined,
+            localAliases,
+            localNsAliases,
+            localDeferredGetters,
+          );
           return;
         }
       }
       if (isFunctionLike(node) && node !== fnNode) {
-        const cbLocals = new Set<string>(locals);
-        if (Array.isArray(node["params"])) {
-          for (const p of node["params"]) collectPatternIdentifiers(p, cbLocals);
-        }
-        collectLocalDecls(node["body"], cbLocals);
-        inspectFnBody(symbols, node, thisBinding, cbLocals, mutRangeCollector, readRangeCollector);
+        inspectFnBody(
+          symbols,
+          node,
+          thisBinding,
+          locals,
+          mutRangeCollector,
+          readRangeCollector,
+          localAliases,
+          localNsAliases,
+          localDeferredGetters,
+          undefined,
+          deferredGetterRangeCollector,
+          deferredCallArgRangeCollector,
+        );
         return;
       }
 
       if (t === "AssignmentExpression") {
         const left = node["left"];
         if (isRecord(left) && left["type"] === "Identifier") {
-          const target = resolveRootTarget(
-            { kind: "id", name: readString(left, "name") ?? "" },
-            locals,
-            thisBinding,
-          );
+          const target = resolveDirectBinding(readString(left, "name") ?? "");
           if (target) hitTarget(target);
         } else if (isRecord(left) && left["type"] === "MemberExpression") {
-          const target = resolveRootTarget(rootIdentifierOfExpr(left), locals, thisBinding);
-          if (target) hitTarget(target);
+          hitResolution(resolveExpr(left, false));
         } else if (
           isRecord(left) &&
           (left["type"] === "ArrayPattern" || left["type"] === "ObjectPattern")
@@ -623,57 +1806,146 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
           const ids = new Set<string>();
           collectPatternIdentifiers(left, ids);
           for (const id of ids) {
-            const target = resolveRootTarget({ kind: "id", name: id }, locals, thisBinding);
+            const target = resolveDirectBinding(id);
             if (target) hitTarget(target);
           }
         }
       } else if (t === "UpdateExpression") {
-        const target = resolveRootTarget(
-          rootIdentifierOfExpr(node["argument"]),
-          locals,
-          thisBinding,
-        );
-        if (target) hitTarget(target);
+        const arg = node["argument"];
+        if (isRecord(arg) && arg["type"] === "Identifier") {
+          const target = resolveDirectBinding(readString(arg, "name") ?? "");
+          if (target) hitTarget(target);
+        } else if (isRecord(arg) && arg["type"] === "MemberExpression") {
+          hitResolution(resolveExpr(arg, false));
+        }
       } else if (t === "UnaryExpression" && node["operator"] === "delete") {
         const arg = node["argument"];
         if (isRecord(arg) && arg["type"] === "MemberExpression") {
-          const target = resolveRootTarget(rootIdentifierOfExpr(arg), locals, thisBinding);
-          if (target) hitTarget(target);
+          hitResolution(resolveExpr(arg, false));
         }
       } else if (t === "CallExpression") {
-        const callee = node["callee"];
+        const callee = unwrapExpr(node["callee"]);
+        const argsList = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+
+        let handledSpecializedCall = false;
         if (isRecord(callee) && callee["type"] === "MemberExpression") {
-          const propName = getPropertyKeyName(callee["property"]);
+          const propName = getStaticMemberProp(callee);
           const obj = callee["object"];
-          const objName = getIdentifierName(obj);
-          const argsList = node["arguments"];
-          if (
-            objName === "Object" &&
-            propName &&
-            OBJECT_MUTATOR_STATICS.has(propName) &&
-            Array.isArray(argsList)
-          ) {
-            const target = resolveRootTarget(
-              rootIdentifierOfExpr(argsList[0]),
-              locals,
-              thisBinding,
-            );
-            if (target) hitTarget(target);
-          } else if (
-            objName === "Reflect" &&
-            propName &&
-            REFLECT_MUTATOR_STATICS.has(propName) &&
-            Array.isArray(argsList)
-          ) {
-            const target = resolveRootTarget(
-              rootIdentifierOfExpr(argsList[0]),
-              locals,
-              thisBinding,
-            );
-            if (target) hitTarget(target);
+          if (isArg0OnlyMutatorStatic(callee, locals)) {
+            if (argsList[0] !== undefined) {
+              hitResolution(resolveExpr(argsList[0], false));
+            }
+            handledSpecializedCall = true;
           } else if (propName && MUTATOR_METHOD_NAMES.has(propName)) {
-            const target = resolveRootTarget(rootIdentifierOfExpr(obj), locals, thisBinding);
-            if (target) hitTarget(target);
+            hitResolution(resolveExpr(obj, false));
+            handledSpecializedCall = true;
+          } else if (propName && ITERATION_CALLBACK_METHODS.has(propName)) {
+            // `items.forEach(item => { item.done = true; })`: bind callback param 0 to `items`
+            const objRes = resolveExpr(obj, false);
+            const cb = argsList[0];
+            if (isRecord(cb) && isFunctionLike(cb) && objRes.targets.length > 0) {
+              inspectFnBody(
+                symbols,
+                cb,
+                thisBinding,
+                locals,
+                mutRangeCollector,
+                readRangeCollector,
+                localAliases,
+                localNsAliases,
+                localDeferredGetters,
+                objRes.targets,
+                deferredGetterRangeCollector,
+                deferredCallArgRangeCollector,
+              );
+              // Walk callee and any remaining args, skipping cb (already walked)
+              walk(callee);
+              for (let i = 1; i < argsList.length; i++) walk(argsList[i]);
+              return;
+            }
+            handledSpecializedCall = true;
+          } else if (propName && READONLY_LOOKUP_METHODS.has(propName)) {
+            handledSpecializedCall = true;
+          }
+        }
+
+        if (
+          !handledSpecializedCall &&
+          !isPureReadonlyCall(callee, locals, argsList.length, stateAliasNames) &&
+          !isNodeBuiltinCall(callee, locals)
+        ) {
+          // Check module bindings passed as arguments (`mutate(state)`, `helper({ s: state })`)
+          const calleeIdName = getIdentifierName(callee);
+          const calleeImp =
+            calleeIdName && !locals.has(calleeIdName)
+              ? importBindings.get(calleeIdName)
+              : undefined;
+          let nsCallee: { source: string; prop: string } | undefined;
+          let localMethodKey: string | undefined;
+          if (isRecord(callee) && callee["type"] === "MemberExpression") {
+            const objNode = unwrapExpr(callee["object"]);
+            const propName = getStaticMemberProp(callee);
+            const objRes = resolveExpr(objNode, false);
+            if (objRes.nsSource !== undefined && propName !== undefined) {
+              nsCallee = { source: objRes.nsSource, prop: propName };
+            }
+            const objId = getIdentifierName(objNode);
+            if (objId && propName && !locals.has(objId)) {
+              localMethodKey = `${objId}.${propName}`;
+            }
+          }
+
+          for (let idx = 0; idx < argsList.length; idx++) {
+            const argRes = resolveExpr(argsList[idx], true);
+            const argTargets = argRes.targets.filter(isMutableArgTarget);
+            if (argRes.nsSource !== undefined) {
+              argTargets.push({ moduleSpec: argRes.nsSource, binding: "*" });
+            }
+            if (argTargets.length === 0 && argRes.deferredGetters.length === 0) continue;
+
+            // Same-file function or singleton method: consult computed parameter mutation summary
+            if (calleeIdName && !locals.has(calleeIdName) && localFunctions.has(calleeIdName)) {
+              if (mutatedParamIndices.get(calleeIdName)?.has(idx)) {
+                for (const target of argTargets) hitTarget(target);
+                for (const dg of argRes.deferredGetters) hitDeferredGetter(dg);
+              }
+              continue;
+            }
+            if (localMethodKey && localFunctions.has(localMethodKey)) {
+              if (mutatedParamIndices.get(localMethodKey)?.has(idx)) {
+                for (const target of argTargets) hitTarget(target);
+                for (const dg of argRes.deferredGetters) hitDeferredGetter(dg);
+              }
+              continue;
+            }
+            // Imported repo-local helper: defer exact param check to ModuleAnalysisCache
+            if (calleeImp && !calleeImp.isNamespace && calleeImp.source.startsWith(".")) {
+              if (argTargets.length > 0) {
+                hitDeferredCallArg({
+                  source: calleeImp.source,
+                  calleeName: calleeImp.importedName,
+                  argIdx: idx,
+                  targets: argTargets,
+                });
+              }
+              for (const dg of argRes.deferredGetters) hitDeferredGetter(dg);
+              continue;
+            }
+            if (nsCallee?.source.startsWith(".")) {
+              if (argTargets.length > 0) {
+                hitDeferredCallArg({
+                  source: nsCallee.source,
+                  calleeName: nsCallee.prop,
+                  argIdx: idx,
+                  targets: argTargets,
+                });
+              }
+              for (const dg of argRes.deferredGetters) hitDeferredGetter(dg);
+              continue;
+            }
+            // Unknown callee -> conservatively record mutation on passed state targets
+            for (const target of argTargets) hitTarget(target);
+            for (const dg of argRes.deferredGetters) hitDeferredGetter(dg);
           }
         }
       }
@@ -749,12 +2021,33 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       const syms = explicitName ? [explicitName, "<module>"] : ["<module>"];
       const mutTargets: StateTarget[] = [];
       const readTargets: StateTarget[] = [];
-      inspectFnBody(syms, node, undefined, new Set(), mutTargets, readTargets);
+      const defGetters: DeferredGetterRef[] = [];
+      const defCallArgs: DeferredCallArgMutation[] = [];
+      inspectFnBody(
+        syms,
+        node,
+        undefined,
+        new Set(),
+        mutTargets,
+        readTargets,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        defGetters,
+        defCallArgs,
+      );
       const start = readNumber(node, "start");
       const end = readNumber(node, "end");
       if (start !== undefined && end !== undefined) {
-        if (mutTargets.length > 0) {
-          anonymousMutatorRanges.push({ start, end, targets: mutTargets });
+        if (mutTargets.length > 0 || defGetters.length > 0 || defCallArgs.length > 0) {
+          anonymousMutatorRanges.push({
+            start,
+            end,
+            targets: mutTargets,
+            ...(defGetters.length > 0 ? { deferredGetters: defGetters } : {}),
+            ...(defCallArgs.length > 0 ? { deferredCallArgs: defCallArgs } : {}),
+          });
         }
         if (readTargets.length > 0) {
           anonymousReaderRanges.push({ start, end, targets: readTargets });
@@ -776,6 +2069,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     }
   };
 
+  const emptyNsMap = new Map<string, string>();
   for (const rawItem of program["body"]) {
     if (!isRecord(rawItem)) continue;
     if (rawItem["type"] === "ImportDeclaration") continue;
@@ -813,11 +2107,11 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
           inspectFnBody([name], init, undefined, new Set());
         } else if (isRecord(init) && init["type"] === "ObjectExpression") {
           analyzeObjectSingleton(name, init);
-          collectValueAndStateReads(init, new Set(), undefined, (spec) =>
+          collectValueAndStateReads(init, new Set(), emptyNsMap, undefined, (spec) =>
             topLevelValueImports.add(spec),
           );
         } else if (isRecord(init)) {
-          collectValueAndStateReads(init, new Set(), undefined, (spec) =>
+          collectValueAndStateReads(init, new Set(), emptyNsMap, undefined, (spec) =>
             topLevelValueImports.add(spec),
           );
           walkTopLevelExprForCallbacks(init);
@@ -825,7 +2119,9 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       }
       continue;
     }
-    collectValueAndStateReads(stmt, new Set(), undefined, (spec) => topLevelValueImports.add(spec));
+    collectValueAndStateReads(stmt, new Set(), emptyNsMap, undefined, (spec) =>
+      topLevelValueImports.add(spec),
+    );
     walkTopLevelExprForCallbacks(stmt);
   }
 
@@ -839,11 +2135,39 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     topLevelValueImports,
     symbolValueImports,
     staticImports: [...staticImportSet],
+    analyzedFunctions,
+    getterReturns,
+    mutatedParamIndices,
+    deferredGetterMutations,
+    deferredCallArgMutations,
   };
 }
 
 export function findModuleMutators(relPath: string, code: string): Map<string, Set<string>> {
-  return analyzeProgramInternal(relPath, code).mutators;
+  const analyzed = analyzeProgramInternal(relPath, code);
+  const out = new Map<string, Set<string>>();
+  for (const [sym, set] of analyzed.mutators.entries()) {
+    out.set(sym, new Set(set));
+  }
+  const addMod = (sym: string, modKey: string): void => {
+    let set = out.get(sym);
+    if (!set) {
+      set = new Set<string>();
+      out.set(sym, set);
+    }
+    set.add(modKey);
+  };
+  for (const [sym, refs] of analyzed.deferredGetterMutations.entries()) {
+    for (const ref of refs) addMod(sym, ref.source);
+  }
+  for (const [sym, calls] of analyzed.deferredCallArgMutations.entries()) {
+    for (const c of calls) {
+      for (const t of c.targets) {
+        addMod(sym, t.moduleSpec === "__global__" ? relPath : t.moduleSpec);
+      }
+    }
+  }
+  return out;
 }
 
 function resolveSpanByOffset(
@@ -946,6 +2270,7 @@ export function createModuleAnalysisCache(
 ): ModuleAnalysisCache {
   const astCache = new Map<string, AnalyzedModuleAst | null>();
   const transitiveTopLevelCache = new Map<string, readonly string[]>();
+  const resolvingModules = new Set<string>();
 
   const resolveLocalImportRel = (fromRel: string, specifier: string): string | undefined => {
     if (!specifier.startsWith(".")) return undefined;
@@ -977,6 +2302,8 @@ export function createModuleAnalysisCache(
   const getModuleAst = (rel: string): AnalyzedModuleAst | null => {
     const cached = astCache.get(rel);
     if (cached !== undefined) return cached;
+    if (resolvingModules.has(rel)) return null;
+    resolvingModules.add(rel);
     try {
       const full = NodePath.join(mapper.realGitRoot, rel);
       const code = rawFs.readFileSync(full, "utf-8");
@@ -1006,19 +2333,71 @@ export function createModuleAnalysisCache(
         return { stateKey: `pkg:${t.moduleSpec}::${t.binding}`, modTarget: rel };
       };
 
+      const resolveDeferredGetter = (
+        ref: DeferredGetterRef,
+      ): Array<{ stateKey: string; modTarget: string }> => {
+        const targetMod = resolveLocalImportRel(rel, ref.source);
+        if (!targetMod) return [];
+        const calleeMeta = getModuleAst(targetMod);
+        if (calleeMeta) {
+          const returned = calleeMeta.getterReturns.get(ref.calleeName);
+          if (returned && returned.length > 0) return [...returned];
+          if (calleeMeta.analyzedFunctions.has(ref.calleeName)) {
+            return [];
+          }
+        }
+        return [{ stateKey: `${targetMod}::*`, modTarget: targetMod }];
+      };
+
+      const shouldEmitDeferredCallArg = (item: DeferredCallArgMutation): boolean => {
+        const targetMod = resolveLocalImportRel(rel, item.source);
+        if (!targetMod) return true;
+        const calleeMeta = getModuleAst(targetMod);
+        if (!calleeMeta?.analyzedFunctions.has(item.calleeName)) {
+          return true;
+        }
+        return calleeMeta.mutatedParamIndices.get(item.calleeName)?.has(item.argIdx) === true;
+      };
+
       const resolvedMutators = new Map<string, Set<string>>();
       const resolvedMutatorKeys = new Map<string, Set<string>>();
+      const addResolvedMutation = (
+        sym: string,
+        resolved: { stateKey: string; modTarget: string },
+      ): void => {
+        let modSet = resolvedMutators.get(sym);
+        if (!modSet) {
+          modSet = new Set<string>();
+          resolvedMutators.set(sym, modSet);
+        }
+        modSet.add(resolved.modTarget);
+        let keySet = resolvedMutatorKeys.get(sym);
+        if (!keySet) {
+          keySet = new Set<string>();
+          resolvedMutatorKeys.set(sym, keySet);
+        }
+        keySet.add(resolved.stateKey);
+      };
+
       for (const [sym, targets] of analyzed.mutatorTargets.entries()) {
-        const modSet = new Set<string>();
-        const keySet = new Set<string>();
         for (const t of targets) {
           const r = resolveStateTarget(t);
-          if (!r) continue;
-          modSet.add(r.modTarget);
-          keySet.add(r.stateKey);
+          if (r) addResolvedMutation(sym, r);
         }
-        if (modSet.size > 0) resolvedMutators.set(sym, modSet);
-        if (keySet.size > 0) resolvedMutatorKeys.set(sym, keySet);
+      }
+      for (const [sym, refs] of analyzed.deferredGetterMutations.entries()) {
+        for (const ref of refs) {
+          for (const r of resolveDeferredGetter(ref)) addResolvedMutation(sym, r);
+        }
+      }
+      for (const [sym, calls] of analyzed.deferredCallArgMutations.entries()) {
+        for (const item of calls) {
+          if (!shouldEmitDeferredCallArg(item)) continue;
+          for (const t of item.targets) {
+            const r = resolveStateTarget(t);
+            if (r) addResolvedMutation(sym, r);
+          }
+        }
       }
 
       const resolvedReaderKeys = new Map<string, Set<string>>();
@@ -1031,6 +2410,19 @@ export function createModuleAnalysisCache(
         if (keySet.size > 0) resolvedReaderKeys.set(sym, keySet);
       }
 
+      const resolvedGetterReturns = new Map<
+        string,
+        readonly { stateKey: string; modTarget: string }[]
+      >();
+      for (const [fnName, targets] of analyzed.getterReturns.entries()) {
+        const out: Array<{ stateKey: string; modTarget: string }> = [];
+        for (const t of targets) {
+          const r = resolveStateTarget(t);
+          if (r && !out.some((e) => e.stateKey === r.stateKey)) out.push(r);
+        }
+        if (out.length > 0) resolvedGetterReturns.set(fnName, out);
+      }
+
       const mapRanges = (rawRanges: readonly RawStateRange[]): StateSpanRange[] => {
         const out: StateSpanRange[] = [];
         for (const r of rawRanges) {
@@ -1041,6 +2433,25 @@ export function createModuleAnalysisCache(
             if (!res) continue;
             stateKeys.add(res.stateKey);
             moduleTargets.add(res.modTarget);
+          }
+          if (r.deferredGetters) {
+            for (const dg of r.deferredGetters) {
+              for (const res of resolveDeferredGetter(dg)) {
+                stateKeys.add(res.stateKey);
+                moduleTargets.add(res.modTarget);
+              }
+            }
+          }
+          if (r.deferredCallArgs) {
+            for (const item of r.deferredCallArgs) {
+              if (!shouldEmitDeferredCallArg(item)) continue;
+              for (const t of item.targets) {
+                const res = resolveStateTarget(t);
+                if (!res) continue;
+                stateKeys.add(res.stateKey);
+                moduleTargets.add(res.modTarget);
+              }
+            }
           }
           if (stateKeys.size > 0) {
             out.push({ start: r.start, end: r.end, stateKeys, moduleTargets });
@@ -1075,12 +2486,17 @@ export function createModuleAnalysisCache(
         topLevelValueImports: resolveSpecList(analyzed.topLevelValueImports),
         symbolValueImports: resolvedSymbolValImports,
         staticImports: resolveSpecList(analyzed.staticImports),
+        analyzedFunctions: analyzed.analyzedFunctions,
+        getterReturns: resolvedGetterReturns,
+        mutatedParamIndices: analyzed.mutatedParamIndices,
       };
       astCache.set(rel, meta);
       return meta;
     } catch {
       astCache.set(rel, null);
       return null;
+    } finally {
+      resolvingModules.delete(rel);
     }
   };
 

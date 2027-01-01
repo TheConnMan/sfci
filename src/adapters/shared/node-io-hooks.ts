@@ -213,11 +213,14 @@ export interface RepoPathMapper {
   isIgnoredNativeAddon: (rawPath: string) => boolean;
   isUnhookedDbNativeAddon: (rawPath: string) => boolean;
   callerIsRepoCode: (extraSkipFragments?: readonly string[]) => boolean;
+  isDirectRepoCodeCaller: (extraSkipFragments?: readonly string[]) => boolean;
   isDirectTrackedTestOrFixtureWriter: (extraSkipFragments?: readonly string[]) => boolean;
 }
 
 function extractFramePath(line: string): string | undefined {
   const trimmed = line.trim();
+  const evalMatch = /\(eval at [^(]*\((.+?):\d+:\d+\)/.exec(trimmed);
+  if (evalMatch?.[1]) return evalMatch[1];
   const parenMatch = /\((.+?):\d+:\d+\)$/.exec(trimmed);
   if (parenMatch?.[1]) return parenMatch[1];
   const bareMatch = /^at\s+(.+?):\d+:\d+$/.exec(trimmed);
@@ -382,10 +385,8 @@ export function createRepoPathMapper(options: RepoPathMapperOptions): RepoPathMa
     return UNHOOKED_DB_PATH_RE.test(norm);
   };
 
-  const isInternalPreloadFrame = (line: string, extra?: readonly string[]): boolean => {
+  const isSfciPreloadFrame = (line: string, extra?: readonly string[]): boolean => {
     if (
-      line.includes("node:internal") ||
-      line.includes("node:async_hooks") ||
       line.includes("node-io-hooks.ts") ||
       line.includes("node-server-preload.ts") ||
       line.includes("node-test-preload.ts") ||
@@ -403,6 +404,13 @@ export function createRepoPathMapper(options: RepoPathMapperOptions): RepoPathMa
     return false;
   };
 
+  const isInternalPreloadFrame = (line: string, extra?: readonly string[]): boolean => {
+    if (line.includes("node:internal") || line.includes("node:async_hooks")) {
+      return true;
+    }
+    return isSfciPreloadFrame(line, extra);
+  };
+
   const callerIsRepoCode = (extraSkipFragments?: readonly string[]): boolean => {
     const stack = new Error().stack ?? "";
     for (const line of stack.split("\n").slice(2, 20)) {
@@ -412,6 +420,34 @@ export function createRepoPathMapper(options: RepoPathMapperOptions): RepoPathMa
       if (line.includes(realGitRoot) || line.includes(gitRoot) || line.includes(gitRootUrl)) {
         return true;
       }
+    }
+    return false;
+  };
+
+  /**
+   * Direct-caller check matching Python `_direct_caller_is_repo_code`: inspects
+   * the first non-internal stack frame outside sfci preload/hooks, returning
+   * `false` if that direct caller is in `node_modules`, `node:` internals, or
+   * outside the repository, and `true` if it resolves to a repository file.
+   */
+  const isDirectRepoCodeCaller = (extraSkipFragments?: readonly string[]): boolean => {
+    const stack = new Error().stack ?? "";
+    for (const line of stack.split("\n").slice(2, 25)) {
+      if (isSfciPreloadFrame(line, extraSkipFragments)) continue;
+      if (
+        line.includes("Reflect.get (<anonymous>)") ||
+        line.includes("Reflect.has (<anonymous>)")
+      ) {
+        continue;
+      }
+      if (line.includes("node_modules")) return false;
+      const framePath = extractFramePath(line);
+      if (!framePath) return false;
+      if (framePath.startsWith("node:") || framePath.startsWith("internal/")) {
+        return false;
+      }
+      const rel = toRepoRel(framePath);
+      return rel !== undefined && rel !== ".";
     }
     return false;
   };
@@ -451,6 +487,7 @@ export function createRepoPathMapper(options: RepoPathMapperOptions): RepoPathMa
     isIgnoredNativeAddon,
     isUnhookedDbNativeAddon,
     callerIsRepoCode,
+    isDirectRepoCodeCaller,
     isDirectTrackedTestOrFixtureWriter,
   };
 }

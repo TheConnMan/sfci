@@ -294,8 +294,8 @@ describe("sql-parser: table extraction, wildcards, resets, and PG catalog expans
     assert.deepEqual(trunc.resets, [{ kind: "truncate", tables: ["items", "orders"] }]);
 
     const truncCascade = parseSql("TRUNCATE users CASCADE");
-    assert.equal(truncCascade.wildcardWrite, true);
-    assert.deepEqual(truncCascade.resets, [{ kind: "truncate", tables: ["users"] }]);
+    assert.equal(truncCascade.wildcardWrite, false);
+    assert.deepEqual(truncCascade.resets, [{ kind: "truncate", tables: ["users"], cascade: true }]);
 
     const dropPublic = parseSql("DROP SCHEMA IF EXISTS public CASCADE");
     assert.equal(dropPublic.isDdl, true);
@@ -309,7 +309,8 @@ describe("sql-parser: table extraction, wildcards, resets, and PG catalog expans
     assert.equal(parseSql("START TRANSACTION").txControl, "begin");
     assert.equal(parseSql("COMMIT").txControl, "commit");
     assert.equal(parseSql("ROLLBACK").txControl, "rollback");
-    assert.equal(parseSql("ROLLBACK TO SAVEPOINT sp1").txControl, undefined);
+    assert.equal(parseSql("ROLLBACK TO SAVEPOINT sp1").txControl, "rollback_to_savepoint");
+    assert.equal(parseSql("ROLLBACK TO SAVEPOINT sp1").savepointName, "sp1");
   });
 
   it("expands PG views, triggers, and FK cascades/parents and fails open when incomplete", () => {
@@ -340,7 +341,11 @@ describe("sql-parser: table extraction, wildcards, resets, and PG catalog expans
       extraReads: ["orders"],
       wildcard: false,
     });
-    assert.equal(meta.expandWrites(["invoices"]).wildcard, true);
+    assert.deepEqual(meta.expandWrites(["invoices"]), {
+      writes: ["audit_log", "invoices"],
+      extraReads: [],
+      wildcard: false,
+    });
 
     // FK SET NULL and SET DEFAULT also mutate child rows (Finding #8)
     meta.addFkRow("public", "shipments", "public", "users", "NO ACTION", "SET NULL");
@@ -663,7 +668,13 @@ describe("node-server-preload DB driver wrappers", () => {
         }
         if (sql === PG_TRIGGERS_QUERY) {
           return {
-            rows: [{ nspname: "public", relname: "orders", prosrc: "BEGIN RETURN NEW; END;" }],
+            rows: [
+              {
+                nspname: "public",
+                relname: "orders",
+                prosrc: "BEGIN INSERT INTO audit_log (id) VALUES (NEW.id); RETURN NEW; END;",
+              },
+            ],
           };
         }
         if (sql === PG_FK_CONSTRAINTS_QUERY) {
@@ -698,8 +709,12 @@ describe("node-server-preload DB driver wrappers", () => {
     assert.ok(sockets.some((s) => s.host === "127.0.0.1" && s.port === 5432 && s.hooked));
     const viewRead = events.find((e) => e.op === "read" && e.tables.includes("v_users"));
     assert.deepEqual(viewRead?.tables, ["users", "v_users"]);
-    const triggerWrite = events.find((e) => e.op === "write" && e.tables.includes("*"));
-    assert.ok(triggerWrite, "trigger on orders must expand write to wildcard '*'");
+    const triggerWrite = events.find((e) => e.op === "write" && e.tables.includes("orders"));
+    assert.deepEqual(
+      triggerWrite?.tables,
+      ["audit_log", "line_items", "orders"],
+      "trigger on orders must expand write to exact audit_log + FK cascade child line_items without '*'",
+    );
   });
 
   it("wraps postgres tagged templates and mysql2 connections cleanly", async () => {
@@ -3153,6 +3168,852 @@ server.listen(0, "127.0.0.1", () => {
       fakeDbServer.close();
       await cjsSrv.killAndWait("SIGKILL");
       await esmSrv.killAndWait("SIGKILL");
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ============================================================================
+// 5. Round 2 Independent Acceptance Regressions (6 Defects)
+// ============================================================================
+
+describe("Round 2 independent acceptance regressions", () => {
+  it("Defect 1: handles SAVEPOINT / ROLLBACK TO / RELEASE transaction reset barriers soundly", async () => {
+    const spCreate = parseSql("SAVEPOINT Sp_One");
+    assert.equal(spCreate.txControl, "savepoint");
+    assert.equal(spCreate.savepointName, "sp_one");
+
+    const spRb1 = parseSql("ROLLBACK TO sp_one");
+    assert.equal(spRb1.txControl, "rollback_to_savepoint");
+    assert.equal(spRb1.savepointName, "sp_one");
+
+    const spRb2 = parseSql("ROLLBACK WORK TO SAVEPOINT SP_ONE");
+    assert.equal(spRb2.txControl, "rollback_to_savepoint");
+    assert.equal(spRb2.savepointName, "sp_one");
+
+    const spRb3 = parseSql("ROLLBACK TRANSACTION TO Sp_One");
+    assert.equal(spRb3.txControl, "rollback_to_savepoint");
+    assert.equal(spRb3.savepointName, "sp_one");
+
+    const spRel1 = parseSql("RELEASE sp_one");
+    assert.equal(spRel1.txControl, "release_savepoint");
+    assert.equal(spRel1.savepointName, "sp_one");
+
+    const spRel2 = parseSql("RELEASE SAVEPOINT SP_ONE");
+    assert.equal(spRel2.txControl, "release_savepoint");
+    assert.equal(spRel2.savepointName, "sp_one");
+
+    clearDbCatalogCache();
+    const spEvents: Array<{ op: string; tables: string[]; resetKind?: string | undefined }> = [];
+    let spInIntrospection = false;
+    const spSink = {
+      recordDbEvent: (
+        _dbId: string,
+        op: "read" | "write" | "reset",
+        tables: string[],
+        resetKind?: "drop_schema_cascade" | "truncate" | "fresh_schema",
+      ) => {
+        spEvents.push({ op, tables, resetKind });
+      },
+      recordSocketEvent: () => {},
+      runInHookedDbConnect: <T>(
+        _meta: { dbInstanceId: string; host: string; port: number },
+        fn: () => T,
+      ) => fn(),
+      isInIntrospection: () => spInIntrospection,
+      runInIntrospection: <T>(fn: () => T) => {
+        const prev = spInIntrospection;
+        spInIntrospection = true;
+        try {
+          return fn();
+        } finally {
+          spInIntrospection = prev;
+        }
+      },
+    };
+    class SpFakePgClient {
+      database: string;
+      constructor(cfg: { database?: string } = {}) {
+        this.database = cfg.database ?? "sp_test_db_d1";
+      }
+      async connect(): Promise<void> {}
+      async query(_sql: string): Promise<{ rows: Record<string, unknown>[] }> {
+        return { rows: [] };
+      }
+    }
+    const wrappedSpPg = wrapPgExport({ Client: SpFakePgClient }, spSink) as {
+      Client: typeof SpFakePgClient;
+    };
+    const spClient = new wrappedSpPg.Client({ database: "sp_test_db_d1" });
+    await spClient.connect();
+
+    // 1a. Rolled-back TRUNCATE inside savepoint must emit ZERO reset events
+    await spClient.query("BEGIN; SAVEPOINT s; TRUNCATE items; ROLLBACK TO s; COMMIT");
+    assert.equal(
+      spEvents.filter((e) => e.op === "reset").length,
+      0,
+      `rolled-back savepoint TRUNCATE must not emit reset: ${JSON.stringify(spEvents)}`,
+    );
+
+    // 1b. Duplicate/nested savepoints: ROLLBACK TO s discards after most recent s and keeps s active
+    spEvents.length = 0;
+    await spClient.query(
+      "BEGIN; SAVEPOINT s; TRUNCATE a; SAVEPOINT s; TRUNCATE b; ROLLBACK TO s; TRUNCATE c; ROLLBACK TO s; COMMIT",
+    );
+    const dupResets = spEvents.filter((e) => e.op === "reset");
+    assert.equal(dupResets.length, 1);
+    assert.deepEqual(dupResets[0]?.tables, ["a"]);
+
+    // 1c. RELEASE pops savepoint + inner savepoints while keeping buffered resets until COMMIT
+    spEvents.length = 0;
+    await spClient.query("BEGIN; SAVEPOINT s1; TRUNCATE a; SAVEPOINT s2; TRUNCATE b; RELEASE s1;");
+    assert.equal(
+      spEvents.filter((e) => e.op === "reset").length,
+      0,
+      "RELEASE inside BEGIN must keep resets buffered until COMMIT",
+    );
+    await spClient.query("COMMIT");
+    assert.deepEqual(
+      spEvents.filter((e) => e.op === "reset").map((e) => e.tables),
+      [["a"], ["b"]],
+    );
+
+    // 1d. RELEASE followed by outer ROLLBACK discards buffered resets
+    spEvents.length = 0;
+    await spClient.query("BEGIN; SAVEPOINT s1; TRUNCATE a; RELEASE s1; ROLLBACK");
+    assert.equal(spEvents.filter((e) => e.op === "reset").length, 0);
+
+    // 1e. Unknown savepoint name on ROLLBACK TO fails open (discards buffered resets)
+    spEvents.length = 0;
+    await spClient.query("BEGIN; TRUNCATE a; ROLLBACK TO unknown_sp; COMMIT");
+    assert.equal(
+      spEvents.filter((e) => e.op === "reset").length,
+      0,
+      "unknown savepoint name on ROLLBACK TO must fail open and discard buffered resets",
+    );
+
+    // 1f. End-to-end preloaded server + mergeDistributedTraces proof
+    const repoDir = makeTempDir("sfci-r2-d1-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "pg", "lib"), { recursive: true });
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "node_modules", "pg", "package.json"),
+        JSON.stringify({ name: "pg", main: "lib/index.js" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "node_modules", "pg", "lib", "index.js"),
+        `class Client { constructor() { this.database = "d1_pg"; } async connect() {} async query() { return { rows: [] }; } }\nmodule.exports = { Client };\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `
+import * as http from "node:http";
+import pg from "pg";
+const pgClient = new pg.Client();
+async function writeItems() { await pgClient.query("INSERT INTO items (id) VALUES (1)"); }
+async function spRollbackTrunc() {
+  await pgClient.query("BEGIN");
+  await pgClient.query("SAVEPOINT s");
+  await pgClient.query("TRUNCATE TABLE items");
+  await pgClient.query("ROLLBACK TO s");
+  await pgClient.query("COMMIT");
+}
+async function readItems() { await pgClient.query("SELECT * FROM items"); }
+const server = http.createServer(async (req, res) => {
+  if (req.url === "/w") { await writeItems(); res.writeHead(200); res.end("w"); return; }
+  if (req.url === "/sp") { await spRollbackTrunc(); res.writeHead(200); res.end("sp"); return; }
+  if (req.url === "/r") { await readItems(); res.writeHead(200); res.end("r"); return; }
+  res.writeHead(404); res.end();
+});
+server.listen(0, "127.0.0.1", () => console.log("READY:" + server.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        for (const [tok, p] of [
+          ["t-w", "/w"],
+          ["t-sp", "/sp"],
+          ["t-r", "/r"],
+        ] as const) {
+          assert.equal(
+            (
+              await httpRequest(srv.port, {
+                path: p,
+                headers: { "x-sfci-test-id": tok, "x-sfci-req-id": `r-${tok}` },
+              })
+            ).status,
+            200,
+          );
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const merged = mergeDistributedTraces(
+        [
+          makeBaseTestRecord("t-w", "w"),
+          makeBaseTestRecord("t-sp", "sp"),
+          makeBaseTestRecord("t-r", "r"),
+        ],
+        col.spans,
+        [],
+        {
+          "t-w": { testId: "t-w", workerId: "w0", order: 0 },
+          "t-sp": { testId: "t-sp", workerId: "w0", order: 1 },
+          "t-r": { testId: "t-r", workerId: "w0", order: 2 },
+        },
+      );
+      assert.ok(
+        merged.find((t) => t.id === "t-r")?.functions.includes("server.mjs::writeItems"),
+        "reader after rolled-back savepoint TRUNCATE must still inherit pre-savepoint writer",
+      );
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Defect 2: detects module singleton mutations via alias, destructured binding, getter return, and parameter passing", async () => {
+    const astDir = makeTempDir("sfci-r2-d2-");
+    const collectorDir = NodePath.join(astDir, ".collector");
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "state.mjs"),
+        `
+const hidden = { count: 0, items: [] };
+export function getHidden() { return hidden; }
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "ext-helper.mjs"),
+        `
+export function extMutate(obj) { obj.x = 1; }
+export function extInspect(obj) { return obj.x; }
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "routes.mjs"),
+        `
+import { getHidden } from "./state.mjs";
+import { extMutate, extInspect } from "./ext-helper.mjs";
+
+const localState = { x: 0, items: [] };
+const localBox = [[]];
+const localMap = new Map();
+
+function getLocalState() { return localState; }
+function getLocalMap() { return localMap; }
+function localMutator(s) { s.x = 99; }
+function localWrappedMutator({ s }) { s.items.push("wrapped"); }
+function localPureReader(s) { return s.x; }
+
+export function viaAliasProp() { const a = localState; a.x = 1; }
+export function viaAliasChain() { const a = localState; const b = a; b.items.push(1); }
+export function viaDestructObj() { const { items } = localState; items.push(2); }
+export function viaDestructArr() { const [arr] = localBox; arr.push(3); }
+export function viaGetterProp() { getLocalState().x = 4; }
+export function viaGetterMethod() { getLocalMap().set("k", "v"); }
+export function viaImportedGetter() { getHidden().items.push("imp"); }
+export function viaLocalHelper() { localMutator(localState); }
+export function viaWrappedHelper() { localWrappedMutator({ s: localState }); }
+export function viaExtHelper() { extMutate(localState); }
+export function pureInspect() {
+  const a = localState;
+  const { items } = localState;
+  return [
+    a.x,
+    items.length,
+    localPureReader(localState),
+    extInspect(localState),
+    JSON.stringify(localState),
+    Object.keys(localState),
+    Object.assign({}, localState),
+  ];
+}
+`,
+      );
+
+      const rawFs = captureRawFs();
+      const astMapper = createRepoPathMapper({ gitRoot: astDir, rawFs });
+      const astCache = createModuleAnalysisCache(astMapper, rawFs);
+      const meta = astCache.getModuleAst("routes.mjs");
+      assert.ok(meta);
+
+      assert.ok(meta.mutatorStateKeys.get("viaAliasProp")?.has("routes.mjs::localState"));
+      assert.ok(meta.mutatorStateKeys.get("viaAliasChain")?.has("routes.mjs::localState"));
+      assert.ok(meta.mutatorStateKeys.get("viaDestructObj")?.has("routes.mjs::localState"));
+      assert.ok(meta.mutatorStateKeys.get("viaDestructArr")?.has("routes.mjs::localBox"));
+      assert.ok(meta.mutatorStateKeys.get("viaGetterProp")?.has("routes.mjs::localState"));
+      assert.ok(meta.mutatorStateKeys.get("viaGetterMethod")?.has("routes.mjs::localMap"));
+      assert.ok(meta.mutatorStateKeys.get("viaImportedGetter")?.has("state.mjs::hidden"));
+      assert.ok(meta.mutatorStateKeys.get("viaLocalHelper")?.has("routes.mjs::localState"));
+      assert.ok(meta.mutatorStateKeys.get("viaWrappedHelper")?.has("routes.mjs::localState"));
+      assert.ok(meta.mutatorStateKeys.get("viaExtHelper")?.has("routes.mjs::localState"));
+      assert.equal(meta.mutatorStateKeys.has("pureInspect"), false);
+
+      // End-to-end server propagation across all 4 indirect forms
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "server.mjs"),
+        `
+import * as http from "node:http";
+const aliasState = { n: 0 };
+const destrState = { items: [] };
+const getterState = { n: 0 };
+const paramState = { n: 0 };
+
+function getGetterState() { return getterState; }
+function bumpParam(box) { box.s.n += 1; }
+
+function writeAlias() { const a = aliasState; a.n += 1; }
+function readAlias() { return aliasState.n; }
+function writeDestr() { const { items } = destrState; items.push(1); }
+function readDestr() { return destrState.items.length; }
+function writeGetter() { getGetterState().n += 1; }
+function readGetter() { return getGetterState().n; }
+function writeParam() { bumpParam({ s: paramState }); }
+function readParam() { return paramState.n; }
+function unrelated() { return "ok"; }
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/w-alias") { writeAlias(); res.writeHead(200); res.end("ok"); return; }
+  if (req.url === "/r-alias") { res.writeHead(200); res.end(String(readAlias())); return; }
+  if (req.url === "/w-destr") { writeDestr(); res.writeHead(200); res.end("ok"); return; }
+  if (req.url === "/r-destr") { res.writeHead(200); res.end(String(readDestr())); return; }
+  if (req.url === "/w-getter") { writeGetter(); res.writeHead(200); res.end("ok"); return; }
+  if (req.url === "/r-getter") { res.writeHead(200); res.end(String(readGetter())); return; }
+  if (req.url === "/w-param") { writeParam(); res.writeHead(200); res.end("ok"); return; }
+  if (req.url === "/r-param") { res.writeHead(200); res.end(String(readParam())); return; }
+  if (req.url === "/unrel") { res.writeHead(200); res.end(unrelated()); return; }
+  res.writeHead(404); res.end();
+});
+server.listen(0, "127.0.0.1", () => console.log("READY:" + server.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(astDir, "server.mjs", collectorDir);
+      try {
+        for (const [tok, p] of [
+          ["t-wa", "/w-alias"],
+          ["t-ra", "/r-alias"],
+          ["t-wd", "/w-destr"],
+          ["t-rd", "/r-destr"],
+          ["t-wg", "/w-getter"],
+          ["t-rg", "/r-getter"],
+          ["t-wp", "/w-param"],
+          ["t-rp", "/r-param"],
+          ["t-u", "/unrel"],
+        ] as const) {
+          assert.equal(
+            (
+              await httpRequest(srv.port, {
+                path: p,
+                headers: { "x-sfci-test-id": tok, "x-sfci-req-id": `r-${tok}` },
+              })
+            ).status,
+            200,
+          );
+        }
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      assert.ok(
+        reqs.find((s) => s.testToken === "t-ra")?.functions?.includes("server.mjs::writeAlias"),
+      );
+      assert.ok(
+        reqs.find((s) => s.testToken === "t-rd")?.functions?.includes("server.mjs::writeDestr"),
+      );
+      assert.ok(
+        reqs.find((s) => s.testToken === "t-rg")?.functions?.includes("server.mjs::writeGetter"),
+      );
+      assert.ok(
+        reqs.find((s) => s.testToken === "t-rp")?.functions?.includes("server.mjs::writeParam"),
+      );
+      assert.equal(
+        reqs.find((s) => s.testToken === "t-u")?.functions?.includes("server.mjs::writeAlias") ??
+          false,
+        false,
+      );
+    } finally {
+      NodeFS.rmSync(astDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Defect 3: expands TRUNCATE ... CASCADE via PgCatalogMetadata without spurious '*' writes", async () => {
+    const truncCasc = parseSql("TRUNCATE users CASCADE");
+    assert.equal(truncCasc.wildcardWrite, false);
+    assert.deepEqual(truncCasc.resets, [{ kind: "truncate", tables: ["users"], cascade: true }]);
+
+    const cleanCat = new PgCatalogMetadata();
+    assert.deepEqual(cleanCat.expandTruncate(["users"], true), {
+      resetTables: ["users"],
+      writes: [],
+      extraReads: [],
+      wildcard: false,
+    });
+
+    const fkCat = new PgCatalogMetadata();
+    fkCat.addFkRow("public", "order_items", "public", "orders", "NO ACTION", "NO ACTION");
+    fkCat.addFkRow("public", "item_notes", "public", "order_items", "RESTRICT", "RESTRICT");
+    assert.deepEqual(fkCat.expandTruncate(["orders"], true), {
+      resetTables: ["item_notes", "order_items", "orders"],
+      writes: [],
+      extraReads: [],
+      wildcard: false,
+    });
+
+    fkCat.addTriggerRow(
+      "public",
+      "order_items",
+      "BEGIN INSERT INTO audit_log VALUES (1); RETURN NULL; END;",
+    );
+    assert.deepEqual(fkCat.expandTruncate(["orders"], true), {
+      resetTables: ["item_notes", "order_items", "orders"],
+      writes: ["audit_log"],
+      extraReads: [],
+      wildcard: false,
+    });
+
+    const dynCat = new PgCatalogMetadata();
+    dynCat.addTriggerRow(
+      "public",
+      "orders",
+      "BEGIN EXECUTE 'INSERT INTO ' || TG_TABLE_NAME || '_log VALUES (1)'; RETURN NULL; END;",
+    );
+    assert.equal(dynCat.expandTruncate(["orders"], true).wildcard, true);
+
+    fkCat.incomplete = true;
+    assert.equal(fkCat.expandTruncate(["orders"], true).wildcard, true);
+
+    // Driver-level check: clean catalog emits reset without '*', incomplete catalog emits '*'
+    clearDbCatalogCache();
+    const evs: Array<{ op: string; tables: string[] }> = [];
+    let inIntro = false;
+    const sink = {
+      recordDbEvent: (_dbId: string, op: "read" | "write" | "reset", tables: string[]) => {
+        evs.push({ op, tables });
+      },
+      recordSocketEvent: () => {},
+      runInHookedDbConnect: <T>(
+        _: { dbInstanceId: string; host: string; port: number },
+        fn: () => T,
+      ) => fn(),
+      isInIntrospection: () => inIntro,
+      runInIntrospection: <T>(fn: () => T) => {
+        const prev = inIntro;
+        inIntro = true;
+        try {
+          return fn();
+        } finally {
+          inIntro = prev;
+        }
+      },
+    };
+    class CleanPgClient {
+      database: string;
+      constructor(cfg: { database?: string } = {}) {
+        this.database = cfg.database ?? "d3_clean_pg";
+      }
+      async connect(): Promise<void> {}
+      async query(_sql: string): Promise<{ rows: Record<string, unknown>[] }> {
+        return { rows: [] };
+      }
+    }
+    class BrokenCatalogPgClient {
+      database: string;
+      constructor(cfg: { database?: string } = {}) {
+        this.database = cfg.database ?? "d3_broken_pg";
+      }
+      async connect(): Promise<void> {}
+      async query(sql: string): Promise<{ rows: Record<string, unknown>[] }> {
+        if (
+          sql === PG_VIEWS_QUERY ||
+          sql === PG_TRIGGERS_QUERY ||
+          sql === PG_FK_CONSTRAINTS_QUERY
+        ) {
+          throw new Error("catalog denied");
+        }
+        return { rows: [] };
+      }
+    }
+    const wClean = wrapPgExport({ Client: CleanPgClient }, sink) as {
+      Client: typeof CleanPgClient;
+    };
+    const c1 = new wClean.Client({ database: "d3_clean_pg" });
+    await c1.connect();
+    await c1.query("TRUNCATE items CASCADE");
+    assert.equal(
+      evs.some((e) => e.op === "write" && e.tables.includes("*")),
+      false,
+      `clean catalog TRUNCATE CASCADE must not emit '*': ${JSON.stringify(evs)}`,
+    );
+    assert.ok(evs.some((e) => e.op === "reset" && e.tables.includes("items")));
+
+    evs.length = 0;
+    const wBroken = wrapPgExport({ Client: BrokenCatalogPgClient }, sink) as {
+      Client: typeof BrokenCatalogPgClient;
+    };
+    const c2 = new wBroken.Client({ database: "d3_broken_pg" });
+    await c2.connect();
+    await c2.query("TRUNCATE items CASCADE");
+    assert.ok(
+      evs.some((e) => e.op === "write" && e.tables.includes("*")),
+      `incomplete catalog TRUNCATE CASCADE must fail open with '*': ${JSON.stringify(evs)}`,
+    );
+  });
+
+  it("Defect 4: parses PL/pgSQL and SQLite trigger prosrc for exact targets and falls back to '*' only when needed", async () => {
+    const trigMeta = new PgCatalogMetadata();
+    trigMeta.addTriggerRow(
+      "public",
+      "invoices",
+      "BEGIN INSERT INTO audit_log (id) VALUES (NEW.id); RETURN NEW; END;",
+    );
+    trigMeta.addTriggerRow("public", "profiles", "BEGIN NEW.updated_at := NOW(); RETURN NEW; END;");
+    trigMeta.addTriggerRow(
+      "public",
+      "payments",
+      "DECLARE v_rate NUMERIC; BEGIN SELECT rate INTO v_rate FROM tax_rates WHERE id = NEW.tax_id; UPDATE totals SET amt = amt + v_rate; RETURN NEW; END;",
+    );
+    trigMeta.addTriggerRow(
+      "main",
+      "sq_items",
+      "CREATE TRIGGER log_sq AFTER INSERT ON sq_items BEGIN INSERT INTO sq_audit(id) VALUES (NEW.id); END",
+    );
+    trigMeta.addTriggerRow(
+      "public",
+      "dyn_tbl",
+      "BEGIN EXECUTE 'INSERT INTO ' || TG_TABLE_NAME || '_log VALUES (1)'; RETURN NEW; END;",
+    );
+    trigMeta.addTriggerRow(
+      "public",
+      "udf_tbl",
+      "BEGIN PERFORM unknown_custom_udf(NEW.id); RETURN NEW; END;",
+    );
+    trigMeta.addTriggerRow("public", "empty_tbl", "");
+    trigMeta.addTriggerRow("public", "c_tbl", "suppress_redundant_updates_trigger");
+
+    assert.deepEqual(trigMeta.expandWrites(["invoices"]), {
+      writes: ["audit_log", "invoices"],
+      extraReads: [],
+      wildcard: false,
+    });
+    assert.deepEqual(trigMeta.expandWrites(["profiles"]), {
+      writes: ["profiles"],
+      extraReads: [],
+      wildcard: false,
+    });
+    assert.deepEqual(trigMeta.expandWrites(["payments"]), {
+      writes: ["payments", "totals"],
+      extraReads: ["tax_rates", "totals"],
+      wildcard: false,
+    });
+    assert.deepEqual(trigMeta.expandWrites(["sq_items"]), {
+      writes: ["sq_audit", "sq_items"],
+      extraReads: [],
+      wildcard: false,
+    });
+    assert.equal(trigMeta.expandWrites(["dyn_tbl"]).wildcard, true);
+    assert.equal(trigMeta.expandWrites(["udf_tbl"]).wildcard, true);
+    assert.equal(trigMeta.expandWrites(["empty_tbl"]).wildcard, true);
+    assert.equal(trigMeta.expandWrites(["c_tbl"]).wildcard, true);
+
+    // End-to-end SQLite trigger precision: write orders -> triggers audit_log, does NOT smear unrelated
+    const repoDir = makeTempDir("sfci-r2-d4-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `
+import * as http from "node:http";
+import { DatabaseSync } from "node:sqlite";
+const db = new DatabaseSync(":memory:");
+db.exec(\`
+  CREATE TABLE orders (id INT);
+  CREATE TABLE audit_log (order_id INT);
+  CREATE TABLE unrelated (id INT);
+  CREATE TRIGGER trg_orders AFTER INSERT ON orders BEGIN
+    INSERT INTO audit_log(order_id) VALUES (NEW.id);
+  END;
+\`);
+function writeOrder() { db.prepare("INSERT INTO orders (id) VALUES (?)").run(1); }
+function readAudit() { return db.prepare("SELECT * FROM audit_log").all(); }
+function readUnrelated() { return db.prepare("SELECT * FROM unrelated").all(); }
+const server = http.createServer((req, res) => {
+  if (req.url === "/w") { writeOrder(); res.writeHead(200); res.end("w"); return; }
+  if (req.url === "/ra") { res.writeHead(200); res.end(JSON.stringify(readAudit())); return; }
+  if (req.url === "/ru") { res.writeHead(200); res.end(JSON.stringify(readUnrelated())); return; }
+  res.writeHead(404); res.end();
+});
+server.listen(0, "127.0.0.1", () => console.log("READY:" + server.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        for (const [tok, p] of [
+          ["t-w", "/w"],
+          ["t-ra", "/ra"],
+          ["t-ru", "/ru"],
+        ] as const) {
+          assert.equal(
+            (
+              await httpRequest(srv.port, {
+                path: p,
+                headers: { "x-sfci-test-id": tok, "x-sfci-req-id": `r-${tok}` },
+              })
+            ).status,
+            200,
+          );
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const merged = mergeDistributedTraces(
+        [
+          makeBaseTestRecord("t-w", "w"),
+          makeBaseTestRecord("t-ra", "ra"),
+          makeBaseTestRecord("t-ru", "ru"),
+        ],
+        col.spans,
+        [],
+        {
+          "t-w": { testId: "t-w", workerId: "w0", order: 0 },
+          "t-ra": { testId: "t-ra", workerId: "w0", order: 1 },
+          "t-ru": { testId: "t-ru", workerId: "w0", order: 2 },
+        },
+      );
+      assert.ok(merged.find((t) => t.id === "t-ra")?.functions.includes("server.mjs::writeOrder"));
+      assert.equal(
+        merged.find((t) => t.id === "t-ru")?.functions.includes("server.mjs::writeOrder") ?? false,
+        false,
+        "parsed SQLite trigger on orders->audit_log must not smear unrelated table",
+      );
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Defect 5: tracks exact MemberExpression properties on import * as namespace and falls back to '*' only on dynamic/escaping uses", async () => {
+    const repoDir = makeTempDir("sfci-r2-d5-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "state.mjs"),
+        `
+export const mapA = new Map();
+export const mapB = new Map();
+export function writeA(v) { mapA.set("k", v); }
+export function readA() { return mapA.get("k") || "none"; }
+export function readB() { return mapB.get("k") || "none"; }
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "dispatcher.mjs"),
+        `
+import * as stateNs from "./state.mjs";
+export function nsWriteA() { stateNs.mapA.set("k", "v"); }
+export function nsReadB() { return stateNs.mapB.get("k"); }
+export function nsDispatch(r) {
+  if (r === "wa") return stateNs.writeA("x");
+  if (r === "ra") return stateNs.readA();
+  return stateNs.readB();
+}
+export function nsDynamicRead(k) { return stateNs[k]; }
+export function nsEscapeValues() { return Object.values(stateNs); }
+export function nsEscapeSpread() { return { ...stateNs }; }
+export function nsEscapeReturn() { return stateNs; }
+export function nsEscapeArg(fn) { return fn(stateNs); }
+export function nsEscapeAlias() { const s = stateNs; return s; }
+export function nsStaticAlias() { const s = stateNs; return s.mapB.get("k"); }
+`,
+      );
+      const rawFs = captureRawFs();
+      const astMapper = createRepoPathMapper({ gitRoot: repoDir, rawFs });
+      const astCache = createModuleAnalysisCache(astMapper, rawFs);
+      const meta = astCache.getModuleAst("dispatcher.mjs");
+      assert.ok(meta);
+
+      assert.deepEqual([...(meta.mutatorStateKeys.get("nsWriteA") ?? [])], ["state.mjs::mapA"]);
+      assert.deepEqual([...(meta.readerStateKeys.get("nsReadB") ?? [])], ["state.mjs::mapB"]);
+      assert.equal(meta.readerStateKeys.get("nsDispatch")?.has("state.mjs::*") ?? false, false);
+      assert.deepEqual([...(meta.readerStateKeys.get("nsStaticAlias") ?? [])], ["state.mjs::mapB"]);
+      assert.ok(meta.readerStateKeys.get("nsDynamicRead")?.has("state.mjs::*"));
+      assert.ok(meta.readerStateKeys.get("nsEscapeValues")?.has("state.mjs::*"));
+      assert.ok(meta.readerStateKeys.get("nsEscapeSpread")?.has("state.mjs::*"));
+      assert.ok(meta.readerStateKeys.get("nsEscapeReturn")?.has("state.mjs::*"));
+      assert.ok(meta.readerStateKeys.get("nsEscapeArg")?.has("state.mjs::*"));
+      assert.ok(meta.readerStateKeys.get("nsEscapeAlias")?.has("state.mjs::*"));
+
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `
+import * as http from "node:http";
+import { nsDispatch } from "./dispatcher.mjs";
+const server = http.createServer((req, res) => {
+  if (req.url === "/wa") { nsDispatch("wa"); res.writeHead(200); res.end("ok"); return; }
+  if (req.url === "/ra") { res.writeHead(200); res.end(String(nsDispatch("ra"))); return; }
+  if (req.url === "/rb") { res.writeHead(200); res.end(String(nsDispatch("rb"))); return; }
+  res.writeHead(404); res.end();
+});
+server.listen(0, "127.0.0.1", () => console.log("READY:" + server.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        for (const [tok, p] of [
+          ["t-wa", "/wa"],
+          ["t-ra", "/ra"],
+          ["t-rb", "/rb"],
+        ] as const) {
+          assert.equal(
+            (
+              await httpRequest(srv.port, {
+                path: p,
+                headers: { "x-sfci-test-id": tok, "x-sfci-req-id": `r-${tok}` },
+              })
+            ).status,
+            200,
+          );
+        }
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      assert.ok(reqs.find((s) => s.testToken === "t-ra")?.functions?.includes("state.mjs::writeA"));
+      assert.equal(
+        reqs.find((s) => s.testToken === "t-rb")?.functions?.includes("state.mjs::writeA") ?? false,
+        false,
+        "import * as state dispatcher must not smear writeA onto readB",
+      );
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Defect 6: matches Python secret-env direct-repo-caller parity so third-party PGPASSWORD probes do not taint secret-env while repo reads do", async () => {
+    const repoDir = makeTempDir("sfci-r2-d6-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "pg", "lib"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "dotenv"), { recursive: true });
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "node_modules", "pg", "package.json"),
+        JSON.stringify({ name: "pg", main: "lib/index.js" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "node_modules", "pg", "lib", "index.js"),
+        `
+const defaultPw = process.env.PGPASSWORD;
+const defaultAuth = process.env.PGREQUIREAUTH;
+const defaultTarget = process.env.PGTARGETSESSIONATTRS;
+class Client {
+  constructor() {
+    this.password = process.env.PGPASSWORD || defaultPw;
+    this.auth = process.env.PGREQUIREAUTH || defaultAuth;
+    this.target = process.env.PGTARGETSESSIONATTRS || defaultTarget;
+  }
+}
+module.exports = { Client };
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "node_modules", "dotenv", "package.json"),
+        JSON.stringify({ name: "dotenv", main: "index.js" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "node_modules", "dotenv", "index.js"),
+        `module.exports = { config() { process.env.DOTENV_API_SECRET = "from-dotenv"; } };\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `
+import * as http from "node:http";
+import pg from "pg";
+import dotenv from "dotenv";
+
+dotenv.config();
+new pg.Client();
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/pg-ctor") {
+    new pg.Client();
+    res.writeHead(200); res.end("ok"); return;
+  }
+  if (req.url === "/repo-secret") {
+    const v = process.env.PGPASSWORD || "";
+    res.writeHead(200); res.end(String(v.length)); return;
+  }
+  if (req.url === "/dotenv-secret") {
+    const v = process.env.DOTENV_API_SECRET || "";
+    res.writeHead(200); res.end(String(v.length)); return;
+  }
+  if (req.url === "/full-env") {
+    res.writeHead(200); res.end(String(Object.keys(process.env).length)); return;
+  }
+  res.writeHead(404); res.end();
+});
+server.listen(0, "127.0.0.1", () => console.log("READY:" + server.address().port));
+`,
+      );
+
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir, {
+        PGPASSWORD: "ambient-pg-secret-value",
+        PGREQUIREAUTH: "scram-sha-256",
+        PGTARGETSESSIONATTRS: "read-write",
+      });
+      try {
+        for (const [tok, p] of [
+          ["t-pg", "/pg-ctor"],
+          ["t-repo", "/repo-secret"],
+          ["t-dotenv", "/dotenv-secret"],
+          ["t-full", "/full-env"],
+        ] as const) {
+          assert.equal(
+            (
+              await httpRequest(srv.port, {
+                path: p,
+                headers: { "x-sfci-test-id": tok, "x-sfci-req-id": `r-${tok}` },
+              })
+            ).status,
+            200,
+          );
+        }
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const bootSpans = col.spans.filter((s) => s.kind === "server_boot");
+      const reqSpans = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+
+      for (const b of bootSpans) {
+        assert.notEqual(
+          b.unskippableReason,
+          "secret-env",
+          `third-party pg PGPASSWORD probe at boot must not taint secret-env: ${JSON.stringify(b)}`,
+        );
+      }
+      const pgSpan = reqSpans.find((s) => s.testToken === "t-pg");
+      assert.equal(pgSpan?.unskippable ?? false, false);
+      const repoSpan = reqSpans.find((s) => s.testToken === "t-repo");
+      assert.equal(repoSpan?.unskippable, true);
+      assert.equal(repoSpan?.unskippableReason, "secret-env");
+      const dotenvSpan = reqSpans.find((s) => s.testToken === "t-dotenv");
+      assert.equal(dotenvSpan?.unskippable, true);
+      assert.equal(dotenvSpan?.unskippableReason, "secret-env");
+      const fullSpan = reqSpans.find((s) => s.testToken === "t-full");
+      assert.equal(fullSpan?.unskippable, true);
+      assert.equal(fullSpan?.unskippableReason, "full-env");
+    } finally {
       NodeFS.rmSync(repoDir, { recursive: true, force: true });
     }
   });

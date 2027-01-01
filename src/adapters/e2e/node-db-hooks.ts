@@ -72,9 +72,15 @@ export interface DbHookSink {
   onExternalSocket?: (() => void) | undefined;
 }
 
+interface SavepointEntry {
+  readonly name: string;
+  readonly resetLen: number;
+}
+
 interface TxState {
   txDepth: number;
   pendingResets: Array<{ kind: SqlResetKind; tables: string[] }>;
+  savepointStack: SavepointEntry[];
 }
 
 const UNHOOKED_DB_PACKAGES = new Set([
@@ -132,7 +138,7 @@ function runOutsideConnect<T>(sink: DbHookSink, fn: () => T): T {
 function getTxState(conn: object): TxState {
   let state = connTxStates.get(conn);
   if (!state) {
-    state = { txDepth: 0, pendingResets: [] };
+    state = { txDepth: 0, pendingResets: [], savepointStack: [] };
     connTxStates.set(conn, state);
   }
   return state;
@@ -284,6 +290,8 @@ function prepareBatchSqlExecution(
   catalogMeta?: PgCatalogMetadata,
 ): { hasDdl: boolean; applySuccessEffects: () => void } {
   let hasDdl = false;
+  const resolvedResetsByStmt: Array<Array<{ kind: SqlResetKind; tables: string[] }>> = [];
+
   for (const stmt of stmts) {
     if (stmt.isDdl) hasDdl = true;
     let readTables = getAllReadTables(stmt);
@@ -303,6 +311,32 @@ function prepareBatchSqlExecution(
       }
     }
 
+    const stmtResets: Array<{ kind: SqlResetKind; tables: string[] }> = [];
+    for (const rst of stmt.resets) {
+      if (rst.kind === "truncate") {
+        if (catalogMeta && !catalogMeta.incomplete) {
+          const exp = catalogMeta.expandTruncate(rst.tables, rst.cascade === true);
+          stmtResets.push({ kind: rst.kind, tables: exp.resetTables });
+          if (exp.writes.length > 0) {
+            const mergedW = new Set([...writeTables, ...exp.writes]);
+            writeTables = mergedW.has("*") ? ["*"] : [...mergedW].sort();
+          }
+          if (exp.extraReads.length > 0) {
+            const mergedR = new Set([...readTables, ...exp.extraReads]);
+            readTables = mergedR.has("*") ? ["*"] : [...mergedR].sort();
+          }
+        } else {
+          stmtResets.push({ kind: rst.kind, tables: rst.tables });
+          if (rst.cascade === true || catalogMeta?.incomplete === true) {
+            writeTables = ["*"];
+          }
+        }
+      } else {
+        stmtResets.push({ kind: rst.kind, tables: rst.tables });
+      }
+    }
+    resolvedResetsByStmt.push(stmtResets);
+
     if (readTables.length > 0) {
       sink.recordDbEvent(dbInstanceId, "read", readTables);
     }
@@ -313,18 +347,85 @@ function prepareBatchSqlExecution(
 
   const applySuccessEffects = (): void => {
     const tx = getTxState(conn);
-    for (const stmt of stmts) {
+    const flushPendingResets = (): void => {
+      if (tx.pendingResets.length === 0) return;
+      const resets = tx.pendingResets.splice(0, tx.pendingResets.length);
+      for (const r of resets) {
+        sink.recordDbEvent(dbInstanceId, "reset", r.tables, r.kind);
+      }
+    };
+
+    for (let i = 0; i < stmts.length; i++) {
+      const stmt = stmts[i];
+      if (!stmt) continue;
       if (stmt.txControl === "begin") {
         tx.txDepth += 1;
         continue;
       }
+      if (stmt.txControl === "savepoint") {
+        if (stmt.savepointName !== undefined) {
+          tx.savepointStack.push({
+            name: stmt.savepointName,
+            resetLen: tx.pendingResets.length,
+          });
+        }
+        continue;
+      }
+      if (stmt.txControl === "rollback_to_savepoint") {
+        const spName = stmt.savepointName;
+        if (spName === undefined) {
+          // Ambiguous syntax: fail open by discarding buffered resets so we never falsely reset.
+          tx.pendingResets.length = 0;
+          tx.savepointStack.length = 0;
+          continue;
+        }
+        let foundIdx = -1;
+        for (let s = tx.savepointStack.length - 1; s >= 0; s--) {
+          if (tx.savepointStack[s]?.name === spName) {
+            foundIdx = s;
+            break;
+          }
+        }
+        if (foundIdx === -1) {
+          // Unknown savepoint name: fail open by discarding buffered resets.
+          tx.pendingResets.length = 0;
+          tx.savepointStack.length = 0;
+        } else {
+          const entry = tx.savepointStack[foundIdx];
+          if (entry) {
+            tx.pendingResets.length = Math.min(tx.pendingResets.length, entry.resetLen);
+          }
+          // Keep the rolled-back savepoint itself active and discard any inner savepoints.
+          tx.savepointStack.length = foundIdx + 1;
+        }
+        continue;
+      }
+      if (stmt.txControl === "release_savepoint") {
+        const spName = stmt.savepointName;
+        if (spName !== undefined) {
+          let foundIdx = -1;
+          for (let s = tx.savepointStack.length - 1; s >= 0; s--) {
+            if (tx.savepointStack[s]?.name === spName) {
+              foundIdx = s;
+              break;
+            }
+          }
+          if (foundIdx !== -1) {
+            // Pop this savepoint and any inner savepoints while keeping their buffered resets.
+            tx.savepointStack.length = foundIdx;
+            // In SQLite, an implicit savepoint transaction (txDepth === 0) commits on outermost RELEASE.
+            if (tx.txDepth === 0 && tx.savepointStack.length === 0) {
+              flushPendingResets();
+            }
+          }
+        }
+        continue;
+      }
       if (stmt.txControl === "commit") {
         tx.txDepth = Math.max(0, tx.txDepth - 1);
-        if (tx.txDepth === 0 && tx.pendingResets.length > 0) {
-          const resets = tx.pendingResets.splice(0, tx.pendingResets.length);
-          for (const r of resets) {
-            sink.recordDbEvent(dbInstanceId, "reset", r.tables, r.kind);
-          }
+        if (tx.txDepth === 0) {
+          tx.savepointStack.length = 0;
+          flushPendingResets();
         }
         continue;
       }
@@ -332,11 +433,13 @@ function prepareBatchSqlExecution(
         tx.txDepth = Math.max(0, tx.txDepth - 1);
         if (tx.txDepth === 0) {
           tx.pendingResets.length = 0;
+          tx.savepointStack.length = 0;
         }
         continue;
       }
-      for (const rst of stmt.resets) {
-        if (tx.txDepth > 0) {
+      const resetsForStmt = resolvedResetsByStmt[i] ?? [];
+      for (const rst of resetsForStmt) {
+        if (tx.txDepth > 0 || tx.savepointStack.length > 0) {
           tx.pendingResets.push({ kind: rst.kind, tables: rst.tables });
         } else {
           sink.recordDbEvent(dbInstanceId, "reset", rst.tables, rst.kind);
@@ -1436,9 +1539,10 @@ export function wrapPostgresExport(
       if (typeof userCb !== "function") return orig(...args);
       const nextArgs = [...args];
       nextArgs[cbIdx] = async (txSql: unknown) => {
+        const txConn = isObject(txSql) ? txSql : handle;
         const wrappedTx = isObject(txSql) ? wrapSqlHandle(txSql, info) : txSql;
         prepareBatchSqlExecution(
-          handle,
+          txConn,
           info.dbInstanceId,
           parseSqlStatements("BEGIN"),
           sink,
@@ -1448,7 +1552,7 @@ export function wrapPostgresExport(
             runOutsideConnect(sink, () => Reflect.apply(userCb, undefined, [wrappedTx])),
           );
           prepareBatchSqlExecution(
-            handle,
+            txConn,
             info.dbInstanceId,
             parseSqlStatements("COMMIT"),
             sink,
@@ -1456,7 +1560,7 @@ export function wrapPostgresExport(
           return out;
         } catch (err) {
           prepareBatchSqlExecution(
-            handle,
+            txConn,
             info.dbInstanceId,
             parseSqlStatements("ROLLBACK"),
             sink,

@@ -435,24 +435,51 @@ export function parsePlaywrightJsonReport(
   };
 }
 
-const PW_NON_FILTER_VALUE_FLAGS = new Set([
-  "-j",
-  "--workers",
+const PW_LIST_STRIP_BOOL_FLAGS = new Set(["--ui", "--list"]);
+const PW_LIST_STRIP_VALUE_FLAGS = new Set([
   "--reporter",
-  "--output",
-  "--retries",
-  "--timeout",
-  "--global-timeout",
-  "--max-failures",
-  "--shard",
-  "--repeat-each",
-  "--trace",
-  "--tsconfig",
-  "--update-source-method",
-  "--ui-port",
+  "--add-reporter",
   "--ui-host",
+  "--ui-port",
+]);
+const PW_BOOL_FLAGS = new Set([
+  "--fail-on-flaky-tests",
+  "--forbid-only",
+  "--fully-parallel",
+  "--headed",
+  "--ignore-snapshots",
+  "--last-failed",
+  "--list",
+  "--no-deps",
+  "--pass-with-no-tests",
+  "--quiet",
+  "--ui",
+  "-x",
 ]);
 
+/**
+ * Returns true when `extraArgs` contains Playwright's own dynamic-subset flags
+ * (`--only-changed`, `--last-failed`) before `--`. Discovery must fail open
+ * because `--list` would otherwise return a non-empty strict subset of the suite.
+ */
+export function hasDynamicSubsetPlaywrightFlag(extraArgs: readonly string[]): boolean {
+  for (const a of extraArgs) {
+    if (a === "--") break;
+    if (a === "--only-changed" || a.startsWith("--only-changed=") || a === "--last-failed") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Prepare `playwright-args` for `playwright test --list --reporter=json`.
+ *
+ * Forward all options and positional filters verbatim so Playwright's own CLI
+ * parser handles value-taking, optional-value, variadic (`--project a b`), and
+ * future flags without ever leaking an option's value as a positional filter.
+ * Strip only the unambiguous flags that conflict with `--list --reporter=json`.
+ */
 export function forwardFilterFlags(extraArgs: readonly string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < extraArgs.length; i++) {
@@ -461,38 +488,20 @@ export function forwardFilterFlags(extraArgs: readonly string[]): string[] {
       out.push(...extraArgs.slice(i));
       break;
     }
-    if (
-      a === "--project" ||
-      a === "-c" ||
-      a === "--config" ||
-      a === "-g" ||
-      a === "--grep" ||
-      a === "-G" ||
-      a === "--grep-invert"
-    ) {
-      if (i + 1 < extraArgs.length) {
-        out.push(a, extraArgs[i + 1] ?? "");
+    if (PW_LIST_STRIP_BOOL_FLAGS.has(a)) continue;
+    if (PW_LIST_STRIP_VALUE_FLAGS.has(a)) {
+      if (i + 1 < extraArgs.length && !(extraArgs[i + 1] ?? "").startsWith("-")) {
         i += 1;
+        continue;
       }
-      continue;
-    }
-    if (
-      a.startsWith("--project=") ||
-      a.startsWith("--config=") ||
-      a.startsWith("--grep=") ||
-      a.startsWith("--grep-invert=")
-    ) {
+      // Preserve dangling value flags so Playwright rejects them and discovery fails open.
       out.push(a);
       continue;
     }
-    if (PW_NON_FILTER_VALUE_FLAGS.has(a)) {
-      if (i + 1 < extraArgs.length) i += 1;
+    const eqIdx = a.indexOf("=");
+    if (eqIdx > 0 && PW_LIST_STRIP_VALUE_FLAGS.has(a.slice(0, eqIdx))) {
       continue;
     }
-    if (a.startsWith("-")) continue;
-    // Positional test file / directory / regex filters passed via playwright-args
-    // scope the configured suite and MUST be forwarded to `--list` so unselected
-    // specs elsewhere in the repo are not treated as newly added tests.
     out.push(a);
   }
   return out;
@@ -536,6 +545,7 @@ export function discoverPlaywrightTests(
   explicitConfig?: string,
   extraArgs: readonly string[] = [],
 ): { tests: DiscoveredTest[]; configMeta: PlaywrightConfigMeta } | undefined {
+  if (hasDynamicSubsetPlaywrightFlag(extraArgs)) return undefined;
   const absScope = NodePath.resolve(scopeRoot);
   const absGit = NodePath.resolve(gitRoot);
   const pwCmd = resolvePlaywrightCommand(absScope);
@@ -2960,21 +2970,6 @@ export function runPlaywrightFiles(
       args.push("--config", NodePath.resolve(absScope, explicitConfig));
     }
     if (files && files.length > 0) {
-      // Forward only flag arguments alongside explicit test files
-      for (let i = 0; i < cleanedExtra.length; i++) {
-        const a = cleanedExtra[i] ?? "";
-        if (a.startsWith("-")) {
-          args.push(a);
-          if (
-            !a.includes("=") &&
-            i + 1 < cleanedExtra.length &&
-            !(cleanedExtra[i + 1] ?? "").startsWith("-")
-          ) {
-            args.push(cleanedExtra[i + 1] ?? "");
-            i += 1;
-          }
-        }
-      }
       const scopeFilePatterns = files.map((f) => {
         const scopeRel = NodePath.relative(absScope, NodePath.join(absGit, f)).replaceAll(
           "\\",
@@ -2982,7 +2977,28 @@ export function runPlaywrightFiles(
         );
         return escapePlaywrightFileArg(scopeRel);
       });
+      // Place selected file filters before forwarded flags so variadic `--project p1 p2`
+      // never consumes a selected file pattern as a project name.
       args.push(...scopeFilePatterns);
+      // Forward flag arguments alongside explicit test files, preserving variadic `--project` values.
+      for (let i = 0; i < cleanedExtra.length; i++) {
+        const a = cleanedExtra[i] ?? "";
+        if (a === "--") break;
+        if (!a.startsWith("-")) continue;
+        args.push(a);
+        if (a.includes("=") || PW_BOOL_FLAGS.has(a)) continue;
+        if (a === "--project") {
+          while (i + 1 < cleanedExtra.length && !(cleanedExtra[i + 1] ?? "").startsWith("-")) {
+            args.push(cleanedExtra[i + 1] ?? "");
+            i += 1;
+          }
+          continue;
+        }
+        if (i + 1 < cleanedExtra.length && !(cleanedExtra[i + 1] ?? "").startsWith("-")) {
+          args.push(cleanedExtra[i + 1] ?? "");
+          i += 1;
+        }
+      }
     } else {
       args.push(...cleanedExtra);
     }

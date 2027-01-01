@@ -31,14 +31,17 @@ import {
   WS_INIT_SCRIPT,
 } from "./playwright-preload.ts";
 import {
+  discoverPlaywrightTests,
   escapePlaywrightFileArg,
   findPlaywrightConfig,
   formatUnskippableSummaryLines,
   forwardFilterFlags,
+  hasDynamicSubsetPlaywrightFlag,
   hasPlaywrightConfig,
   parsePlaywrightJsonReport,
   recordPlaywrightGraph,
   resolveBrowserScriptCoverage,
+  runPlaywrightFiles,
 } from "./playwright-runner.ts";
 
 const REPO_ROOT = NodePath.resolve(
@@ -1530,32 +1533,200 @@ describe("Step Summary unskippableReason diagnostics and action.yml wiring", () 
     assert.deepEqual(formatUnskippableSummaryLines([tests[0] as TestRecord]), []);
   });
 
-  it("forwards positional spec filters in playwright-args during --list discovery while dropping non-filter flags", () => {
+  it("forwards Playwright flags and positional spec filters verbatim to --list while stripping only list-conflicting flags", () => {
     assert.deepEqual(
       forwardFilterFlags([
         "--project=chromium",
+        "--browser",
+        "chromium",
         "--workers",
         "4",
         "--retries=2",
         "--headed",
+        "--add-reporter",
+        "html",
+        "--ui",
+        "--ui-host",
+        "127.0.0.1",
+        "--ui-port=9323",
+        "--debug",
+        "cli",
+        "--shuffle",
+        "42",
+        "-u",
+        "changed",
         "e2e/alpha.spec.ts",
         "e2e/beta.spec.ts",
       ]),
-      ["--project=chromium", "e2e/alpha.spec.ts", "e2e/beta.spec.ts"],
+      [
+        "--project=chromium",
+        "--browser",
+        "chromium",
+        "--workers",
+        "4",
+        "--retries=2",
+        "--headed",
+        "--debug",
+        "cli",
+        "--shuffle",
+        "42",
+        "-u",
+        "changed",
+        "e2e/alpha.spec.ts",
+        "e2e/beta.spec.ts",
+      ],
     );
     assert.deepEqual(
       forwardFilterFlags([
         "--project",
-        "chromium",
+        "p1",
+        "p2",
         "-g",
         "smoke",
         "--reporter",
         "dot",
+        "--add-reporter=line",
         "--",
+        "--reporter",
         "e2e/-weird.spec.ts",
       ]),
-      ["--project", "chromium", "-g", "smoke", "--", "e2e/-weird.spec.ts"],
+      ["--project", "p1", "p2", "-g", "smoke", "--", "--reporter", "e2e/-weird.spec.ts"],
     );
+    assert.equal(hasDynamicSubsetPlaywrightFlag(["--only-changed"]), true);
+    assert.equal(hasDynamicSubsetPlaywrightFlag(["--only-changed=main"]), true);
+    assert.equal(hasDynamicSubsetPlaywrightFlag(["--last-failed"]), true);
+    assert.equal(hasDynamicSubsetPlaywrightFlag(["--last-failed-file", "lf.json"]), false);
+    assert.equal(hasDynamicSubsetPlaywrightFlag(["--", "--only-changed"]), false);
+  });
+
+  it("does not leak value-taking, optional-value, variadic, or unknown Playwright flags as positional --list filters (Round 1 regression)", () => {
+    const installedPwNodeModules = findInstalledPlaywrightNodeModules();
+    if (!installedPwNodeModules) return;
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-flags-r1-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "pw-flags-r1", type: "module" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/feature.ts"),
+        "export function featureVal(): string { return 'v1'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/chromium.spec.ts"),
+        'import { test, expect } from "@playwright/test";\n' +
+          'test("chromium path", async () => { expect(1 + 1).toBe(2); });\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/other.spec.ts"),
+        'import { test, expect } from "@playwright/test";\n' +
+          'import { featureVal } from "../src/feature.ts";\n' +
+          'test("other path", async () => { expect(featureVal()).toBe("v1"); });\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        'export default { testDir: "./e2e", workers: 1, retries: 0 };\n',
+      );
+      commitAll(dir, "init");
+
+      // 1. Exact Round 1 failing input through real action-entry.ts:
+      //    SFCI_INPUT_PLAYWRIGHT_ARGS="--browser chromium" must discover BOTH specs and catch other.spec.ts.
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_INPUT_SCOPE: dir,
+        SFCI_INPUT_PLAYWRIGHT_ARGS: "--browser chromium",
+      });
+      assert.equal(rec.status, 0, `record failed:\n${rec.stdout}\n${rec.stderr}`);
+      assert.equal(rec.outputs["total-tests"], "2");
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/feature.ts"),
+        "export function featureVal(): string { return 'BROKEN'; }\n",
+      );
+      const sel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_INPUT_SCOPE: dir,
+        SFCI_INPUT_PLAYWRIGHT_ARGS: "--browser chromium",
+      });
+      assert.notEqual(
+        sel.status,
+        0,
+        `expected select with --browser chromium to fail on broken other.spec.ts, got exit 0: ${JSON.stringify(sel.outputs)}`,
+      );
+      assert.equal(sel.outputs["run-all"], "false");
+      assert.equal(sel.outputs["total-tests"], "2");
+      assert.equal(sel.outputs["selected-tests"], "1");
+      assert.equal(sel.outputs["skipped-tests"], "1");
+
+      // 2. Value-taking, optional-value, UI/reporter, and unknown flags in discoverPlaywrightTests
+      for (const extra of [
+        ["--browser", "chromium"],
+        ["--add-reporter", "chromium"],
+        ["--last-failed-file", "chromium.json"],
+        ["--debug", "cli"],
+        ["--shuffle", "42"],
+        ["-u", "changed"],
+        ["--ui"],
+        ["--ui-host", "chromium"],
+        ["--ui-port", "9323"],
+      ]) {
+        const res = discoverPlaywrightTests(dir, dir, undefined, extra);
+        assert.ok(res, `expected discovery to succeed for ${JSON.stringify(extra)}`);
+        assert.equal(
+          res.tests.length,
+          2,
+          `expected 2 tests for ${JSON.stringify(extra)}, got ${res.tests.map((t) => t.id).join(", ")}`,
+        );
+      }
+
+      // Dynamic subset flags and unknown future options must fail open (undefined -> runAll=true),
+      // never leak option values as positional filters.
+      for (const failOpenArgs of [
+        ["--only-changed"],
+        ["--only-changed", "HEAD"],
+        ["--last-failed"],
+        ["--unknown-future-flag", "chromium"],
+      ]) {
+        const res = discoverPlaywrightTests(dir, dir, undefined, failOpenArgs);
+        assert.equal(
+          res,
+          undefined,
+          `expected fail-open undefined for ${JSON.stringify(failOpenArgs)}, got ${res?.tests.length} tests`,
+        );
+      }
+
+      // 3. Variadic --project p1 p2 must discover and execute BOTH projects cleanly
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/feature.ts"),
+        "export function featureVal(): string { return 'v1'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        'export default { testDir: "./e2e", workers: 1, retries: 0, projects: [{ name: "p1" }, { name: "p2" }] };\n',
+      );
+      const multiDisc = discoverPlaywrightTests(dir, dir, undefined, ["--project", "p1", "p2"]);
+      assert.ok(multiDisc, "expected variadic --project p1 p2 discovery to succeed");
+      assert.equal(multiDisc.tests.length, 4);
+      const multiRun = runPlaywrightFiles(dir, dir, ["e2e/other.spec.ts"], undefined, [
+        "--project",
+        "p1",
+        "p2",
+      ]);
+      assert.equal(multiRun.exitCode, 0);
+      assert.equal(multiRun.executedCount, 2);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("excludes Playwright output dirs and gitignored build dirs from hashDirListing while keeping tracked dirs and real files", () => {

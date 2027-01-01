@@ -32,9 +32,9 @@ import pytest
 from .browser_tracer import (
     POLYGLOT_JS_EXTS,
     BrowserTracer,
+    finalize_e2e_via_cli,
     get_spawned_cli_pids,
     hash_polyglot_files,
-    merge_e2e_via_cli,
 )
 from .runner import (
     PythonTracer,
@@ -339,12 +339,15 @@ def merge_xdist_shards(
                 for t in recorded_tests
                 if "mutatorEdges" in t
             }
-            merge_res = merge_e2e_via_cli(
-                recorded_tests,
-                combined_dir,
-                all_client_requests,
-                all_token_meta,
+            merge_res = finalize_e2e_via_cli(
+                git_root,
+                spans_dir=combined_dir,
+                tests=recorded_tests,
+                client_requests=all_client_requests,
+                token_map=all_token_meta,
             )
+            if isinstance(merge_res.get("jsFileHashes"), dict):
+                all_js_file_hashes.update(merge_res["jsFileHashes"])
             merged_tests = merge_res.get("tests")
             if isinstance(merged_tests, list):
                 for mt in merged_tests:
@@ -1367,46 +1370,45 @@ class SfciPytestPlugin:
                 if e2e_active and self._collector_dir is not None and self._recorded_tests:
                     if self.browser_tracer is not None:
                         self.browser_tracer.flush_contacted_servers()
-                    browser_spans: list[dict[str, Any]] = []
+                    browser_buckets: dict[str, dict[str, Any]] | None = None
+                    url_to_rel: dict[str, str] | None = None
                     client_requests: list[dict[str, Any]] = []
                     if self.browser_tracer is not None:
                         known_server_assets = _collect_server_assets(self._collector_dir)
-                        browser_spans, js_file_hashes, promoted_js_files = (
-                            self.browser_tracer.resolve_and_build_browser_spans(
-                                self._token_meta,
+                        browser_buckets, url_to_rel = (
+                            self.browser_tracer.prepare_finalize_payload(
                                 known_server_assets=known_server_assets,
-                                setup_spans=self._session_setup_spans,
                             )
                         )
                         client_requests = self.browser_tracer.get_client_requests()
 
-                    setup_spans: list[dict[str, Any]] = []
-                    for sid, sspan in self._session_setup_spans.items():
-                        deps = sorted(self._session_setup_dependents.get(sid, ()))
-                        entry = dict(sspan)
-                        if deps:
-                            entry["dependentTestIds"] = deps
-                        setup_spans.append(entry)
-
-                    extra_spans = [*browser_spans, *setup_spans]
-                    if extra_spans:
-                        extra_path = self._collector_dir / f"browser-{os.getpid()}.ndjson"
-                        with open(extra_path, "a", encoding="utf-8") as fh:
-                            for sp in extra_spans:
-                                fh.write(json.dumps(sp) + "\n")
+                    setup_dependents = {
+                        sid: sorted(deps)
+                        for sid, deps in self._session_setup_dependents.items()
+                        if deps
+                    }
 
                     mutator_by_id = {
                         t["id"]: t["mutatorEdges"]
                         for t in self._recorded_tests
                         if "mutatorEdges" in t
                     }
-                    merge_res = merge_e2e_via_cli(
-                        self._recorded_tests,
-                        self._collector_dir,
-                        client_requests,
-                        self._token_meta,
+                    finalize_res = finalize_e2e_via_cli(
+                        self.git_root,
+                        browser_buckets=browser_buckets,
+                        url_to_rel=url_to_rel,
+                        setup_spans=self._session_setup_spans,
+                        setup_dependents=setup_dependents,
+                        spans_dir=self._collector_dir,
+                        tests=self._recorded_tests,
+                        client_requests=client_requests,
+                        token_map=self._token_meta,
                     )
-                    merged_tests = merge_res.get("tests")
+                    if isinstance(finalize_res.get("jsFileHashes"), dict):
+                        js_file_hashes.update(finalize_res["jsFileHashes"])
+                    if isinstance(finalize_res.get("promotedJsFiles"), list):
+                        promoted_js_files.update(finalize_res["promotedJsFiles"])
+                    merged_tests = finalize_res.get("tests")
                     if isinstance(merged_tests, list):
                         for mt in merged_tests:
                             if mt["id"] in mutator_by_id:

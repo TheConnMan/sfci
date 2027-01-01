@@ -10,6 +10,7 @@
  * - Resolves V8 coverage function ranges safely, detecting transpiled offset shifts
  *   (e.g. tsx/esbuild) instead of misattributing shifted offsets to the wrong function.
  */
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import { parseSync } from "oxc-parser";
 import { isRecord, type RawFsSnapshot, type RepoPathMapper } from "../shared/node-io-hooks.ts";
@@ -295,15 +296,197 @@ const PRIMITIVE_RETURNING_FUNCS = new Set([
   "decodeURIComponent",
 ]);
 
+interface NodeBuiltinBinding {
+  module: string;
+  member: string;
+}
+
+function normalizeBuiltinModule(spec: string): string {
+  return spec.startsWith("node:") ? spec.slice(5) : spec;
+}
+
+const PURE_PRIMITIVE_PATH_FUNCS = new Set([
+  "join",
+  "resolve",
+  "dirname",
+  "basename",
+  "extname",
+  "relative",
+  "normalize",
+  "format",
+]);
+
+const PURE_PRIMITIVE_BUILTIN_FUNCS: Readonly<Record<string, ReadonlySet<string>>> = {
+  path: PURE_PRIMITIVE_PATH_FUNCS,
+  "path/posix": PURE_PRIMITIVE_PATH_FUNCS,
+  "path/win32": PURE_PRIMITIVE_PATH_FUNCS,
+  url: new Set(["fileURLToPath"]),
+  os: new Set(["tmpdir", "homedir", "hostname", "platform", "arch"]),
+};
+
+const READONLY_PATH_FUNCS = new Set([
+  "join",
+  "resolve",
+  "dirname",
+  "basename",
+  "extname",
+  "relative",
+  "normalize",
+  "format",
+  "parse",
+  "isAbsolute",
+  "toNamespacedPath",
+]);
+
+const READONLY_NODE_BUILTIN_FUNCS: Readonly<Record<string, ReadonlySet<string>>> = {
+  path: READONLY_PATH_FUNCS,
+  "path/posix": READONLY_PATH_FUNCS,
+  "path/win32": READONLY_PATH_FUNCS,
+  fs: new Set([
+    "readFile",
+    "readFileSync",
+    "stat",
+    "statSync",
+    "lstat",
+    "lstatSync",
+    "existsSync",
+    "readdir",
+    "readdirSync",
+    "realpath",
+    "realpathSync",
+    "access",
+    "accessSync",
+    "readlink",
+    "readlinkSync",
+    "createReadStream",
+  ]),
+  "fs/promises": new Set([
+    "readFile",
+    "stat",
+    "lstat",
+    "readdir",
+    "realpath",
+    "access",
+    "readlink",
+  ]),
+  url: new Set(["fileURLToPath", "pathToFileURL", "format"]),
+  os: new Set(["tmpdir", "homedir", "hostname", "platform", "arch", "type", "release"]),
+};
+
+const PRIMITIVE_STRING_METHODS = new Set([
+  "trim",
+  "trimStart",
+  "trimEnd",
+  "toLowerCase",
+  "toUpperCase",
+  "slice",
+  "substring",
+  "replace",
+  "replaceAll",
+  "toString",
+  "startsWith",
+  "endsWith",
+  "includes",
+  "indexOf",
+  "lastIndexOf",
+  "charAt",
+  "charCodeAt",
+  "padStart",
+  "padEnd",
+  "repeat",
+  "concat",
+]);
+
+const URL_PRIMITIVE_PROPS = new Set([
+  "pathname",
+  "href",
+  "origin",
+  "host",
+  "hostname",
+  "port",
+  "protocol",
+  "search",
+  "hash",
+]);
+
+function isNodeBuiltinSpecifier(spec: string): boolean {
+  return spec.startsWith("node:") || NodeModule.isBuiltin(spec);
+}
+
+function getMemberChainParts(node: Record<string, unknown>): {
+  rootName: string | undefined;
+  props: string[];
+} {
+  const props: string[] = [];
+  let cur: unknown = node;
+  while (isRecord(cur) && cur["type"] === "MemberExpression") {
+    const p = getStaticMemberProp(cur);
+    if (p === undefined) return { rootName: undefined, props: [] };
+    props.unshift(p);
+    cur = unwrapExpr(cur["object"]);
+  }
+  return { rootName: getIdentifierName(cur), props };
+}
+
+function resolveBuiltinMemberCall(
+  callee: Record<string, unknown>,
+  nodeBuiltinBindings?: ReadonlyMap<string, NodeBuiltinBinding>,
+): { module: string; func: string } | undefined {
+  if (!nodeBuiltinBindings) return undefined;
+  if (callee["type"] === "Identifier") {
+    const name = readString(callee, "name");
+    if (!name) return undefined;
+    const b = nodeBuiltinBindings.get(name);
+    if (b && b.member !== "*") return { module: b.module, func: b.member };
+    return undefined;
+  }
+  if (callee["type"] === "MemberExpression") {
+    const { rootName, props } = getMemberChainParts(callee);
+    if (!rootName || props.length === 0) return undefined;
+    const b = nodeBuiltinBindings.get(rootName);
+    if (b?.member !== "*") return undefined;
+    if (props.length === 1 && props[0]) {
+      return { module: b.module, func: props[0] };
+    }
+    if (props.length === 2 && props[0] && props[1]) {
+      if (b.module === "fs" && props[0] === "promises") {
+        return { module: "fs/promises", func: props[1] };
+      }
+      if (b.module === "path" && (props[0] === "posix" || props[0] === "win32")) {
+        return { module: `path/${props[0]}`, func: props[1] };
+      }
+    }
+  }
+  return undefined;
+}
+
 function isImmutablePrimitiveExpr(
   node: unknown,
-  nodeBuiltinImports?: ReadonlySet<string>,
+  nodeBuiltinBindings?: ReadonlyMap<string, NodeBuiltinBinding>,
+  immutableBindings?: ReadonlySet<string>,
 ): boolean {
   const unwrapped = unwrapExpr(node);
   if (!isRecord(unwrapped)) return false;
   const t = unwrapped["type"];
-  if (t === "Literal" || t === "TemplateLiteral") return true;
-  if (t === "Identifier" && unwrapped["name"] === "undefined") return true;
+  if (t === "Literal") {
+    // RegExp literals (`/x/g`) are mutable objects (`.lastIndex`), NOT immutable primitives!
+    if ("regex" in unwrapped && unwrapped["regex"] !== undefined) return false;
+    if (unwrapped["value"] instanceof RegExp) return false;
+    return true;
+  }
+  if (t === "TemplateLiteral") return true;
+  if (t === "Identifier") {
+    const name = readString(unwrapped, "name");
+    if (
+      name === "undefined" ||
+      name === "__dirname" ||
+      name === "__filename" ||
+      (name !== undefined && immutableBindings?.has(name))
+    ) {
+      return true;
+    }
+    return false;
+  }
   if (t === "UnaryExpression") {
     const op = readString(unwrapped, "operator");
     return op === "-" || op === "+" || op === "!" || op === "~" || op === "typeof" || op === "void";
@@ -311,39 +494,84 @@ function isImmutablePrimitiveExpr(
   if (t === "BinaryExpression") return true;
   if (t === "ConditionalExpression") {
     return (
-      isImmutablePrimitiveExpr(unwrapped["consequent"], nodeBuiltinImports) &&
-      isImmutablePrimitiveExpr(unwrapped["alternate"], nodeBuiltinImports)
+      isImmutablePrimitiveExpr(unwrapped["consequent"], nodeBuiltinBindings, immutableBindings) &&
+      isImmutablePrimitiveExpr(unwrapped["alternate"], nodeBuiltinBindings, immutableBindings)
     );
   }
   if (t === "LogicalExpression") {
     return (
-      isImmutablePrimitiveExpr(unwrapped["left"], nodeBuiltinImports) &&
-      isImmutablePrimitiveExpr(unwrapped["right"], nodeBuiltinImports)
+      isImmutablePrimitiveExpr(unwrapped["left"], nodeBuiltinBindings, immutableBindings) &&
+      isImmutablePrimitiveExpr(unwrapped["right"], nodeBuiltinBindings, immutableBindings)
     );
+  }
+  if (t === "MemberExpression") {
+    const obj = unwrapExpr(unwrapped["object"]);
+    const propName = getStaticMemberProp(unwrapped);
+    // `import.meta.url` / `import.meta.dirname` / `import.meta.filename`
+    if (
+      isRecord(obj) &&
+      obj["type"] === "MetaProperty" &&
+      (propName === "url" || propName === "dirname" || propName === "filename")
+    ) {
+      return true;
+    }
+    // `process.platform` / `process.arch` / `process.version`
+    const objName = getIdentifierName(obj);
+    if (
+      objName === "process" &&
+      (propName === "platform" || propName === "arch" || propName === "version")
+    ) {
+      return true;
+    }
+    // `process.env.FOO` / `process.env["FOO"]` / `process.argv[2]`
+    if (isRecord(obj) && obj["type"] === "MemberExpression") {
+      const innerObj = getIdentifierName(unwrapExpr(obj["object"]));
+      const innerProp = getStaticMemberProp(obj);
+      if (innerObj === "process" && (innerProp === "env" || innerProp === "argv")) {
+        return true;
+      }
+    }
+    // `new URL(...).pathname` / `.href` / etc.
+    if (
+      isRecord(obj) &&
+      obj["type"] === "NewExpression" &&
+      getIdentifierName(unwrapExpr(obj["callee"])) === "URL" &&
+      propName !== undefined &&
+      URL_PRIMITIVE_PROPS.has(propName)
+    ) {
+      return true;
+    }
+    return false;
   }
   if (t === "CallExpression") {
     const callee = unwrapExpr(unwrapped["callee"]);
+    const argsList = Array.isArray(unwrapped["arguments"]) ? unwrapped["arguments"] : [];
+    if (isRecord(callee)) {
+      const builtinCall = resolveBuiltinMemberCall(callee, nodeBuiltinBindings);
+      if (builtinCall && PURE_PRIMITIVE_BUILTIN_FUNCS[builtinCall.module]?.has(builtinCall.func)) {
+        return argsList.every((arg) =>
+          isImmutablePrimitiveExpr(arg, nodeBuiltinBindings, immutableBindings),
+        );
+      }
+    }
     if (isRecord(callee) && callee["type"] === "Identifier") {
       const name = readString(callee, "name");
       if (name && PRIMITIVE_RETURNING_FUNCS.has(name)) return true;
     }
     if (isRecord(callee) && callee["type"] === "MemberExpression") {
-      const objName = getIdentifierName(unwrapExpr(callee["object"]));
-      const propName = getStaticMemberProp(callee);
-      if (objName === "JSON" && propName === "stringify") return true;
-      if (objName === "Math" || objName === "Number") return true;
-      if (objName === "Date" && propName === "now") return true;
-      if (objName === "process" && propName === "cwd") return true;
-      if (objName && nodeBuiltinImports?.has(objName)) {
+      const { rootName, props } = getMemberChainParts(callee);
+      const lastProp = props[props.length - 1];
+      if (rootName === "JSON" && lastProp === "stringify") return true;
+      if (rootName === "Math" || rootName === "Number") return true;
+      if (rootName === "Date" && lastProp === "now") return true;
+      if (rootName === "process" && lastProp === "cwd") return true;
+      if (lastProp !== undefined && PRIMITIVE_STRING_METHODS.has(lastProp)) {
+        const obj = unwrapExpr(callee["object"]);
         if (
-          propName === "join" ||
-          propName === "resolve" ||
-          propName === "dirname" ||
-          propName === "basename" ||
-          propName === "extname" ||
-          propName === "relative" ||
-          propName === "normalize" ||
-          propName === "tmpdir"
+          isImmutablePrimitiveExpr(obj, nodeBuiltinBindings, immutableBindings) ||
+          (isRecord(obj) &&
+            obj["type"] === "NewExpression" &&
+            getIdentifierName(unwrapExpr(obj["callee"])) === "URL")
         ) {
           return true;
         }
@@ -540,7 +768,8 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
   const moduleBindings = new Set<string>();
   const localFunctionBindings = new Set<string>();
   const immutablePrimitiveBindings = new Set<string>();
-  const nodeBuiltinImports = new Set<string>();
+  const nodeBuiltinBindings = new Map<string, NodeBuiltinBinding>();
+  const moduleBuiltinAliases = new Map<string, StateTarget>();
   const importBindings = new Map<
     string,
     { source: string; importedName: string; isNamespace: boolean }
@@ -635,7 +864,12 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
               importedName = getPropertyKeyName(spec["imported"]) ?? localName;
             }
             importBindings.set(localName, { source: src, importedName, isNamespace });
-            if (src.startsWith("node:")) nodeBuiltinImports.add(localName);
+            if (isNodeBuiltinSpecifier(src)) {
+              nodeBuiltinBindings.set(localName, {
+                module: normalizeBuiltinModule(src),
+                member: isNamespace || importedName === "default" ? "*" : importedName,
+              });
+            }
           }
         }
       }
@@ -741,7 +975,12 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
           const spec = reqSpec;
           const bindRequire = (id: string, importedName: string, isNamespace: boolean): void => {
             importBindings.set(id, { source: spec, importedName, isNamespace });
-            if (spec.startsWith("node:")) nodeBuiltinImports.add(id);
+            if (isNodeBuiltinSpecifier(spec)) {
+              nodeBuiltinBindings.set(id, {
+                module: normalizeBuiltinModule(spec),
+                member: isNamespace || importedName === "default" ? "*" : importedName,
+              });
+            }
           };
           const pat = d["id"];
           if (isRecord(pat) && pat["type"] === "Identifier") {
@@ -776,16 +1015,139 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
             for (const id of reqIds) bindRequire(id, "*", true);
           }
         } else {
-          collectPatternIdentifiers(d["id"], moduleBindings);
-          const idName = getIdentifierName(d["id"]);
-          if (idName) {
-            if (isRecord(d["init"]) && isFunctionLike(d["init"])) {
-              if (isConst) localFunctionBindings.add(idName);
-              registerLocalFunc(idName, d["init"], undefined);
-            } else if (isConst && isImmutablePrimitiveExpr(d["init"], nodeBuiltinImports)) {
-              immutablePrimitiveBindings.add(idName);
-            } else if (isRecord(d["init"]) && d["init"]["type"] === "ObjectExpression") {
-              registerObjectSingletonMethods(idName, d["init"]);
+          const initUnwrapped = unwrapExpr(d["init"]);
+          // Handle ONLY pure/read-only builtin namespace aliases (`const fsp = fs.promises`,
+          // `const { readFile } = fs.promises`, `const { join: myJoin } = path`).
+          // NEVER treat mutable builtin singletons (`http.globalAgent`, `process.env`) as
+          // read-only builtin aliases: keep them in `moduleBindings` AND alias to `builtin:*`.
+          const resolveReadonlyBuiltinSource = ():
+            | { module: string; member: string }
+            | undefined => {
+            if (!isConst || !isRecord(initUnwrapped)) return undefined;
+            if (initUnwrapped["type"] === "Identifier") {
+              const n = readString(initUnwrapped, "name");
+              const b = n ? nodeBuiltinBindings.get(n) : undefined;
+              return b ? { module: b.module, member: b.member } : undefined;
+            }
+            if (initUnwrapped["type"] === "MemberExpression") {
+              const { rootName, props } = getMemberChainParts(initUnwrapped);
+              if (!rootName || props.length === 0) return undefined;
+              const b = nodeBuiltinBindings.get(rootName);
+              if (b?.member !== "*") return undefined;
+              if (props.length === 1 && props[0]) {
+                if (b.module === "fs" && props[0] === "promises") {
+                  return { module: "fs/promises", member: "*" };
+                }
+                if (b.module === "path" && (props[0] === "posix" || props[0] === "win32")) {
+                  return { module: `path/${props[0]}`, member: "*" };
+                }
+                if (READONLY_NODE_BUILTIN_FUNCS[b.module]?.has(props[0])) {
+                  return { module: b.module, member: props[0] };
+                }
+              } else if (props.length === 2 && props[0] && props[1]) {
+                if (
+                  b.module === "fs" &&
+                  props[0] === "promises" &&
+                  READONLY_NODE_BUILTIN_FUNCS["fs/promises"]?.has(props[1])
+                ) {
+                  return { module: "fs/promises", member: props[1] };
+                }
+                if (
+                  b.module === "path" &&
+                  (props[0] === "posix" || props[0] === "win32") &&
+                  READONLY_NODE_BUILTIN_FUNCS[`path/${props[0]}`]?.has(props[1])
+                ) {
+                  return { module: `path/${props[0]}`, member: props[1] };
+                }
+              }
+            }
+            return undefined;
+          };
+
+          const readonlyBuiltinSrc = resolveReadonlyBuiltinSource();
+          let handledAsReadonlyBuiltin = false;
+          if (readonlyBuiltinSrc) {
+            const pat = d["id"];
+            if (isRecord(pat) && pat["type"] === "Identifier") {
+              const id = getIdentifierName(pat);
+              if (id) {
+                nodeBuiltinBindings.set(id, readonlyBuiltinSrc);
+                handledAsReadonlyBuiltin = true;
+              }
+            } else if (
+              readonlyBuiltinSrc.member === "*" &&
+              isRecord(pat) &&
+              pat["type"] === "ObjectPattern" &&
+              Array.isArray(pat["properties"])
+            ) {
+              handledAsReadonlyBuiltin = true;
+              for (const prop of pat["properties"]) {
+                if (!isRecord(prop) || prop["type"] === "RestElement") {
+                  handledAsReadonlyBuiltin = false;
+                  break;
+                }
+                const propName =
+                  prop["computed"] === true ? undefined : getPropertyKeyName(prop["key"]);
+                const localId = getIdentifierName(prop["value"]);
+                if (
+                  !propName ||
+                  !localId ||
+                  !READONLY_NODE_BUILTIN_FUNCS[readonlyBuiltinSrc.module]?.has(propName)
+                ) {
+                  handledAsReadonlyBuiltin = false;
+                  break;
+                }
+              }
+              if (handledAsReadonlyBuiltin) {
+                for (const prop of pat["properties"]) {
+                  if (!isRecord(prop)) continue;
+                  const propName = getPropertyKeyName(prop["key"]);
+                  const localId = getIdentifierName(prop["value"]);
+                  if (propName && localId) {
+                    nodeBuiltinBindings.set(localId, {
+                      module: readonlyBuiltinSrc.module,
+                      member: propName,
+                    });
+                  }
+                }
+              }
+            }
+          }
+
+          if (!handledAsReadonlyBuiltin) {
+            collectPatternIdentifiers(d["id"], moduleBindings);
+            const idName = getIdentifierName(d["id"]);
+            if (idName) {
+              // Record mutable builtin singleton aliases (e.g. `const agent = http.globalAgent`,
+              // `const env = proc.env`) so mutations propagate across readers of that singleton.
+              if (isRecord(initUnwrapped) && initUnwrapped["type"] === "MemberExpression") {
+                const { rootName, props } = getMemberChainParts(initUnwrapped);
+                if (rootName && props.length >= 1 && props[0]) {
+                  const b = nodeBuiltinBindings.get(rootName);
+                  if (b && b.member === "*") {
+                    moduleBuiltinAliases.set(idName, {
+                      moduleSpec: `builtin:${b.module}`,
+                      binding: props[0],
+                    });
+                  } else if (rootName === "process") {
+                    moduleBuiltinAliases.set(idName, {
+                      moduleSpec: "builtin:process",
+                      binding: props[0],
+                    });
+                  }
+                }
+              }
+              if (isRecord(d["init"]) && isFunctionLike(d["init"])) {
+                if (isConst) localFunctionBindings.add(idName);
+                registerLocalFunc(idName, d["init"], undefined);
+              } else if (
+                isConst &&
+                isImmutablePrimitiveExpr(d["init"], nodeBuiltinBindings, immutablePrimitiveBindings)
+              ) {
+                immutablePrimitiveBindings.add(idName);
+              } else if (isRecord(d["init"]) && d["init"]["type"] === "ObjectExpression") {
+                registerObjectSingletonMethods(idName, d["init"]);
+              }
             }
           }
         }
@@ -837,13 +1199,16 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     if (!isRecord(c)) return false;
     if (c["type"] === "Identifier") {
       const name = readString(c, "name");
-      return name !== undefined && !locals.has(name) && nodeBuiltinImports.has(name);
+      if (!name || locals.has(name)) return false;
+    } else if (c["type"] === "MemberExpression") {
+      const { rootName } = getMemberChainParts(c);
+      if (!rootName || locals.has(rootName)) return false;
+    } else {
+      return false;
     }
-    if (c["type"] === "MemberExpression") {
-      const objName = getIdentifierName(unwrapExpr(c["object"]));
-      return objName !== undefined && !locals.has(objName) && nodeBuiltinImports.has(objName);
-    }
-    return false;
+    const call = resolveBuiltinMemberCall(c, nodeBuiltinBindings);
+    if (!call) return false;
+    return READONLY_NODE_BUILTIN_FUNCS[call.module]?.has(call.func) === true;
   };
 
   const isMutableArgTarget = (target: StateTarget): boolean => {
@@ -1033,15 +1398,42 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
             deferredGetters: [],
           };
         }
-        if (moduleBindings.has(name)) {
+        if (name === "process" && !importBindings.has(name) && !moduleBindings.has(name)) {
           return {
-            targets: [{ moduleSpec: relPath, binding: name }],
+            targets: [],
+            paramIndices: new Set<number>(),
+            nsSource: "builtin:process",
+            deferredGetters: [],
+          };
+        }
+        if (moduleBindings.has(name)) {
+          const targets: StateTarget[] = [{ moduleSpec: relPath, binding: name }];
+          const builtinAlias = moduleBuiltinAliases.get(name);
+          if (builtinAlias) targets.push(builtinAlias);
+          return {
+            targets,
             paramIndices: new Set<number>(),
             deferredGetters: [],
           };
         }
         const imp = importBindings.get(name);
         if (imp !== undefined) {
+          if (isNodeBuiltinSpecifier(imp.source)) {
+            const builtinSpec = `builtin:${normalizeBuiltinModule(imp.source)}`;
+            if (imp.isNamespace || imp.importedName === "default") {
+              return {
+                targets: [],
+                paramIndices: new Set<number>(),
+                nsSource: builtinSpec,
+                deferredGetters: [],
+              };
+            }
+            return {
+              targets: [{ moduleSpec: builtinSpec, binding: imp.importedName }],
+              paramIndices: new Set<number>(),
+              deferredGetters: [],
+            };
+          }
           if (imp.isNamespace) {
             return {
               targets: [],
@@ -1942,6 +2334,55 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
         }
       }
       if (isFunctionLike(node) && node !== fnNode) {
+        if (mutRangeCollector !== undefined) {
+          // Keep nested callbacks inside top-level inline handlers (for example
+          // `req.on("end", () => { seedData = ... })` inside `http.createServer((req, res) => ...)`)
+          // scoped to their own AST range so unrelated routes (like `/health`) in the same
+          // `http.createServer` callback are not falsely marked as mutating state.
+          const innerMutTargets: StateTarget[] = [];
+          const innerReadTargets: StateTarget[] = [];
+          const innerDefGetters: DeferredGetterRef[] = [];
+          const innerDefCallArgs: DeferredCallArgMutation[] = [];
+          inspectFnBody(
+            symbols,
+            node,
+            thisBinding,
+            locals,
+            innerMutTargets,
+            innerReadTargets,
+            localAliases,
+            localNsAliases,
+            localDeferredGetters,
+            undefined,
+            innerDefGetters,
+            innerDefCallArgs,
+          );
+          const innerStart = readNumber(node, "start");
+          const innerEnd = readNumber(node, "end");
+          if (innerStart !== undefined && innerEnd !== undefined) {
+            if (
+              innerMutTargets.length > 0 ||
+              innerDefGetters.length > 0 ||
+              innerDefCallArgs.length > 0
+            ) {
+              anonymousMutatorRanges.push({
+                start: innerStart,
+                end: innerEnd,
+                targets: innerMutTargets,
+                ...(innerDefGetters.length > 0 ? { deferredGetters: innerDefGetters } : {}),
+                ...(innerDefCallArgs.length > 0 ? { deferredCallArgs: innerDefCallArgs } : {}),
+              });
+            }
+            if (innerReadTargets.length > 0) {
+              anonymousReaderRanges.push({
+                start: innerStart,
+                end: innerEnd,
+                targets: innerReadTargets,
+              });
+            }
+          }
+          return;
+        }
         inspectFnBody(
           symbols,
           node,
@@ -2627,8 +3068,16 @@ export function createModuleAnalysisCache(
           const chased = chaseReExport(resolvedMod, t.binding, new Set<string>());
           return { stateKey: `${chased.modRel}::${chased.binding}`, modTarget: chased.modRel };
         }
-        // Node builtins (`import * as net from "node:net"`) are not repo module state.
-        if (t.moduleSpec.startsWith("node:")) return undefined;
+        if (t.moduleSpec.startsWith("builtin:")) {
+          return { stateKey: `${t.moduleSpec}::${t.binding}`, modTarget: rel };
+        }
+        // Unnormalized Node builtins (`import * as net from "node:net"`) normalize to `builtin:*`.
+        if (isNodeBuiltinSpecifier(t.moduleSpec)) {
+          return {
+            stateKey: `builtin:${normalizeBuiltinModule(t.moduleSpec)}::${t.binding}`,
+            modTarget: rel,
+          };
+        }
         return { stateKey: `pkg:${t.moduleSpec}::${t.binding}`, modTarget: rel };
       };
 

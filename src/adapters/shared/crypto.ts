@@ -274,6 +274,9 @@ export function resolveCurrentRuntimeValue(key: string): string {
   if (key === "runtime:cargo") return getCurrentRustToolVersion("cargo");
   if (key === "config:pytest") return (process.env["SFCI_INPUT_PYTEST_ARGS"] ?? "").trim();
   if (key === "config:vitest-args") return (process.env["SFCI_INPUT_VITEST_ARGS"] ?? "").trim();
+  if (key === "config:playwright-args") {
+    return (process.env["SFCI_INPUT_PLAYWRIGHT_ARGS"] ?? "").trim();
+  }
   if (key === "config:node-test") return (process.env["SFCI_INPUT_NODE_TEST_ARGS"] ?? "").trim();
   if (key === "config:cargo") {
     const args = (process.env["SFCI_INPUT_CARGO_ARGS"] ?? "").trim();
@@ -281,6 +284,54 @@ export function resolveCurrentRuntimeValue(key: string): string {
     return `${runner}:${args}`;
   }
   return "UNKNOWN_RUNTIME_KEY";
+}
+
+export const PLAYWRIGHT_CONFIG_CANDIDATES = [
+  "playwright.config.ts",
+  "playwright.config.js",
+  "playwright.config.mjs",
+  "playwright.config.mts",
+  "playwright.config.cjs",
+  "playwright.config.cts",
+] as const;
+
+export function hasPlaywrightConfig(scopeRoot: string): boolean {
+  const absScope = NodePath.resolve(scopeRoot);
+  for (const name of PLAYWRIGHT_CONFIG_CANDIDATES) {
+    if (NodeFS.existsSync(NodePath.join(absScope, name))) return true;
+  }
+  return false;
+}
+
+export function findPlaywrightConfig(
+  scopeRoot: string,
+  explicitConfig?: string,
+): string | undefined {
+  const absScope = NodePath.resolve(scopeRoot);
+  if (explicitConfig) return NodePath.resolve(absScope, explicitConfig);
+  let cur = absScope;
+  while (true) {
+    for (const name of PLAYWRIGHT_CONFIG_CANDIDATES) {
+      const full = NodePath.join(cur, name);
+      if (NodeFS.existsSync(full)) return full;
+    }
+    if (NodeFS.existsSync(NodePath.join(cur, ".git"))) break;
+    const parent = NodePath.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return undefined;
+}
+
+export function computePlaywrightConfigFingerprint(
+  scopeRoot: string,
+  explicitConfig?: string,
+): string {
+  const absScope = NodePath.resolve(scopeRoot);
+  const resolved = findPlaywrightConfig(absScope, explicitConfig);
+  if (!resolved) return explicitConfig ? `missing:${explicitConfig}` : "default";
+  const rel = NodePath.relative(absScope, resolved).replaceAll("\\", "/");
+  return `${rel}:${hashRawFile(resolved)}`;
 }
 
 /**

@@ -1118,6 +1118,604 @@ describe("cli.ts resolve-sourcemap bridge", () => {
       repo.cleanup();
     }
   });
+
+  it("walks esbuild metafile.inputs[file].imports transitively to capture 100%-inlined constants and CSS", () => {
+    const repo = makeRepo();
+    try {
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "web/src"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/alpha.ts"),
+        'import { RATE } from "./rates";\nimport "./alpha.css";\nexport const out = RATE * 10;\n',
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "web/src/rates.ts"), "export const RATE = 3;\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/alpha.css"),
+        '@import "./tokens.css";\n.a { color: red; }\n',
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "web/src/tokens.css"), ":root { --c: red; }\n");
+      const bundleCode = "console.log(30);\n";
+      // Simulates esbuild --minify --metafile: rates.ts is 100% inlined so absent from
+      // outputs["dist/alpha.js"].inputs, while still present in metafile.inputs["web/src/alpha.ts"].imports!
+      const metafileText = JSON.stringify({
+        inputs: {
+          "web/src/alpha.ts": {
+            bytes: 80,
+            imports: [
+              { path: "web/src/rates.ts", kind: "import-statement", original: "./rates" },
+              { path: "web/src/alpha.css", kind: "import-statement", original: "./alpha.css" },
+              { path: "react", kind: "import-statement", external: true },
+            ],
+          },
+          "web/src/rates.ts": { bytes: 24, imports: [] },
+          "web/src/alpha.css": { bytes: 42, imports: [] },
+        },
+        outputs: {
+          "dist/alpha.js": {
+            bytes: Buffer.byteLength(bundleCode, "utf-8"),
+            inputs: { "web/src/alpha.ts": { bytesInOutput: 17 } },
+            entryPoint: "web/src/alpha.ts",
+          },
+        },
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/alpha.js",
+        metafileText,
+      });
+      assert.equal(res.missingSourcemap, false);
+      assert.deepEqual(res.modules, [
+        "web/src/alpha.css",
+        "web/src/alpha.ts",
+        "web/src/rates.ts",
+        "web/src/tokens.css",
+      ]);
+      assert.ok(res.functions.includes(`web/src/rates.ts::${UNMAPPED_SYMBOL}`));
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("computes Oxc transitive static import closure (ESM, export-from, import(), require(), tsconfig paths/extends, CSS @import) and fails open on unresolved non-bare/alias imports", () => {
+    const repo = makeRepo();
+    try {
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "web/src/shared"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "node_modules/react"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "node_modules/react/package.json"),
+        JSON.stringify({ name: "react", main: "index.js" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "node_modules/react/index.js"),
+        "export default {};\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "tsconfig.base.json"),
+        `{
+          // JSONC comment allowed
+          "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+              "@rates/*": ["./web/src/shared/*"],
+            }
+          }
+        }`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "tsconfig.json"),
+        JSON.stringify({ extends: "./tsconfig.base.json" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/alpha.ts"),
+        `import React from "react";
+import { RATE } from "@rates/rates";
+import "./alpha.css";
+export { EXTRA } from "./reexport";
+export async function loadDyn() { return import("./dyn"); }
+export function loadCjs() { return require("./cjs-helper"); }
+export function run(): number { return RATE * 10; }
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/shared/rates.ts"),
+        "export const RATE = 3;\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/reexport.ts"),
+        "export const EXTRA = 1;\n",
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "web/src/dyn.ts"), "export const DYN = 2;\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/cjs-helper.js"),
+        "module.exports = { ok: true };\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/alpha.css"),
+        '/* comment */ @import "./tokens.css";\nbody { color: var(--fg); }\n',
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "web/src/tokens.css"), ":root { --fg: red; }\n");
+
+      // Sourcemap lists ONLY web/src/alpha.ts (all constants/CSS omitted from sources[])
+      const bundleCode = "function run(){return 30}\n";
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["../web/src/alpha.ts"],
+        names: [],
+        mappings: buildMappings([[{ genCol: 0, src: 0, origLine: 6, origCol: 0 }]]),
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/alpha.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/alpha.js.map",
+        executedRanges: [{ startOffset: 0, endOffset: 25, functionName: "run" }],
+      });
+      assert.equal(
+        res.missingSourcemap,
+        false,
+        `unexpected diagnostics: ${res.diagnostics.join("; ")}`,
+      );
+      assert.deepEqual(res.modules, [
+        "web/src/alpha.css",
+        "web/src/alpha.ts",
+        "web/src/cjs-helper.js",
+        "web/src/dyn.ts",
+        "web/src/reexport.ts",
+        "web/src/shared/rates.ts",
+        "web/src/tokens.css",
+      ]);
+
+      // Unresolvable tsconfig alias must fail open (`missingSourcemap: true`)
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/broken-alias.ts"),
+        'import { NOPE } from "@rates/does-not-exist";\nexport const x = NOPE;\n',
+      );
+      const brokenRes = resolver.resolve({
+        bundleCode: "console.log(1);\n",
+        bundlePath: "dist/broken.js",
+        sourceMapText: JSON.stringify({
+          version: 3,
+          sources: ["../web/src/broken-alias.ts"],
+          names: [],
+          mappings: buildMappings([[{ genCol: 0, src: 0, origLine: 0, origCol: 0 }]]),
+        }),
+        sourceMapPath: "dist/broken.js.map",
+      });
+      assert.equal(brokenRes.missingSourcemap, true);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("batches hash, resolve-sourcemap, and merge-e2e in a single cli.ts finalize-e2e process", () => {
+    const repo = makeRepo();
+    try {
+      const fixture = unminifiedFixture();
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "dist/app.js.map"), fixture.mapText);
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "dist/app.js"),
+        `${fixture.bundleCode}//# sourceMappingURL=app.js.map\n`,
+      );
+      const spansDir = NodePath.join(repo.dir, "spans");
+      NodeFS.mkdirSync(spansDir, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(spansDir, "server.ndjson"),
+        `${JSON.stringify({
+          kind: "server_request",
+          serverId: "srv-1",
+          host: "127.0.0.1",
+          port: 4000,
+          reqId: "r-1",
+          testToken: "t-1",
+          completed: true,
+          modules: ["src/config.ts"],
+        })}\n`,
+      );
+      const inPath = NodePath.join(repo.dir, "finalize-in.json");
+      const outPath = NodePath.join(repo.dir, "finalize-out.json");
+      NodeFS.writeFileSync(
+        inPath,
+        JSON.stringify({
+          repoRoot: repo.dir,
+          spansDir,
+          tests: [
+            {
+              id: "test_app.py::test_calc",
+              file: "test_app.py",
+              name: "test_calc",
+              durationMs: 10,
+              modules: [],
+              functions: [],
+              assets: [],
+              envKeys: [],
+              dirReads: [],
+              unskippable: false,
+            },
+          ],
+          clientRequests: [
+            { testToken: "t-1", reqId: "r-1", host: "127.0.0.1", port: 4000, finished: true },
+          ],
+          tokenMap: { "t-1": { testId: "test_app.py::test_calc", workerId: "w0", order: 0 } },
+          urlToRel: { "http://127.0.0.1:4000/dist/app.js": "dist/app.js" },
+          browserBuckets: {
+            "t-1": {
+              scripts: {
+                "http://127.0.0.1:4000/dist/app.js": fixture.ranges.map((r) => ({
+                  functionName: r.functionName ?? "",
+                  ranges: [{ startOffset: r.startOffset, endOffset: r.endOffset, count: 1 }],
+                })),
+              },
+              scriptSourcemaps: { "http://127.0.0.1:4000/dist/app.js": "app.js.map" },
+              assets: [],
+              contextsUsed: ["ctx-1"],
+              contextMutated: [],
+              contextClosed: ["ctx-1"],
+              storageStateAssets: [],
+              unskippable: false,
+            },
+          },
+        }),
+      );
+      const cliPath = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [cliPath, "finalize-e2e", "--input", inPath, "--out", outPath],
+        { encoding: "utf-8" },
+      );
+      assert.equal(run.status, 0, run.stderr);
+      const payload: unknown = JSON.parse(NodeFS.readFileSync(outPath, "utf-8"));
+      assert.ok(isRecord(payload));
+      const tests = payload["tests"];
+      assert.ok(Array.isArray(tests) && tests.length === 1);
+      const t0 = tests[0];
+      assert.ok(isRecord(t0));
+      assert.deepEqual(t0["modules"], [...EXPECTED_MODULES].sort());
+      assert.deepEqual(t0["functions"], [...EXPECTED_FUNCTIONS].sort());
+      const jsHashes = payload["jsFileHashes"];
+      assert.ok(isRecord(jsHashes));
+      for (const mod of EXPECTED_MODULES) {
+        assert.ok(Object.hasOwn(jsHashes, mod), `missing jsFileHashes[${mod}]`);
+      }
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("Finding 1: cli.ts finalize-e2e scrubs secrets from generated browser and setup spans and marks redacted-secret", () => {
+    const repo = makeRepo();
+    try {
+      const secret = "synth_secret_token_987654321";
+      const spansDir = NodePath.join(repo.dir, "spans");
+      NodeFS.mkdirSync(spansDir, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(spansDir, "server.ndjson"),
+        `${JSON.stringify({
+          kind: "server_request",
+          serverId: "srv-1",
+          host: "127.0.0.1",
+          port: 4000,
+          reqId: "r-1",
+          testToken: "t-1",
+          completed: true,
+        })}\n`,
+      );
+      const inPath = NodePath.join(repo.dir, "finalize-secret-in.json");
+      const outPath = NodePath.join(repo.dir, "finalize-secret-out.json");
+      NodeFS.writeFileSync(
+        inPath,
+        JSON.stringify({
+          repoRoot: repo.dir,
+          spansDir,
+          tests: [
+            {
+              id: "e2e/app.spec.ts::uses secret asset",
+              file: "e2e/app.spec.ts",
+              name: "uses secret asset",
+              durationMs: 10,
+              modules: [],
+              functions: [],
+              assets: [],
+              envKeys: [],
+              dirReads: [],
+              unskippable: false,
+            },
+          ],
+          clientRequests: [
+            { testToken: "t-1", reqId: "r-1", host: "127.0.0.1", port: 4000, finished: true },
+          ],
+          tokenMap: {
+            "t-1": { testId: "e2e/app.spec.ts::uses secret asset", workerId: "w0", order: 0 },
+          },
+          browserBuckets: {
+            "t-1": {
+              scripts: {},
+              scriptSourcemaps: {},
+              assets: [`public/asset-${secret}.txt`],
+              contextsUsed: ["ctx-1"],
+              contextMutated: [],
+              contextClosed: ["ctx-1"],
+              storageStateAssets: [],
+              unskippable: false,
+            },
+          },
+          setupSpans: {
+            "__suite_setup__:global": {
+              assets: [`setup/leak-${secret}.json`],
+            },
+          },
+        }),
+      );
+      const cliPath = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [cliPath, "finalize-e2e", "--input", inPath, "--out", outPath],
+        {
+          encoding: "utf-8",
+          env: { ...process.env, MY_SYNTHETIC_API_SECRET: secret },
+        },
+      );
+      assert.equal(run.status, 0, run.stderr);
+      const rawOut = NodeFS.readFileSync(outPath, "utf-8");
+      assert.equal(
+        rawOut.includes(secret),
+        false,
+        `finalize-e2e output leaked plaintext secret:\n${rawOut}`,
+      );
+      const payload: unknown = JSON.parse(rawOut);
+      assert.ok(isRecord(payload));
+      assert.equal(payload["scrubbed"], true);
+      const tests = payload["tests"];
+      assert.ok(Array.isArray(tests) && tests.length === 1);
+      const t0 = tests[0];
+      assert.ok(isRecord(t0));
+      assert.equal(t0["unskippable"], true);
+      assert.equal(t0["unskippableReason"], "redacted-secret");
+    } finally {
+      repo.cleanup();
+    }
+  });
+});
+
+describe("Review regression checks (Findings 3, 4, 5, 13)", () => {
+  it("Finding 3: resolves tsconfig references, package.json # imports, exact .js over .ts, and fails open on unresolved aliases/dynamic imports/SFCs", () => {
+    const repo = makeRepo();
+    try {
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "src/lib"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "node_modules/real-ext-pkg"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "node_modules/real-ext-pkg/package.json"),
+        JSON.stringify({ name: "real-ext-pkg", main: "index.js" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "node_modules/real-ext-pkg/index.js"),
+        "export const EXT = 1;\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "package.json"),
+        JSON.stringify({
+          name: "ref-test",
+          imports: {
+            "#lib/*": "./src/lib/*.ts",
+          },
+        }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "tsconfig.json"),
+        JSON.stringify({ files: [], references: [{ path: "./tsconfig.app.json" }] }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "tsconfig.app.json"),
+        JSON.stringify({
+          compilerOptions: {
+            baseUrl: ".",
+            paths: {
+              "@/*": ["./src/*"],
+            },
+          },
+        }),
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/rates.ts"), "export const RATE = 5;\n");
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/lib/c.ts"), "export const C = 9;\n");
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/b.js"), "export const B = 'js';\n");
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/b.ts"), "export const B = 'ts';\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/entry.ts"),
+        `import path from "node:path";
+import { EXT } from "real-ext-pkg";
+import { RATE } from "@/rates";
+import { C } from "#lib/c";
+import { B } from "./b.js";
+export const total = [path.sep, EXT, RATE, C, B].join(":");
+`,
+      );
+
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const okDiag: string[] = [];
+      const okClosure = resolver.collectStaticImportClosure(["src/entry.ts"], okDiag);
+      assert.equal(okClosure.unresolvable, false, `unexpected diag: ${okDiag.join("; ")}`);
+      assert.deepEqual(okClosure.modules, [
+        "src/b.js",
+        "src/entry.ts",
+        "src/lib/c.ts",
+        "src/rates.ts",
+      ]);
+
+      // Unresolved alias / bare / #subpath / dynamic import / import.meta.glob / .vue SFC MUST fail open
+      const failOpenCases: Array<[string, string]> = [
+        ["src/bad-alias.ts", 'import { X } from "~/k";\nexport const v = X;\n'],
+        ["src/bad-subpath.ts", 'import { K } from "#k";\nexport const v = K;\n'],
+        [
+          "src/bad-bare.ts",
+          'import { Z } from "not-installed-anywhere-pkg";\nexport const v = Z;\n',
+        ],
+        ["src/bad-glob.ts", 'export const mods = import.meta.glob("./*.ts");\n'],
+        [
+          "src/bad-dyn-import.ts",
+          `export const load = (k: string) => import(\`./\${"$"}{k}.ts\`);\n`,
+        ],
+        ["src/bad-dyn-req.ts", "export const load = (k: string) => require(k);\n"],
+        ["src/bad-vue.ts", 'import App from "./App.vue";\nexport const v = App;\n'],
+      ];
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/App.vue"),
+        '<script setup>import { RATE } from "@/rates";</script><template>{{ RATE }}</template>\n',
+      );
+      for (const [rel, code] of failOpenCases) {
+        NodeFS.writeFileSync(NodePath.join(repo.dir, rel), code);
+        const diag: string[] = [];
+        const res = resolver.collectStaticImportClosure([rel], diag);
+        assert.equal(
+          res.unresolvable,
+          true,
+          `${rel} must fail open (unresolvable: true), got modules=${JSON.stringify(res.modules)}`,
+        );
+      }
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("Finding 4: metafile traversal continues through node_modules intermediaries to reach inlined repo files", () => {
+    const repo = makeRepo();
+    try {
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/entry.ts"), "export const x = 1;\n");
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/cfg.ts"), "export const CFG = 42;\n");
+      const bundleCode = "console.log(42);\n";
+      const metafileText = JSON.stringify({
+        inputs: {
+          "src/entry.ts": {
+            bytes: 20,
+            imports: [{ path: "node_modules/p/index.js", kind: "import-statement" }],
+          },
+          "node_modules/p/index.js": {
+            bytes: 20,
+            imports: [{ path: "src/cfg.ts", kind: "import-statement" }],
+          },
+          "src/cfg.ts": { bytes: 20, imports: [] },
+        },
+        outputs: {
+          "dist/app.js": {
+            bytes: Buffer.byteLength(bundleCode, "utf-8"),
+            inputs: { "src/entry.ts": { bytesInOutput: 17 } },
+          },
+        },
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        metafileText,
+      });
+      assert.equal(res.missingSourcemap, false);
+      assert.deepEqual(res.modules, ["src/cfg.ts", "src/entry.ts"]);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("Finding 5: parses CSS @import without whitespace, url(), CSS Modules composes, and SCSS @use/@forward with _partials", () => {
+    const repo = makeRepo();
+    try {
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "styles"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "styles/a.css"),
+        `@import"b.css";
+.icon { background: url("./icon.svg"); }
+.ext { background: url("https://example.com/x.png"); }
+.inline { background: url("data:image/svg+xml,<svg/>"); }
+.clip { clip-path: url(#mask); }
+.btn { composes: baseBtn from "./base.module.css"; color: red; }
+`,
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "styles/b.css"), "body { margin: 0; }\n");
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "styles/icon.svg"), "<svg></svg>\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "styles/base.module.css"),
+        ".baseBtn { padding: 4px; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "styles/main.scss"),
+        `@use "./vars";
+@forward "./mixins";
+.x { color: $c; }
+`,
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "styles/_vars.scss"), "$c: red;\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "styles/_mixins.scss"),
+        "@mixin box { display: block; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "styles/broken.scss"),
+        '@use "./does-not-exist";\n',
+      );
+
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const cssDiag: string[] = [];
+      const cssRes = resolver.collectStaticImportClosure(["styles/a.css"], cssDiag);
+      assert.equal(cssRes.unresolvable, false, `unexpected diag: ${cssDiag.join("; ")}`);
+      assert.deepEqual(cssRes.modules, [
+        "styles/a.css",
+        "styles/b.css",
+        "styles/base.module.css",
+        "styles/icon.svg",
+      ]);
+
+      const scssDiag: string[] = [];
+      const scssRes = resolver.collectStaticImportClosure(["styles/main.scss"], scssDiag);
+      assert.equal(scssRes.unresolvable, false, `unexpected diag: ${scssDiag.join("; ")}`);
+      assert.deepEqual(scssRes.modules, [
+        "styles/_mixins.scss",
+        "styles/_vars.scss",
+        "styles/main.scss",
+      ]);
+
+      const brokenDiag: string[] = [];
+      const brokenRes = resolver.collectStaticImportClosure(["styles/broken.scss"], brokenDiag);
+      assert.equal(brokenRes.unresolvable, true);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("Finding 13: zero-count subtraction with afterHole=true does not probe backward into preceding unexecuted function", () => {
+    const repo = makeRepo();
+    try {
+      const code = "function neverCalled(){};live()";
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "a.js"), code);
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["a.js"],
+        names: [],
+        mappings: "AAAA,wBAAwB",
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode: code,
+        bundlePath: "a.js",
+        sourceMapText: mapText,
+        sourceMapPath: "a.js.map",
+        executedRanges: [
+          {
+            startOffset: 24,
+            endOffset: 31,
+            functionName: "",
+            skipGoverningSegment: true,
+          },
+        ],
+      });
+      assert.equal(res.missingSourcemap, false);
+      assert.equal(
+        res.functions.includes("a.js::neverCalled"),
+        false,
+        `backward probe attributed unexecuted function after zero-count hole: ${JSON.stringify(res.functions)}`,
+      );
+    } finally {
+      repo.cleanup();
+    }
+  });
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {

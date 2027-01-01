@@ -4615,4 +4615,613 @@ export function readViaRequire() { return state.count; }
       NodeFS.rmSync(astDir, { recursive: true, force: true });
     }
   });
+
+  it("ignores node_modules full-env enumeration (e.g. express debug) and suppresses X-SFCI-Internal sourcemap fetches", async () => {
+    const repoDir = makeTempDir("sfci-node-e2e-express-env-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(collectorDir, { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules/fake-debug"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "dist"), { recursive: true });
+
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules/fake-debug/package.json"),
+      JSON.stringify({ name: "fake-debug", main: "index.cjs" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules/fake-debug/index.cjs"),
+      "const keys = Object.keys(process.env);\nmodule.exports = { envCount: keys.length };\n",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "dist/app.js.map"),
+      JSON.stringify({ version: 3, sources: [], names: [], mappings: "" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "server.mjs"),
+      `import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+const req = createRequire(import.meta.url);
+const dbg = req("fake-debug");
+
+export function handleClean() {
+  return { envCount: dbg.envCount };
+}
+export function handleRepoFullEnv() {
+  return { count: Object.keys(process.env).length };
+}
+
+const server = http.createServer((rq, res) => {
+  const u = (rq.url || "/").split("?")[0];
+  if (u === "/clean") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(handleClean()));
+    return;
+  }
+  if (u === "/full-env") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(handleRepoFullEnv()));
+    return;
+  }
+  if (u === "/app.js.map") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(fs.readFileSync(path.join(process.cwd(), "dist/app.js.map"), "utf-8"));
+    return;
+  }
+  res.writeHead(404);
+  res.end("nf");
+});
+server.listen(0, "127.0.0.1", () => {
+  const addr = server.address();
+  console.log("READY:" + addr.port);
+});
+`,
+    );
+
+    const internalNonce = "test-internal-nonce-0123456789abcdef";
+    const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir, {
+      SFCI_INTERNAL_NONCE: internalNonce,
+    });
+    try {
+      const cleanRes = await httpRequest(srv.port, {
+        path: "/clean",
+        headers: { "X-SFCI-Test-Id": "tok-clean", "X-SFCI-Req-Id": "r-clean" },
+      });
+      assert.equal(cleanRes.status, 200);
+
+      // Simulate sfci's internal .js.map fetch with authenticated per-run nonce
+      const mapRes = await httpRequest(srv.port, {
+        path: "/app.js.map",
+        headers: { "X-SFCI-Internal": internalNonce },
+      });
+      assert.equal(mapRes.status, 200);
+      assert.ok(mapRes.body.includes('"version":3'));
+
+      // Direct repo Object.keys(process.env) MUST still taint full-env
+      const fullRes = await httpRequest(srv.port, {
+        path: "/full-env",
+        headers: { "X-SFCI-Test-Id": "tok-full", "X-SFCI-Req-Id": "r-full" },
+      });
+      assert.equal(fullRes.status, 200);
+
+      await httpRequest(srv.port, { path: "/__sfci_flush", method: "HEAD" });
+      const col = new NdjsonTraceCollector().load(collectorDir);
+
+      const boots = col.spans.filter((s) => s.kind === "server_boot");
+      assert.ok(boots.length >= 1);
+      for (const b of boots) {
+        assert.equal(
+          b.unskippable ?? false,
+          false,
+          `node_modules Object.keys(process.env) must not taint boot span: ${JSON.stringify(b)}`,
+        );
+      }
+
+      const reqSpans = col.spans.filter((s) => s.kind === "server_request");
+      // Internal .map fetch must NOT emit any tokenless server_request or record dist/app.js.map
+      assert.equal(
+        reqSpans.filter((s) => !s.testToken).length,
+        0,
+        `internal sourcemap fetch emitted tokenless server_request: ${JSON.stringify(reqSpans)}`,
+      );
+      for (const s of col.spans) {
+        if ("assets" in s) {
+          assert.equal(
+            s.assets?.includes("dist/app.js.map") ?? false,
+            false,
+            `internal sourcemap fetch leaked dist/app.js.map into span: ${JSON.stringify(s)}`,
+          );
+        }
+      }
+
+      const cleanSpan = reqSpans.find((s) => s.testToken === "tok-clean");
+      assert.ok(cleanSpan);
+      assert.equal(cleanSpan.unskippable ?? false, false);
+      assert.ok(cleanSpan.functions?.includes("server.mjs::handleClean"));
+
+      const fullSpan = reqSpans.find((s) => s.testToken === "tok-full");
+      assert.ok(fullSpan);
+      assert.equal(fullSpan.unskippable, true);
+      assert.equal(fullSpan.unskippableReason, "full-env");
+    } finally {
+      await srv.killAndWait("SIGKILL");
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Group 2.2 & 2.4: does not falsely report module mutations on static http.createServer handlers or background-worker on fs.readFile callbacks under X-SFCI-Internal", async () => {
+    const staticServerCode = `
+import http from "http";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const STATIC_DIR = path.join(ROOT, "dist");
+const FALLBACK = process.env.FALLBACK_FILE || "index.html";
+
+http.createServer((req, res) => {
+  const rel = req.url === "/" ? FALLBACK : req.url.slice(1);
+  const full = path.join(STATIC_DIR, rel);
+  fs.readFile(full, (err, buf) => {
+    if (err) { res.writeHead(404); res.end("nf"); return; }
+    res.writeHead(200);
+    res.end(buf);
+  });
+}).listen(0);
+`;
+    const muts = findModuleMutators("server.mjs", staticServerCode);
+    assert.equal(
+      muts.size,
+      0,
+      `static http.createServer must have zero module mutators, got ${JSON.stringify([...muts.entries()].map(([k, v]) => [k, [...v]]))}`,
+    );
+
+    const repoDir = makeTempDir("sfci-g2-static-cb-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    try {
+      NodeFS.mkdirSync(NodePath.join(repoDir, "dist"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(repoDir, "dist/a.html"), "<h1>A</h1>");
+      NodeFS.writeFileSync(NodePath.join(repoDir, "dist/b.html"), "<h1>B</h1>");
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "dist/app.js.map"),
+        JSON.stringify({ version: 3, sources: [], mappings: "A".repeat(150_000) }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `import http from "http";
+import fs from "fs";
+import path from "path";
+const DIST_DIR = path.join(process.cwd(), "dist");
+const srv = http.createServer((req, res) => {
+  const u = (req.url || "/").split("?")[0];
+  const target = u === "/b" ? "b.html" : u === "/app.js.map" ? "app.js.map" : "a.html";
+  fs.readFile(path.join(DIST_DIR, target), (err, buf) => {
+    if (err) { res.writeHead(404); res.end("nf"); return; }
+    res.writeHead(200);
+    res.end(buf);
+  });
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+
+      const internalNonce = "test-internal-nonce-fedcba9876543210";
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir, {
+        SFCI_INTERNAL_NONCE: internalNonce,
+      });
+      try {
+        assert.equal(
+          (
+            await httpRequest(srv.port, {
+              path: "/a",
+              headers: { "X-SFCI-Test-Id": "t-a", "X-SFCI-Req-Id": "r-a" },
+            })
+          ).status,
+          200,
+        );
+        await Promise.all([
+          httpRequest(srv.port, {
+            path: "/app.js.map",
+            headers: { "X-SFCI-Internal": internalNonce },
+          }),
+          new Promise((r) => setTimeout(r, 1)).then(() =>
+            httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" }),
+          ),
+        ]);
+        assert.equal(
+          (
+            await httpRequest(srv.port, {
+              path: "/b",
+              headers: { "X-SFCI-Test-Id": "t-b", "X-SFCI-Req-Id": "r-b" },
+            })
+          ).status,
+          200,
+        );
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const merged = mergeDistributedTraces(
+        [makeBaseTestRecord("t-a", "a"), makeBaseTestRecord("t-b", "b")],
+        col.spans,
+        [
+          { testToken: "t-a", reqId: "r-a", host: "127.0.0.1", port: srv.port, finished: true },
+          { testToken: "t-b", reqId: "r-b", host: "127.0.0.1", port: srv.port, finished: true },
+        ],
+        {
+          "t-a": { testId: "t-a", workerId: "w0", order: 0 },
+          "t-b": { testId: "t-b", workerId: "w0", order: 1 },
+        },
+      );
+      const ta = merged.find((t) => t.id === "t-a");
+      const tb = merged.find((t) => t.id === "t-b");
+      assert.ok(ta && tb);
+      assert.equal(ta.unskippable, false, `ta unskippable: ${ta.unskippableReason}`);
+      assert.equal(tb.unskippable, false, `tb unskippable: ${tb.unskippableReason}`);
+      assert.deepEqual(ta.assets, ["dist/a.html"]);
+      assert.deepEqual(tb.assets, ["dist/b.html"]);
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Group 2.5: still taints subprocess when repo code directly spawns a child process (even esbuild)", async () => {
+    const repoDir = makeTempDir("sfci-g2-subproc-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `import http from "node:http";
+import { spawnSync } from "node:child_process";
+const srv = http.createServer((req, res) => {
+  if (req.url === "/spawn") {
+    spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    res.writeHead(200);
+    res.end("spawned");
+    return;
+  }
+  res.writeHead(200);
+  res.end("clean");
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        assert.equal(
+          (
+            await httpRequest(srv.port, {
+              path: "/clean",
+              headers: { "X-SFCI-Test-Id": "t-clean", "X-SFCI-Req-Id": "r-clean" },
+            })
+          ).status,
+          200,
+        );
+        assert.equal(
+          (
+            await httpRequest(srv.port, {
+              path: "/spawn",
+              headers: { "X-SFCI-Test-Id": "t-spawn", "X-SFCI-Req-Id": "r-spawn" },
+            })
+          ).status,
+          200,
+        );
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const cleanSpan = reqs.find((s) => s.testToken === "t-clean");
+      const spawnSpan = reqs.find((s) => s.testToken === "t-spawn");
+      assert.ok(cleanSpan && spawnSpan);
+      assert.equal(cleanSpan.unskippable ?? false, false);
+      assert.equal(spawnSpan.unskippable, true);
+      assert.equal(spawnSpan.unskippableReason, "subprocess");
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Finding 8: authenticates X-SFCI-Internal via per-run nonce on GET/HEAD only, strips header, and never suppresses concurrent background coverage", async () => {
+    const repoDir = makeTempDir("sfci-f8-internal-auth-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    const nonce = "nonce-a1b2c3d4e5f6a1b2c3d4e5f6";
+    try {
+      NodeFS.writeFileSync(NodePath.join(repoDir, "secret-data.txt"), "hello\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+
+function bgWork() { return "bg-ran"; }
+
+const srv = http.createServer((req, res) => {
+  const u = (req.url || "/").split("?")[0];
+  const sawHeader = Boolean(req.headers["x-sfci-internal"]) || req.rawHeaders.some((h) => h.toLowerCase() === "x-sfci-internal");
+  if (u === "/slow-internal") {
+    setTimeout(() => {
+      fs.readFileSync(path.join(process.cwd(), "secret-data.txt"), "utf-8");
+      res.writeHead(200);
+      res.end(JSON.stringify({ sawHeader }));
+    }, 60);
+    return;
+  }
+  if (u === "/schedule-bg") {
+    setTimeout(() => { bgWork(); }, 25);
+    res.writeHead(200);
+    res.end("scheduled");
+    return;
+  }
+  fs.readFileSync(path.join(process.cwd(), "secret-data.txt"), "utf-8");
+  res.writeHead(200);
+  res.end(JSON.stringify({ sawHeader, method: req.method }));
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir, {
+        SFCI_INTERNAL_NONCE: nonce,
+      });
+      try {
+        // 1. Unauthenticated X-SFCI-Internal: 1 MUST NOT be suppressed
+        const unauth = await httpRequest(srv.port, {
+          path: "/unauth",
+          headers: { "X-SFCI-Internal": "1", "X-SFCI-Test-Id": "t-unauth", "X-SFCI-Req-Id": "r-1" },
+        });
+        assert.equal(unauth.status, 200);
+        assert.equal(JSON.parse(unauth.body).sawHeader, false);
+
+        // 2. Authenticated nonce on POST MUST NOT be suppressed
+        const postAuth = await httpRequest(srv.port, {
+          method: "POST",
+          path: "/post-auth",
+          headers: {
+            "X-SFCI-Internal": nonce,
+            "X-SFCI-Test-Id": "t-post",
+            "X-SFCI-Req-Id": "r-2",
+          },
+        });
+        assert.equal(postAuth.status, 200);
+        assert.equal(JSON.parse(postAuth.body).sawHeader, false);
+
+        // 3. Schedule a real background timer, then fire an authenticated slow GET internal request
+        //    so the background timer fires WHILE the internal request is in flight!
+        await httpRequest(srv.port, {
+          path: "/schedule-bg",
+          headers: { "X-SFCI-Test-Id": "t-sched", "X-SFCI-Req-Id": "r-3" },
+        });
+        const slowRes = await httpRequest(srv.port, {
+          path: "/slow-internal",
+          headers: { "X-SFCI-Internal": nonce },
+        });
+        assert.equal(slowRes.status, 200);
+        assert.equal(JSON.parse(slowRes.body).sawHeader, false);
+
+        await new Promise((r) => setTimeout(r, 40));
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqSpans = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const unauthSpan = reqSpans.find((s) => s.testToken === "t-unauth");
+      assert.ok(unauthSpan, "unauthenticated X-SFCI-Internal: 1 must emit server_request");
+      assert.ok(unauthSpan.assets?.includes("secret-data.txt"));
+
+      const postSpan = reqSpans.find((s) => s.testToken === "t-post");
+      assert.ok(postSpan, "POST with X-SFCI-Internal nonce must emit server_request");
+      assert.ok(postSpan.assets?.includes("secret-data.txt"));
+
+      const bgFrames = col.spans.filter((s) => s.kind === "background_frame" && s.hasRepoCode);
+      assert.ok(
+        bgFrames.length >= 1,
+        `concurrent background timer during in-flight internal request must NOT be suppressed: ${JSON.stringify(col.spans)}`,
+      );
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Finding 10: taints repo-initiated esbuild.build() inside a route handler as subprocess", async () => {
+    const repoDir = makeTempDir("sfci-f10-esbuild-route-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    const sfciNodeModules = NodePath.resolve(
+      NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+      "../../../node_modules",
+    );
+    try {
+      NodeFS.symlinkSync(sfciNodeModules, NodePath.join(repoDir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(repoDir, "lib"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(repoDir, "lib/widget.ts"), "export const W = 1;\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `import http from "node:http";
+import * as esbuild from "esbuild";
+
+const srv = http.createServer(async (req, res) => {
+  if (req.url === "/build") {
+    const out = await esbuild.build({
+      entryPoints: ["lib/widget.ts"],
+      bundle: true,
+      write: false,
+    });
+    res.writeHead(200);
+    res.end(out.outputFiles[0].text);
+    return;
+  }
+  res.writeHead(200);
+  res.end("ok");
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        const okRes = await httpRequest(srv.port, {
+          path: "/ok",
+          headers: { "X-SFCI-Test-Id": "t-ok", "X-SFCI-Req-Id": "r-ok" },
+        });
+        assert.equal(okRes.status, 200);
+        const buildRes = await httpRequest(srv.port, {
+          path: "/build",
+          headers: { "X-SFCI-Test-Id": "t-build", "X-SFCI-Req-Id": "r-build" },
+        });
+        assert.equal(buildRes.status, 200);
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const buildSpan = reqs.find((s) => s.testToken === "t-build");
+      assert.ok(buildSpan);
+      assert.equal(
+        buildSpan.unskippable,
+        true,
+        `repo esbuild.build() must taint as subprocess: ${JSON.stringify(buildSpan)}`,
+      );
+      assert.equal(buildSpan.unskippableReason, "subprocess");
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Finding 11: tracks mutable RegExp, pathToFileURL, http.globalAgent, node:process env, crypto.randomFillSync, and aliased fs.readSync", () => {
+    const cases: Array<[string, string]> = [
+      [
+        "regexp-literal",
+        `const RE = /x/g;
+import { useRe } from "./helper.mjs";
+export function run() { useRe(RE); }
+`,
+      ],
+      [
+        "pathToFileURL",
+        `import { pathToFileURL } from "node:url";
+import { tweak } from "./helper.mjs";
+const U = pathToFileURL("/tmp/x");
+export function run() { tweak(U); }
+`,
+      ],
+      [
+        "http-globalAgent",
+        `import http from "node:http";
+export function run() { http.globalAgent.maxSockets = 4; }
+`,
+      ],
+      [
+        "http-globalAgent-alias",
+        `import http from "node:http";
+const agent = http.globalAgent;
+export function run() { agent.maxSockets = 4; }
+`,
+      ],
+      [
+        "node-process-env",
+        `import proc from "node:process";
+export function run() { proc.env.MY_FLAG = "1"; }
+`,
+      ],
+      [
+        "crypto-randomFillSync",
+        `import crypto from "node:crypto";
+const buf = Buffer.alloc(8);
+export function run() { crypto.randomFillSync(buf); }
+`,
+      ],
+      [
+        "crypto-randomFillSync-bare",
+        `import crypto from "crypto";
+const buf = Buffer.alloc(8);
+export function run() { crypto.randomFillSync(buf); }
+`,
+      ],
+      [
+        "fs-readSync-aliased",
+        `import { readSync as myRead } from "node:fs";
+const buf = Buffer.alloc(8);
+export function run(fd) { myRead(fd, buf, 0, 8, 0); }
+`,
+      ],
+    ];
+    for (const [label, code] of cases) {
+      const muts = findModuleMutators(`${label}.mjs`, code);
+      assert.ok(
+        muts.has("run"),
+        `${label}: expected run() to be detected as mutator, got ${JSON.stringify([...muts.entries()].map(([k, v]) => [k, [...v]]))}`,
+      );
+    }
+  });
+
+  it("Finding 12: records direct repo reads of NODE_OPTIONS and NODE_CLUSTER_SCHED_POLICY and keeps them in SecretEnvProvenance ambient checks", async () => {
+    const prov = new SecretEnvProvenance({
+      NODE_OPTIONS: "--max-old-space-size=4096",
+      NODE_CLUSTER_SCHED_POLICY: "rr",
+    });
+    prov.recordWrite("MY_API_SECRET", "prefix --max-old-space-size=4096 suffix", true);
+    assert.equal(
+      prov.classifySecretRead(
+        "MY_API_SECRET",
+        "prefix --max-old-space-size=4096 suffix",
+        "",
+        new Set(),
+      ),
+      "unskippable",
+      "NODE_OPTIONS ambient value must stay in synthesized-secret provenance check",
+    );
+
+    const repoDir = makeTempDir("sfci-f12-node-env-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `import http from "node:http";
+const srv = http.createServer((req, res) => {
+  if (req.url === "/read-node-env") {
+    const a = process.env.NODE_OPTIONS || "";
+    const b = process.env.NODE_CLUSTER_SCHED_POLICY || "";
+    res.writeHead(200);
+    res.end(a + ":" + b);
+    return;
+  }
+  res.writeHead(200);
+  res.end("ok");
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir, {
+        NODE_CLUSTER_SCHED_POLICY: "rr",
+      });
+      try {
+        await httpRequest(srv.port, {
+          path: "/read-node-env",
+          headers: { "X-SFCI-Test-Id": "t-env", "X-SFCI-Req-Id": "r-env" },
+        });
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const envSpan = reqs.find((s) => s.testToken === "t-env");
+      assert.ok(envSpan);
+      assert.ok(
+        envSpan.envKeys?.includes("NODE_OPTIONS"),
+        `expected NODE_OPTIONS in envKeys, got ${JSON.stringify(envSpan.envKeys)}`,
+      );
+      assert.ok(
+        envSpan.envKeys?.includes("NODE_CLUSTER_SCHED_POLICY"),
+        `expected NODE_CLUSTER_SCHED_POLICY in envKeys, got ${JSON.stringify(envSpan.envKeys)}`,
+      );
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

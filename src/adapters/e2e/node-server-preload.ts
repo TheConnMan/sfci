@@ -32,11 +32,14 @@ import type { UnskippableReason } from "../../domain/types.ts";
 import {
   captureRawFs,
   createRepoPathMapper,
+  extractFramePath,
   installEnvProxy,
   installNodeFsHooks,
   installProcessAndWorkerHooks,
+  isAmbientNoiseKey,
   isObject,
   isRecord,
+  NODE_INTERNAL_ONLY_ENV_KEYS,
   type NodeIoHookSink,
   parseHmacTrackedEnvKeys,
   patchMethod,
@@ -75,6 +78,7 @@ export {
 
 const SFCI_TEST_ID_HEADER = "x-sfci-test-id";
 const SFCI_REQ_ID_HEADER = "x-sfci-req-id";
+const SFCI_INTERNAL_HEADER = "x-sfci-internal";
 const SFCI_HEADERS_LOWER = new Set([SFCI_TEST_ID_HEADER, SFCI_REQ_ID_HEADER]);
 const SFCI_QUERY_TID = "__sfci_tid";
 const SFCI_QUERY_RID = "__sfci_rid";
@@ -338,6 +342,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     { dbInstanceId: string; host: string; port: number } | undefined
   >();
   const inIntrospectionAls = new AsyncLocalStorage<boolean>();
+  const inInternalReqAls = new AsyncLocalStorage<boolean>();
   const inBgTimerAls = new AsyncLocalStorage<boolean>();
 
   const bootStartedMs = Date.now();
@@ -398,6 +403,93 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
   };
 
   let inCoverageDrain = false;
+  const internalNonce = rawEnv["SFCI_INTERNAL_NONCE"] ?? "";
+
+  const isAuthenticatedInternalRequest = (
+    method: string,
+    hdrInternal: string | undefined,
+  ): boolean => {
+    const upper = method.toUpperCase();
+    if (upper !== "GET" && upper !== "HEAD") return false;
+    if (!internalNonce || !hdrInternal) return false;
+    const a = Buffer.from(hdrInternal, "utf-8");
+    const b = Buffer.from(internalNonce, "utf-8");
+    return a.length === b.length && NodeCrypto.timingSafeEqual(a, b);
+  };
+
+  const VITE_REALPATH_RE = /(?:^|\/)node_modules\/vite\//;
+  const VITE_HELPER_REALPATH_RE =
+    /(?:^|\/)node_modules\/(?:vite|chokidar|esbuild|postcss|rollup|tinyglobby|fast-glob|readdirp|lightningcss|fdir)\//;
+  const isViteCliProcess = (() => {
+    const entryScript = process.argv[1];
+    if (!entryScript) return false;
+    const realEntry = mapper.realpathOrSelf(NodePath.resolve(entryScript)).replaceAll("\\", "/");
+    return VITE_REALPATH_RE.test(realEntry);
+  })();
+
+  const ESBUILD_ENV_CLONE_RE = /(?:^|\/)node_modules\/esbuild\//;
+  const isEsbuildInternalEnvClone = (): boolean => {
+    if (mapper.callerIsRepoCode()) return false;
+    const stack = new Error().stack ?? "";
+    for (const line of stack.split("\n").slice(2, 20)) {
+      if (
+        line.includes("node-io-hooks.ts") ||
+        line.includes("node-server-preload.ts") ||
+        line.includes("node:internal")
+      ) {
+        continue;
+      }
+      const framePath = extractFramePath(line);
+      if (!framePath || framePath.startsWith("node:") || framePath.startsWith("internal/")) {
+        continue;
+      }
+      const absFrame = mapper.toAbsolutePath(framePath);
+      if (!absFrame) return false;
+      const realFrame = mapper.realpathOrSelf(absFrame).replaceAll("\\", "/");
+      return ESBUILD_ENV_CLONE_RE.test(realFrame);
+    }
+    return false;
+  };
+
+  const isViteDevToolingNonRepoStack = (): boolean => {
+    if (mapper.callerIsRepoCode()) return false;
+    const stack = new Error().stack ?? "";
+    let firstChecked = false;
+    let firstIsHelper = false;
+    let sawRealVite = isViteCliProcess;
+
+    for (const line of stack.split("\n").slice(2)) {
+      if (
+        line.includes("node-io-hooks.ts") ||
+        line.includes("node-server-preload.ts") ||
+        line.includes("node-test-preload.ts") ||
+        line.includes("playwright-preload.ts") ||
+        line.includes("node:internal")
+      ) {
+        continue;
+      }
+      const framePath = extractFramePath(line);
+      if (!framePath || framePath.startsWith("node:") || framePath.startsWith("internal/")) {
+        continue;
+      }
+      const absFrame = mapper.toAbsolutePath(framePath);
+      if (!absFrame) continue;
+      const realFrame = mapper.realpathOrSelf(absFrame);
+      const relRepo = mapper.relInsideRepo(realFrame);
+      if (relRepo !== undefined && relRepo !== ".") return false;
+
+      const normFrame = realFrame.replaceAll("\\", "/");
+      if (!firstChecked) {
+        firstChecked = true;
+        firstIsHelper = VITE_HELPER_REALPATH_RE.test(normFrame);
+        if (!firstIsHelper) return false;
+      }
+      if (VITE_REALPATH_RE.test(normFrame)) {
+        sawRealVite = true;
+      }
+    }
+    return firstIsHelper && sawRealVite;
+  };
 
   const writeSpan = (span: TraceSpan): void => {
     try {
@@ -543,7 +635,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     }
   };
 
-  const drainCoverageSync = (forceBgAttribution = false): void => {
+  const drainCoverageSync = (forceBgAttribution = false, suppressForInternalSync = false): void => {
     if (!inspectorSession || inCoverageDrain) return;
     inCoverageDrain = true;
     try {
@@ -635,6 +727,14 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       }
 
       if (deltaModules.size === 0 && deltaFuncs.length === 0) return;
+
+      if (
+        !forceBgAttribution &&
+        inInternalReqAls.getStore() === true &&
+        (suppressForInternalSync || activeRequests.size === 0)
+      ) {
+        return;
+      }
 
       if (forceBgAttribution) {
         bgHasRepoCode = true;
@@ -896,7 +996,9 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
 
   const ioSink: NodeIoHookSink = {
     onAssetRead(rel) {
-      const { bucket, req } = currentTargetBucket();
+      if (inInternalReqAls.getStore() === true) return;
+      const { bucket, mode, req } = currentTargetBucket();
+      if (mode !== "request" && isViteDevToolingNonRepoStack()) return;
       bucket.assets.add(rel);
       if (req && (req.method === "GET" || req.method === "HEAD") && req.urlPath) {
         let prov = staticProvenance.get(req.urlPath);
@@ -908,25 +1010,39 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       }
     },
     onRepoWrite(rel) {
+      if (inInternalReqAls.getStore() === true) return;
       const { bucket } = currentTargetBucket();
       bucket.mutates.add(`fs:${rel}`);
       bucket.mutatesState = true;
     },
     onDirRead(rel) {
-      currentTargetBucket().bucket.dirReads.add(rel);
+      if (inInternalReqAls.getStore() === true) return;
+      const { bucket, mode } = currentTargetBucket();
+      if (mode !== "request" && isViteDevToolingNonRepoStack()) return;
+      bucket.dirReads.add(rel);
     },
     onSubprocess() {
+      if (inInternalReqAls.getStore() === true) return;
       markBucketUnskippable(currentTargetBucket().bucket, "subprocess");
     },
     onWorkerThread() {
+      if (inInternalReqAls.getStore() === true) return;
       markBucketUnskippable(currentTargetBucket().bucket, "background-worker");
     },
     onDlopen(kind) {
+      if (inInternalReqAls.getStore() === true) return;
       markBucketUnskippable(currentTargetBucket().bucket, kind);
     },
+    isRequestContextActive() {
+      const active = requestAls.getStore();
+      return active !== undefined && !active.finished;
+    },
     onEnvRead(prop, strVal) {
+      if (inInternalReqAls.getStore() === true) return;
+      const isDirectRepo = mapper.isDirectRepoCodeCaller();
+      if (NODE_INTERNAL_ONLY_ENV_KEYS.has(prop) && !isDirectRepo) return;
       if (isSecretEnvKey(prop)) {
-        if (!mapper.isDirectRepoCodeCaller()) return;
+        if (!isDirectRepo) return;
         const { bucket } = currentTargetBucket();
         const decision = secretProvenance.classifySecretRead(
           prop,
@@ -937,22 +1053,42 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
         if (decision === "hmac_tracked") bucket.envKeys.add(prop);
         else if (decision === "unskippable") markBucketUnskippable(bucket, "secret-env");
       } else {
+        // Ignore volatile CI/harness env vars when read only by non-repo tooling
+        // (for example esbuild cloning `{ ...process.env }` during Vite daemon spawn),
+        // while NEVER suppressing `VITE_*`, app env vars, or direct repo env reads.
+        if (
+          !isDirectRepo &&
+          !prop.startsWith("VITE_") &&
+          (isEsbuildInternalEnvClone() ||
+            isAmbientNoiseKey(prop) ||
+            prop.startsWith("PLAYWRIGHT_") ||
+            prop.startsWith("PW_") ||
+            prop === "PWDEBUG" ||
+            prop === "TEST_WORKER_INDEX" ||
+            prop === "TEST_PARALLEL_INDEX")
+        ) {
+          return;
+        }
         currentTargetBucket().bucket.envKeys.add(prop);
       }
     },
     onEnvWrite(prop, val) {
+      if (inInternalReqAls.getStore() === true) return;
       secretProvenance.recordWrite(prop, val, mapper.isDirectTrackedTestOrFixtureWriter());
     },
     onEnvDelete(prop) {
+      if (inInternalReqAls.getStore() === true) return;
       secretProvenance.recordDelete(prop);
     },
     onFullEnvRead() {
+      if (inInternalReqAls.getStore() === true) return;
+      if (!mapper.isDirectRepoCodeCaller()) return;
       markBucketUnskippable(currentTargetBucket().bucket, "full-env");
     },
   };
 
   installNodeFsHooks(ioSink, mapper, cjsRequire, rawFs);
-  installProcessAndWorkerHooks(ioSink, mapper, cjsRequire);
+  installProcessAndWorkerHooks(ioSink, mapper, cjsRequire, rawFs);
 
   const emitSocketEvent = (
     host: string,
@@ -1344,6 +1480,32 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
               }
             }
 
+            const hdrInternal = readString(headers, SFCI_INTERNAL_HEADER);
+            delete headers[SFCI_INTERNAL_HEADER];
+            if (isAuthenticatedInternalRequest(method, hdrInternal)) {
+              drainCoverageSync();
+              let internalCleaned = false;
+              const cleanup = (): void => {
+                if (internalCleaned) return;
+                internalCleaned = true;
+                inInternalReqAls.run(true, () => drainCoverageSync(false, false));
+              };
+              const onceFn = Reflect.get(stream, "once");
+              if (typeof onceFn === "function") {
+                Reflect.apply(onceFn, stream, ["finish", cleanup]);
+                Reflect.apply(onceFn, stream, ["close", cleanup]);
+              }
+              return inInternalReqAls.run(true, () =>
+                requestAls.run(undefined, () => {
+                  try {
+                    return origEmit.call(this, event, ...args);
+                  } finally {
+                    drainCoverageSync(false, true);
+                  }
+                }),
+              );
+            }
+
             const hdrTid = readString(headers, SFCI_TEST_ID_HEADER);
             const hdrRid = readString(headers, SFCI_REQ_ID_HEADER);
             delete headers[SFCI_TEST_ID_HEADER];
@@ -1384,6 +1546,31 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
               if (typeof writeHeadFn === "function") Reflect.apply(writeHeadFn, res, [204]);
               if (typeof endFn === "function") Reflect.apply(endFn, res, []);
               return true;
+            }
+
+            const hdrInternal = stripRequestHeader(req, SFCI_INTERNAL_HEADER);
+            if (isAuthenticatedInternalRequest(method, hdrInternal)) {
+              drainCoverageSync();
+              let internalCleaned = false;
+              const cleanup = (): void => {
+                if (internalCleaned) return;
+                internalCleaned = true;
+                inInternalReqAls.run(true, () => drainCoverageSync(false, false));
+              };
+              const onceFn = Reflect.get(res, "once");
+              if (typeof onceFn === "function") {
+                Reflect.apply(onceFn, res, ["finish", cleanup]);
+                Reflect.apply(onceFn, res, ["close", cleanup]);
+              }
+              return inInternalReqAls.run(true, () =>
+                requestAls.run(undefined, () => {
+                  try {
+                    return origEmit.call(this, event, ...args);
+                  } finally {
+                    drainCoverageSync(false, true);
+                  }
+                }),
+              );
             }
 
             if (method === "OPTIONS") rewriteCorsPreflightHttp(req, res);

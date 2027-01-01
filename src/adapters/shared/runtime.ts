@@ -14,6 +14,7 @@ import { computeVitestConfigFingerprint } from "../ts/vitest-runner.ts";
 import { GitVcsAdapter } from "../vcs/git-vcs.ts";
 import {
   AMBIENT_ENV_SENTINEL,
+  computePlaywrightConfigFingerprint,
   hashDirListing,
   hashRawFile,
   hmacEnvValue,
@@ -85,6 +86,7 @@ export function buildWorkspaceSnapshot(
   scopeRoot: string,
   discoveredTests?: DiscoveredTest[],
   vitestConfig?: string,
+  playwrightConfig?: string,
 ): WorkspaceSnapshot {
   const vcs = new GitVcsAdapter();
   const absScope = NodePath.resolve(scopeRoot);
@@ -131,6 +133,11 @@ export function buildWorkspaceSnapshot(
       globalHashes[key] = computeVitestConfigFingerprint(
         absScope,
         vitestConfig ?? (process.env["SFCI_INPUT_VITEST_CONFIG"] || undefined),
+      );
+    } else if (key === "config:playwright") {
+      globalHashes[key] = computePlaywrightConfigFingerprint(
+        absScope,
+        playwrightConfig ?? (process.env["SFCI_INPUT_PLAYWRIGHT_CONFIG"] || undefined),
       );
     } else if (key.startsWith("runtime:") || key.startsWith("config:") || key.startsWith("env:")) {
       globalHashes[key] = resolveCurrentRuntimeValue(key);

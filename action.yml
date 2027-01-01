@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "auto"
   language:
-    description: "auto, python, vitest, node-test, ts, or rust"
+    description: "auto, python, vitest, node-test, playwright, ts, or rust"
     required: false
     default: "auto"
   scope:
@@ -51,6 +51,18 @@ inputs:
     default: ""
   vitest-args:
     description: "Optional extra space-separated arguments forwarded to vitest (e.g. --project main)"
+    required: false
+    default: ""
+  playwright-config:
+    description: "Optional path to playwright.config.{ts,js,mjs} relative to scope"
+    required: false
+    default: ""
+  playwright-args:
+    description: "Optional extra space-separated arguments forwarded to playwright test (e.g. --project chromium)"
+    required: false
+    default: ""
+  record-workers:
+    description: "Optional worker count override during record mode for higher V8 precision on shared servers (e.g. 1)"
     required: false
     default: ""
   pytest-args:
@@ -225,6 +237,8 @@ runs:
         SFCI_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_VITEST_CONFIG: ${{ inputs.vitest-config }}
         SFCI_VITEST_ARGS: ${{ inputs.vitest-args }}
+        SFCI_PLAYWRIGHT_CONFIG: ${{ inputs.playwright-config }}
+        SFCI_PLAYWRIGHT_ARGS: ${{ inputs.playwright-args }}
         SFCI_PYTEST_ARGS: ${{ inputs.pytest-args }}
         SFCI_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
         SFCI_INPUT_E2E: ${{ inputs.e2e }}
@@ -320,11 +334,20 @@ runs:
               : "missing";
           }
           const vitestArgs = (process.env.SFCI_VITEST_ARGS || "").trim();
+          const pwCfg = process.env.SFCI_PLAYWRIGHT_CONFIG || "";
+          let pwCfgHash = "default";
+          if (pwCfg) {
+            const cfgAbs = path.resolve(scopeRoot, pwCfg);
+            pwCfgHash = fs.existsSync(cfgAbs) && fs.statSync(cfgAbs).isFile()
+              ? crypto.createHash("sha256").update(fs.readFileSync(cfgAbs)).digest("hex").slice(0, 12)
+              : "missing";
+          }
+          const pwArgs = (process.env.SFCI_PLAYWRIGHT_ARGS || "").trim();
           const pytestArgs = (process.env.SFCI_PYTEST_ARGS || "").trim();
           const nodeTestArgs = (process.env.SFCI_NODE_TEST_ARGS || "").trim();
           const e2eMode = (process.env.SFCI_INPUT_E2E || "auto").trim();
           const scopeHash = crypto.createHash("sha256").update(process.env.SFCI_SCOPE || ".").digest("hex").slice(0, 12);
-          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${vitestArgs}:${pytestArgs}:${nodeTestArgs}:${e2eMode}`).digest("hex").slice(0, 12);
+          const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${vitestArgs}:${pwCfg}:${pwCfgHash}:${pwArgs}:${pytestArgs}:${nodeTestArgs}:${e2eMode}`).digest("hex").slice(0, 12);
           const cachePath = path.relative(cwd, graphAbs) || graphAbs;
           console.log(JSON.stringify({ pyVer, scopeHash, configHash, cachePath }));
         ')"
@@ -384,6 +407,9 @@ runs:
         SFCI_INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_INPUT_VITEST_CONFIG: ${{ inputs.vitest-config }}
         SFCI_INPUT_VITEST_ARGS: ${{ inputs.vitest-args }}
+        SFCI_INPUT_PLAYWRIGHT_CONFIG: ${{ inputs.playwright-config }}
+        SFCI_INPUT_PLAYWRIGHT_ARGS: ${{ inputs.playwright-args }}
+        SFCI_INPUT_RECORD_WORKERS: ${{ inputs.record-workers }}
         SFCI_INPUT_PYTEST_ARGS: ${{ inputs.pytest-args }}
         SFCI_INPUT_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
         SFCI_INPUT_CARGO_ARGS: ${{ inputs.cargo-args }}

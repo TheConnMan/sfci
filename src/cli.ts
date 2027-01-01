@@ -1,27 +1,15 @@
 #!/usr/bin/env node
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { type ExecutedRange, VlqSourceMapResolver } from "./adapters/e2e/sourcemap-resolver.ts";
-import { NdjsonTraceCollector } from "./adapters/e2e/trace-collector.ts";
-import { PythonAstHasher } from "./adapters/python/py-hasher-port.ts";
-import { discoverRustTests, recordRustGraph } from "./adapters/rust/cargo-runner.ts";
-import {
-  buildWorkspaceSnapshot,
-  CompositeAstHasher,
-  validateGraphProvenance,
-} from "./adapters/shared/runtime.ts";
-import { JsonGraphStore } from "./adapters/store/json-store.ts";
-import { OxcAstHasher } from "./adapters/ts/oxc-hasher.ts";
-import { reconcileVitestTests, recordVitestGraph } from "./adapters/ts/vitest-runner.ts";
-import { GitVcsAdapter } from "./adapters/vcs/git-vcs.ts";
-import {
-  type ClientRequestRecord,
-  mergeDistributedTraces,
-  type TestTokenMeta,
-  type TokenMap,
-  type TraceSpan,
+import type { ExecutedRange } from "./adapters/e2e/sourcemap-resolver.ts";
+import type {
+  BrowserContextSpan,
+  ClientRequestRecord,
+  SuiteSetupSpan,
+  TestTokenMeta,
+  TokenMap,
+  TraceSpan,
 } from "./domain/e2e-merge.ts";
-import { selectAffectedTests } from "./domain/selector.ts";
 import {
   type DiscoveredTest,
   type FileHashes,
@@ -29,7 +17,6 @@ import {
   UNSKIPPABLE_REASONS,
   type UnskippableReason,
 } from "./domain/types.ts";
-import { runLintCli } from "./lint-entry.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -272,6 +259,14 @@ async function cmdSelect(args: string[]): Promise<number> {
     return 2;
   }
 
+  const [{ JsonGraphStore }, { GitVcsAdapter }, runtimeMod, { selectAffectedTests }] =
+    await Promise.all([
+      import("./adapters/store/json-store.ts"),
+      import("./adapters/vcs/git-vcs.ts"),
+      import("./adapters/shared/runtime.ts"),
+      import("./domain/selector.ts"),
+    ]);
+
   const graph = new JsonGraphStore().load(NodePath.resolve(graphPath));
   if (!graph) {
     process.stderr.write(`Graph file not found: ${graphPath}\n`);
@@ -287,7 +282,7 @@ async function cmdSelect(args: string[]): Promise<number> {
   const vcs = new GitVcsAdapter();
   const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
   const scopeRel = NodePath.relative(gitRoot, scopeRoot).replaceAll("\\", "/") || ".";
-  const provErr = validateGraphProvenance(graph, undefined, scopeRel);
+  const provErr = runtimeMod.validateGraphProvenance(graph, undefined, scopeRel);
   if (provErr) {
     const targets = (discoveredTests ?? graph.tests).map((t) => ({
       testId: t.id,
@@ -313,22 +308,27 @@ async function cmdSelect(args: string[]): Promise<number> {
     return 0;
   }
 
-  const snapshot = buildWorkspaceSnapshot(graph, scopeRoot, discoveredTests);
+  const snapshot = runtimeMod.buildWorkspaceSnapshot(graph, scopeRoot, discoveredTests);
 
   // Batch-hash all changed known .py source files in one python3 invocation
   const changedPyFiles = snapshot.changedFiles.filter(
     (rel) => rel.endsWith(".py") && Object.hasOwn(graph.fileHashes, rel),
   );
-  const pyBatch =
-    changedPyFiles.length > 0 ? PythonAstHasher.batchHashFiles(gitRoot, changedPyFiles) : undefined;
+  let pyBatch: Map<string, FileHashes> | undefined;
+  if (changedPyFiles.length > 0) {
+    const { PythonAstHasher } = await import("./adapters/python/py-hasher-port.ts");
+    pyBatch = PythonAstHasher.batchHashFiles(gitRoot, changedPyFiles);
+  }
 
-  const hasher = new CompositeAstHasher(scopeRoot, pyBatch);
+  const hasher = new runtimeMod.CompositeAstHasher(scopeRoot, pyBatch);
   const alwaysRunPrefixes = alwaysRunRaw ? alwaysRunRaw.split(",").filter(Boolean) : undefined;
 
   const plan = await selectAffectedTests(graph, snapshot, hasher, { alwaysRunPrefixes });
   process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
   return 0;
 }
+
+const JS_TS_HASH_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"]);
 
 async function cmdHash(args: string[]): Promise<number> {
   const repoRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
@@ -337,7 +337,10 @@ async function cmdHash(args: string[]): Promise<number> {
     process.stderr.write("Usage: sfci hash [--repo <dir>] <file...>\n");
     return 2;
   }
-  const hasher = new CompositeAstHasher(repoRoot);
+  const allJsTs = files.every((rel) => JS_TS_HASH_EXTS.has(NodePath.extname(rel).toLowerCase()));
+  const hasher = allJsTs
+    ? new (await import("./adapters/ts/oxc-hasher.ts")).OxcAstHasher(repoRoot)
+    : new (await import("./adapters/shared/runtime.ts")).CompositeAstHasher(repoRoot);
   const out: Record<string, FileHashes> = {};
   for (const rel of files) {
     const full = NodePath.resolve(repoRoot, rel);
@@ -345,87 +348,6 @@ async function cmdHash(args: string[]): Promise<number> {
   }
   process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
   return 0;
-}
-
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
-
-function endpointKey(host: string, port: number): string {
-  const lower = host.trim().toLowerCase();
-  const normalized = LOOPBACK_HOSTS.has(lower) ? "loopback" : lower;
-  return `${normalized}:${port}`;
-}
-
-function resolveTokenTestId(tokenMap: TokenMap, token: string): string | undefined {
-  const entry = tokenMap[token];
-  if (entry === undefined) return undefined;
-  return typeof entry === "string" ? entry : entry.testId;
-}
-
-function buildServerTestContacts(
-  spans: readonly TraceSpan[],
-  clientRequests: readonly ClientRequestRecord[],
-  tokenMap: TokenMap,
-): Map<string, Set<string>> {
-  const contacts = new Map<string, Set<string>>();
-  const endpointToServer = new Map<string, string>();
-  const link = (serverId: string, testId: string): void => {
-    let set = contacts.get(serverId);
-    if (!set) {
-      set = new Set();
-      contacts.set(serverId, set);
-    }
-    set.add(testId);
-  };
-  const registerEndpoint = (serverId: string, host: string, port: number): void => {
-    const key = endpointKey(host, port);
-    if (!endpointToServer.has(key)) endpointToServer.set(key, serverId);
-  };
-
-  for (const span of spans) {
-    if (span.kind === "server_boot") {
-      if (span.host !== undefined && span.port !== undefined) {
-        registerEndpoint(span.serverId, span.host, span.port);
-      }
-      for (const ep of span.endpoints ?? []) registerEndpoint(span.serverId, ep.host, ep.port);
-    } else if (span.kind === "server_request") {
-      if (span.host !== undefined && span.port !== undefined) {
-        registerEndpoint(span.serverId, span.host, span.port);
-      }
-      if (span.testToken !== undefined) {
-        const testId = resolveTokenTestId(tokenMap, span.testToken);
-        if (testId !== undefined) link(span.serverId, testId);
-      }
-    } else if (span.kind === "db_event" || span.kind === "socket_event") {
-      if (span.serverId !== undefined && span.testToken !== undefined) {
-        const testId = resolveTokenTestId(tokenMap, span.testToken);
-        if (testId !== undefined) link(span.serverId, testId);
-      }
-    }
-  }
-
-  for (const cr of clientRequests) {
-    const testId = resolveTokenTestId(tokenMap, cr.testToken);
-    if (testId === undefined) continue;
-    const serverId = cr.serverId ?? endpointToServer.get(endpointKey(cr.host, cr.port));
-    if (serverId !== undefined) link(serverId, testId);
-  }
-  return contacts;
-}
-
-function applyTaint(
-  tests: TestRecord[],
-  testIds: ReadonlySet<string> | undefined,
-  reason: UnskippableReason,
-): void {
-  for (const test of tests) {
-    if (testIds !== undefined && !testIds.has(test.id)) continue;
-    if (!test.unskippable) {
-      test.unskippable = true;
-      test.unskippableReason = reason;
-    } else if (test.unskippableReason === undefined) {
-      test.unskippableReason = reason;
-    }
-  }
 }
 
 function readJsonFile(pathValue: string): unknown {
@@ -475,43 +397,14 @@ async function cmdMergeE2e(args: string[]): Promise<number> {
     };
   }
 
-  const collection = new NdjsonTraceCollector().load(spansDirAbs);
-  const contacts = buildServerTestContacts(collection.spans, clientRequests, tokenMap);
+  const [{ applyTraceCollectionTaints, NdjsonTraceCollector }, { mergeDistributedTraces }] =
+    await Promise.all([
+      import("./adapters/e2e/trace-collector.ts"),
+      import("./domain/e2e-merge.ts"),
+    ]);
 
-  // Taint the input records BEFORE merging so incomplete-trace and redaction
-  // propagate through DB and browser-context causal edges in the merger.
-  if (collection.unknownIncomplete) {
-    applyTaint(tests, undefined, "incomplete-server-trace");
-  }
-  for (const serverId of collection.incompleteServerIds) {
-    const contacted = contacts.get(serverId);
-    applyTaint(
-      tests,
-      contacted !== undefined && contacted.size > 0 ? contacted : undefined,
-      "incomplete-server-trace",
-    );
-  }
-  const scrubbedTestIds = new Set<string>();
-  let scrubbedOrphaned = collection.scrubbedUnattributed;
-  for (const token of collection.scrubbedTestTokens) {
-    const testId = resolveTokenTestId(tokenMap, token);
-    if (testId !== undefined) scrubbedTestIds.add(testId);
-    else scrubbedOrphaned = true;
-  }
-  if (scrubbedTestIds.size > 0) applyTaint(tests, scrubbedTestIds, "redacted-secret");
-  for (const serverId of collection.scrubbedServerIds) {
-    const contacted = contacts.get(serverId);
-    if (contacted !== undefined && contacted.size > 0) {
-      applyTaint(tests, contacted, "redacted-secret");
-    } else {
-      scrubbedOrphaned = true;
-    }
-  }
-  // Mirror the incomplete-trace fallback: a scrubbed payload whose server or
-  // token cannot be attributed to any test taints every test fail-open.
-  if (scrubbedOrphaned) {
-    applyTaint(tests, undefined, "redacted-secret");
-  }
+  const collection = new NdjsonTraceCollector().load(spansDirAbs);
+  applyTraceCollectionTaints(tests, collection, clientRequests, tokenMap);
 
   const merged = mergeDistributedTraces(tests, collection.spans, clientRequests, tokenMap);
 
@@ -541,6 +434,7 @@ async function cmdRecordVitest(args: string[]): Promise<number> {
     parseFlag(args, "--graph") ?? NodePath.join(scopeRoot, ".sfci/graph.json"),
   );
   const configPath = parseFlag(args, "--config");
+  const { recordVitestGraph } = await import("./adapters/ts/vitest-runner.ts");
   const graph = await recordVitestGraph(scopeRoot, graphPath, configPath);
   process.stdout.write(
     `${JSON.stringify({ recorded: graph.tests.length, graphPath, baseCommit: graph.baseCommit }, null, 2)}\n`,
@@ -551,6 +445,11 @@ async function cmdRecordVitest(args: string[]): Promise<number> {
 async function cmdDiscoverVitest(args: string[]): Promise<number> {
   const scopeRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
   const graphPath = parseFlag(args, "--graph");
+  const [{ GitVcsAdapter }, { JsonGraphStore }, { reconcileVitestTests }] = await Promise.all([
+    import("./adapters/vcs/git-vcs.ts"),
+    import("./adapters/store/json-store.ts"),
+    import("./adapters/ts/vitest-runner.ts"),
+  ]);
   const vcs = new GitVcsAdapter();
   const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
   const graph = graphPath ? new JsonGraphStore().load(NodePath.resolve(graphPath)) : undefined;
@@ -564,6 +463,7 @@ async function cmdRecordRust(args: string[]): Promise<number> {
   const graphPath = NodePath.resolve(
     parseFlag(args, "--graph") ?? NodePath.join(scopeRoot, ".sfci/graph.json"),
   );
+  const { recordRustGraph } = await import("./adapters/rust/cargo-runner.ts");
   const graph = await recordRustGraph(scopeRoot, graphPath);
   process.stdout.write(
     `${JSON.stringify({ recorded: graph.tests.length, graphPath, baseCommit: graph.baseCommit }, null, 2)}\n`,
@@ -573,6 +473,10 @@ async function cmdRecordRust(args: string[]): Promise<number> {
 
 async function cmdDiscoverRust(args: string[]): Promise<number> {
   const scopeRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
+  const [{ GitVcsAdapter }, { discoverRustTests }] = await Promise.all([
+    import("./adapters/vcs/git-vcs.ts"),
+    import("./adapters/rust/cargo-runner.ts"),
+  ]);
   const vcs = new GitVcsAdapter();
   const gitRoot = vcs.getRepoRoot(scopeRoot) ?? scopeRoot;
   const tests = discoverRustTests(scopeRoot, gitRoot);
@@ -601,6 +505,10 @@ async function cmdResolveSourcemap(args: string[]): Promise<number> {
 
   const bundleAbs = NodePath.resolve(bundlePath);
   const bundleCode = NodeFS.readFileSync(bundleAbs, "utf-8");
+  const [{ VlqSourceMapResolver }, { OxcAstHasher }] = await Promise.all([
+    import("./adapters/e2e/sourcemap-resolver.ts"),
+    import("./adapters/ts/oxc-hasher.ts"),
+  ]);
   const resolver = new VlqSourceMapResolver(repoRoot, { hasher: new OxcAstHasher(repoRoot) });
   const resolution = resolver.resolve({
     bundleCode,
@@ -631,12 +539,392 @@ async function cmdResolveSourcemap(args: string[]): Promise<number> {
   return 0;
 }
 
+async function cmdFinalizeE2e(args: string[]): Promise<number> {
+  const inputPath = parseFlag(args, "--input");
+  const outPath = parseFlag(args, "--out");
+  if (!inputPath) {
+    process.stderr.write("Usage: sfci finalize-e2e --input <json> [--out <json>]\n");
+    return 2;
+  }
+
+  const raw = readJsonFile(inputPath);
+  if (!isRecord(raw) || typeof raw["repoRoot"] !== "string") {
+    throw new Error("Invalid finalize-e2e input: expected object with string repoRoot");
+  }
+  const repoRoot = NodePath.resolve(raw["repoRoot"]);
+  const tokenMap = parseTokenMap(raw["tokenMap"]);
+  const clientRequests = parseClientRequests(raw["clientRequests"]);
+  const extraHashFiles = checkedStringList(raw["extraHashFiles"], "extraHashFiles");
+
+  const [
+    { OxcAstHasher },
+    { VlqSourceMapResolver, UNMAPPED_SYMBOL },
+    {
+      absorbAdditionalSpansIntoCollection,
+      applyTraceCollectionTaints,
+      collectSecretNeedles,
+      NdjsonTraceCollector,
+      redactSecretsInText,
+      scrubTraceSpans,
+    },
+    { mergeDistributedTraces },
+  ] = await Promise.all([
+    import("./adapters/ts/oxc-hasher.ts"),
+    import("./adapters/e2e/sourcemap-resolver.ts"),
+    import("./adapters/e2e/trace-collector.ts"),
+    import("./domain/e2e-merge.ts"),
+  ]);
+
+  const hasher = new OxcAstHasher(repoRoot);
+  const resolver = new VlqSourceMapResolver(repoRoot, { hasher });
+  const jsFileHashes: Record<string, FileHashes> = {};
+  const promotedJsFiles = new Set<string>();
+
+  const ensureJsHashed = async (rel: string): Promise<FileHashes | undefined> => {
+    if (!JS_TS_HASH_EXTS.has(NodePath.extname(rel).toLowerCase())) return undefined;
+    if (Object.hasOwn(jsFileHashes, rel)) return jsFileHashes[rel];
+    const full = NodePath.resolve(repoRoot, rel);
+    if (!NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) return undefined;
+    try {
+      const hashed = await hasher.hashSource(rel, NodeFS.readFileSync(full, "utf-8"));
+      jsFileHashes[rel] = hashed;
+      return hashed;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const urlToRel: Record<string, string> = {};
+  if (isRecord(raw["urlToRel"])) {
+    for (const [u, r] of Object.entries(raw["urlToRel"])) {
+      if (typeof r === "string") urlToRel[u] = r;
+    }
+  }
+
+  const setupSpansMap: Record<string, Record<string, unknown>> = {};
+  if (isRecord(raw["setupSpans"])) {
+    for (const [sid, val] of Object.entries(raw["setupSpans"])) {
+      if (isRecord(val)) setupSpansMap[sid] = { ...val };
+    }
+  }
+
+  const setupDependents: Record<string, string[]> = {};
+  if (isRecord(raw["setupDependents"])) {
+    for (const [sid, deps] of Object.entries(raw["setupDependents"])) {
+      if (Array.isArray(deps)) {
+        setupDependents[sid] = deps.filter((d): d is string => typeof d === "string");
+      }
+    }
+  }
+
+  const generatedBrowserSpans: TraceSpan[] = [];
+  if (isRecord(raw["browserBuckets"])) {
+    const strArr = (v: unknown): string[] =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+
+    for (const [token, bRaw] of Object.entries(raw["browserBuckets"])) {
+      if (!isRecord(bRaw)) continue;
+      const scriptsRaw = isRecord(bRaw["scripts"]) ? bRaw["scripts"] : {};
+      const smapsRaw = isRecord(bRaw["scriptSourcemaps"]) ? bRaw["scriptSourcemaps"] : {};
+      const mods = new Set<string>();
+      const funcs = new Set<string>();
+      const assets = new Set<string>(strArr(bRaw["assets"]));
+      let unskippable = bRaw["unskippable"] === true;
+      let unskippableReason = parseUnskippableReason(bRaw["unskippableReason"]);
+
+      for (const [url, fnEntriesRaw] of Object.entries(scriptsRaw)) {
+        const rel = urlToRel[url];
+        if (!rel) continue;
+        if (!JS_TS_HASH_EXTS.has(NodePath.extname(rel).toLowerCase())) {
+          assets.add(rel);
+          continue;
+        }
+        const absPath = NodePath.resolve(repoRoot, rel);
+        const hasSmap = Boolean(smapsRaw[url]) || NodeFS.existsSync(`${absPath}.map`);
+        if (hasSmap && NodeFS.existsSync(absPath) && NodeFS.statSync(absPath).isFile()) {
+          const bundleCode = NodeFS.readFileSync(absPath, "utf-8");
+          const executedRanges = Array.isArray(fnEntriesRaw)
+            ? parseExecutedRanges(fnEntriesRaw)
+            : [];
+          const res = resolver.resolve({
+            bundleCode,
+            bundlePath: absPath,
+            executedRanges,
+          });
+          if (!res.missingSourcemap) {
+            for (const m of res.modules) {
+              mods.add(m);
+              if (JS_TS_HASH_EXTS.has(NodePath.extname(m).toLowerCase())) {
+                await ensureJsHashed(m);
+                promotedJsFiles.add(m);
+              }
+            }
+            for (const f of res.functions) funcs.add(f);
+            promotedJsFiles.add(rel);
+            continue;
+          }
+          unskippable = true;
+          if (unskippableReason === undefined) unskippableReason = "missing-sourcemap";
+          continue;
+        }
+
+        const fhash = await ensureJsHashed(rel);
+        if (fhash !== undefined) {
+          mods.add(rel);
+          promotedJsFiles.add(rel);
+          const knownFns = fhash.functions;
+          if (Array.isArray(fnEntriesRaw)) {
+            for (const fnEntry of fnEntriesRaw) {
+              if (!isRecord(fnEntry)) continue;
+              const fnName =
+                typeof fnEntry["functionName"] === "string" ? fnEntry["functionName"] : "";
+              if (!fnName) continue;
+              if (Object.hasOwn(knownFns, fnName)) {
+                funcs.add(`${rel}::${fnName}`);
+              } else if (fnName.includes(".")) {
+                const suffix = fnName.slice(fnName.lastIndexOf(".") + 1);
+                if (Object.hasOwn(knownFns, suffix)) {
+                  funcs.add(`${rel}::${suffix}`);
+                } else if (
+                  !fnName.startsWith("window.") &&
+                  !fnName.startsWith("globalThis.") &&
+                  !fnName.startsWith("self.")
+                ) {
+                  funcs.add(`${rel}::${UNMAPPED_SYMBOL}`);
+                }
+              } else {
+                funcs.add(`${rel}::${UNMAPPED_SYMBOL}`);
+              }
+            }
+          }
+        } else {
+          assets.add(rel);
+        }
+      }
+
+      const storageStates = strArr(bRaw["storageStateAssets"]);
+      if (token.startsWith("__suite_setup__")) {
+        const existing = setupSpansMap[token];
+        if (existing !== undefined) {
+          existing["modules"] = [...new Set([...strArr(existing["modules"]), ...mods])].sort();
+          existing["functions"] = [...new Set([...strArr(existing["functions"]), ...funcs])].sort();
+          existing["assets"] = [...new Set([...strArr(existing["assets"]), ...assets])].sort();
+          if (storageStates.length > 0) {
+            existing["storageStateAssets"] = [
+              ...new Set([...strArr(existing["storageStateAssets"]), ...storageStates]),
+            ].sort();
+          }
+          if (unskippable) {
+            existing["unskippable"] = true;
+            if (unskippableReason !== undefined && existing["unskippableReason"] === undefined) {
+              existing["unskippableReason"] = unskippableReason;
+            }
+          }
+        } else if (
+          mods.size > 0 ||
+          funcs.size > 0 ||
+          assets.size > 0 ||
+          storageStates.length > 0 ||
+          unskippable
+        ) {
+          const setupSpan: SuiteSetupSpan = {
+            kind: "suite_setup",
+            setupId: token,
+            ...(mods.size > 0 ? { modules: [...mods].sort() } : {}),
+            ...(funcs.size > 0 ? { functions: [...funcs].sort() } : {}),
+            ...(assets.size > 0 ? { assets: [...assets].sort() } : {}),
+            ...(storageStates.length > 0
+              ? { storageStateAssets: [...new Set(storageStates)].sort() }
+              : {}),
+            ...(unskippable ? { unskippable: true } : {}),
+            ...(unskippable && unskippableReason !== undefined ? { unskippableReason } : {}),
+          };
+          generatedBrowserSpans.push(setupSpan);
+        }
+        continue;
+      }
+
+      const metaEntry = tokenMap[token];
+      if (metaEntry === undefined) continue;
+      const meta: TestTokenMeta = typeof metaEntry === "string" ? { testId: metaEntry } : metaEntry;
+      const contextsUsed = strArr(bRaw["contextsUsed"]).sort();
+      const contextMutated = new Set(strArr(bRaw["contextMutated"]));
+      const contextClosed = new Set(strArr(bRaw["contextClosed"]));
+      const ctxIds = contextsUsed.length > 0 ? contextsUsed : [`browser-${token}`];
+
+      for (let i = 0; i < ctxIds.length; i++) {
+        const cid = ctxIds[i] ?? `browser-${token}`;
+        const span: BrowserContextSpan = {
+          kind: "browser_context",
+          contextId: cid,
+          testToken: token,
+          closedAfter: contextClosed.has(cid) || cid.startsWith("browser-"),
+          ...(meta.workerId !== undefined ? { workerId: meta.workerId } : {}),
+          ...(meta.order !== undefined ? { order: meta.order } : {}),
+          ...(contextMutated.has(cid) ? { mutatesState: true } : {}),
+          ...(i === 0 && mods.size > 0 ? { modules: [...mods].sort() } : {}),
+          ...(i === 0 && funcs.size > 0 ? { functions: [...funcs].sort() } : {}),
+          ...(i === 0 && assets.size > 0 ? { assets: [...assets].sort() } : {}),
+          ...(i === 0 && storageStates.length > 0
+            ? { storageStateAssets: [...new Set(storageStates)].sort() }
+            : {}),
+          ...(i === 0 && unskippable ? { unskippable: true } : {}),
+          ...(i === 0 && unskippable && unskippableReason !== undefined
+            ? { unskippableReason }
+            : {}),
+        };
+        generatedBrowserSpans.push(span);
+      }
+    }
+  }
+
+  for (const rel of extraHashFiles) {
+    await ensureJsHashed(rel);
+  }
+
+  const spansDirRaw = typeof raw["spansDir"] === "string" ? raw["spansDir"] : undefined;
+  let mergedTests: TestRecord[] | undefined;
+  let collectionSummary: Record<string, unknown> = {};
+
+  const strArr = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+
+  const setupSpansForMerge: TraceSpan[] = [];
+  for (const [sid, sObj] of Object.entries(setupSpansMap)) {
+    const deps = setupDependents[sid];
+    const reason = parseUnskippableReason(sObj["unskippableReason"]);
+    const ss: SuiteSetupSpan = {
+      kind: "suite_setup",
+      setupId: sid,
+      ...(deps && deps.length > 0 ? { dependentTestIds: [...deps].sort() } : {}),
+      ...(strArr(sObj["modules"]).length > 0 ? { modules: strArr(sObj["modules"]) } : {}),
+      ...(strArr(sObj["functions"]).length > 0 ? { functions: strArr(sObj["functions"]) } : {}),
+      ...(strArr(sObj["assets"]).length > 0 ? { assets: strArr(sObj["assets"]) } : {}),
+      ...(strArr(sObj["envKeys"]).length > 0 ? { envKeys: strArr(sObj["envKeys"]) } : {}),
+      ...(strArr(sObj["dirReads"]).length > 0 ? { dirReads: strArr(sObj["dirReads"]) } : {}),
+      ...(strArr(sObj["dbReads"]).length > 0 ? { dbReads: strArr(sObj["dbReads"]) } : {}),
+      ...(strArr(sObj["dbWrites"]).length > 0 ? { dbWrites: strArr(sObj["dbWrites"]) } : {}),
+      ...(strArr(sObj["mutates"]).length > 0 ? { mutates: strArr(sObj["mutates"]) } : {}),
+      ...(strArr(sObj["storageStateAssets"]).length > 0
+        ? { storageStateAssets: strArr(sObj["storageStateAssets"]) }
+        : {}),
+      ...(sObj["unskippable"] === true ? { unskippable: true } : {}),
+      ...(sObj["unskippable"] === true && reason !== undefined
+        ? { unskippableReason: reason }
+        : {}),
+    };
+    setupSpansForMerge.push(ss);
+  }
+
+  let outputBrowserSpans: TraceSpan[] = generatedBrowserSpans;
+  const outputSetupSpansMap: Record<string, Record<string, unknown>> = {};
+  const secretNeedles = collectSecretNeedles(process.env);
+  const scrubSetupMapValue = (val: unknown): { value: unknown; changed: boolean } => {
+    if (typeof val === "string") return redactSecretsInText(val, secretNeedles);
+    if (Array.isArray(val)) {
+      let changed = false;
+      const out = val.map((item) => {
+        const r = scrubSetupMapValue(item);
+        if (r.changed) changed = true;
+        return r.value;
+      });
+      return { value: out, changed };
+    }
+    if (isRecord(val)) {
+      let changed = false;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val)) {
+        const r = scrubSetupMapValue(v);
+        if (r.changed) changed = true;
+        out[k] = r.value;
+      }
+      return { value: out, changed };
+    }
+    return { value: val, changed: false };
+  };
+  for (const [sid, sObj] of Object.entries(setupSpansMap)) {
+    const scrubbedSid = redactSecretsInText(sid, secretNeedles);
+    const scrubbedObj = scrubSetupMapValue(sObj);
+    const rec = isRecord(scrubbedObj.value) ? { ...scrubbedObj.value } : {};
+    if (scrubbedSid.changed || scrubbedObj.changed) {
+      rec["unskippable"] = true;
+      if (rec["unskippableReason"] === undefined) rec["unskippableReason"] = "redacted-secret";
+    }
+    outputSetupSpansMap[scrubbedSid.value] = rec;
+  }
+
+  if (spansDirRaw !== undefined && raw["tests"] !== undefined) {
+    const spansDirAbs = NodePath.resolve(spansDirRaw);
+    if (!NodeFS.existsSync(spansDirAbs) || !NodeFS.statSync(spansDirAbs).isDirectory()) {
+      process.stderr.write(`Span collector directory not found: ${spansDirRaw}\n`);
+      return 2;
+    }
+    const tests = parseTestRecords(raw["tests"]);
+    const collection = new NdjsonTraceCollector().load(spansDirAbs);
+    const scrubbedBrowserSpans = absorbAdditionalSpansIntoCollection(
+      collection,
+      generatedBrowserSpans,
+    );
+    absorbAdditionalSpansIntoCollection(collection, setupSpansForMerge);
+    outputBrowserSpans = scrubbedBrowserSpans;
+
+    applyTraceCollectionTaints(tests, collection, clientRequests, tokenMap);
+    mergedTests = mergeDistributedTraces(tests, collection.spans, clientRequests, tokenMap);
+
+    // Hash every polyglot JS/TS module referenced by merged tests in the same Node process
+    for (const t of mergedTests) {
+      for (const m of t.modules) await ensureJsHashed(m);
+      for (const fn of t.functions) {
+        const sep = fn.lastIndexOf("::");
+        if (sep > 0) await ensureJsHashed(fn.slice(0, sep));
+      }
+    }
+
+    collectionSummary = {
+      incompleteServerIds: collection.incompleteServerIds,
+      truncatedFiles: collection.truncatedFiles,
+      unknownIncomplete: collection.unknownIncomplete,
+      scrubbed: collection.scrubbed,
+      scrubbedUnattributed: collection.scrubbedUnattributed,
+      diagnostics: collection.diagnostics,
+    };
+  } else {
+    const scrubbedRes = scrubTraceSpans(generatedBrowserSpans);
+    outputBrowserSpans = scrubbedRes.spans;
+    if (scrubbedRes.scrubbed) {
+      collectionSummary = {
+        scrubbed: true,
+        scrubbedUnattributed: scrubbedRes.scrubbedUnattributed,
+      };
+    }
+  }
+
+  const payload = {
+    ...(mergedTests !== undefined ? { tests: mergedTests } : {}),
+    jsFileHashes,
+    promotedJsFiles: [...promotedJsFiles].sort(),
+    browserSpans: outputBrowserSpans,
+    setupSpans: outputSetupSpansMap,
+    ...collectionSummary,
+  };
+  const text = `${JSON.stringify(payload, null, 2)}\n`;
+  if (outPath !== undefined) {
+    const outAbs = NodePath.resolve(outPath);
+    NodeFS.mkdirSync(NodePath.dirname(outAbs), { recursive: true });
+    NodeFS.writeFileSync(outAbs, text, "utf-8");
+  } else {
+    process.stdout.write(text);
+  }
+  return 0;
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
   let code = 0;
   if (cmd === "select") {
     code = await cmdSelect(rest);
   } else if (cmd === "lint") {
+    const { runLintCli } = await import("./lint-entry.ts");
     code = await runLintCli(rest);
   } else if (cmd === "hash") {
     code = await cmdHash(rest);
@@ -652,9 +940,11 @@ async function main(): Promise<void> {
     code = await cmdMergeE2e(rest);
   } else if (cmd === "resolve-sourcemap") {
     code = await cmdResolveSourcemap(rest);
+  } else if (cmd === "finalize-e2e") {
+    code = await cmdFinalizeE2e(rest);
   } else {
     process.stderr.write(
-      "Usage: sfci <select|lint|hash|record-vitest|discover-vitest|record-rust|discover-rust|merge-e2e|resolve-sourcemap> [options]\n",
+      "Usage: sfci <select|lint|hash|record-vitest|discover-vitest|record-rust|discover-rust|merge-e2e|resolve-sourcemap|finalize-e2e> [options]\n",
     );
     code = 2;
   }

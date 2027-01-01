@@ -33,7 +33,7 @@ jobs:
           hmac-key: ${{ secrets.SFCI_HMAC_KEY || 'sfci-dogfood-public-hmac-key' }}
 
   verify:
-    name: Guardrails, unit/contract tests, and end-to-end gauntlet
+    name: Guardrails and unit/contract tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,6 +52,22 @@ jobs:
       - run: pytest tests/python/
       - run: python3 src/adapters/python/sfci_py/hasher.py --self-test
       - run: python3 benchmarks/oss-miner/mine.py --self-test
+
+  gauntlet:
+    name: End-to-end adversarial gauntlet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm ci
+      - run: npm install --no-save @playwright/test
+      - run: pip install pytest pytest-xdist playwright httpx
+      - run: playwright install --with-deps chromium-headless-shell
       - run: python3 benchmarks/gauntlet/run-gauntlet.py
 
   action-e2e:

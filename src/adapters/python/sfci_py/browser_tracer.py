@@ -264,6 +264,59 @@ def resolve_sourcemap_via_cli(
             return None
 
 
+def finalize_e2e_via_cli(
+    git_root: Path,
+    *,
+    browser_buckets: dict[str, dict[str, Any]] | None = None,
+    url_to_rel: dict[str, str] | None = None,
+    setup_spans: dict[str, dict[str, Any]] | None = None,
+    setup_dependents: dict[str, list[str]] | None = None,
+    spans_dir: Path | None = None,
+    tests: list[dict[str, Any]] | None = None,
+    client_requests: list[dict[str, Any]] | None = None,
+    token_map: dict[str, Any] | None = None,
+    extra_hash_files: list[str] | set[str] | None = None,
+) -> dict[str, Any]:
+    """Batch hash, resolve-sourcemap, and merge-e2e into ONE `node src/cli.ts finalize-e2e` spawn."""
+    with tempfile.TemporaryDirectory(prefix="sfci-finalize-e2e-") as td:
+        td_path = Path(td)
+        in_path = td_path / "input.json"
+        out_path = td_path / "output.json"
+        payload: dict[str, Any] = {"repoRoot": str(git_root.resolve())}
+        if browser_buckets is not None:
+            payload["browserBuckets"] = browser_buckets
+        if url_to_rel is not None:
+            payload["urlToRel"] = url_to_rel
+        if setup_spans is not None:
+            payload["setupSpans"] = setup_spans
+        if setup_dependents is not None:
+            payload["setupDependents"] = setup_dependents
+        if spans_dir is not None:
+            payload["spansDir"] = str(spans_dir.resolve())
+        if tests is not None:
+            payload["tests"] = tests
+        if client_requests is not None:
+            payload["clientRequests"] = client_requests
+        if token_map is not None:
+            payload["tokenMap"] = token_map
+        if extra_hash_files:
+            payload["extraHashFiles"] = sorted(extra_hash_files)
+        in_path.write_text(json.dumps(payload), encoding="utf-8")
+        cmd = [
+            "node",
+            str(CLI_SCRIPT),
+            "finalize-e2e",
+            "--input",
+            str(in_path),
+            "--out",
+            str(out_path),
+        ]
+        rc, _, stderr = _run_node_cli(cmd, timeout=120)
+        if rc != 0:
+            raise RuntimeError(f"finalize-e2e failed (exit {rc}): {stderr.strip()}")
+        return json.loads(out_path.read_text(encoding="utf-8"))
+
+
 def merge_e2e_via_cli(
     tests: list[dict[str, Any]],
     spans_dir: Path,
@@ -2624,6 +2677,40 @@ class BrowserTracer:
 
         return mods, funcs, assets, unskippable, unskippable_reason
 
+    def prepare_finalize_payload(
+        self,
+        known_server_assets: set[str] | None = None,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+        """Serialize browser buckets and URL-to-repo-rel mappings for `finalize-e2e`."""
+        assets_by_base: dict[str, list[str]] = {}
+        for rel in sorted(known_server_assets or ()):
+            base = rel.rsplit("/", 1)[-1]
+            assets_by_base.setdefault(base, []).append(rel)
+
+        url_to_rel: dict[str, str] = {}
+        with self._lock:
+            buckets_snap = dict(self._buckets)
+
+        serialized: dict[str, dict[str, Any]] = {}
+        for token, bucket in buckets_snap.items():
+            for url in bucket.scripts:
+                if url not in url_to_rel:
+                    rel = self._resolve_script_url_to_repo_rel(url, assets_by_base)
+                    if rel is not None:
+                        url_to_rel[url] = rel
+            serialized[token] = {
+                "scripts": dict(bucket.scripts),
+                "scriptSourcemaps": dict(bucket.script_sourcemaps),
+                "assets": sorted(bucket.assets),
+                "contextsUsed": sorted(bucket.contexts_used),
+                "contextMutated": sorted(bucket.context_mutated),
+                "contextClosed": sorted(bucket.context_closed),
+                "storageStateAssets": sorted(bucket.storage_state_assets),
+                "unskippable": bucket.unskippable,
+                "unskippableReason": bucket.unskippable_reason,
+            }
+        return serialized, url_to_rel
+
     def resolve_and_build_browser_spans(
         self,
         token_map: dict[str, dict[str, Any]],
@@ -2632,113 +2719,27 @@ class BrowserTracer:
     ) -> tuple[list[dict[str, Any]], dict[str, Any], set[str]]:
         """
         Resolve V8 script coverage for every recorded test token (and __suite_setup__ tokens)
-        into BrowserContextSpan / SuiteSetupSpan dicts, polyglot fileHashes, and promoted JS files.
+        into BrowserContextSpan / SuiteSetupSpan dicts, polyglot fileHashes, and promoted JS files
+        using ONE batched `node src/cli.ts finalize-e2e` invocation.
         """
-        assets_by_base: dict[str, list[str]] = {}
-        for rel in sorted(known_server_assets or ()):
-            base = rel.rsplit("/", 1)[-1]
-            assets_by_base.setdefault(base, []).append(rel)
-
-        # First pass: collect all referenced JS/TS repo files so we batch-hash them once
-        url_to_rel: dict[str, str] = {}
-        all_js_rels: set[str] = set()
-        with self._lock:
-            buckets_snap = dict(self._buckets)
-
-        for bucket in buckets_snap.values():
-            for url in bucket.scripts:
-                if url not in url_to_rel:
-                    rel = self._resolve_script_url_to_repo_rel(url, assets_by_base)
-                    if rel is not None:
-                        url_to_rel[url] = rel
-                        if rel.endswith(POLYGLOT_JS_EXTS):
-                            all_js_rels.add(rel)
-
-        js_file_hashes = hash_polyglot_files(self.git_root, all_js_rels)
-        promoted_js_files: set[str] = set()
-        spans: list[dict[str, Any]] = []
-
-        for token, bucket in buckets_snap.items():
-            if token.startswith("__suite_setup__"):
-                mods, funcs, assets, unskippable, unskippable_reason = self._resolve_bucket_scripts(
-                    bucket, url_to_rel, js_file_hashes, all_js_rels, promoted_js_files
-                )
-                if setup_spans is not None and token in setup_spans:
-                    target = setup_spans[token]
-                    target["modules"] = sorted(set(target.get("modules") or ()) | mods)
-                    target["functions"] = sorted(set(target.get("functions") or ()) | funcs)
-                    target["assets"] = sorted(set(target.get("assets") or ()) | assets)
-                    if bucket.storage_state_assets:
-                        target["storageStateAssets"] = sorted(
-                            set(target.get("storageStateAssets") or ()) | bucket.storage_state_assets
-                        )
-                    if unskippable:
-                        target["unskippable"] = True
-                        if unskippable_reason and not target.get("unskippableReason"):
-                            target["unskippableReason"] = unskippable_reason
-                elif mods or funcs or assets or bucket.storage_state_assets or unskippable:
-                    setup_span: dict[str, Any] = {
-                        "kind": "suite_setup",
-                        "setupId": token,
-                    }
-                    if mods:
-                        setup_span["modules"] = sorted(mods)
-                    if funcs:
-                        setup_span["functions"] = sorted(funcs)
-                    if assets:
-                        setup_span["assets"] = sorted(assets)
-                    if bucket.storage_state_assets:
-                        setup_span["storageStateAssets"] = sorted(bucket.storage_state_assets)
-                    if unskippable:
-                        setup_span["unskippable"] = True
-                        if unskippable_reason:
-                            setup_span["unskippableReason"] = unskippable_reason
-                    spans.append(setup_span)
-                continue
-
-            meta = token_map.get(token)
-            if meta is None:
-                continue
-            mods, funcs, assets, unskippable, unskippable_reason = self._resolve_bucket_scripts(
-                bucket, url_to_rel, js_file_hashes, all_js_rels, promoted_js_files
-            )
-
-            # Emit BrowserContextSpan for every context used, or a synthetic single-use context
-            ctx_ids = sorted(bucket.contexts_used) or [f"browser-{token}"]
-            for idx, cid in enumerate(ctx_ids):
-                span: dict[str, Any] = {
-                    "kind": "browser_context",
-                    "contextId": cid,
-                    "testToken": token,
-                    "closedAfter": cid in bucket.context_closed or cid.startswith("browser-"),
-                }
-                if meta.get("workerId") is not None:
-                    span["workerId"] = meta["workerId"]
-                if meta.get("order") is not None:
-                    span["order"] = meta["order"]
-                if cid in bucket.context_mutated:
-                    span["mutatesState"] = True
-                if idx == 0:
-                    if mods:
-                        span["modules"] = sorted(mods)
-                    if funcs:
-                        span["functions"] = sorted(funcs)
-                    if assets:
-                        span["assets"] = sorted(assets)
-                    if bucket.storage_state_assets:
-                        span["storageStateAssets"] = sorted(bucket.storage_state_assets)
-                    if unskippable:
-                        span["unskippable"] = True
-                        if unskippable_reason:
-                            span["unskippableReason"] = unskippable_reason
-                spans.append(span)
-
-        # Hash any additional sourcemap-resolved TS/JS modules not in initial batch
-        missing_js = all_js_rels - set(js_file_hashes.keys())
-        if missing_js:
-            js_file_hashes.update(hash_polyglot_files(self.git_root, missing_js))
-
-        return spans, js_file_hashes, promoted_js_files
+        serialized_buckets, url_to_rel = self.prepare_finalize_payload(known_server_assets)
+        if not serialized_buckets:
+            return [], {}, set()
+        res = finalize_e2e_via_cli(
+            self.git_root,
+            browser_buckets=serialized_buckets,
+            url_to_rel=url_to_rel,
+            setup_spans=setup_spans,
+            token_map=token_map,
+        )
+        if setup_spans is not None and isinstance(res.get("setupSpans"), dict):
+            for sid, updated in res["setupSpans"].items():
+                if sid in setup_spans and isinstance(updated, dict):
+                    setup_spans[sid].update(updated)
+        spans = res.get("browserSpans") if isinstance(res.get("browserSpans"), list) else []
+        js_file_hashes = res.get("jsFileHashes") if isinstance(res.get("jsFileHashes"), dict) else {}
+        promoted = set(res.get("promotedJsFiles") or ())
+        return spans, js_file_hashes, promoted
 
 
 if __name__ == "__main__":

@@ -463,6 +463,10 @@ function postTransformFilename(relPath: string): string {
 export class OxcAstHasher implements AstHasherPort {
   private readonly repoRoot: string;
   private tsconfigCache: TsConfigCompilerOptions | undefined;
+  private readonly symbolSpansCache = new Map<
+    string,
+    { code: string; spans: IndexedSymbolSpan[] | undefined }
+  >();
 
   constructor(repoRoot: string) {
     this.repoRoot = repoRoot;
@@ -727,15 +731,25 @@ export class OxcAstHasher implements AstHasherPort {
     const start = Math.max(0, Math.min(startUtf16, code.length));
     const end = Math.max(start, Math.min(endUtf16, code.length));
 
-    let parsed = parseSync(relPath, code);
-    if (parsed.errors && parsed.errors.length > 0 && !isTypeScriptOrJsx(relPath)) {
-      parsed = parseSync("module.tsx", code);
+    let spans: IndexedSymbolSpan[] | undefined;
+    const cached = this.symbolSpansCache.get(relPath);
+    if (cached !== undefined && cached.code === code) {
+      spans = cached.spans;
+    } else {
+      let parsed = parseSync(relPath, code);
+      if (parsed.errors && parsed.errors.length > 0 && !isTypeScriptOrJsx(relPath)) {
+        parsed = parseSync("module.tsx", code);
+      }
+      spans =
+        parsed.errors && parsed.errors.length > 0 ? undefined : collectSymbolSpans(parsed.program);
+      if (this.symbolSpansCache.size >= 2000) {
+        this.symbolSpansCache.clear();
+      }
+      this.symbolSpansCache.set(relPath, { code, spans });
     }
-    if (parsed.errors && parsed.errors.length > 0) {
+    if (spans === undefined) {
       return "<module>";
     }
-
-    const spans = collectSymbolSpans(parsed.program);
     if (v8FunctionName === "<instance_members_initializer>") {
       let bestInit: IndexedSymbolSpan | undefined;
       for (const s of spans) {

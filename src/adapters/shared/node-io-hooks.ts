@@ -23,7 +23,7 @@ export const SFCI_NODE_MODULES = NodePath.join(SFCI_ROOT, "node_modules").replac
 const MIN_HMAC_KEY_BYTES = 32;
 
 const IGNORED_NATIVE_ADDON_RE =
-  /\/node_modules\/(?:@oxc-[^/]+|oxc-parser|oxc-transform|fsevents|esbuild|@esbuild\/[^/]+|rollup|@rollup\/[^/]+|lightningcss|@lightningcss\/[^/]+)\//;
+  /\/node_modules\/(?:@oxc-[^/]+|oxc-parser|oxc-transform|fsevents|esbuild|@esbuild\/[^/]+|rollup|@rollup\/[^/]+|rolldown|@rolldown\/[^/]+|lightningcss(?:-[^/]+)?|@lightningcss\/[^/]+|@tailwindcss\/oxide(?:-[^/]+)?|@swc\/[^/]+|@parcel\/watcher(?:-[^/]+)?)\//;
 
 const HOOKED_NATIVE_DB_ADDON_RE = /\/node_modules\/better-sqlite3\//;
 

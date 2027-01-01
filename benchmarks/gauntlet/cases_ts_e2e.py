@@ -47,7 +47,7 @@ PW_BIN = SFCI_ROOT / "node_modules" / ".bin" / "playwright"
 ESBUILD_BIN = SFCI_ROOT / "node_modules" / ".bin" / "esbuild"
 VITE_BIN = SFCI_ROOT / "node_modules" / ".bin" / "vite"
 
-EXPECTED_TS_E2E_CASES = 21
+EXPECTED_TS_E2E_CASES = 22
 GAUNTLET_HMAC_KEY = "sfci-ts-e2e-gauntlet-hmac-key-never-leak-32b"
 
 
@@ -2528,6 +2528,194 @@ def run_ts_e2e_cases() -> int:
                     and t_unrel is not None
                     and "plugins/sz.mjs" not in t_unrel["assets"],
                     f"t_stat={t_stat} t_imp={t_imp} t_unrel={t_unrel}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-22: MASKED monorepo subdirectory scope + workspace package
+    #            symlink exports + dist/client SPA ENOENT fallback
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-22-") as td:
+        r = Path(td)
+        port = _free_port()
+        app_dir = r / "apps" / "web"
+        pkg_dir = r / "packages" / "shared"
+        (app_dir / "src").mkdir(parents=True)
+        (app_dir / "dist" / "client" / "assets").mkdir(parents=True)
+        (app_dir / "tests").mkdir(parents=True)
+        (pkg_dir / "dist" / "esm").mkdir(parents=True)
+        (r / "package.json").write_text('{"name":"mono-root","private":true,"type":"module"}\n', encoding="utf-8")
+        (app_dir / "package.json").write_text('{"name":"mono-web","private":true,"type":"module"}\n', encoding="utf-8")
+        (pkg_dir / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@mono/shared",
+                    "type": "module",
+                    "exports": {
+                        ".": {"import": {"types": "./dist/esm/index.d.ts", "default": "./dist/esm/index.js"}},
+                        "./format": {"default": "./dist/esm/format.js"},
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (pkg_dir / "dist" / "esm" / "format.js").write_text(
+            "export function formatLabel(name) { return 'mono-v1:' + name; }\n",
+            encoding="utf-8",
+        )
+        (pkg_dir / "dist" / "esm" / "index.js").write_text(
+            "export { formatLabel } from './format.js';\n",
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "app.ts").write_text(
+            "import { formatLabel } from '@mono/shared/format';\n"
+            "const el = document.getElementById('out');\n"
+            "if (el) el.textContent = formatLabel('alpha');\n",
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "decoy.ts").write_text(
+            "const el = document.getElementById('out');\n"
+            "if (el) el.textContent = 'decoy-ok';\n",
+            encoding="utf-8",
+        )
+        (app_dir / "index.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/app.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (app_dir / "decoy.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/decoy.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (app_dir / "server.mjs").write_text(
+            'import fs from "node:fs";\n'
+            'import http from "node:http";\n'
+            'import path from "node:path";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            'const CLIENT_DIR = path.resolve("dist/client");\n'
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  const rel = p.replace(/^\\/+/, "") || "index.html";\n'
+            "  const exact = path.join(CLIENT_DIR, rel);\n"
+            "  if (fs.existsSync(exact) && fs.statSync(exact).isFile()) {\n"
+            '    const ct = rel.endsWith(".js") ? "application/javascript" : rel.endsWith(".map") ? "application/json" : "text/html";\n'
+            '    res.writeHead(200, { "content-type": ct });\n'
+            "    return res.end(fs.readFileSync(exact));\n"
+            "  }\n"
+            "  // Mimic Vite preview / sirv SPA fallback: probe dist/client/<route>.html (ENOENT) before index.html\n"
+            '  const probeHtml = path.join(CLIENT_DIR, rel + ".html");\n'
+            "  if (fs.existsSync(probeHtml)) {\n"
+            '    res.writeHead(200, { "content-type": "text/html" });\n'
+            "    return res.end(fs.readFileSync(probeHtml));\n"
+            "  }\n"
+            '  res.writeHead(200, { "content-type": "text/html" });\n'
+            '  res.end(fs.readFileSync(path.join(CLIENT_DIR, "index.html")));\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (app_dir / "tests" / "01_app.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('renders workspace label on SPA route', async ({ page }) => {\n"
+            "  await page.goto('/spa-route');\n"
+            "  await expect(page.locator('#out')).toHaveText('mono-v1:alpha');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "tests" / "02_decoy.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('renders unrelated decoy page', async ({ page }) => {\n"
+            "  await page.goto('/decoy.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('decoy-ok');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+        (r / "node_modules" / "@mono").mkdir(parents=True, exist_ok=True)
+        (r / "node_modules" / "@mono" / "shared").symlink_to(pkg_dir)
+
+        def build_22() -> None:
+            _run_esbuild(
+                app_dir,
+                [
+                    "src/app.ts",
+                    "src/decoy.ts",
+                    "--bundle",
+                    "--minify",
+                    "--sourcemap",
+                    "--outdir=dist/client/assets",
+                    "--format=esm",
+                ],
+            )
+            (app_dir / "dist" / "client" / "assets" / "rolldown-runtime-test1.js").write_text(
+                "var t=Object.defineProperty;export var r=(e)=>t(e,Symbol.toStringTag,{value:'Module'}),x='__esModule';\n",
+                encoding="utf-8",
+            )
+            (app_dir / "dist" / "client" / "index.html").write_text(
+                "<!doctype html><html><body><div id='out'></div>"
+                "<script type='module' src='/assets/rolldown-runtime-test1.js'></script>"
+                "<script type='module' src='/assets/app.js'></script></body></html>\n",
+                encoding="utf-8",
+            )
+            (app_dir / "dist" / "client" / "decoy.html").write_text(
+                "<!doctype html><html><body><div id='out'></div>"
+                "<script type='module' src='/assets/decoy.js'></script></body></html>\n",
+                encoding="utf-8",
+            )
+            (app_dir / "dist" / "client" / ".vite").mkdir(parents=True, exist_ok=True)
+            (app_dir / "dist" / "client" / ".vite" / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "index.html": {
+                            "file": "assets/app.js",
+                            "src": "index.html",
+                            "isEntry": True,
+                        },
+                        "decoy.html": {
+                            "file": "assets/decoy.js",
+                            "src": "decoy.html",
+                            "isEntry": True,
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+        _init_git(r)
+        build_22()
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(app_dir, "record")
+        gpath = app_dir / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-22 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            unskip_22 = sum(1 for v in dec.values() if v["unskippable"])
+            reset = _make_resetter(app_dir, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-22. MASKED monorepo subdir + workspace symlink exports + SPA ENOENT fallback",
+                root=app_dir,
+                reset=reset,
+                mutate=lambda: (
+                    _edit(r, "packages/shared/dist/esm/format.js", "mono-v1:", "mono-BROKEN:"),
+                    build_22(),
+                ),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=50.0,
+                must_catch_substr={"01_app.spec.ts"},
+                must_not_catch_substr={"02_decoy.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    unskip_22 == 0,
+                    f"expected 0 unskippable tests in monorepo subdir record, got {unskip_22}: {dec}",
                 ),
             )
 

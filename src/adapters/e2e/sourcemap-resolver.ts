@@ -59,6 +59,7 @@ export interface ParsedSourceMap {
   sourceRoot: string | undefined;
   names: string[];
   lines: MapSegment[][];
+  lineSorted?: boolean[] | undefined;
 }
 
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -113,6 +114,7 @@ export function parseSourceMapText(text: string): ParsedSourceMap {
   const sources = [...sourcesRaw];
 
   const lines: MapSegment[][] = [];
+  const lineSorted: boolean[] = [];
   let sourceIdx = 0;
   let origLine = 0;
   let origCol = 0;
@@ -120,12 +122,16 @@ export function parseSourceMapText(text: string): ParsedSourceMap {
   for (const lineText of mappingsRaw.split(";")) {
     const segments: MapSegment[] = [];
     let genCol = 0;
+    let prevGenCol = -1;
+    let isSorted = true;
     if (lineText.length > 0) {
       for (const segText of lineText.split(",")) {
         if (segText.length === 0) throw new Error("empty source map segment");
         const fields = decodeVlqValues(segText);
         genCol += fields[0] ?? 0;
         if (genCol < 0) throw new Error("negative generated column in source map");
+        if (genCol < prevGenCol) isSorted = false;
+        prevGenCol = genCol;
         if (fields.length === 1) {
           segments.push({ genCol });
           continue;
@@ -152,8 +158,9 @@ export function parseSourceMapText(text: string): ParsedSourceMap {
       }
     }
     lines.push(segments);
+    lineSorted.push(isSorted);
   }
-  return { sources, sourceRoot, names, lines };
+  return { sources, sourceRoot, names, lines, lineSorted };
 }
 
 function computeLineStarts(code: string): number[] {
@@ -229,6 +236,26 @@ function comparePos(a: LineCol, b: LineCol): number {
   return a.col - b.col;
 }
 
+function lowerBoundSegment(
+  segments: readonly MapSegment[],
+  col: number,
+  strictGreater: boolean,
+): number {
+  let lo = 0;
+  let hi = segments.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const seg = segments[mid];
+    if (seg === undefined) break;
+    if (strictGreater ? seg.genCol <= col : seg.genCol < col) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 /**
  * All segments governing an executed range: the segment active at the range
  * start plus every segment starting strictly inside `(start, end)`. The end
@@ -242,17 +269,32 @@ function segmentsInRange(
   skipGoverning = false,
 ): MapSegment[] {
   const out: MapSegment[] = [];
+  let governing: MapSegment | undefined;
   if (!skipGoverning) {
-    const governing = findSegment(map, start.line, start.col);
+    governing = findSegment(map, start.line, start.col);
     if (governing !== undefined) out.push(governing);
   }
   const lastLine = Math.min(end.line, map.lines.length - 1);
   for (let line = start.line; line <= lastLine; line++) {
-    for (const seg of map.lines[line] ?? []) {
-      const pos: LineCol = { line, col: seg.genCol };
-      const afterStart = skipGoverning ? comparePos(pos, start) >= 0 : comparePos(pos, start) > 0;
-      if (afterStart && comparePos(pos, end) < 0 && !out.includes(seg)) {
-        out.push(seg);
+    const segs = map.lines[line];
+    if (segs === undefined || segs.length === 0) continue;
+    const isSorted = map.lineSorted?.[line] !== false;
+    if (isSorted) {
+      const startIdx = line === start.line ? lowerBoundSegment(segs, start.col, !skipGoverning) : 0;
+      const isEndLine = line === end.line;
+      for (let i = startIdx; i < segs.length; i++) {
+        const seg = segs[i];
+        if (seg === undefined) break;
+        if (isEndLine && seg.genCol >= end.col) break;
+        if (seg !== governing) out.push(seg);
+      }
+    } else {
+      for (const seg of segs) {
+        const pos: LineCol = { line, col: seg.genCol };
+        const afterStart = skipGoverning ? comparePos(pos, start) >= 0 : comparePos(pos, start) > 0;
+        if (afterStart && comparePos(pos, end) < 0 && seg !== governing) {
+          out.push(seg);
+        }
       }
     }
   }
@@ -821,6 +863,89 @@ function matchTsConfigPathRules(
   return { matched: true, candidateAbsBases: bases };
 }
 
+function collectPackageExportTargets(val: unknown, out: string[]): void {
+  if (typeof val === "string") {
+    if (val.length > 0 && !/\.d\.[cm]?ts$/i.test(val) && !out.includes(val)) out.push(val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectPackageExportTargets(item, out);
+    return;
+  }
+  if (isRecord(val)) {
+    const priority = ["import", "browser", "module", "default", "node", "require"];
+    for (const k of priority) {
+      if (k in val) collectPackageExportTargets(val[k], out);
+    }
+    for (const [k, v] of Object.entries(val)) {
+      if (k === "types" || priority.includes(k)) continue;
+      collectPackageExportTargets(v, out);
+    }
+  }
+}
+
+function matchPackageExportSubpath(
+  exportsField: unknown,
+  subpath: string,
+): { matched: boolean; targets: string[] } {
+  if (typeof exportsField === "string") {
+    if (subpath !== ".") return { matched: false, targets: [] };
+    const targets: string[] = [];
+    collectPackageExportTargets(exportsField, targets);
+    return { matched: true, targets };
+  }
+  if (Array.isArray(exportsField)) {
+    if (subpath !== ".") return { matched: false, targets: [] };
+    const targets: string[] = [];
+    collectPackageExportTargets(exportsField, targets);
+    return { matched: true, targets };
+  }
+  if (!isRecord(exportsField)) return { matched: false, targets: [] };
+  const keys = Object.keys(exportsField);
+  const isSubpathMap = keys.some((k) => k.startsWith("."));
+  if (!isSubpathMap) {
+    if (subpath !== ".") return { matched: false, targets: [] };
+    const targets: string[] = [];
+    collectPackageExportTargets(exportsField, targets);
+    return { matched: true, targets };
+  }
+  let bestKey: string | undefined;
+  let bestStar = "";
+  let bestPrefixLen = -1;
+  let exact = false;
+  for (const key of keys) {
+    if (!key.startsWith(".")) continue;
+    const starIdx = key.indexOf("*");
+    if (starIdx === -1) {
+      if (key === subpath) {
+        bestKey = key;
+        bestStar = "";
+        exact = true;
+        break;
+      }
+    } else {
+      const prefix = key.slice(0, starIdx);
+      const suffix = key.slice(starIdx + 1);
+      if (
+        subpath.length >= prefix.length + suffix.length &&
+        subpath.startsWith(prefix) &&
+        subpath.endsWith(suffix)
+      ) {
+        if (!exact && prefix.length > bestPrefixLen) {
+          bestKey = key;
+          bestStar = subpath.slice(prefix.length, subpath.length - suffix.length);
+          bestPrefixLen = prefix.length;
+        }
+      }
+    }
+  }
+  if (bestKey === undefined) return { matched: false, targets: [] };
+  const rawTargets: string[] = [];
+  collectPackageExportTargets(exportsField[bestKey], rawTargets);
+  const targets = rawTargets.map((t) => (t.includes("*") ? t.replaceAll("*", bestStar) : t));
+  return { matched: true, targets };
+}
+
 function collectPackageImportTargets(val: unknown, out: string[]): void {
   if (typeof val === "string") {
     if (val.length > 0 && !out.includes(val)) out.push(val);
@@ -868,12 +993,29 @@ export interface VlqSourceMapResolverOptions {
  * Unproven `manifest.json` shapes and dist-hash guesses are dropped. When
  * nothing is proven the result is `missingSourcemap: true` (fail open).
  */
+interface CachedPreparedMap {
+  mapText: string;
+  map: ParsedSourceMap;
+  sourceRels: Array<string | undefined>;
+  modules: string[];
+  missingSourcemapBase: boolean;
+  mapHasSourceSegments: boolean;
+  baseDiagnostics: string[];
+}
+
 export class VlqSourceMapResolver implements SourceMapResolverPort {
   private readonly repoAbs: string;
   private readonly hasher: OxcAstHasher;
   private readonly injectedReadText: ((relPath: string) => string | undefined) | undefined;
   private readonly originalCache = new Map<string, string | undefined>();
   private readonly tsConfigCache = new Map<string, ResolvedTsConfigPaths | null>();
+  private readonly preparedMapCache = new Map<string, CachedPreparedMap>();
+  private readonly origLineStartsCache = new Map<string, { code: string; starts: number[] }>();
+  private readonly bundleLineStartsCache = new Map<string, { code: string; starts: number[] }>();
+  private readonly fileStaticImportsCache = new Map<
+    string,
+    { code: string; specs: string[]; unresolvable: boolean; diagnostics: string[] }
+  >();
 
   constructor(repoRoot: string, options: VlqSourceMapResolverOptions = {}) {
     this.repoAbs = NodePath.resolve(repoRoot);
@@ -999,10 +1141,72 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     return sawExternal ? { kind: "external" } : undefined;
   }
 
+  private resolveWorkspacePackage(
+    pkgDirAbs: string,
+    subpath: string,
+    isStylesheet: boolean,
+  ): { kind: "repo_multi"; rels: string[] } | { kind: "unresolvable" } {
+    const resolvedRels: string[] = [];
+    const addRel = (rel: string): void => {
+      if (isUsableRepoRel(rel) && !resolvedRels.includes(rel)) {
+        resolvedRels.push(rel);
+      }
+    };
+    const tryTarget = (rawTarget: string): void => {
+      const hit = this.tryResolveCandidateBase(
+        NodePath.resolve(pkgDirAbs, rawTarget),
+        isStylesheet,
+      );
+      if (hit?.kind === "repo") addRel(hit.rel);
+    };
+
+    const pkgPath = NodePath.join(pkgDirAbs, "package.json");
+    let pkgJson: Record<string, unknown> | undefined;
+    try {
+      if (NodeFS.existsSync(pkgPath) && NodeFS.statSync(pkgPath).isFile()) {
+        const parsed: unknown = JSON.parse(NodeFS.readFileSync(pkgPath, "utf-8"));
+        if (isRecord(parsed)) pkgJson = parsed;
+      }
+    } catch {
+      // ignore malformed workspace package.json; fall through to unresolvable if nothing resolves
+    }
+
+    if (pkgJson && "exports" in pkgJson && pkgJson["exports"] !== undefined) {
+      const matched = matchPackageExportSubpath(pkgJson["exports"], subpath);
+      if (matched.matched) {
+        for (const t of matched.targets) {
+          if (t.startsWith("./") || t.startsWith("../")) {
+            tryTarget(t);
+          }
+        }
+      }
+    } else if (subpath === ".") {
+      if (pkgJson) {
+        for (const field of ["browser", "module", "main"]) {
+          const val = pkgJson[field];
+          if (typeof val === "string" && val.length > 0) tryTarget(val);
+        }
+      }
+      tryTarget("./index");
+    } else {
+      tryTarget(subpath);
+    }
+
+    if (resolvedRels.length === 0) {
+      return { kind: "unresolvable" };
+    }
+    return { kind: "repo_multi", rels: resolvedRels };
+  }
+
   private resolveInstalledNodeModule(
     fromDirAbs: string,
     spec: string,
-  ): { kind: "external" } | { kind: "unresolvable" } {
+    isStylesheet = false,
+  ):
+    | { kind: "external" }
+    | { kind: "repo"; rel: string }
+    | { kind: "repo_multi"; rels: string[] }
+    | { kind: "unresolvable" } {
     if (spec.startsWith("node:") || NodeModule.isBuiltin(spec)) {
       return { kind: "external" };
     }
@@ -1032,8 +1236,20 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
           if (!NodeFS.existsSync(cand)) continue;
           const realCand = NodeFS.realpathSync(cand);
           const relFromRepo = toPosixRelative(realRepoAbs, realCand);
-          // A workspace symlink pointing back into repo source outside node_modules is NOT external!
+          // A workspace symlink pointing back into repo source outside node_modules is NOT external:
+          // resolve its package.json exports/module/main so monorepo workspace imports stay sound
+          // without forcing false `missing-sourcemap` fail-opens.
           if (isUsableRepoRel(relFromRepo)) {
+            const st = NodeFS.statSync(realCand);
+            if (st.isDirectory()) {
+              const rest = spec.slice(pkgName.length);
+              const subpath =
+                rest.length === 0 ? "." : `.${rest.startsWith("/") ? rest : `/${rest}`}`;
+              return this.resolveWorkspacePackage(realCand, subpath, isStylesheet);
+            }
+            if (st.isFile() && spec === pkgName) {
+              return { kind: "repo", rel: relFromRepo };
+            }
             return { kind: "unresolvable" };
           }
           if (hasNodeModulesSegment(cand)) {
@@ -1132,7 +1348,11 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     fromRel: string,
     rawSpec: string,
     isStylesheet: boolean,
-  ): { kind: "repo"; rel: string } | { kind: "external" } | { kind: "unresolvable" } {
+  ):
+    | { kind: "repo"; rel: string }
+    | { kind: "repo_multi"; rels: string[] }
+    | { kind: "external" }
+    | { kind: "unresolvable" } {
     const trimmed = rawSpec.trim();
     if (!trimmed || trimmed.startsWith("//") || isExternalScheme(trimmed)) {
       return { kind: "external" };
@@ -1229,9 +1449,10 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
 
     // 7. Only treat a bare specifier as external if it is a Node builtin OR resolves
     //    to an actual installed package under `node_modules/` outside repo source;
+    //    workspace symlinks into the repo resolve via package.json exports/module/main;
     //    otherwise fail open (`unresolvable`).
     if (clean.startsWith("#")) return { kind: "unresolvable" };
-    return this.resolveInstalledNodeModule(fromDirAbs, clean);
+    return this.resolveInstalledNodeModule(fromDirAbs, clean, isStylesheet);
   }
 
   /**
@@ -1272,22 +1493,41 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       if (code === undefined) continue;
 
       let specs: string[];
-      if (isJsTs) {
-        const extracted = extractJsTsStaticImports(curRel, code);
-        if (extracted.parseError) {
-          unresolvable = true;
-          diagnostics.push(`${curRel}: failed to parse imports; failing open`);
-          continue;
-        }
-        if (extracted.hasDynamicImport) {
-          unresolvable = true;
-          diagnostics.push(
-            `${curRel}: dynamic import/require or import.meta.glob detected; failing open`,
-          );
-        }
-        specs = extracted.imports;
+      const cachedImports = this.fileStaticImportsCache.get(curRel);
+      if (cachedImports !== undefined && cachedImports.code === code) {
+        if (cachedImports.unresolvable) unresolvable = true;
+        for (const d of cachedImports.diagnostics) diagnostics.push(d);
+        specs = cachedImports.specs;
       } else {
-        specs = extractCssImports(code, SASS_EXT_RE.test(curRel));
+        let fileUnresolvable = false;
+        const fileDiags: string[] = [];
+        if (isJsTs) {
+          const extracted = extractJsTsStaticImports(curRel, code);
+          if (extracted.parseError) {
+            fileUnresolvable = true;
+            fileDiags.push(`${curRel}: failed to parse imports; failing open`);
+            specs = [];
+          } else {
+            if (extracted.hasDynamicImport) {
+              fileUnresolvable = true;
+              fileDiags.push(
+                `${curRel}: dynamic import/require or import.meta.glob detected; failing open`,
+              );
+            }
+            specs = extracted.imports;
+          }
+        } else {
+          specs = extractCssImports(code, SASS_EXT_RE.test(curRel));
+        }
+        if (this.fileStaticImportsCache.size >= 4000) this.fileStaticImportsCache.clear();
+        this.fileStaticImportsCache.set(curRel, {
+          code,
+          specs,
+          unresolvable: fileUnresolvable,
+          diagnostics: fileDiags,
+        });
+        if (fileUnresolvable) unresolvable = true;
+        for (const d of fileDiags) diagnostics.push(d);
       }
 
       for (const spec of specs) {
@@ -1296,6 +1536,13 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
           if (!visited.has(resolved.rel)) {
             visited.add(resolved.rel);
             queue.push(resolved.rel);
+          }
+        } else if (resolved.kind === "repo_multi") {
+          for (const rel of resolved.rels) {
+            if (!visited.has(rel)) {
+              visited.add(rel);
+              queue.push(rel);
+            }
           }
         } else if (resolved.kind === "unresolvable") {
           unresolvable = true;
@@ -1475,13 +1722,85 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     }
   }
 
+  private getPreparedMap(mapText: string, mapDirAbs: string): CachedPreparedMap {
+    const key = `${mapDirAbs}\0${sha256Hex(mapText)}`;
+    const cached = this.preparedMapCache.get(key);
+    if (cached !== undefined && cached.mapText === mapText) {
+      return cached;
+    }
+    const map = parseSourceMapText(mapText);
+    const baseDiagnostics: string[] = [];
+    const classified = map.sources.map((raw) =>
+      this.classifySource(raw, map.sourceRoot, mapDirAbs),
+    );
+    const sourceRels: Array<string | undefined> = classified.map((c) =>
+      c.kind === "repo" ? c.rel : undefined,
+    );
+    const seedModules = sortUnique(sourceRels.filter((r): r is string => r !== undefined));
+    const closure = this.collectStaticImportClosure(seedModules, baseDiagnostics);
+    const modules = closure.modules;
+    let missingSourcemapBase = closure.unresolvable;
+    if (map.sources.length === 0) {
+      missingSourcemapBase = true;
+      baseDiagnostics.push("source map lists no sources; inputs unproven");
+    }
+    if (classified.some((c) => c.kind === "unprovable")) {
+      missingSourcemapBase = true;
+      baseDiagnostics.push("source map lists a source that cannot be proven inside the repository");
+    }
+    const mapHasSourceSegments = map.lines.some((line) =>
+      line.some((seg) => seg.sourceIdx !== undefined),
+    );
+    const prepared: CachedPreparedMap = {
+      mapText,
+      map,
+      sourceRels,
+      modules,
+      missingSourcemapBase,
+      mapHasSourceSegments,
+      baseDiagnostics,
+    };
+    if (this.preparedMapCache.size >= 256) {
+      this.preparedMapCache.clear();
+    }
+    this.preparedMapCache.set(key, prepared);
+    return prepared;
+  }
+
+  private getBundleLineStarts(bundleCode: string): number[] {
+    const key = `${bundleCode.length}:${sha256Hex(bundleCode)}`;
+    const cached = this.bundleLineStartsCache.get(key);
+    if (cached !== undefined && cached.code === bundleCode) {
+      return cached.starts;
+    }
+    const starts = computeLineStarts(bundleCode);
+    if (this.bundleLineStartsCache.size >= 256) {
+      this.bundleLineStartsCache.clear();
+    }
+    this.bundleLineStartsCache.set(key, { code: bundleCode, starts });
+    return starts;
+  }
+
+  private getOrigLineStarts(rel: string, code: string): number[] {
+    const cached = this.origLineStartsCache.get(rel);
+    if (cached !== undefined && cached.code === code) {
+      return cached.starts;
+    }
+    const starts = computeLineStarts(code);
+    if (this.origLineStartsCache.size >= 2000) {
+      this.origLineStartsCache.clear();
+    }
+    this.origLineStartsCache.set(rel, { code, starts });
+    return starts;
+  }
+
   resolve(req: ResolveSourceMapRequest): SourceMapResolution {
     const diagnostics: string[] = [];
     const loaded = this.loadSourceMapText(req, diagnostics);
     if (loaded !== undefined) {
       try {
-        const map = parseSourceMapText(loaded.text);
-        return this.resolveWithMap(req, map, loaded.mapDirAbs, diagnostics);
+        const prepared = this.getPreparedMap(loaded.text, loaded.mapDirAbs);
+        return this.resolveWithPreparedMap(req, prepared, diagnostics);
       } catch (err) {
         diagnostics.push(
           `source map could not be decoded (${err instanceof Error ? err.message : "unknown error"})`,
@@ -1504,45 +1823,18 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     return { modules: [], functions: [], missingSourcemap: true, diagnostics };
   }
 
-  private resolveWithMap(
+  private resolveWithPreparedMap(
     req: ResolveSourceMapRequest,
-    map: ParsedSourceMap,
-    mapDirAbs: string,
+    prepared: CachedPreparedMap,
     diagnostics: string[],
   ): SourceMapResolution {
-    const classified = map.sources.map((raw) =>
-      this.classifySource(raw, map.sourceRoot, mapDirAbs),
-    );
-    const sourceRels: Array<string | undefined> = classified.map((c) =>
-      c.kind === "repo" ? c.rel : undefined,
-    );
-    const seedModules = sortUnique(sourceRels.filter((r): r is string => r !== undefined));
-    const closure = this.collectStaticImportClosure(seedModules, diagnostics);
-    const modules = closure.modules;
+    const { map, sourceRels, modules, mapHasSourceSegments } = prepared;
+    for (const d of prepared.baseDiagnostics) diagnostics.push(d);
     const functions = new Set<string>();
-    let missingSourcemap = closure.unresolvable;
-    if (map.sources.length === 0) {
-      missingSourcemap = true;
-      diagnostics.push("source map lists no sources; inputs unproven");
-    }
-    if (classified.some((c) => c.kind === "unprovable")) {
-      missingSourcemap = true;
-      diagnostics.push("source map lists a source that cannot be proven inside the repository");
-    }
-    const mapHasSourceSegments = map.lines.some((line) =>
-      line.some((seg) => seg.sourceIdx !== undefined),
-    );
+    let missingSourcemap = prepared.missingSourcemapBase;
 
-    const bundleStarts = computeLineStarts(req.bundleCode);
-    const origStarts = new Map<string, number[]>();
-    const startsFor = (rel: string, code: string): number[] => {
-      let starts = origStarts.get(rel);
-      if (starts === undefined) {
-        starts = computeLineStarts(code);
-        origStarts.set(rel, starts);
-      }
-      return starts;
-    };
+    const bundleStarts = this.getBundleLineStarts(req.bundleCode);
+    const startsFor = (rel: string, code: string): number[] => this.getOrigLineStarts(rel, code);
 
     const resolvePoint = (
       origCode: string,
@@ -1617,6 +1909,7 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       // Unmapped wrapper ranges and ranges into external (node_modules)
       // sources prove nothing about repository code and never force fail-open
       // on their own; repository segments inside real ranges still resolve.
+      const seenOffsets = new Set<string>();
       for (const seg of segmentsInRange(
         map,
         startPos,
@@ -1635,6 +1928,9 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
         }
         const starts = startsFor(rel, origCode);
         const origOffset = lineColToOffset(starts, origCode, seg.origLine ?? 0, seg.origCol ?? 0);
+        const posKey = `${seg.sourceIdx}:${origOffset}`;
+        if (seenOffsets.has(posKey)) continue;
+        seenOffsets.add(posKey);
         const symbol = resolvePoint(
           origCode,
           origOffset,

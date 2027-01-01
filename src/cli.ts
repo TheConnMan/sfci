@@ -559,7 +559,14 @@ async function cmdFinalizeE2e(args: string[]): Promise<number> {
   const [
     { OxcAstHasher },
     { VlqSourceMapResolver, UNMAPPED_SYMBOL },
-    { applyTraceCollectionTaints, NdjsonTraceCollector },
+    {
+      absorbAdditionalSpansIntoCollection,
+      applyTraceCollectionTaints,
+      collectSecretNeedles,
+      NdjsonTraceCollector,
+      redactSecretsInText,
+      scrubTraceSpans,
+    },
     { mergeDistributedTraces },
   ] = await Promise.all([
     import("./adapters/ts/oxc-hasher.ts"),
@@ -779,6 +786,73 @@ async function cmdFinalizeE2e(args: string[]): Promise<number> {
   let mergedTests: TestRecord[] | undefined;
   let collectionSummary: Record<string, unknown> = {};
 
+  const strArr = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+
+  const setupSpansForMerge: TraceSpan[] = [];
+  for (const [sid, sObj] of Object.entries(setupSpansMap)) {
+    const deps = setupDependents[sid];
+    const reason = parseUnskippableReason(sObj["unskippableReason"]);
+    const ss: SuiteSetupSpan = {
+      kind: "suite_setup",
+      setupId: sid,
+      ...(deps && deps.length > 0 ? { dependentTestIds: [...deps].sort() } : {}),
+      ...(strArr(sObj["modules"]).length > 0 ? { modules: strArr(sObj["modules"]) } : {}),
+      ...(strArr(sObj["functions"]).length > 0 ? { functions: strArr(sObj["functions"]) } : {}),
+      ...(strArr(sObj["assets"]).length > 0 ? { assets: strArr(sObj["assets"]) } : {}),
+      ...(strArr(sObj["envKeys"]).length > 0 ? { envKeys: strArr(sObj["envKeys"]) } : {}),
+      ...(strArr(sObj["dirReads"]).length > 0 ? { dirReads: strArr(sObj["dirReads"]) } : {}),
+      ...(strArr(sObj["dbReads"]).length > 0 ? { dbReads: strArr(sObj["dbReads"]) } : {}),
+      ...(strArr(sObj["dbWrites"]).length > 0 ? { dbWrites: strArr(sObj["dbWrites"]) } : {}),
+      ...(strArr(sObj["mutates"]).length > 0 ? { mutates: strArr(sObj["mutates"]) } : {}),
+      ...(strArr(sObj["storageStateAssets"]).length > 0
+        ? { storageStateAssets: strArr(sObj["storageStateAssets"]) }
+        : {}),
+      ...(sObj["unskippable"] === true ? { unskippable: true } : {}),
+      ...(sObj["unskippable"] === true && reason !== undefined
+        ? { unskippableReason: reason }
+        : {}),
+    };
+    setupSpansForMerge.push(ss);
+  }
+
+  let outputBrowserSpans: TraceSpan[] = generatedBrowserSpans;
+  const outputSetupSpansMap: Record<string, Record<string, unknown>> = {};
+  const secretNeedles = collectSecretNeedles(process.env);
+  const scrubSetupMapValue = (val: unknown): { value: unknown; changed: boolean } => {
+    if (typeof val === "string") return redactSecretsInText(val, secretNeedles);
+    if (Array.isArray(val)) {
+      let changed = false;
+      const out = val.map((item) => {
+        const r = scrubSetupMapValue(item);
+        if (r.changed) changed = true;
+        return r.value;
+      });
+      return { value: out, changed };
+    }
+    if (isRecord(val)) {
+      let changed = false;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val)) {
+        const r = scrubSetupMapValue(v);
+        if (r.changed) changed = true;
+        out[k] = r.value;
+      }
+      return { value: out, changed };
+    }
+    return { value: val, changed: false };
+  };
+  for (const [sid, sObj] of Object.entries(setupSpansMap)) {
+    const scrubbedSid = redactSecretsInText(sid, secretNeedles);
+    const scrubbedObj = scrubSetupMapValue(sObj);
+    const rec = isRecord(scrubbedObj.value) ? { ...scrubbedObj.value } : {};
+    if (scrubbedSid.changed || scrubbedObj.changed) {
+      rec["unskippable"] = true;
+      if (rec["unskippableReason"] === undefined) rec["unskippableReason"] = "redacted-secret";
+    }
+    outputSetupSpansMap[scrubbedSid.value] = rec;
+  }
+
   if (spansDirRaw !== undefined && raw["tests"] !== undefined) {
     const spansDirAbs = NodePath.resolve(spansDirRaw);
     if (!NodeFS.existsSync(spansDirAbs) || !NodeFS.statSync(spansDirAbs).isDirectory()) {
@@ -787,43 +861,15 @@ async function cmdFinalizeE2e(args: string[]): Promise<number> {
     }
     const tests = parseTestRecords(raw["tests"]);
     const collection = new NdjsonTraceCollector().load(spansDirAbs);
+    const scrubbedBrowserSpans = absorbAdditionalSpansIntoCollection(
+      collection,
+      generatedBrowserSpans,
+    );
+    absorbAdditionalSpansIntoCollection(collection, setupSpansForMerge);
+    outputBrowserSpans = scrubbedBrowserSpans;
+
     applyTraceCollectionTaints(tests, collection, clientRequests, tokenMap);
-
-    const setupSpansForMerge: TraceSpan[] = [];
-    const strArr = (v: unknown): string[] =>
-      Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-    for (const [sid, sObj] of Object.entries(setupSpansMap)) {
-      const deps = setupDependents[sid];
-      const reason = parseUnskippableReason(sObj["unskippableReason"]);
-      const ss: SuiteSetupSpan = {
-        kind: "suite_setup",
-        setupId: sid,
-        ...(deps && deps.length > 0 ? { dependentTestIds: [...deps].sort() } : {}),
-        ...(strArr(sObj["modules"]).length > 0 ? { modules: strArr(sObj["modules"]) } : {}),
-        ...(strArr(sObj["functions"]).length > 0 ? { functions: strArr(sObj["functions"]) } : {}),
-        ...(strArr(sObj["assets"]).length > 0 ? { assets: strArr(sObj["assets"]) } : {}),
-        ...(strArr(sObj["envKeys"]).length > 0 ? { envKeys: strArr(sObj["envKeys"]) } : {}),
-        ...(strArr(sObj["dirReads"]).length > 0 ? { dirReads: strArr(sObj["dirReads"]) } : {}),
-        ...(strArr(sObj["dbReads"]).length > 0 ? { dbReads: strArr(sObj["dbReads"]) } : {}),
-        ...(strArr(sObj["dbWrites"]).length > 0 ? { dbWrites: strArr(sObj["dbWrites"]) } : {}),
-        ...(strArr(sObj["mutates"]).length > 0 ? { mutates: strArr(sObj["mutates"]) } : {}),
-        ...(strArr(sObj["storageStateAssets"]).length > 0
-          ? { storageStateAssets: strArr(sObj["storageStateAssets"]) }
-          : {}),
-        ...(sObj["unskippable"] === true ? { unskippable: true } : {}),
-        ...(sObj["unskippable"] === true && reason !== undefined
-          ? { unskippableReason: reason }
-          : {}),
-      };
-      setupSpansForMerge.push(ss);
-    }
-
-    const allSpans: TraceSpan[] = [
-      ...collection.spans,
-      ...generatedBrowserSpans,
-      ...setupSpansForMerge,
-    ];
-    mergedTests = mergeDistributedTraces(tests, allSpans, clientRequests, tokenMap);
+    mergedTests = mergeDistributedTraces(tests, collection.spans, clientRequests, tokenMap);
 
     // Hash every polyglot JS/TS module referenced by merged tests in the same Node process
     for (const t of mergedTests) {
@@ -842,14 +888,23 @@ async function cmdFinalizeE2e(args: string[]): Promise<number> {
       scrubbedUnattributed: collection.scrubbedUnattributed,
       diagnostics: collection.diagnostics,
     };
+  } else {
+    const scrubbedRes = scrubTraceSpans(generatedBrowserSpans);
+    outputBrowserSpans = scrubbedRes.spans;
+    if (scrubbedRes.scrubbed) {
+      collectionSummary = {
+        scrubbed: true,
+        scrubbedUnattributed: scrubbedRes.scrubbedUnattributed,
+      };
+    }
   }
 
   const payload = {
     ...(mergedTests !== undefined ? { tests: mergedTests } : {}),
     jsFileHashes,
     promotedJsFiles: [...promotedJsFiles].sort(),
-    browserSpans: generatedBrowserSpans,
-    setupSpans: setupSpansMap,
+    browserSpans: outputBrowserSpans,
+    setupSpans: outputSetupSpansMap,
     ...collectionSummary,
   };
   const text = `${JSON.stringify(payload, null, 2)}\n`;

@@ -35,12 +35,17 @@ import {
 } from "../../domain/types.ts";
 import {
   type ExecutedRange,
+  extractJsTsStaticImports,
   extractSourceMappingUrl,
   type SourceMapResolverPort,
   UNMAPPED_SYMBOL,
   VlqSourceMapResolver,
 } from "../e2e/sourcemap-resolver.ts";
-import { applyTraceCollectionTaints, NdjsonTraceCollector } from "../e2e/trace-collector.ts";
+import {
+  absorbAdditionalSpansIntoCollection,
+  applyTraceCollectionTaints,
+  NdjsonTraceCollector,
+} from "../e2e/trace-collector.ts";
 import {
   collectGlobalFileHashes,
   computePlaywrightConfigFingerprint,
@@ -64,6 +69,7 @@ import {
   canonicalPlaywrightTestId,
   flattenV8ExecutedRanges,
   isLoopbackHost,
+  isViteClientScriptCode,
   isViteDevInternalPath,
   type PlaywrightWorkerShard,
   parseNetworkUrl,
@@ -604,17 +610,45 @@ function parseHtmlTagAttributes(tagBody: string): Record<string, string> {
 
 function extractHtmlReferences(htmlText: string): {
   scriptSrcs: string[];
+  inlineModuleSpecs: string[];
+  hasUnresolvableInlineScript: boolean;
   stylesheetHrefs: string[];
 } {
   const stripped = htmlText.replace(/<!--[\s\S]*?-->/g, "");
   const scriptSrcs: string[] = [];
+  const inlineModuleSpecs: string[] = [];
+  let hasUnresolvableInlineScript = false;
   const stylesheetHrefs: string[] = [];
   const isLocalRef = (ref: string): boolean => {
     const t = ref.trim();
     if (!t || t.startsWith("//") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(t)) return false;
     return true;
   };
-  for (const m of stripped.matchAll(/<script\b([^>]*)>/gi)) {
+  for (const m of stripped.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    const attrs = parseHtmlTagAttributes(m[1] ?? "");
+    const body = (m[2] ?? "").trim();
+    const src = attrs["src"]?.trim();
+    if (src) {
+      if (isLocalRef(src) && !scriptSrcs.includes(src)) {
+        scriptSrcs.push(src);
+      }
+      continue;
+    }
+    const typeAttr = (attrs["type"] ?? "").trim().toLowerCase();
+    if (typeAttr === "module" && body.length > 0) {
+      const extracted = extractJsTsStaticImports("inline-module.ts", body);
+      if (extracted.parseError || extracted.hasDynamicImport) {
+        hasUnresolvableInlineScript = true;
+      }
+      for (const spec of extracted.imports) {
+        if (isLocalRef(spec) && !inlineModuleSpecs.includes(spec)) {
+          inlineModuleSpecs.push(spec);
+        }
+      }
+    }
+  }
+  // Also catch unclosed/self-closing <script src="..."> tags if any
+  for (const m of stripped.matchAll(/<script\b([^>]*)\/>/gi)) {
     const attrs = parseHtmlTagAttributes(m[1] ?? "");
     const src = attrs["src"]?.trim();
     if (src && isLocalRef(src) && !scriptSrcs.includes(src)) {
@@ -635,7 +669,7 @@ function extractHtmlReferences(htmlText: string): {
       stylesheetHrefs.push(href);
     }
   }
-  return { scriptSrcs, stylesheetHrefs };
+  return { scriptSrcs, inlineModuleSpecs, hasUnresolvableInlineScript, stylesheetHrefs };
 }
 
 function resolveRefFromHtmlFile(
@@ -664,21 +698,31 @@ function resolveRefFromHtmlFile(
     }
   };
 
+  const pushWithProbes = (abs: string): void => {
+    push(abs);
+    if (!NodePath.extname(abs)) {
+      for (const ext of JS_TS_EXTS) {
+        push(`${abs}${ext}`);
+        push(NodePath.join(abs, `index${ext}`));
+      }
+    }
+  };
+
   if (clean.startsWith("/")) {
     const stripped = clean.replace(/^\/+/, "");
     // Walk up from htmlDirAbs to gitRoot so Vite `root: "web"` (`/src/alpha.ts` inside `web/alpha.html`)
     // resolves cleanly to `web/src/alpha.ts` before falling back to `<gitRoot>/src/alpha.ts`.
     let cur = htmlDirAbs;
     while (true) {
-      push(NodePath.resolve(cur, stripped));
+      pushWithProbes(NodePath.resolve(cur, stripped));
       if (cur === absGit) break;
       const parent = NodePath.dirname(cur);
       if (parent === cur) break;
       cur = parent;
     }
-    push(NodePath.resolve(absGit, stripped));
+    pushWithProbes(NodePath.resolve(absGit, stripped));
   } else {
-    push(NodePath.resolve(htmlDirAbs, clean));
+    pushWithProbes(NodePath.resolve(htmlDirAbs, clean));
   }
 
   for (const rel of candidates) {
@@ -960,6 +1004,7 @@ export function resolveBrowserScriptCoverage(options: {
   metafileText?: string | undefined;
   moduleGraphText?: string | undefined;
   serverAssetPaths?: ReadonlySet<string> | undefined;
+  viteDevOrigins?: ReadonlySet<string> | undefined;
 }): BrowserScriptResolutionResult {
   const absGit = NodePath.resolve(options.gitRoot);
   const modules = new Set<string>();
@@ -990,10 +1035,13 @@ export function resolveBrowserScriptCoverage(options: {
     if (!isLocalFile && (!parsedNet || !isLoopbackHost(parsedNet.host))) {
       continue;
     }
-    // Skip Vite / dev-server internal client runtime endpoints outside repo source
-    if (parsedNet && isViteDevInternalPath(parsedNet.pathname)) {
-      continue;
-    }
+    // Only consider Vite dev internal path exemptions on origins proven to be running
+    // a Vite dev server (observed `/@vite/client` with Vite client markers), and NEVER
+    // exempt a script whose source map resolves to repo source files.
+    const isProvenViteInternal =
+      parsedNet !== undefined &&
+      options.viteDevOrigins?.has(parsedNet.origin) === true &&
+      isViteDevInternalPath(parsedNet.pathname);
 
     const fnEntries = flattenV8ExecutedRanges(rawFnEntries);
     const executedRanges: ExecutedRange[] = [];
@@ -1020,6 +1068,7 @@ export function resolveBrowserScriptCoverage(options: {
     const bundleCode = captured?.code ?? diskText;
 
     if (bundleCode === undefined) {
+      if (isProvenViteInternal) continue;
       missingSourcemap = true;
       missingSourcemapUrls.add(url);
       diagnostics.push(`${url}: script source unavailable for attribution`);
@@ -1054,6 +1103,10 @@ export function resolveBrowserScriptCoverage(options: {
       captured?.sourceMapText !== undefined ||
       mapRef !== undefined ||
       adjacentMapPath !== undefined;
+
+    if (isProvenViteInternal && !hasExplicitMap) {
+      continue;
+    }
 
     // 1. Unbundled repo JS/TS source served verbatim (exact byte match, outside build output dirs,
     //    and no source map): attribute directly via OxcAstHasher UTF-16 spans.
@@ -1131,6 +1184,19 @@ export function resolveBrowserScriptCoverage(options: {
       servedSha256: sha256Hex(bundleCode),
       executedRanges,
     });
+
+    // On a proven Vite dev server, internal Vite runtime / prebundled node_modules scripts
+    // whose source maps reference ZERO existing repo files on disk (for example Vite's own
+    // `/@vite/client` with synthetic source `"client"` or `/@fs/.../node_modules/vite/.../env.mjs`)
+    // are safely exempt; if their source map points to ANY real repo source file on disk,
+    // keep full repo attribution and fail-open rules.
+    const existingRepoModules = res.modules.filter((m) => {
+      const mAbs = NodePath.join(absGit, m);
+      return NodeFS.existsSync(mAbs) && NodeFS.statSync(mAbs).isFile();
+    });
+    if (isProvenViteInternal && existingRepoModules.length === 0) {
+      continue;
+    }
 
     let missingOnDisk = false;
     for (const m of res.modules) {
@@ -1400,6 +1466,10 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
     }
   }
 
+  const viteDevOrigins = Array.isArray(raw["viteDevOrigins"])
+    ? raw["viteDevOrigins"].filter((x): x is string => typeof x === "string")
+    : [];
+
   return {
     pid,
     role,
@@ -1412,6 +1482,7 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
     ...(Object.keys(moduleImportGraph).length > 0 ? { moduleImportGraph } : {}),
     ...(Object.keys(projectDependencies).length > 0 ? { projectDependencies } : {}),
     ...(Object.keys(projectStorageStates).length > 0 ? { projectStorageStates } : {}),
+    ...(viteDevOrigins.length > 0 ? { viteDevOrigins } : {}),
     ...(typeof raw["globalSetup"] === "string" ? { globalSetup: raw["globalSetup"] } : {}),
   };
 }
@@ -1484,6 +1555,8 @@ export async function recordPlaywrightGraph(
     serverPreloadUrl,
   ]);
 
+  const internalNonce = NodeCrypto.randomBytes(24).toString("hex");
+
   try {
     const proc = spawnSync(pwCmd.bin, args, {
       cwd: absScope,
@@ -1496,6 +1569,7 @@ export async function recordPlaywrightGraph(
         SFCI_PW_ROLE: "main",
         SFCI_TRACE_COLLECTOR_DIR: collectorDir,
         SFCI_NODE_SERVER_PRELOAD_URL: serverPreloadUrl,
+        SFCI_INTERNAL_NONCE: internalNonce,
         SFCI_GIT_ROOT: gitRoot,
         SFCI_REPO_ROOT: absScope,
       },
@@ -1565,6 +1639,7 @@ export async function recordPlaywrightGraph(
     let globalSetupRel = parsedReport?.configMeta.globalSetup;
 
     const allScriptSources: Record<string, CapturedScriptSource> = {};
+    const allViteDevOrigins = new Set<string>();
     const allClientRequests: ClientRequestRecord[] = [];
     const tokenMap: TokenMap = {};
     const initialTestsById = new Map<string, TestRecord>();
@@ -1573,6 +1648,7 @@ export async function recordPlaywrightGraph(
 
     for (const shard of shards) {
       if (shard.globalSetup && !globalSetupRel) globalSetupRel = shard.globalSetup;
+      for (const origin of shard.viteDevOrigins ?? []) allViteDevOrigins.add(origin);
       for (const [p, deps] of Object.entries(shard.projectDependencies ?? {})) {
         projectDependencies[p] = [...new Set([...(projectDependencies[p] ?? []), ...deps])];
       }
@@ -1581,6 +1657,15 @@ export async function recordPlaywrightGraph(
       }
       for (const [url, src] of Object.entries(shard.scriptSources)) {
         if (!allScriptSources[url]) allScriptSources[url] = src;
+        const parsedSrc = parseNetworkUrl(url);
+        if (
+          parsedSrc &&
+          isLoopbackHost(parsedSrc.host) &&
+          parsedSrc.pathname === "/@vite/client" &&
+          isViteClientScriptCode(src.code)
+        ) {
+          allViteDevOrigins.add(parsedSrc.origin);
+        }
       }
       allClientRequests.push(...shard.clientRequests);
       for (const [tok, meta] of Object.entries(shard.tokenMap)) {
@@ -1712,6 +1797,7 @@ export async function recordPlaywrightGraph(
           metafileText,
           moduleGraphText,
           serverAssetPaths,
+          viteDevOrigins: allViteDevOrigins,
         });
         for (const u of resolved.missingSourcemapUrls) missingSourcemapUrls.add(u);
         for (const pa of resolved.promotedAssets) allPromotedBundleAssets.add(pa);
@@ -1727,13 +1813,18 @@ export async function recordPlaywrightGraph(
         // Resolve browser-observed loopback HTML/CSS URLs (covers Vite dev server serving
         // tracked HTML/CSS from RAM cache without hitting fs.readFile during the request).
         const webUrlAssets: string[] = [];
+        let webUrlUnresolvable = false;
         for (const webUrl of bucket.webUrls ?? []) {
           const webRel = resolveDiskCandidateForUrl(webUrl, gitRoot, serverAssetPaths);
           if (!webRel) continue;
           webUrlAssets.push(webRel);
-          if (!isBuildOutputRel(webRel) && /\.css$/i.test(webRel)) {
+          if (!isBuildOutputRel(webRel) && /\.(?:css|scss|sass)$/i.test(webRel)) {
             const cssClosure = vlqResolver.collectStaticImportClosure([webRel], []);
             for (const dep of cssClosure.modules) webUrlAssets.push(dep);
+            if (cssClosure.unresolvable) {
+              webUrlUnresolvable = true;
+              missingSourcemapUrls.add(webUrl);
+            }
           }
         }
 
@@ -1748,10 +1839,10 @@ export async function recordPlaywrightGraph(
         const assets = [...new Set([...bucket.assets, ...resolved.assets, ...webUrlAssets])].sort();
         const dirReads = [...new Set(bucket.dirReads)].sort();
         const envKeys = [...new Set(bucket.envKeys)].sort();
-        const unskippable = bucket.unskippable || resolved.missingSourcemap;
+        const unskippable = bucket.unskippable || resolved.missingSourcemap || webUrlUnresolvable;
         const unskippableReason: UnskippableReason | undefined = unskippable
           ? (bucket.unskippableReason ??
-            (resolved.missingSourcemap ? "missing-sourcemap" : "unknown"))
+            (resolved.missingSourcemap || webUrlUnresolvable ? "missing-sourcemap" : "unknown"))
           : undefined;
 
         const baseEdges: SpanEdges = {
@@ -1898,14 +1989,19 @@ export async function recordPlaywrightGraph(
     }
 
     const initialTests = [...initialTestsById.values()].sort((a, b) => a.id.localeCompare(b.id));
-    const allSpans: TraceSpan[] = [...collection.spans, ...browserSpans];
+    absorbAdditionalSpansIntoCollection(collection, browserSpans);
 
     // Apply canonical collector-level incomplete/scrubbed taints before merging so they
     // propagate through DB and browser-context causal closure.
     applyTraceCollectionTaints(initialTests, collection, allClientRequests, tokenMap);
 
     // Pass 1: merge distributed server + browser + DB + context + globalSetup spans
-    let mergedTests = mergeDistributedTraces(initialTests, allSpans, allClientRequests, tokenMap);
+    let mergedTests = mergeDistributedTraces(
+      initialTests,
+      collection.spans,
+      allClientRequests,
+      tokenMap,
+    );
 
     // Pass 2: setup-project dependency closure (propagate every setup project's complete merged
     // server/DB/browser/storageState edges + setup spec files into dependent project tests).
@@ -1974,7 +2070,12 @@ export async function recordPlaywrightGraph(
     // dist/assets/*.js, dist/assets/*.map) back to verified tracked source files BEFORE stripping.
     // Never silently drop an unmapped built HTML or CSS artifact: fail open (`missing-sourcemap`).
     const trackedFiles = getGitTrackedFiles(gitRoot);
-    const trackedHtmlMeta = new Map<string, { scriptRels: Set<string>; cssRels: Set<string> }>();
+    interface TrackedHtmlInfo {
+      scriptRels: Set<string>;
+      cssRels: Set<string>;
+      hasUnresolvable: boolean;
+    }
+    const trackedHtmlMeta = new Map<string, TrackedHtmlInfo>();
     const trackedHtmlList: string[] = [];
     if (trackedFiles) {
       for (const rel of trackedFiles) {
@@ -1983,36 +2084,40 @@ export async function recordPlaywrightGraph(
         }
       }
     }
-    const getTrackedHtmlInfo = (
-      htmlRel: string,
-    ): { scriptRels: Set<string>; cssRels: Set<string> } => {
+    const getTrackedHtmlInfo = (htmlRel: string): TrackedHtmlInfo => {
       const cached = trackedHtmlMeta.get(htmlRel);
       if (cached) return cached;
       const scriptRels = new Set<string>();
       const cssRels = new Set<string>();
+      let hasUnresolvable = false;
       try {
         const full = NodePath.join(gitRoot, htmlRel);
         if (NodeFS.existsSync(full) && NodeFS.statSync(full).isFile()) {
           const refs = extractHtmlReferences(NodeFS.readFileSync(full, "utf-8"));
-          for (const s of refs.scriptSrcs) {
+          if (refs.hasUnresolvableInlineScript) hasUnresolvable = true;
+          for (const s of [...refs.scriptSrcs, ...refs.inlineModuleSpecs]) {
             const resolved = resolveRefFromHtmlFile(gitRoot, htmlRel, s, trackedFiles);
             if (resolved) scriptRels.add(resolved);
+            else hasUnresolvable = true;
           }
           for (const c of refs.stylesheetHrefs) {
             const resolved = resolveRefFromHtmlFile(gitRoot, htmlRel, c, trackedFiles);
             if (resolved) {
               cssRels.add(resolved);
-              if (/\.css$/i.test(resolved)) {
+              if (/\.(?:css|scss|sass)$/i.test(resolved)) {
                 const closure = vlqResolver.collectStaticImportClosure([resolved], []);
                 for (const dep of closure.modules) cssRels.add(dep);
+                if (closure.unresolvable) hasUnresolvable = true;
               }
+            } else {
+              hasUnresolvable = true;
             }
           }
         }
       } catch {
-        // ignore unreadable HTML
+        hasUnresolvable = true;
       }
-      const info = { scriptRels, cssRels };
+      const info: TrackedHtmlInfo = { scriptRels, cssRels, hasUnresolvable };
       trackedHtmlMeta.set(htmlRel, info);
       return info;
     };
@@ -2025,6 +2130,16 @@ export async function recordPlaywrightGraph(
       manifestCache.set(buildRootRel, loaded ?? null);
       return loaded;
     };
+
+    const parsedMetafileOutputs: Record<string, unknown> | undefined = (() => {
+      if (!metafileText) return undefined;
+      try {
+        const p: unknown = JSON.parse(metafileText);
+        return isRecord(p) && isRecord(p["outputs"]) ? p["outputs"] : undefined;
+      } catch {
+        return undefined;
+      }
+    })();
 
     const resolveBuiltScriptSourceModules = (scriptRel: string): ReadonlySet<string> => {
       const known = builtScriptToSourceMods.get(scriptRel);
@@ -2052,6 +2167,76 @@ export async function recordPlaywrightGraph(
       return set;
     };
 
+    /**
+     * Resolve ONLY the direct entry script(s) for a built JS output (never transitive
+     * imported modules!). Checks manifest entry, esbuild metafile `entryPoint`, and
+     * finally DAG roots of the static import graph across the script's source modules.
+     */
+    const resolveBuiltScriptDirectEntries = (
+      scriptRel: string,
+      buildRootRel: string,
+    ): ReadonlySet<string> => {
+      const entries = new Set<string>();
+      const relInBuild = NodePath.posix
+        .normalize(scriptRel.slice(buildRootRel.length + 1))
+        .replace(/^\/+/, "");
+      const manifest = getManifestForBuildRoot(buildRootRel);
+      if (manifest) {
+        for (const entry of manifest) {
+          const normFile = NodePath.posix.normalize(entry.file).replace(/^\/+/, "");
+          if (normFile !== relInBuild) continue;
+          const entrySrc = entry.src ?? entry.key;
+          const tracked = resolveManifestSourceToTracked(
+            gitRoot,
+            buildRootRel,
+            entrySrc,
+            trackedFiles,
+          );
+          if (tracked && /\.[cm]?[jt]sx?$/i.test(tracked)) entries.add(tracked);
+        }
+        if (entries.size > 0) return entries;
+      }
+
+      if (parsedMetafileOutputs) {
+        for (const [outKey, outVal] of Object.entries(parsedMetafileOutputs)) {
+          const normKey = NodePath.posix
+            .normalize(outKey.replaceAll("\\", "/"))
+            .replace(/^\.\//, "");
+          if (normKey !== scriptRel || !isRecord(outVal)) continue;
+          const ep = outVal["entryPoint"];
+          if (typeof ep === "string" && ep.length > 0) {
+            const normEp = NodePath.posix.normalize(ep.replaceAll("\\", "/")).replace(/^\.\//, "");
+            if (trackedFiles === undefined || trackedFiles.has(normEp)) {
+              entries.add(normEp);
+            }
+          }
+        }
+        if (entries.size > 0) return entries;
+      }
+
+      const sourceMods = [...resolveBuiltScriptSourceModules(scriptRel)].filter((m) =>
+        /\.[cm]?[jt]sx?$/i.test(m),
+      );
+      if (sourceMods.length <= 1) {
+        for (const m of sourceMods) entries.add(m);
+        return entries;
+      }
+      // Compute direct entry roots: exclude any module that is statically imported by
+      // another module in the same bundle so transitive imports are never treated as entries.
+      const modSet = new Set(sourceMods);
+      const importedByPeer = new Set<string>();
+      for (const m of sourceMods) {
+        const sub = vlqResolver.collectStaticImportClosure([m], []);
+        for (const dep of sub.modules) {
+          if (dep !== m && modSet.has(dep)) importedByPeer.add(dep);
+        }
+      }
+      for (const m of sourceMods) {
+        if (!importedByPeer.has(m)) entries.add(m);
+      }
+      return entries;
+    };
+
     const resolveBuiltHtmlSources = (
       htmlRel: string,
     ): {
@@ -2064,7 +2249,14 @@ export async function recordPlaywrightGraph(
       if (!buildRootRel) {
         return { trackedHtmls: [], trackedCss: [], linkedBuiltCss: [], mapped: false };
       }
-      const relInBuild = htmlRel.slice(buildRootRel.length + 1);
+      const relInBuild = NodePath.posix
+        .normalize(htmlRel.slice(buildRootRel.length + 1))
+        .replace(/^\/+/, "");
+      const buildParentRel = NodePath.posix.dirname(buildRootRel);
+      const parentPrefixedRel =
+        buildParentRel && buildParentRel !== "."
+          ? NodePath.posix.normalize(`${buildParentRel}/${relInBuild}`)
+          : undefined;
       const htmlFull = NodePath.join(gitRoot, htmlRel);
       const htmlText =
         NodeFS.existsSync(htmlFull) && NodeFS.statSync(htmlFull).isFile()
@@ -2072,7 +2264,12 @@ export async function recordPlaywrightGraph(
           : "";
       const refs = htmlText
         ? extractHtmlReferences(htmlText)
-        : { scriptSrcs: [], stylesheetHrefs: [] };
+        : {
+            scriptSrcs: [],
+            inlineModuleSpecs: [],
+            hasUnresolvableInlineScript: false,
+            stylesheetHrefs: [],
+          };
       const linkedBuiltCss: string[] = [];
       for (const href of refs.stylesheetHrefs) {
         const cssRel = resolveRefInsideBuildDir(gitRoot, htmlRel, buildRootRel, href);
@@ -2087,18 +2284,25 @@ export async function recordPlaywrightGraph(
       const trackedHtmls = new Set<string>();
       const trackedCss = new Set<string>();
 
-      // 1. Try .vite/manifest.json / manifest.json in the served build dir
+      // 1. Try .vite/manifest.json / manifest.json in the served build dir using EXACT
+      //    normalized relative output paths (NEVER `.endsWith`, which conflates `index.html`
+      //    with `admin/index.html`).
       const manifest = getManifestForBuildRoot(buildRootRel);
       if (manifest) {
         for (const entry of manifest) {
           const entrySrc = entry.src ?? entry.key;
+          const normEntryFile = NodePath.posix.normalize(entry.file).replace(/^\/+/, "");
+          const normEntrySrc = NodePath.posix.normalize(entrySrc).replace(/^\/+/, "");
           const matchesHtmlPath =
-            entry.file === relInBuild ||
-            entrySrc === relInBuild ||
-            entrySrc.endsWith(`/${relInBuild}`);
-          const matchesLinkedScript = linkedBuiltScripts.some(
-            (s) => s.slice(buildRootRel.length + 1) === entry.file,
-          );
+            normEntryFile === relInBuild ||
+            normEntrySrc === relInBuild ||
+            (parentPrefixedRel !== undefined && normEntrySrc === parentPrefixedRel);
+          const matchesLinkedScript = linkedBuiltScripts.some((s) => {
+            const sRelInBuild = NodePath.posix
+              .normalize(s.slice(buildRootRel.length + 1))
+              .replace(/^\/+/, "");
+            return sRelInBuild === normEntryFile;
+          });
           if ((matchesHtmlPath || matchesLinkedScript) && /\.html?$/i.test(entrySrc)) {
             const resolvedHtml = resolveManifestSourceToTracked(
               gitRoot,
@@ -2111,42 +2315,50 @@ export async function recordPlaywrightGraph(
         }
       }
 
-      // 2. Even without manifest.json, match served built HTML's <script> resolved source modules
-      //    uniquely back to a tracked source HTML in the repo referencing that exact entry script.
+      // 2. Without manifest.json, match served built HTML's DIRECT entry scripts uniquely
+      //    across ALL tracked HTML candidates (including inline `<script type="module">`).
+      //    Never treat transitive imported modules as entry scripts; fail open on ambiguity.
       if (trackedHtmls.size === 0 && linkedBuiltScripts.length > 0 && trackedHtmlList.length > 0) {
-        const scriptSourceModules = new Set<string>();
+        const directEntryModules = new Set<string>();
         for (const sRel of linkedBuiltScripts) {
-          for (const mod of resolveBuiltScriptSourceModules(sRel)) {
-            scriptSourceModules.add(mod);
+          for (const mod of resolveBuiltScriptDirectEntries(sRel, buildRootRel)) {
+            directEntryModules.add(mod);
           }
         }
-        if (scriptSourceModules.size > 0) {
+        if (directEntryModules.size > 0) {
           const matchingTracked: string[] = [];
           for (const candHtml of trackedHtmlList) {
             const info = getTrackedHtmlInfo(candHtml);
             if (info.scriptRels.size === 0) continue;
             let hits = 0;
             for (const sRel of info.scriptRels) {
-              if (scriptSourceModules.has(sRel)) hits += 1;
+              if (directEntryModules.has(sRel)) hits += 1;
             }
             if (hits > 0 && hits === info.scriptRels.size) {
               matchingTracked.push(candHtml);
             }
           }
           if (matchingTracked.length === 1 && matchingTracked[0]) {
-            trackedHtmls.add(matchingTracked[0]);
+            const winnerInfo = getTrackedHtmlInfo(matchingTracked[0]);
+            if (!winnerInfo.hasUnresolvable) {
+              trackedHtmls.add(matchingTracked[0]);
+            }
           }
         }
       }
 
-      // Collect linked tracked CSS (and recursive @import closure) + JS-imported CSS for mapped HTML
+      // Collect linked tracked CSS (and recursive @import/url()/composes/@use closure) +
+      // JS-imported CSS for mapped HTML; fail open if any CSS/JS closure is unresolvable.
+      let closureUnresolvable = false;
       for (const srcHtml of trackedHtmls) {
         const info = getTrackedHtmlInfo(srcHtml);
+        if (info.hasUnresolvable) closureUnresolvable = true;
         for (const c of info.cssRels) trackedCss.add(c);
         if (info.scriptRels.size > 0) {
           const closure = vlqResolver.collectStaticImportClosure(info.scriptRels, []);
+          if (closure.unresolvable) closureUnresolvable = true;
           for (const dep of closure.modules) {
-            if (/\.css$/i.test(dep)) trackedCss.add(dep);
+            if (/\.(?:css|scss|sass)$/i.test(dep)) trackedCss.add(dep);
           }
         }
       }
@@ -2155,33 +2367,36 @@ export async function recordPlaywrightGraph(
         trackedHtmls: [...trackedHtmls].sort(),
         trackedCss: [...trackedCss].sort(),
         linkedBuiltCss,
-        mapped: trackedHtmls.size > 0,
+        mapped: trackedHtmls.size > 0 && !closureUnresolvable,
       };
     };
 
-    const resolveBuiltCssSources = (
-      cssRel: string,
-      mappedHtmlCssByBuiltCss: ReadonlyMap<string, ReadonlySet<string>>,
-      testKnownTrackedCss: ReadonlySet<string>,
-    ): { trackedCss: string[]; mapped: boolean } => {
+    const resolveBuiltCssSources = (cssRel: string): { trackedCss: string[]; mapped: boolean } => {
       const buildRootRel = findBuildRootRel(cssRel);
       if (!buildRootRel) return { trackedCss: [], mapped: false };
-      const relInBuild = cssRel.slice(buildRootRel.length + 1);
+      const relInBuild = NodePath.posix
+        .normalize(cssRel.slice(buildRootRel.length + 1))
+        .replace(/^\/+/, "");
       const cssFull = NodePath.join(gitRoot, cssRel);
       const foundCss = new Set<string>();
+      let closureUnresolvable = false;
 
       const addTrackedCssWithImports = (rel: string): void => {
-        if (trackedFiles !== undefined && !trackedFiles.has(rel)) return;
+        if (trackedFiles !== undefined && !trackedFiles.has(rel)) {
+          closureUnresolvable = true;
+          return;
+        }
         foundCss.add(rel);
-        if (/\.css$/i.test(rel)) {
+        if (/\.(?:css|scss|sass)$/i.test(rel)) {
           const closure = vlqResolver.collectStaticImportClosure([rel], []);
+          if (closure.unresolvable) closureUnresolvable = true;
           for (const dep of closure.modules) {
             if (trackedFiles === undefined || trackedFiles.has(dep)) foundCss.add(dep);
           }
         }
       };
 
-      // 1. CSS sourcemap (inline or adjacent .css.map)
+      // 1. Verified CSS sourcemap (inline or adjacent .css.map)
       if (NodeFS.existsSync(cssFull) && NodeFS.statSync(cssFull).isFile()) {
         try {
           const cssText = NodeFS.readFileSync(cssFull, "utf-8");
@@ -2195,6 +2410,8 @@ export async function recordPlaywrightGraph(
             });
             if (!res.missingSourcemap && res.modules.length > 0) {
               for (const m of res.modules) addTrackedCssWithImports(m);
+            } else {
+              closureUnresolvable = true;
             }
           }
         } catch {
@@ -2202,13 +2419,17 @@ export async function recordPlaywrightGraph(
         }
       }
 
-      // 2. .vite/manifest.json / manifest.json mapping built CSS back to tracked CSS/HTML/JS entry
-      if (foundCss.size === 0) {
+      // 2. Exact .vite/manifest.json / manifest.json entry accounting for THIS specific CSS output
+      if (foundCss.size === 0 && !closureUnresolvable) {
         const manifest = getManifestForBuildRoot(buildRootRel);
         if (manifest) {
           for (const entry of manifest) {
             const entrySrc = entry.src ?? entry.key;
-            if (entry.file === relInBuild) {
+            const normEntryFile = NodePath.posix.normalize(entry.file).replace(/^\/+/, "");
+            const normEntryCss = entry.css.map((c) =>
+              NodePath.posix.normalize(c).replace(/^\/+/, ""),
+            );
+            if (normEntryFile === relInBuild) {
               const tracked = resolveManifestSourceToTracked(
                 gitRoot,
                 buildRootRel,
@@ -2216,7 +2437,7 @@ export async function recordPlaywrightGraph(
                 trackedFiles,
               );
               if (tracked) addTrackedCssWithImports(tracked);
-            } else if (entry.css.includes(relInBuild)) {
+            } else if (normEntryCss.includes(relInBuild)) {
               const tracked = resolveManifestSourceToTracked(
                 gitRoot,
                 buildRootRel,
@@ -2226,19 +2447,22 @@ export async function recordPlaywrightGraph(
               if (!tracked) continue;
               if (/\.html?$/i.test(tracked)) {
                 const info = getTrackedHtmlInfo(tracked);
+                if (info.hasUnresolvable) closureUnresolvable = true;
                 for (const c of info.cssRels) addTrackedCssWithImports(c);
                 if (info.scriptRels.size > 0) {
                   const closure = vlqResolver.collectStaticImportClosure(info.scriptRels, []);
+                  if (closure.unresolvable) closureUnresolvable = true;
                   for (const dep of closure.modules) {
-                    if (/\.css$/i.test(dep)) addTrackedCssWithImports(dep);
+                    if (/\.(?:css|scss|sass)$/i.test(dep)) addTrackedCssWithImports(dep);
                   }
                 }
               } else if (/\.[cm]?[jt]sx?$/i.test(tracked)) {
                 const closure = vlqResolver.collectStaticImportClosure([tracked], []);
+                if (closure.unresolvable) closureUnresolvable = true;
                 for (const dep of closure.modules) {
-                  if (/\.css$/i.test(dep)) addTrackedCssWithImports(dep);
+                  if (/\.(?:css|scss|sass)$/i.test(dep)) addTrackedCssWithImports(dep);
                 }
-              } else if (/\.css$/i.test(tracked)) {
+              } else if (/\.(?:css|scss|sass)$/i.test(tracked)) {
                 addTrackedCssWithImports(tracked);
               }
             }
@@ -2246,8 +2470,13 @@ export async function recordPlaywrightGraph(
         }
       }
 
-      // 3. esbuild metafile CSS output mapping
-      if (foundCss.size === 0 && metafileText !== undefined && NodeFS.existsSync(cssFull)) {
+      // 3. Byte-bound esbuild metafile CSS output mapping
+      if (
+        foundCss.size === 0 &&
+        !closureUnresolvable &&
+        metafileText !== undefined &&
+        NodeFS.existsSync(cssFull)
+      ) {
         try {
           const cssText = NodeFS.readFileSync(cssFull, "utf-8");
           const res = vlqResolver.resolve({
@@ -2259,23 +2488,21 @@ export async function recordPlaywrightGraph(
           });
           if (!res.missingSourcemap && res.modules.length > 0) {
             for (const m of res.modules) addTrackedCssWithImports(m);
+          } else {
+            closureUnresolvable = true;
           }
         } catch {
           // ignore
         }
       }
 
-      // 4. Linked by a mapped built HTML file whose source HTML/JS import closure yielded tracked CSS
-      if (foundCss.size === 0) {
-        const fromMappedHtml = mappedHtmlCssByBuiltCss.get(cssRel);
-        if (fromMappedHtml && fromMappedHtml.size > 0) {
-          for (const c of fromMappedHtml) addTrackedCssWithImports(c);
-        } else if (fromMappedHtml !== undefined && testKnownTrackedCss.size > 0) {
-          for (const c of testKnownTrackedCss) addTrackedCssWithImports(c);
-        }
-      }
-
-      return { trackedCss: [...foundCss].sort(), mapped: foundCss.size > 0 };
+      // NEVER discharge an unmapped built CSS file merely because the test knows about
+      // some unrelated tracked CSS or linked HTML; only verified `.css.map`, byte-bound
+      // metafile, or exact manifest entry with `unresolvable === false` may replace it.
+      return {
+        trackedCss: [...foundCss].sort(),
+        mapped: foundCss.size > 0 && !closureUnresolvable,
+      };
     };
 
     for (const t of mergedTests) {
@@ -2284,13 +2511,6 @@ export async function recordPlaywrightGraph(
       const untrackedBuildHtmls: string[] = [];
       const untrackedBuildCss: string[] = [];
       const untrackedBuildJsMaps: string[] = [];
-      const testKnownTrackedCss = new Set<string>();
-
-      for (const m of t.modules) {
-        if (/\.css$/i.test(m) && (trackedFiles === undefined || trackedFiles.has(m))) {
-          testKnownTrackedCss.add(m);
-        }
-      }
 
       for (const a of t.assets) {
         if (testPromoted.has(a)) continue;
@@ -2306,9 +2526,6 @@ export async function recordPlaywrightGraph(
           }
         } else {
           keptAssets.add(a);
-          if (/\.css$/i.test(a) && (trackedFiles === undefined || trackedFiles.has(a))) {
-            testKnownTrackedCss.add(a);
-          }
         }
       }
 
@@ -2322,23 +2539,11 @@ export async function recordPlaywrightGraph(
         }
       }
 
-      const mappedHtmlCssByBuiltCss = new Map<string, Set<string>>();
       for (const builtHtml of untrackedBuildHtmls) {
         const res = resolveBuiltHtmlSources(builtHtml);
         if (res.mapped) {
           for (const h of res.trackedHtmls) keptAssets.add(h);
-          for (const c of res.trackedCss) {
-            keptAssets.add(c);
-            testKnownTrackedCss.add(c);
-          }
-          for (const builtCss of res.linkedBuiltCss) {
-            let set = mappedHtmlCssByBuiltCss.get(builtCss);
-            if (!set) {
-              set = new Set<string>();
-              mappedHtmlCssByBuiltCss.set(builtCss, set);
-            }
-            for (const c of res.trackedCss) set.add(c);
-          }
+          for (const c of res.trackedCss) keptAssets.add(c);
         } else {
           // Unmapped built HTML inside gitignored/untracked build dir -> fail open!
           t.unskippable = true;
@@ -2347,7 +2552,7 @@ export async function recordPlaywrightGraph(
       }
 
       for (const builtCss of untrackedBuildCss) {
-        const res = resolveBuiltCssSources(builtCss, mappedHtmlCssByBuiltCss, testKnownTrackedCss);
+        const res = resolveBuiltCssSources(builtCss);
         if (res.mapped) {
           for (const c of res.trackedCss) keptAssets.add(c);
         } else {

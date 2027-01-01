@@ -3566,7 +3566,7 @@ test("decoy reads rate directly without failing on change", async () => {
         NodePath.join(dir, "package.json"),
         JSON.stringify({ name: "vite-css-html-app", type: "module" }),
       );
-      // Note: build.manifest intentionally FALSE to prove manifest-less source mapping works too!
+      // Enable Vite build manifest so hashed CSS assets map verifiably to exact source CSS
       NodeFS.writeFileSync(
         NodePath.join(dir, "vite.config.mjs"),
         `import { resolve } from "node:path";
@@ -3576,6 +3576,7 @@ export default {
     outDir: "../dist",
     emptyOutDir: true,
     sourcemap: true,
+    manifest: true,
     rollupOptions: {
       input: {
         alpha: resolve("web/alpha.html"),
@@ -4109,9 +4110,11 @@ test("${r.name} vite dev route", async ({ page }) => {
 
       commitAll(dir, "init vite dev server precision app");
 
+      const viteHmacKey = "vite-dev-hmac-key-0123456789abcdef";
       const rec = runAction(dir, {
         SFCI_INPUT_MODE: "record",
         SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: viteHmacKey,
         GITHUB_EVENT_NAME: "push",
         GITHUB_REF: "refs/heads/main",
       });
@@ -4133,6 +4136,7 @@ test("${r.name} vite dev route", async ({ page }) => {
       const cssSel = runAction(dir, {
         SFCI_INPUT_MODE: "select",
         SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: viteHmacKey,
         GITHUB_EVENT_NAME: "pull_request",
       });
       assert.notEqual(
@@ -4160,6 +4164,7 @@ if (el) el.textContent = render_beta();
       const tsSel = runAction(dir, {
         SFCI_INPUT_MODE: "select",
         SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: viteHmacKey,
         GITHUB_EVENT_NAME: "pull_request",
       });
       assert.notEqual(
@@ -4172,6 +4177,448 @@ if (el) el.textContent = render_beta();
       assert.equal(tsSel.outputs["skipped-tests"], "3");
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Finding 2, 5, 6, 7, 9, 10 E2E regressions: query-stripped URLs, unmapped built CSS fail-open, inline module HTML matching, non-Vite /@id/app.js, globalSetup third-party POST /seed, and Vite import.meta.env.VITE_LABEL", async () => {
+    assert.ok(installedPwNodeModules);
+    const viteBin = NodePath.join(REPO_ROOT, "node_modules/.bin/vite");
+    assert.ok(NodeFS.existsSync(viteBin));
+
+    // A. Finding 2 + Finding 7 unit-level verification
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-review-unit-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/app.ts"),
+        "export function greet() { return 'hi'; }\ngreet();\n",
+      );
+      const bundleCode = "function greet(){return'hi'}greet();\n";
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["src/app.ts"],
+        names: [],
+        mappings: buildVlqMappings([[{ genCol: 0, src: 0, origLine: 0, origCol: 0 }]]),
+      });
+      const hasher = new OxcAstHasher(dir);
+      const vlq = new VlqSourceMapResolver(dir, { hasher });
+
+      // Finding 7: non-Vite loopback app serving /@id/app.js with valid source map MUST NOT be dropped!
+      const nonViteRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4555/@id/app.js": [
+            { functionName: "greet", ranges: [{ startOffset: 0, endOffset: 28, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4555/@id/app.js": {
+            code: `${bundleCode}//# sourceMappingURL=app.js.map\n`,
+            sourceMapText: mapText,
+          },
+        },
+        resolver: vlq,
+        hasher,
+      });
+      assert.equal(nonViteRes.missingSourcemap, false);
+      assert.deepEqual(nonViteRes.modules, ["src/app.ts"]);
+      assert.ok(nonViteRes.functions.includes("src/app.ts::greet"));
+
+      // Finding 2: PlaywrightBrowserTracer strips query params and hash fragments from persisted URLs
+      const tracer = new PlaywrightBrowserTracer({
+        gitRoot: dir,
+        role: "worker",
+        workerId: "w0",
+      });
+      tracer.recordNetworkWebUrl(
+        "http://127.0.0.1:4555/callback?token=super_secret_token_999#hash",
+      );
+      tracer.recordScriptSource(
+        "http://127.0.0.1:4555/app.js?token=super_secret_token_999",
+        bundleCode,
+        "http://127.0.0.1:4555/app.js.map?token=super_secret_token_999",
+        mapText,
+      );
+      tracer.mergeCoverageIntoBucket(
+        "t-0",
+        new Map([
+          [
+            "http://127.0.0.1:4555/app.js?token=super_secret_token_999",
+            [{ functionName: "greet", ranges: [{ startOffset: 0, endOffset: 10, count: 1 }] }],
+          ],
+        ]),
+        new Map([
+          [
+            "http://127.0.0.1:4555/app.js?token=super_secret_token_999",
+            "http://127.0.0.1:4555/app.js.map?token=super_secret_token_999",
+          ],
+        ]),
+      );
+      const shardJson = JSON.stringify(tracer.serializeShard());
+      assert.equal(
+        shardJson.includes("super_secret_token_999"),
+        false,
+        `shard persisted query parameter secret: ${shardJson}`,
+      );
+      assert.ok(shardJson.includes("http://127.0.0.1:4555/callback"));
+      assert.ok(shardJson.includes("http://127.0.0.1:4555/app.js"));
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // B. Finding 10: Real Vite dev server with import.meta.env.VITE_LABEL records VITE_LABEL in envKeys
+    const viteDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-f10-vite-env-"));
+    try {
+      initGitRepo(viteDir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(viteDir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(viteDir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(viteDir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(viteDir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(viteDir, "package.json"),
+        JSON.stringify({ name: "vite-env-app", type: "module" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(viteDir, "index.html"),
+        '<!doctype html><html><body><div id="lbl"></div><script type="module" src="/src/main.ts"></script></body></html>\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(viteDir, "src/main.ts"),
+        `const label = (import.meta as unknown as { env: Record<string, string> }).env.VITE_LABEL || "none";
+const el = document.getElementById("lbl");
+if (el) el.textContent = label;
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(viteDir, "e2e/env.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("renders VITE_LABEL", async ({ page }) => {
+  await page.goto("/index.html");
+  await expect(page.locator("#lbl")).toHaveText("one");
+});
+`,
+      );
+      const probeSrv = NodeHttp.createServer();
+      await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+      const addr = probeSrv.address();
+      assert.ok(addr && typeof addr === "object");
+      const port = addr.port;
+      await new Promise<void>((r) => probeSrv.close(() => r()));
+
+      NodeFS.writeFileSync(
+        NodePath.join(viteDir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  webServer: {
+    command: "${viteBin} --host 127.0.0.1 --port ${port} --strictPort",
+    url: "http://127.0.0.1:${port}/index.html",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+      commitAll(viteDir, "init vite env app");
+
+      const envHmacKey = "vite-env-hmac-key-0123456789abcdef";
+      const rec = runAction(viteDir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: envHmacKey,
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+        VITE_LABEL: "one",
+      });
+      assert.equal(rec.status, 0, `vite env record failed:\n${rec.stdout}\n${rec.stderr}`);
+      const graph = new JsonGraphStore().load(NodePath.join(viteDir, ".sfci/graph.json"));
+      assert.ok(graph);
+      assert.equal(graph.tests.length, 1);
+      assert.equal(
+        graph.tests[0]?.unskippable,
+        false,
+        `expected skippable Vite env test, got ${graph.tests[0]?.unskippableReason}`,
+      );
+      assert.ok(
+        graph.tests[0]?.envKeys.includes("VITE_LABEL"),
+        `expected VITE_LABEL in envKeys, got ${JSON.stringify(graph.tests[0]?.envKeys)}`,
+      );
+
+      // Unchanged VITE_LABEL=one MUST skip (proves selection below is driven by VITE_LABEL, not HMAC mismatch!)
+      const sameSel = runAction(viteDir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: envHmacKey,
+        GITHUB_EVENT_NAME: "pull_request",
+        VITE_LABEL: "one",
+      });
+      assert.equal(sameSel.status, 0, sameSel.stderr);
+      assert.equal(sameSel.outputs["selected-tests"], "0");
+      assert.equal(sameSel.outputs["skipped-tests"], "1");
+
+      // Changing VITE_LABEL=one -> two MUST select the test (and fail it!)
+      const sel = runAction(viteDir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: envHmacKey,
+        GITHUB_EVENT_NAME: "pull_request",
+        VITE_LABEL: "two",
+      });
+      assert.notEqual(
+        sel.status,
+        0,
+        `VITE_LABEL=two must select and fail test!\nSTDOUT:\n${sel.stdout}\nSUMMARY:\n${sel.summary}`,
+      );
+      assert.equal(sel.outputs["selected-tests"], "1");
+    } finally {
+      NodeFS.rmSync(viteDir, { recursive: true, force: true });
+    }
+
+    // C. Findings 5, 6, 9: Real E2E for unmapped built CSS (theme.css), inline module HTML ambiguity + manifest endsWith, and third-party globalSetup POST /seed
+    const appDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-f569-e2e-"));
+    try {
+      initGitRepo(appDir);
+      NodeFS.mkdirSync(NodePath.join(appDir, "node_modules"), { recursive: true });
+      for (const entry of NodeFS.readdirSync(installedPwNodeModules)) {
+        NodeFS.symlinkSync(
+          NodePath.join(installedPwNodeModules, entry),
+          NodePath.join(appDir, "node_modules", entry),
+        );
+      }
+      // Third-party package used by globalSetup to POST /seed (no repo frame directly calling fetch)
+      NodeFS.mkdirSync(NodePath.join(appDir, "node_modules/seed-client"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "node_modules/seed-client/package.json"),
+        JSON.stringify({ name: "seed-client", type: "module", main: "index.js" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "node_modules/seed-client/index.js"),
+        `export function sendSeed(url) {
+  return new Promise((resolve, reject) => {
+    setTimeout(() => {
+      fetch(url, { method: "POST", body: "seed=1" }).then((r) => r.text()).then(resolve, reject);
+    }, 5);
+  });
+}
+`,
+      );
+      NodeFS.mkdirSync(NodePath.join(appDir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(appDir, "admin"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(appDir, "dist/assets"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(appDir, "dist/.vite"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(appDir, "server"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(appDir, "e2e"), { recursive: true });
+
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "package.json"),
+        JSON.stringify({ name: "f569-app", type: "module" }),
+      );
+      NodeFS.writeFileSync(NodePath.join(appDir, "src/base.css"), "body { color: black; }\n");
+      NodeFS.writeFileSync(NodePath.join(appDir, "src/app.ts"), "export const APP = 1;\n");
+      NodeFS.writeFileSync(NodePath.join(appDir, "src/shared.ts"), "export const SHARED = 2;\n");
+      // Tracked HTML with inline <script type="module">import "./src/app.ts"</script>
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "alt.html"),
+        '<!doctype html><html><body><script type="module">import "./src/app.ts";</script></body></html>\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "main.html"),
+        '<!doctype html><html><body><script type="module" src="/src/app.ts"></script></body></html>\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "admin/index.html"),
+        "<!doctype html><html><body>Admin</body></html>\n",
+      );
+
+      // Built files in gitignored dist/
+      // 1) dist/index.html — manifest ONLY has "admin/index.html" (must NOT match via endsWith!)
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "dist/.vite/manifest.json"),
+        JSON.stringify({
+          "admin/index.html": { file: "admin/index.html", src: "admin/index.html", isEntry: true },
+        }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "dist/index.html"),
+        '<!doctype html><html><body><div id="r">root</div></body></html>\n',
+      );
+      // 2) dist/ambig.html linking dist/assets/app.js whose sourcemap maps to src/app.ts (matches BOTH main.html and inline alt.html -> ambiguous -> fail open!)
+      const appJsCode = "console.log(1);\n";
+      const appJsMap = JSON.stringify({
+        version: 3,
+        sources: ["../../src/app.ts"],
+        names: [],
+        mappings: buildVlqMappings([[{ genCol: 0, src: 0, origLine: 0, origCol: 0 }]]),
+      });
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "dist/assets/app.js"),
+        `${appJsCode}//# sourceMappingURL=app.js.map\n`,
+      );
+      NodeFS.writeFileSync(NodePath.join(appDir, "dist/assets/app.js.map"), appJsMap);
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "dist/ambig.html"),
+        '<!doctype html><html><body><div id="r">ambig</div><script src="/dist/assets/app.js"></script></body></html>\n',
+      );
+      // 3) dist/assets/theme.css (unmapped built CSS, no .css.map, not in manifest) on a page that ALSO loads tracked src/base.css
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "dist/assets/theme.css"),
+        "body { background: pink; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "theme-page.html"),
+        '<!doctype html><html><head><link rel="stylesheet" href="/src/base.css"><link rel="stylesheet" href="/dist/assets/theme.css"></head><body><div id="r">theme</div></body></html>\n',
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "server/seed-logic.mjs"),
+        "export function runSeedLogic() { return 'seeded-v1'; }\n",
+      );
+
+      const probeSrv = NodeHttp.createServer();
+      await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+      const addr = probeSrv.address();
+      assert.ok(addr && typeof addr === "object");
+      const port = addr.port;
+      await new Promise<void>((r) => probeSrv.close(() => r()));
+
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "server/app.mjs"),
+        `import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { runSeedLogic } from "./seed-logic.mjs";
+let seedState = "empty";
+function handleSeed(res) {
+  seedState = runSeedLogic();
+  res.writeHead(200);
+  res.end(seedState);
+}
+function handleStatus(res) {
+  res.writeHead(200);
+  res.end(seedState);
+}
+function handleHealth(res) {
+  res.writeHead(200);
+  res.end("ok");
+}
+function handleStatic(u, res) {
+  const rel = u.replace(/^\\/+/, "") || "dist/index.html";
+  const full = path.join(process.cwd(), rel);
+  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+    res.writeHead(404);
+    res.end("nf");
+    return;
+  }
+  const ct = full.endsWith(".css") ? "text/css" : full.endsWith(".js") ? "application/javascript" : "text/html";
+  res.writeHead(200, { "Content-Type": ct });
+  res.end(fs.readFileSync(full));
+}
+http.createServer((req, res) => {
+  const u = (req.url || "/").split("?")[0];
+  if (u === "/health") return handleHealth(res);
+  if (req.method === "POST" && u === "/seed") return handleSeed(res);
+  if (u === "/status") return handleStatus(res);
+  return handleStatic(u, res);
+}).listen(${port}, "127.0.0.1");
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "e2e/global-setup.mjs"),
+        `import { sendSeed } from "seed-client";
+export default async function globalSetup() {
+  await sendSeed("http://127.0.0.1:${port}/seed");
+}
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  globalSetup: "./e2e/global-setup.mjs",
+  webServer: {
+    command: "node server/app.mjs",
+    url: "http://127.0.0.1:${port}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(appDir, "e2e/suite.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("seed-status", async ({ request }) => {
+  const res = await request.get("/status");
+  expect(await res.text()).toBe("seeded-v1");
+});
+test("unmapped-theme-css", async ({ page }) => {
+  await page.goto("/theme-page.html");
+  await expect(page.locator("#r")).toHaveText("theme");
+});
+test("manifest-endswith-index", async ({ page }) => {
+  await page.goto("/dist/index.html");
+  await expect(page.locator("#r")).toHaveText("root");
+});
+test("ambiguous-inline-html", async ({ page }) => {
+  await page.goto("/dist/ambig.html");
+  await expect(page.locator("#r")).toHaveText("ambig");
+});
+`,
+      );
+      commitAll(appDir, "init f569 suite");
+
+      const rec = runAction(appDir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `f569 record failed:\n${rec.stdout}\n${rec.stderr}`);
+      const graph = new JsonGraphStore().load(NodePath.join(appDir, ".sfci/graph.json"));
+      assert.ok(graph);
+      const byName = new Map(graph.tests.map((t) => [t.name, t]));
+
+      // Finding 9: globalSetup POST /seed via third-party node_modules helper MUST attach server/seed-logic.mjs!
+      const tSeed = byName.get("seed-status");
+      assert.ok(tSeed);
+      assert.ok(
+        tSeed.modules.includes("server/seed-logic.mjs"),
+        `globalSetup third-party POST /seed must record server/seed-logic.mjs, got ${JSON.stringify(tSeed.modules)}`,
+      );
+
+      // Finding 5: unmapped dist/assets/theme.css MUST fail open (missing-sourcemap), NOT be discharged by src/base.css!
+      const tTheme = byName.get("unmapped-theme-css");
+      assert.ok(tTheme);
+      assert.equal(tTheme.unskippable, true, "unmapped built theme.css must fail open");
+      assert.equal(tTheme.unskippableReason, "missing-sourcemap");
+
+      // Finding 6a: dist/index.html must NOT match admin/index.html via endsWith -> fail open!
+      const tIdx = byName.get("manifest-endswith-index");
+      assert.ok(tIdx);
+      assert.equal(tIdx.unskippable, true, "dist/index.html must not match admin/index.html");
+      assert.equal(tIdx.unskippableReason, "missing-sourcemap");
+      assert.equal(tIdx.assets.includes("admin/index.html"), false);
+
+      // Finding 6b: dist/ambig.html must see inline <script type="module"> in alt.html -> ambiguous -> fail open!
+      const tAmbig = byName.get("ambiguous-inline-html");
+      assert.ok(tAmbig);
+      assert.equal(
+        tAmbig.unskippable,
+        true,
+        `ambiguous inline module HTML must fail open, got assets=${JSON.stringify(tAmbig.assets)}`,
+      );
+      assert.equal(tAmbig.unskippableReason, "missing-sourcemap");
+    } finally {
+      NodeFS.rmSync(appDir, { recursive: true, force: true });
     }
   });
 });

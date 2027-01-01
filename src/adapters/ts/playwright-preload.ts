@@ -109,8 +109,38 @@ export interface ParsedNetworkUrl {
   scheme: string;
   host: string;
   port: number;
+  origin: string;
   pathname: string;
   searchParams: URLSearchParams;
+}
+
+/**
+ * Strip query strings, hash fragments, and URL credentials from a browser URL
+ * before recording or persisting it in worker shards/spans (`origin + pathname`
+ * for network URLs; path-only for `file://`).
+ */
+export function sanitizeBrowserUrl(url: string): string {
+  if (!url) return url;
+  if (url.startsWith("data:") || url.startsWith("blob:")) return url;
+  try {
+    const parsed = new URL(url);
+    const scheme = parsed.protocol.toLowerCase();
+    if (scheme === "http:" || scheme === "https:" || scheme === "ws:" || scheme === "wss:") {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+    if (scheme === "file:") {
+      return `file://${parsed.pathname}`;
+    }
+  } catch {
+    // fallback below
+  }
+  return url.split(/[?#]/)[0] ?? url;
+}
+
+function sanitizeSourceMapRef(ref: string | undefined): string | undefined {
+  if (!ref || ref.startsWith("data:")) return ref;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(ref)) return sanitizeBrowserUrl(ref);
+  return ref.split(/[?#]/)[0] ?? ref;
 }
 
 export function isLoopbackHost(host: string | undefined | null): boolean {
@@ -144,7 +174,14 @@ export function parseNetworkUrl(url: string | undefined | null): ParsedNetworkUr
       ? 443
       : 80;
   if (!Number.isFinite(port) || port <= 0) return undefined;
-  return { scheme, host, port, pathname: parsed.pathname, searchParams: parsed.searchParams };
+  return {
+    scheme,
+    host,
+    port,
+    origin: parsed.origin,
+    pathname: parsed.pathname,
+    searchParams: parsed.searchParams,
+  };
 }
 
 /**
@@ -568,13 +605,14 @@ function rawLoopbackGetText(urlStr: string, timeoutMs = 2000): Promise<string | 
       done = true;
       resolve(val);
     };
+    const internalNonce = process.env["SFCI_INTERNAL_NONCE"];
     const req = reqFn(
       {
         hostname: url.hostname === "localhost" ? "127.0.0.1" : url.hostname,
         port: parsed.port,
         path: `${url.pathname}${url.search}`,
         method: "GET",
-        headers: { "X-SFCI-Internal": "1" },
+        ...(internalNonce ? { headers: { "X-SFCI-Internal": internalNonce } } : {}),
         timeout: timeoutMs,
       },
       (res) => {
@@ -763,7 +801,7 @@ async function discoverCdpWsUrl(options: {
         if (found) return found;
       }
     }
-    if (options.preFiles) {
+    if (options.preFiles && (!options.launchTag || !NodeFS.existsSync("/proc"))) {
       const curFiles = snapshotDevToolsActivePortFiles(options.readdirSync);
       for (const cand of curFiles) {
         if (options.preFiles.has(cand)) continue;
@@ -840,6 +878,7 @@ export interface PlaywrightWorkerShard {
   moduleImportGraph?: Record<string, string[]> | undefined;
   projectDependencies?: Record<string, string[]> | undefined;
   projectStorageStates?: Record<string, string[]> | undefined;
+  viteDevOrigins?: string[] | undefined;
   globalSetup?: string | undefined;
 }
 
@@ -854,6 +893,8 @@ export interface CdpOwner {
   markActiveUnskippable(reason: UnskippableReason, token?: string): void;
   recordFileAsset(rawPath: string, token?: string): void;
   recordNetworkWebUrl?(url: string, token?: string): void;
+  recordViteDevOrigin?(origin: string): void;
+  isViteDevOrigin?(origin: string): boolean;
   recordContactedServer(host: string, port: number): void;
   recordClientRequest(
     testToken: string,
@@ -914,12 +955,26 @@ export function isViteDevInternalPath(pathname: string): boolean {
   return false;
 }
 
-function isLocalUserScriptUrl(url: string): boolean {
+export function isViteClientScriptCode(code: string): boolean {
+  return (
+    code.includes("createHotContext") &&
+    (code.includes("updateStyle") ||
+      code.includes("@vite/env") ||
+      code.includes("vite:beforeUpdate") ||
+      code.includes("__vite__"))
+  );
+}
+
+function isLocalUserScriptUrl(
+  url: string,
+  isProvenViteOrigin: (origin: string) => boolean,
+  hasSourceMap: boolean,
+): boolean {
   if (!url || url === "about:blank") return false;
   if (url.startsWith("file://")) return true;
   const p = parseNetworkUrl(url);
   if (!p || !isLoopbackHost(p.host)) return false;
-  if (isViteDevInternalPath(p.pathname)) {
+  if (!hasSourceMap && isProvenViteOrigin(p.origin) && isViteDevInternalPath(p.pathname)) {
     return false;
   }
   return true;
@@ -1102,6 +1157,7 @@ export class RawCdpClient {
   >();
   private readonly sessions = new Map<string, SessionInfo>();
   private readonly pendingSetups = new Set<Promise<void>>();
+  private readonly pendingViteProbes = new Set<Promise<void>>();
   private flushChain: Promise<void> = Promise.resolve();
   private readonly scriptUrls = new Map<string, string>();
   private readonly scriptSourcemaps = new Map<string, string>();
@@ -1251,12 +1307,35 @@ export class RawCdpClient {
         const key = `${sid}\0${scriptId}`;
         if (url) this.scriptUrls.set(key, url);
         if (smap) this.scriptSourcemaps.set(key, smap);
+        const cleanUrl = url ? sanitizeBrowserUrl(url) : "";
+        const parsedScript = parseNetworkUrl(url);
+        if (
+          parsedScript &&
+          isLoopbackHost(parsedScript.host) &&
+          parsedScript.pathname === "/@vite/client" &&
+          !this.owner.isViteDevOrigin?.(parsedScript.origin)
+        ) {
+          const probe = this.probeViteClientScript(sid, scriptId, parsedScript.origin).finally(
+            () => {
+              this.pendingViteProbes.delete(probe);
+            },
+          );
+          this.pendingViteProbes.add(probe);
+        }
         const sess = this.sessions.get(sid);
-        if (sess && isLocalUserScriptUrl(url) && !(this.documentUrls.has(url) && !smap)) {
+        if (
+          sess &&
+          isLocalUserScriptUrl(
+            url,
+            (origin) => this.owner.isViteDevOrigin?.(origin) === true,
+            Boolean(smap),
+          ) &&
+          !(this.documentUrls.has(cleanUrl) && !smap)
+        ) {
           sess.sawLocalScript = true;
           if (
             (sess.type === "worker" || sess.type === "shared_worker") &&
-            !this.owner.hasScriptSource(url)
+            !this.owner.hasScriptSource(cleanUrl)
           ) {
             void this.fetchAndCacheScriptSource(sid, scriptId, url, smap || undefined);
           }
@@ -1472,18 +1551,23 @@ export class RawCdpClient {
     const mime = (typeof resp["mimeType"] === "string" ? resp["mimeType"] : "").toLowerCase();
     const isDoc = resType === "Document" || mime.startsWith("text/html");
     const isCss = resType === "Stylesheet" || mime.startsWith("text/css");
-    if (url && isDoc) {
-      this.documentUrls.add(url);
+    const cleanUrl = url ? sanitizeBrowserUrl(url) : "";
+    if (cleanUrl && isDoc) {
+      this.documentUrls.add(cleanUrl);
     }
-    if (url && status >= 200 && status < 400 && (isDoc || isCss)) {
+    if (cleanUrl && status >= 200 && status < 400 && (isDoc || isCss)) {
       const parsed = parseNetworkUrl(url);
+      const isProvenViteInternal =
+        parsed !== undefined &&
+        this.owner.isViteDevOrigin?.(parsed.origin) === true &&
+        isViteDevInternalPath(parsed.pathname);
       if (
         parsed &&
         isLoopbackHost(parsed.host) &&
         !this.owner.isInternalPort(parsed.port) &&
-        !isViteDevInternalPath(parsed.pathname)
+        !isProvenViteInternal
       ) {
-        this.owner.recordNetworkWebUrl?.(url);
+        this.owner.recordNetworkWebUrl?.(cleanUrl);
       }
     }
   }
@@ -1519,17 +1603,40 @@ export class RawCdpClient {
     return false;
   }
 
+  private async probeViteClientScript(
+    sid: string,
+    scriptId: string,
+    origin: string,
+  ): Promise<void> {
+    const srcRes = await this.tryRpc("Debugger.getScriptSource", { scriptId }, sid, 2_000);
+    const code =
+      srcRes && typeof srcRes["scriptSource"] === "string" ? srcRes["scriptSource"] : undefined;
+    if (code && isViteClientScriptCode(code)) {
+      this.owner.recordViteDevOrigin?.(origin);
+    }
+  }
+
   private async fetchAndCacheScriptSource(
     sid: string,
     scriptId: string,
     url: string,
     smap: string | undefined,
   ): Promise<void> {
-    if (this.owner.hasScriptSource(url)) return;
+    const cleanUrl = sanitizeBrowserUrl(url);
+    if (this.owner.hasScriptSource(cleanUrl)) return;
     const srcRes = await this.tryRpc("Debugger.getScriptSource", { scriptId }, sid, 3_000);
     const code =
       srcRes && typeof srcRes["scriptSource"] === "string" ? srcRes["scriptSource"] : undefined;
     if (code === undefined) return;
+    const parsedScript = parseNetworkUrl(url);
+    if (
+      parsedScript &&
+      isLoopbackHost(parsedScript.host) &&
+      parsedScript.pathname === "/@vite/client" &&
+      isViteClientScriptCode(code)
+    ) {
+      this.owner.recordViteDevOrigin?.(parsedScript.origin);
+    }
     const mapRef = smap || extractSourceMappingUrl(code);
     let mapText: string | undefined;
     if (mapRef && !mapRef.startsWith("data:") && !url.startsWith("file://")) {
@@ -1546,7 +1653,7 @@ export class RawCdpClient {
         // ignore unresolvable map URL; runner falls back to disk or missing-sourcemap
       }
     }
-    this.owner.recordScriptSource(url, code, mapRef, mapText);
+    this.owner.recordScriptSource(cleanUrl, code, sanitizeSourceMapRef(mapRef), mapText);
   }
 
   async setActiveTokenOnPages(token: string | undefined): Promise<void> {
@@ -1587,6 +1694,9 @@ export class RawCdpClient {
     if (excludeSid === undefined && this.pendingSetups.size > 0) {
       await Promise.allSettled([...this.pendingSetups]);
     }
+    if (excludeSid === undefined && this.pendingViteProbes.size > 0) {
+      await Promise.allSettled([...this.pendingViteProbes]);
+    }
     const targets: Array<{ sid: string; info: SessionInfo }> = [];
     for (const [sid, info] of this.sessions.entries()) {
       if (excludeSid !== undefined && sid === excludeSid) continue;
@@ -1626,11 +1736,13 @@ export class RawCdpClient {
         const url =
           (typeof script["url"] === "string" && script["url"]) || this.scriptUrls.get(key) || "";
         if (!url) continue;
+        const cleanUrl = sanitizeBrowserUrl(url);
         const smap = this.scriptSourcemaps.get(key);
+        const cleanSmap = sanitizeSourceMapRef(smap);
         // Inline <script> blocks inside HTML documents are produced by the already-traced
         // server route/template (or file:// HTML asset), not standalone JS bundles.
-        if (this.documentUrls.has(url) && !smap) continue;
-        if (smap) sourcemaps.set(url, smap);
+        if (this.documentUrls.has(cleanUrl) && !smap) continue;
+        if (cleanSmap) sourcemaps.set(cleanUrl, cleanSmap);
 
         const funcs = Array.isArray(script["functions"]) ? script["functions"] : [];
         const rawEntries: V8ExecutedFunctionEntry[] = [];
@@ -1655,9 +1767,9 @@ export class RawCdpClient {
         }
         const executedFuncs = flattenV8ExecutedRanges(rawEntries);
         if (executedFuncs.length > 0) {
-          const list = mergedScripts.get(url);
+          const list = mergedScripts.get(cleanUrl);
           if (list) list.push(...executedFuncs);
-          else mergedScripts.set(url, executedFuncs);
+          else mergedScripts.set(cleanUrl, executedFuncs);
 
           const isLocalScript =
             url.startsWith("file://") ||
@@ -1668,10 +1780,10 @@ export class RawCdpClient {
           if (
             isLocalScript &&
             scriptId &&
-            !this.owner.hasScriptSource(url) &&
-            !queuedUrls.has(url)
+            !this.owner.hasScriptSource(cleanUrl) &&
+            !queuedUrls.has(cleanUrl)
           ) {
-            queuedUrls.add(url);
+            queuedUrls.add(cleanUrl);
             pendingSourceFetches.push({ sid, scriptId, url, smap });
           }
         }
@@ -1810,6 +1922,7 @@ export class PlaywrightBrowserTracer implements CdpOwner {
   private readonly clientRequests: ClientRequestRecord[] = [];
   private readonly contactedServers = new Map<string, { host: string; port: number }>();
   private readonly scriptSources = new Map<string, CapturedScriptSource>();
+  private readonly viteDevOrigins = new Set<string>();
   private readonly internalPorts = new Set<number>();
 
   private readonly cdpClients: RawCdpClient[] = [];
@@ -1984,8 +2097,37 @@ export class PlaywrightBrowserTracer implements CdpOwner {
   }
 
   recordNetworkWebUrl(url: string, token?: string): void {
-    if (!url) return;
-    this.bucket(token).webUrls.add(url);
+    const clean = sanitizeBrowserUrl(url);
+    if (!clean) return;
+    this.bucket(token).webUrls.add(clean);
+  }
+
+  recordViteDevOrigin(origin: string): void {
+    if (!origin) return;
+    this.viteDevOrigins.add(origin);
+  }
+
+  isViteDevOrigin(origin: string): boolean {
+    return this.viteDevOrigins.has(origin);
+  }
+
+  /**
+   * True ONLY for Playwright's own `webServer` readiness poller (`GET`/`HEAD`
+   * called from `isURLAvailable`/`httpStatusCode`/`webServerPlugin` inside
+   * `node_modules/playwright(-core)/` with no repo frame on the stack).
+   * Never exempts mutating requests (`POST`/`PUT`/`DELETE`) or third-party
+   * `globalSetup` HTTP clients.
+   */
+  isPlaywrightWebServerReadinessProbe(method: string): boolean {
+    const upper = method.toUpperCase();
+    if (upper !== "GET" && upper !== "HEAD") return false;
+    if (this.mapper.callerIsRepoCode()) return false;
+    const stack = new Error().stack ?? "";
+    const hasPlaywrightPkg = /[\\/]node_modules[\\/]playwright(?:-core)?[\\/]/.test(stack);
+    const hasReadinessFrame =
+      /(?:^|\s)at\s+(?:async\s+)?(?:isURLAvailable|httpStatusCode)\b/.test(stack) ||
+      /webServerPlugin\b/.test(stack);
+    return hasPlaywrightPkg && hasReadinessFrame;
   }
 
   recordDirRead(rel: string, token?: string): void {
@@ -2039,18 +2181,21 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     sourcemaps: Map<string, string>,
   ): void {
     const b = this.bucket(token);
-    for (const [url, funcs] of scripts.entries()) {
+    for (const [rawUrl, funcs] of scripts.entries()) {
+      const url = sanitizeBrowserUrl(rawUrl);
       const existing = b.scripts.get(url);
       if (existing) existing.push(...funcs);
       else b.scripts.set(url, [...funcs]);
     }
-    for (const [url, smap] of sourcemaps.entries()) {
-      b.scriptSourcemaps.set(url, smap);
+    for (const [rawUrl, rawSmap] of sourcemaps.entries()) {
+      const url = sanitizeBrowserUrl(rawUrl);
+      const smap = sanitizeSourceMapRef(rawSmap);
+      if (smap) b.scriptSourcemaps.set(url, smap);
     }
   }
 
   hasScriptSource(url: string): boolean {
-    return this.scriptSources.has(url);
+    return this.scriptSources.has(sanitizeBrowserUrl(url));
   }
 
   recordScriptSource(
@@ -2059,10 +2204,12 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     sourceMapUrl?: string,
     sourceMapText?: string,
   ): void {
-    if (this.scriptSources.has(url)) return;
-    this.scriptSources.set(url, {
+    const cleanUrl = sanitizeBrowserUrl(url);
+    if (this.scriptSources.has(cleanUrl)) return;
+    const cleanMapUrl = sanitizeSourceMapRef(sourceMapUrl);
+    this.scriptSources.set(cleanUrl, {
       code,
-      ...(sourceMapUrl !== undefined ? { sourceMapUrl } : {}),
+      ...(cleanMapUrl !== undefined ? { sourceMapUrl: cleanMapUrl } : {}),
       ...(sourceMapText !== undefined ? { sourceMapText } : {}),
     });
   }
@@ -3109,11 +3256,15 @@ export class PlaywrightBrowserTracer implements CdpOwner {
           return origFetch(input, init);
         }
         const token = tracer.getActiveToken();
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : "GET")
+        ).toUpperCase();
         if (
           tracer.isInternalPort(parsed.port) ||
           parsed.pathname === SFCI_FLUSH_PATH ||
           !token ||
-          (token === "__suite_setup__:globalSetup" && !tracer.mapper.callerIsRepoCode())
+          (token === "__suite_setup__:globalSetup" &&
+            tracer.isPlaywrightWebServerReadinessProbe(method))
         ) {
           return origFetch(input, init);
         }
@@ -3189,16 +3340,29 @@ export class PlaywrightBrowserTracer implements CdpOwner {
             return orig(...args);
           }
           const token = tracer.getActiveToken();
+          const optsIdx = typeof first === "string" || first instanceof URL ? 1 : 0;
+          const rawOpts = args[optsIdx];
+          const method =
+            fnName === "get"
+              ? "GET"
+              : (
+                  (isRecord(rawOpts) && typeof rawOpts["method"] === "string"
+                    ? rawOpts["method"]
+                    : undefined) ??
+                  (isRecord(first) && typeof first["method"] === "string"
+                    ? first["method"]
+                    : undefined) ??
+                  "GET"
+                ).toUpperCase();
           if (
             tracer.isInternalPort(port) ||
             pathname === SFCI_FLUSH_PATH ||
             !token ||
-            (token === "__suite_setup__:globalSetup" && !tracer.mapper.callerIsRepoCode())
+            (token === "__suite_setup__:globalSetup" &&
+              tracer.isPlaywrightWebServerReadinessProbe(method))
           ) {
             return orig(...args);
           }
-          const optsIdx = typeof first === "string" || first instanceof URL ? 1 : 0;
-          const rawOpts = args[optsIdx];
           const optsObj: Record<string, unknown> = isRecord(rawOpts) ? { ...rawOpts } : {};
           const hdrs = normalizeHeaderEntries(optsObj["headers"]);
           const hasRid = Object.keys(hdrs).some((k) => k.toLowerCase() === SFCI_REQ_ID_HEADER);
@@ -3259,15 +3423,20 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     const serializedBuckets: Record<string, SerializedBrowserBucket> = {};
     for (const [token, b] of this.buckets.entries()) {
       const scripts: Record<string, V8ExecutedFunctionEntry[]> = {};
-      for (const [url, entries] of b.scripts.entries()) {
-        scripts[url] = entries;
+      for (const [rawUrl, entries] of b.scripts.entries()) {
+        const url = sanitizeBrowserUrl(rawUrl);
+        const existing = scripts[url];
+        if (existing) existing.push(...entries);
+        else scripts[url] = [...entries];
       }
       const scriptSourcemaps: Record<string, string> = {};
-      for (const [url, sm] of b.scriptSourcemaps.entries()) {
-        scriptSourcemaps[url] = sm;
+      for (const [rawUrl, rawSm] of b.scriptSourcemaps.entries()) {
+        const url = sanitizeBrowserUrl(rawUrl);
+        const sm = sanitizeSourceMapRef(rawSm);
+        if (sm) scriptSourcemaps[url] = sm;
       }
       const nodeMods = [...b.nodeModules].sort();
-      const webUrls = [...b.webUrls].sort();
+      const webUrls = [...new Set([...b.webUrls].map(sanitizeBrowserUrl))].sort();
       serializedBuckets[token] = {
         scripts,
         scriptSourcemaps,
@@ -3285,13 +3454,22 @@ export class PlaywrightBrowserTracer implements CdpOwner {
       };
     }
     const scriptSourcesObj: Record<string, CapturedScriptSource> = {};
-    for (const [url, src] of this.scriptSources.entries()) {
-      scriptSourcesObj[url] = src;
+    for (const [rawUrl, src] of this.scriptSources.entries()) {
+      const url = sanitizeBrowserUrl(rawUrl);
+      if (!scriptSourcesObj[url]) {
+        const cleanMapUrl = sanitizeSourceMapRef(src.sourceMapUrl);
+        scriptSourcesObj[url] = {
+          code: src.code,
+          ...(cleanMapUrl !== undefined ? { sourceMapUrl: cleanMapUrl } : {}),
+          ...(src.sourceMapText !== undefined ? { sourceMapText: src.sourceMapText } : {}),
+        };
+      }
     }
     const moduleImportGraphObj: Record<string, string[]> = {};
     for (const [parent, children] of this.moduleImportGraph.entries()) {
       if (children.size > 0) moduleImportGraphObj[parent] = [...children].sort();
     }
+    const viteDevOrigins = [...this.viteDevOrigins].sort();
     return {
       pid: process.pid,
       role: this.role,
@@ -3310,6 +3488,7 @@ export class PlaywrightBrowserTracer implements CdpOwner {
       ...(Object.keys(this.projectStorageStates).length > 0
         ? { projectStorageStates: this.projectStorageStates }
         : {}),
+      ...(viteDevOrigins.length > 0 ? { viteDevOrigins } : {}),
       ...(this.globalSetupPath !== undefined ? { globalSetup: this.globalSetupPath } : {}),
     };
   }
@@ -3379,6 +3558,7 @@ function rewriteChildEnvForKind(
     else delete next["NODE_OPTIONS"];
     delete next["SFCI_PW_SHARD_DIR"];
     delete next["SFCI_PW_ROLE"];
+    delete next["SFCI_INTERNAL_NONCE"];
     return next;
   }
   // webServer / user backend server process: swap to node-server-preload.ts
@@ -3414,6 +3594,9 @@ if (
   Reflect.get(globalThis, PW_INSTALLED_KEY) !== true
 ) {
   Reflect.set(globalThis, PW_INSTALLED_KEY, true);
+  if (!process.env["SFCI_INTERNAL_NONCE"]) {
+    process.env["SFCI_INTERNAL_NONCE"] = NodeCrypto.randomBytes(24).toString("hex");
+  }
 
   const cjsRequire = NodeModule.createRequire(import.meta.url);
   const thisFile = NodeURL.fileURLToPath(import.meta.url);

@@ -32,8 +32,6 @@ export const UNHOOKED_DB_PATH_RE =
 
 const IGNORED_NODE_ENV_KEYS = new Set([
   "NODE_TEST_CONTEXT",
-  "NODE_OPTIONS",
-  "NODE_CLUSTER_SCHED_POLICY",
   "NODE_COMPILE_CACHE",
   "NODE_COMPILE_CACHE_PORTABLE",
   "UV_USE_IO_URING",
@@ -44,6 +42,13 @@ const IGNORED_NODE_ENV_KEYS = new Set([
   "WATCH_REPORT_DEPENDENCIES",
   "NODE_V8_COVERAGE",
 ]);
+
+/**
+ * Node runtime env keys whose internal non-repo reads (by Node/Playwright)
+ * are ignored in `onEnvRead`, while direct repo reads MUST still be recorded
+ * in `envKeys` and ambient values MUST remain in `SecretEnvProvenance`.
+ */
+export const NODE_INTERNAL_ONLY_ENV_KEYS = new Set(["NODE_OPTIONS", "NODE_CLUSTER_SCHED_POLICY"]);
 
 const AMBIENT_NOISE_EXACT = new Set(ambientNoise.exact);
 
@@ -95,7 +100,7 @@ export function isIgnoredNodeEnvKey(prop: string): boolean {
   return IGNORED_NODE_ENV_KEYS.has(prop);
 }
 
-function isAmbientNoiseKey(key: string): boolean {
+export function isAmbientNoiseKey(key: string): boolean {
   if (key === "SFCI_HMAC_KEY") return false;
   if (key.startsWith("SFCI_TRACE_") || key.startsWith("SFCI_INPUT_")) return true;
   if (IGNORED_NODE_ENV_KEYS.has(key) || AMBIENT_NOISE_EXACT.has(key)) return true;
@@ -222,7 +227,7 @@ export interface RepoPathMapper {
   isDirectTrackedTestOrFixtureWriter: (extraSkipFragments?: readonly string[]) => boolean;
 }
 
-function extractFramePath(line: string): string | undefined {
+export function extractFramePath(line: string): string | undefined {
   const trimmed = line.trim();
   const evalMatch = /\(eval at [^(]*\((.+?):\d+:\d+\)/.exec(trimmed);
   if (evalMatch?.[1]) return evalMatch[1];
@@ -608,6 +613,7 @@ export interface NodeIoHookSink {
   onEnvWrite?: ((key: string, value: string) => void) | undefined;
   onEnvDelete?: ((key: string) => void) | undefined;
   onFullEnvRead: () => void;
+  isRequestContextActive?: (() => boolean) | undefined;
 }
 
 export function installNodeFsHooks(
@@ -835,16 +841,48 @@ export function installNodeFsHooks(
   }
 }
 
-const ESBUILD_BINARY_RE =
-  /(?:^|\/)node_modules\/(?:@esbuild\/[^/]+\/|esbuild\/).*\/esbuild(?:\.exe)?$/;
+const ESBUILD_REAL_BINARY_RE =
+  /(?:^|\/)node_modules\/(?:@esbuild\/[^/]+\/|esbuild\/)(?:.+\/)?esbuild(?:\.exe)?$/;
 const ESBUILD_CALLER_RE = /(?:^|\/)node_modules\/esbuild\//;
+const VITE_PKG_REALPATH_RE = /(?:^|\/)node_modules\/vite\//;
 
-function isDirectEsbuildDaemonSpawn(fnName: string, args: readonly unknown[]): boolean {
-  if (fnName !== "spawn" && fnName !== "execFile" && fnName !== "execFileSync") return false;
-  const cmd = typeof args[0] === "string" ? args[0].replaceAll("\\", "/") : "";
-  if (!ESBUILD_BINARY_RE.test(cmd)) return false;
+/**
+ * Only exempt Vite's long-lived `esbuild --service=...` transform daemon
+ * startup when:
+ * (a) NO repo frame is anywhere on the call stack AND no active request/app ALS
+ *     context is running,
+ * (b) the executable's resolved realpath exists inside `node_modules/`
+ *     (`esbuild` / `@esbuild/*`) outside repo source, AND
+ * (c) spawn args include `--service=`.
+ * Never exempts repo-initiated `esbuild.build()` calls or spoofed paths.
+ */
+function isViteEsbuildServiceSpawn(
+  fnName: string,
+  args: readonly unknown[],
+  mapper: RepoPathMapper,
+  sink: NodeIoHookSink,
+  rawFs: RawFsSnapshot,
+): boolean {
+  if (fnName !== "spawn" && fnName !== "execFile") return false;
+  if (sink.isRequestContextActive?.() === true) return false;
+  const cmd = typeof args[0] === "string" ? args[0] : "";
+  if (!cmd) return false;
+  const argv = Array.isArray(args[1]) ? args[1] : [];
+  const hasServiceFlag = argv.some((a) => typeof a === "string" && a.startsWith("--service="));
+  if (!hasServiceFlag) return false;
+
+  const cmdAbs = NodePath.resolve(cmd);
+  if (!rawFs.existsSync(cmdAbs)) return false;
+  const realCmd = mapper.realpathOrSelf(cmdAbs).replaceAll("\\", "/");
+  if (!ESBUILD_REAL_BINARY_RE.test(realCmd)) return false;
+  if (mapper.toRepoRel(realCmd) !== undefined) return false;
+
   const stack = new Error().stack ?? "";
-  for (const line of stack.split("\n").slice(2, 20)) {
+  let firstUserFrameChecked = false;
+  let firstFrameIsEsbuild = false;
+  let sawViteFrame = false;
+
+  for (const line of stack.split("\n").slice(2)) {
     if (
       line.includes("node-io-hooks.ts") ||
       line.includes("node-server-preload.ts") ||
@@ -856,8 +894,32 @@ function isDirectEsbuildDaemonSpawn(fnName: string, args: readonly unknown[]): b
       continue;
     }
     const framePath = extractFramePath(line);
-    if (!framePath) return false;
-    return ESBUILD_CALLER_RE.test(framePath.replaceAll("\\", "/"));
+    if (!framePath) continue;
+    if (framePath.startsWith("node:") || framePath.startsWith("internal/")) continue;
+    const absFrame = mapper.toAbsolutePath(framePath);
+    if (!absFrame) continue;
+    const realFrame = mapper.realpathOrSelf(absFrame);
+    // (a) Any repo frame anywhere on the call stack disqualifies the exemption!
+    const relRepo = mapper.relInsideRepo(realFrame);
+    if (relRepo !== undefined && relRepo !== ".") return false;
+
+    const normFrame = realFrame.replaceAll("\\", "/");
+    if (!firstUserFrameChecked) {
+      firstUserFrameChecked = true;
+      firstFrameIsEsbuild = ESBUILD_CALLER_RE.test(normFrame);
+      if (!firstFrameIsEsbuild) return false;
+    }
+    if (VITE_PKG_REALPATH_RE.test(normFrame)) {
+      sawViteFrame = true;
+    }
+  }
+
+  if (!firstFrameIsEsbuild) return false;
+  if (sawViteFrame) return true;
+  const entryScript = process.argv[1];
+  if (entryScript) {
+    const realEntry = mapper.realpathOrSelf(NodePath.resolve(entryScript)).replaceAll("\\", "/");
+    if (VITE_PKG_REALPATH_RE.test(realEntry)) return true;
   }
   return false;
 }
@@ -866,6 +928,7 @@ export function installProcessAndWorkerHooks(
   sink: NodeIoHookSink,
   mapper: RepoPathMapper,
   cjsRequire: NodeRequire,
+  rawFs: RawFsSnapshot = captureRawFs(),
 ): void {
   const mutableChildProcess: unknown = cjsRequire("node:child_process");
   const mutableWorkerThreads: unknown = cjsRequire("node:worker_threads");
@@ -885,14 +948,14 @@ export function installProcessAndWorkerHooks(
         fnName,
         (orig) =>
           (...args) => {
-            if (!isDirectEsbuildDaemonSpawn(fnName, args)) {
+            if (!isViteEsbuildServiceSpawn(fnName, args, mapper, sink, rawFs)) {
               sink.onSubprocess();
             }
             return orig(...args);
           },
         (patched, origTarget) => {
           wrapCustomPromisify(patched, origTarget, (origCustom, args) => {
-            if (!isDirectEsbuildDaemonSpawn(fnName, args)) {
+            if (!isViteEsbuildServiceSpawn(fnName, args, mapper, sink, rawFs)) {
               sink.onSubprocess();
             }
             return origCustom(...args);

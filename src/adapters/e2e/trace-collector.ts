@@ -586,6 +586,67 @@ function absorbScrubbed(col: TraceCollection, original: TraceSpan, scrubbedSpan:
 }
 
 /**
+ * Scrub a batch of in-memory TraceSpans (for example generated browser or
+ * setup spans in `cli.ts finalize-e2e` and `playwright-runner.ts`) through
+ * the exact same secret-redaction and taint-attribution pipeline used by
+ * `NdjsonTraceCollector.load`.
+ */
+export function scrubTraceSpans(
+  spans: readonly TraceSpan[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): {
+  spans: TraceSpan[];
+  scrubbed: boolean;
+  scrubbedServerIds: string[];
+  scrubbedTestTokens: string[];
+  scrubbedUnattributed: boolean;
+} {
+  const col = emptyCollection();
+  const needles = collectSecretNeedles(env);
+  for (const span of spans) {
+    const cloned = parseTraceValue(JSON.parse(JSON.stringify(span)));
+    const source = cloned ?? span;
+    const scrubbed = scrubTraceSpan(source, needles);
+    if (scrubbed.changed) absorbScrubbed(col, source, scrubbed.span);
+    col.spans.push(scrubbed.span);
+  }
+  const finalized = finalizeCollection(col);
+  return {
+    spans: finalized.spans,
+    scrubbed: finalized.scrubbed,
+    scrubbedServerIds: finalized.scrubbedServerIds,
+    scrubbedTestTokens: finalized.scrubbedTestTokens,
+    scrubbedUnattributed: finalized.scrubbedUnattributed,
+  };
+}
+
+/**
+ * Scrub additional in-memory spans and fold their spans and redaction taints
+ * directly into an existing `TraceCollection` before `applyTraceCollectionTaints`.
+ */
+export function absorbAdditionalSpansIntoCollection(
+  collection: TraceCollection,
+  extraSpans: readonly TraceSpan[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): TraceSpan[] {
+  const res = scrubTraceSpans(extraSpans, env);
+  collection.spans.push(...res.spans);
+  if (res.scrubbed) {
+    collection.scrubbed = true;
+    collection.scrubbedServerIds = sortUnique([
+      ...collection.scrubbedServerIds,
+      ...res.scrubbedServerIds,
+    ]);
+    collection.scrubbedTestTokens = sortUnique([
+      ...collection.scrubbedTestTokens,
+      ...res.scrubbedTestTokens,
+    ]);
+    if (res.scrubbedUnattributed) collection.scrubbedUnattributed = true;
+  }
+  return res.spans;
+}
+
+/**
  * Reads PID-scoped `*.ndjson` / `*.jsonl` TraceSpan files from a collector
  * directory (for example `12345.ndjson`, one file per instrumented server
  * process). Files are processed in name order and line order is preserved.

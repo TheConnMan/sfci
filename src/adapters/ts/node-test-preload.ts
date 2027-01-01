@@ -16,6 +16,7 @@ import {
   installEnvProxy,
   installNodeFsHooks,
   installProcessAndWorkerHooks,
+  NODE_INTERNAL_ONLY_ENV_KEYS,
   patchProtoMethod,
 } from "../shared/node-io-hooks.ts";
 
@@ -51,6 +52,7 @@ if (ioOutPath) {
       unskippable = true;
     },
     onEnvRead: (prop: string) => {
+      if (NODE_INTERNAL_ONLY_ENV_KEYS.has(prop) && !mapper.isDirectRepoCodeCaller()) return;
       if (isSecretEnvKey(prop)) unskippable = true;
       else envKeys.add(prop);
     },

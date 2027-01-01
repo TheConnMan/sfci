@@ -32,6 +32,7 @@ import pytest
 from .browser_tracer import (
     POLYGLOT_JS_EXTS,
     BrowserTracer,
+    get_spawned_cli_pids,
     hash_polyglot_files,
     merge_e2e_via_cli,
 )
@@ -157,6 +158,14 @@ def _xdist_shard_dir(base_path: Path) -> Path:
     return Path(f"{base_path}.shards")
 
 
+def _scrubbed_id_map(ids: list[str]) -> dict[str, str]:
+    """Map raw test IDs to the scrubbed form stored in the graph."""
+    uniq = sorted(set(ids))
+    probes = [{"id": i, "name": "", "unskippable": False} for i in uniq]
+    scrub_secret_values_in_graph({"tests": probes})
+    return {raw: str(probe["id"]) for raw, probe in zip(uniq, probes)}
+
+
 def _scrub_marker_test_ids(markers: dict[str, Any]) -> dict[str, Any]:
     """Redact secrets from test IDs in a strace marker map, matching the IDs scrubbed in the graph."""
     nids = sorted(set(markers["tests"].values()) | set(markers["testFixtures"]))
@@ -234,6 +243,7 @@ def merge_xdist_shards(
     merged_conftest_markers: list[str] = []
     merged_test_fixtures: dict[str, set[str]] = {}
     merged_exempt_addrs: set[tuple[str, int]] = set()
+    merged_cli_pids: set[str] = set()
 
     e2e_active = False
     all_client_requests: list[dict[str, Any]] = []
@@ -292,6 +302,10 @@ def merge_xdist_shards(
                     for pair in sm["exemptDriverAddrs"]:
                         if isinstance(pair, list) and len(pair) == 2:
                             merged_exempt_addrs.add((str(pair[0]), int(pair[1])))
+                if isinstance(sm.get("sfciCliPids"), list):
+                    for cpid in sm["sfciCliPids"]:
+                        if str(cpid).isdigit():
+                            merged_cli_pids.add(str(cpid))
 
     recorded_tests.sort(key=lambda t: str(t.get("id", "")))
 
@@ -337,9 +351,11 @@ def merge_xdist_shards(
                     if mt["id"] in mutator_by_id:
                         mt["mutatorEdges"] = mutator_by_id[mt["id"]]
                     if all_promoted_js_files:
-                        mod_set = set(mt.get("modules", ()))
+                        mod_set = set(mt.get("modules") or ())
                         mt["assets"] = [
-                            a for a in mt.get("assets", ()) if not (a in all_promoted_js_files and a in mod_set)
+                            a
+                            for a in mt.get("assets", ())
+                            if not (a in all_promoted_js_files and a in mod_set)
                         ]
                     mt["envKeys"] = [
                         k for k in mt.get("envKeys", ()) if not str(k).startswith("SFCI_TRACE_")
@@ -395,6 +411,9 @@ def merge_xdist_shards(
         }
         if merged_exempt_addrs:
             marker_payload["exemptDriverAddrs"] = [[h, p] for h, p in sorted(merged_exempt_addrs)]
+        merged_cli_pids.update(get_spawned_cli_pids())
+        if merged_cli_pids:
+            marker_payload["sfciCliPids"] = sorted(merged_cli_pids)
         marker_map_path.write_text(json.dumps(marker_payload), encoding="utf-8")
     safe_write_graph_json(record_path, graph)
     shutil.rmtree(shard_dir, ignore_errors=True)
@@ -808,16 +827,29 @@ class SfciPytestPlugin:
             self.collect_out.write_text(json.dumps(self._describe_items(session.items)), encoding="utf-8")
 
     def _describe_items(self, items: list[Any]) -> list[dict[str, str]]:
+        # Discovered IDs must use the graph form, where secret-bearing
+        # parameters are redacted, so selection can match recorded tests.
+        probes = [
+            {"id": self._canonical_id(it), "name": it.name, "unskippable": False} for it in items
+        ]
+        scrub_secret_values_in_graph({"tests": probes})
         return [
-            {"id": self._canonical_id(it), "file": self._rel_item_file(it), "name": it.name} for it in items
+            {
+                "id": str(probe["id"]),
+                "file": self._rel_item_file(it),
+                "name": str(probe["name"]),
+            }
+            for it, probe in zip(items, probes)
         ]
 
     def _keep_only(self, config: Any, items: list[Any], selected_ids: set[str]) -> None:
         """Deselect every collected item whose canonical ID is not selected."""
+        scrubbed = _scrubbed_id_map([self._canonical_id(it) for it in items]) if items else {}
         kept = []
         deselected = []
         for it in items:
-            (kept if self._canonical_id(it) in selected_ids else deselected).append(it)
+            cid = self._canonical_id(it)
+            (kept if cid in selected_ids or scrubbed.get(cid, cid) in selected_ids else deselected).append(it)
 
         self._stats["selectedTests"] = len(kept)
         self._stats["skippedTests"] = len(deselected)
@@ -872,8 +904,12 @@ class SfciPytestPlugin:
 
         # Apply optional canary audit (seeded deterministically so xdist workers agree)
         if self.canary_rate > 0:
+            scrubbed_ids = _scrubbed_id_map([self._canonical_id(it) for it in items]) if items else {}
             skipped_ids = sorted(
-                self._canonical_id(it) for it in items if self._canonical_id(it) not in selected_ids
+                cid
+                for it in items
+                if (cid := self._canonical_id(it)) not in selected_ids
+                and scrubbed_ids.get(cid, cid) not in selected_ids
             )
             if skipped_ids:
                 canary_n = min(len(skipped_ids), max(1, math.ceil(len(skipped_ids) * self.canary_rate)))
@@ -943,8 +979,11 @@ class SfciPytestPlugin:
                             {
                                 "unskippable": True,
                                 **(
-                                    {"unskippableReason": bucket.unskippable_reason}
-                                    if bucket.unskippable_reason
+                                    {
+                                        "unskippableReason": bucket.unskippable_reason
+                                        or frame.get("unskippable_reason")
+                                    }
+                                    if (bucket.unskippable_reason or frame.get("unskippable_reason"))
                                     else {}
                                 ),
                             }
@@ -1160,6 +1199,11 @@ class SfciPytestPlugin:
                         "envKeys": sorted(edges["env"]),
                         "dirReads": sorted(edges["dirs"]),
                         "unskippable": edges["unskippable"],
+                        **(
+                            {"unskippableReason": edges["unskippable_reason"]}
+                            if edges.get("unskippable_reason")
+                            else {}
+                        ),
                         **({"mutatorEdges": mutator_edges} if mutator_edges else {}),
                     }
                 )
@@ -1307,6 +1351,9 @@ class SfciPytestPlugin:
                         shard_payload["tokenMeta"] = self._token_meta
                         shard_payload["promotedJsFiles"] = sorted(promoted_js_files)
                         shard_payload["jsFileHashes"] = js_file_hashes
+                        cli_pids = get_spawned_cli_pids()
+                        if cli_pids:
+                            strace_markers["sfciCliPids"] = cli_pids
 
                     _write_worker_shard(
                         shard_dir,
@@ -1365,9 +1412,11 @@ class SfciPytestPlugin:
                             if mt["id"] in mutator_by_id:
                                 mt["mutatorEdges"] = mutator_by_id[mt["id"]]
                             if promoted_js_files:
-                                mod_set = set(mt.get("modules", ()))
+                                mod_set = set(mt.get("modules") or ())
                                 mt["assets"] = [
-                                    a for a in mt.get("assets", ()) if not (a in promoted_js_files and a in mod_set)
+                                    a
+                                    for a in mt.get("assets", ())
+                                    if not (a in promoted_js_files and a in mod_set)
                                 ]
                             mt["envKeys"] = [
                                 k for k in mt.get("envKeys", ()) if not str(k).startswith("SFCI_TRACE_")
@@ -1418,6 +1467,9 @@ class SfciPytestPlugin:
                         exempt = sorted(self.browser_tracer.get_exempt_driver_addrs())
                         if exempt:
                             strace_markers["exemptDriverAddrs"] = [[h, p] for h, p in exempt]
+                    cli_pids = get_spawned_cli_pids()
+                    if cli_pids:
+                        strace_markers["sfciCliPids"] = cli_pids
                 marker_map_path = os.environ.get("SFCI_STRACE_MARKER_MAP")
                 if marker_map_path:
                     Path(marker_map_path).write_text(

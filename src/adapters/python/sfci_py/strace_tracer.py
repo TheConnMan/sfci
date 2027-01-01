@@ -33,6 +33,7 @@ from .path_resolver import PathResolver
 from .runner import (
     _DEBUG_TAINT_PATH,
     AMBIENT_ENV_SENTINEL,
+    CLI_SCRIPT,
     PythonTracer,
     _is_excluded_rel,
     ambient_env_material,
@@ -61,7 +62,7 @@ _EXIT_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+\+\+\+ (?:exited|killed)\b"
 _QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _ESCAPE_RE = re.compile(r"\\([0-7]{1,3}|.)", re.DOTALL)
 _INET_ADDR_RE = re.compile(r'inet_addr\("([^"]+)"\)')
-_ISSIX_ADDR_RE = re.compile(r'inet_pton\(AF_INET6,\s*"([^"]+)"\)')
+_ISSIX_ADDR_RE = re.compile(r'inet_pton\(AF_INET6,\s*"([^"]+)"(?:,\s*[^)]*)?\)')
 _HTONS_RE = re.compile(r"htons\((\d+)\)")
 _SUN_PATH_RE = re.compile(r'sun_path="((?:[^"\\]|\\.)*)"')
 # One decoded sockaddr struct. Quoted strings are consumed whole so a `}` in a socket path is safe.
@@ -562,6 +563,23 @@ def _update_cwd_and_fds(
                     fd_to_abs[(pid, fd)] = Path(resolver.resolve(_join(eff_cwd, quoted[0]))[0])
 
 
+def _is_dualstack_localhost_refused(addr: tuple | None, ret_str: str, bound_addrs: set[tuple]) -> bool:
+    """True when `connect` to loopback got ECONNREFUSED/EADDRNOTAVAIL/ENETUNREACH while the
+    sibling loopback family (127.0.0.1 <-> ::1) on the exact same port is bound in the traced tree."""
+    if addr is None or not ret_str.startswith("-1"):
+        return False
+    if not any(err in ret_str for err in ("ECONNREFUSED", "ENETUNREACH", "EADDRNOTAVAIL")):
+        return False
+    fam, host, port = addr[0], addr[1], addr[2] if len(addr) >= 3 else 0
+    if not port:
+        return False
+    if fam == "inet6" and host == "::1":
+        return _bound_match(("inet", "127.0.0.1", port), bound_addrs) is not None
+    if fam == "inet" and isinstance(host, str) and host.startswith("127."):
+        return _bound_match(("inet6", "::1", port), bound_addrs) is not None
+    return False
+
+
 def _apply_syscall_line(
     pid: str,
     syscall: str,
@@ -612,6 +630,11 @@ def _apply_syscall_line(
                 # as the managed playwright run-server driver socket.
                 sock_state["fd_hermetic"].add((pid, fd))
                 sock_state["fd_external"].discard((pid, fd))
+            elif _is_dualstack_localhost_refused(addr, ret_str, sock_state["bound_addrs"]):
+                # Standard dual-stack getaddrinfo("localhost", port) probe: the refused
+                # address family never connected, and the sibling loopback family on the
+                # exact same port is bound inside the traced tree.
+                pass
             elif (
                 sock_state.get("defer_loopback_sockets")
                 and addr is not None
@@ -744,10 +767,32 @@ def _is_exec_success(syscall: str, ret_str: str) -> bool:
     return syscall in _EXEC_SYSCALLS and ret_str.startswith("0")
 
 
+_SFCI_CLI_SUBCOMMANDS = frozenset({"hash", "merge-e2e", "resolve-sourcemap"})
+
+
+def _is_sfci_cli_exec(args_str: str, cli_script_str: str) -> bool:
+    """True only for exact `execve(<node>, [..., <CLI_SCRIPT>, <subcommand>, ...], ...)`."""
+    bracket_start = args_str.find("[")
+    if bracket_start < 0:
+        return False
+    exe_paths = _quoted_paths(args_str[:bracket_start])
+    if not exe_paths or os.path.basename(exe_paths[0]) != "node":
+        return False
+    bracket_end = args_str.find("]", bracket_start)
+    if bracket_end < 0:
+        return False
+    argv = _quoted_paths(args_str[bracket_start : bracket_end + 1])
+    return len(argv) >= 3 and argv[1] == cli_script_str and argv[2] in _SFCI_CLI_SUBCOMMANDS
+
+
 class _ProcessTree:
     """Process/thread relationships collected from the whole log before any IO is attributed."""
 
-    def __init__(self, lines: list[tuple[str, str, str, str]]):
+    def __init__(
+        self,
+        lines: list[tuple[str, str, str, str]],
+        expected_cli_pids: set[str] | None = None,
+    ):
         self.parent_of: dict[str, tuple[str, bool]] = {}
         self.reused_pids: set[str] = set()
         self._spawn_index: dict[str, int] = {}
@@ -761,6 +806,9 @@ class _ProcessTree:
 
         self._exec_index: dict[str, int] = {}
         self.pw_driver_pids: set[str] = set()
+        cli_script_str = str(CLI_SCRIPT.resolve())
+        allowed_cli_pids = expected_cli_pids or set()
+        cli_candidate_pids: set[str] = set()
         marker_tgids: set[str] = set()
         all_tgids: dict[str, None] = {}
         for idx, (pid, syscall, args_str, ret_str) in enumerate(lines):
@@ -774,6 +822,8 @@ class _ProcessTree:
                     and '"run-driver"' in args_str
                 ):
                     self.pw_driver_pids.add(tgid)
+                elif tgid in allowed_cli_pids and _is_sfci_cli_exec(args_str, cli_script_str):
+                    cli_candidate_pids.add(tgid)
             elif syscall in _STAT_SYSCALLS and _PUSH_MARKER_PREFIX in args_str:
                 marker_tgids.add(tgid)
 
@@ -781,6 +831,11 @@ class _ProcessTree:
         # pytest that a test itself spawns also emits markers but is an ordinary child process.
         self.harness = {t for t in marker_tgids if not marker_tgids.intersection(self._ancestors(t))}
         self.harness.update(list(all_tgids)[:1])
+        self.sfci_cli_pids: set[str] = {
+            t
+            for t in cli_candidate_pids
+            if t not in self.reused_pids and self.parent_tgid(t) in self.harness
+        }
         self.orphans = {t for t in all_tgids if t not in self.parent_of and t not in self.harness}
         self._exec_traced: dict[str, bool] = {}
 
@@ -1169,17 +1224,14 @@ class _LongLivedChildren:
         bucket = self.buckets.get(self.key(root))
         if bucket is None:
             return
-        # Release .py smearing ONLY for the exact PID that emitted a verified complete trace
-        # (never inherited by uninstrumented descendants via root).
+        # Release served-asset smearing ONLY for the exact PID that emitted a verified
+        # complete trace (never inherited by uninstrumented descendants via root).
+        # Preserve dirReads, unskippable, execs, and deferredLoopbackConnects on the
+        # long-lived child backstop.
         is_complete = tgid in self._complete_server_pids
         if set(self._origin[root]).intersection(open_scopes):
             if is_complete:
-                # Keep non-.py repo reads as a backstop; suppress whole-server .py smearing
-                bucket["assets"].update(a for a in io["assets"] if not a.endswith(".py"))
-                bucket["dirReads"] |= io["dirReads"]
-                bucket["unskippable"] |= io["unskippable"]
-                bucket["execs"] |= io["execs"]
-                bucket["deferredLoopbackConnects"].extend(io["deferredLoopbackConnects"])
+                _merge_bucket(bucket, {**io, "assets": set()})
             else:
                 _merge_bucket(bucket, io)
         elif not is_complete:
@@ -1224,6 +1276,7 @@ def parse_strace_per_scope(
     exempt_driver_addrs: set[tuple] | None = None,
     defer_loopback_sockets: bool = False,
     trace_collector_dir: Path | None = None,
+    sfci_cli_pids: set[str] | None = None,
 ) -> dict[str, dict]:
     """Parse a scope-marker-delimited strace log into per-scope IO summaries.
 
@@ -1242,7 +1295,7 @@ def parse_strace_per_scope(
     links: dict[str, set[str]] = {}
 
     lines = _reassemble_strace_lines(log_text)
-    tree = _ProcessTree(lines)
+    tree = _ProcessTree(lines, expected_cli_pids=sfci_cli_pids)
     verified_pids: set[str] = verified_server_pids or set()
     complete_pids: set[str] = complete_server_pids or set()
     children = _LongLivedChildren(tree, complete_server_pids=complete_pids)
@@ -1335,12 +1388,11 @@ def parse_strace_per_scope(
         exec_traced = tree.is_exec_traced(tgid)
         scopes = active_scopes(tgid)
         if observed_repo_paths is not None:
-            is_exempt_pw_driver_iouring = (
-                syscall == "io_uring_setup"
-                and bool(sock_state["exempt_driver_addrs"])
-                and tgid in tree.pw_driver_pids
+            is_exempt_iouring = syscall == "io_uring_setup" and (
+                (bool(sock_state["exempt_driver_addrs"]) and tgid in tree.pw_driver_pids)
+                or (not scopes and tgid in tree.sfci_cli_pids)
             )
-            if not is_exempt_pw_driver_iouring and files.record_observed_repo_paths(
+            if not is_exempt_iouring and files.record_observed_repo_paths(
                 syscall,
                 args_str,
                 ret_str,
@@ -1448,6 +1500,12 @@ def parse_strace_per_scope(
                 if bound is None:
                     continue
                 if syscall in ("bind", "getsockname"):
+                    # For a verified complete server, once its bound endpoint has been
+                    # attributed to its origin scope (bind or initial port-0 getsockname),
+                    # per-request getsockname() calls must not attach later test scopes
+                    # to addr_scopes or smear one test's assets into subsequent tests.
+                    if syscall == "getsockname" and tgid in complete_pids and bound in addr_scopes:
+                        continue
                     addr_scopes.setdefault(bound, set()).update(scopes)
                     continue
                 for key in scopes:
@@ -1483,7 +1541,10 @@ def parse_strace_per_scope(
                 if key in per_scope:
                     _merge_bucket(per_scope[key], child_io)
             if not is_pw_driver:
-                children.record(tgid, open_scopes(tgid), child_io)
+                record_io = (
+                    {**child_io, "assets": set()} if is_verified_complete else child_io
+                )
+                children.record(tgid, open_scopes(tgid), record_io)
 
     if tree.orphans:
         # A process whose spawn was never logged cannot be tied to the scope that started it
@@ -1516,6 +1577,8 @@ def _merge_io_into_test(
 ) -> None:
     if io_data["assets"]:
         if e2e_ast_files:
+            # Strip AST-tracked JS/TS files from assets ONLY when this specific test
+            # has a module/AST edge to that file; preserve direct non-browser reads.
             mod_set = set(test_entry.get("modules") or ())
             filtered = [
                 a for a in io_data["assets"] if not (a in e2e_ast_files and a in mod_set)
@@ -1612,6 +1675,9 @@ def merge_strace_into_graph(
         if eff_collector_dir is not None and eff_nonce
         else set()
     )
+    sfci_cli_pids = {
+        str(p) for p in (marker_meta.get("sfciCliPids") or ()) if str(p).isdigit()
+    }
     observed_repo_paths: set[str] = set()
     io_uring_flag = [False]
     per_scope = parse_strace_per_scope(
@@ -1626,6 +1692,7 @@ def merge_strace_into_graph(
         exempt_driver_addrs=eff_exempt_addrs or None,
         defer_loopback_sockets=defer_loopback_sockets,
         trace_collector_dir=eff_collector_dir,
+        sfci_cli_pids=sfci_cli_pids or None,
     )
     if defer_loopback_sockets:
         all_deferred: list[tuple[str, str, int]] = []

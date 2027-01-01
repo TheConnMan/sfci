@@ -1,8 +1,10 @@
 """Tests for strace_tracer signal-ownership reconciliation and strict secret-env provenance."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -10,8 +12,20 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "src" / "adapters" / "python"))
 
-from sfci_py.runner import SecretEnvProvenance, parse_hmac_tracked_env_keys
+from sfci_py.pytest_sfci import SfciPytestPlugin, _scrubbed_id_map
+from sfci_py.runner import (
+    IGNORED_ENV_KEYS,
+    RUNTIME_ENV_KEYS,
+    PythonTracer,
+    SecretEnvProvenance,
+    _new_dep_frame,
+    is_secret_env_key,
+    merge_frame_into,
+    parse_hmac_tracked_env_keys,
+    scrub_secret_values_in_graph,
+)
 from sfci_py.strace_tracer import (
+    _merge_io_into_test,
     load_complete_server_pids,
     load_verified_server_pids,
     parse_strace_per_scope,
@@ -409,3 +423,498 @@ class TestStrictSecretEnvProvenance:
         assert secret_val not in serialized
         assert hmac_key not in serialized
         assert find_leaked_secret_in_json(serialized) is None
+
+
+class TestAmbientNoiseAlignment:
+    def test_only_ephemeral_github_file_command_keys_ignored(self, tmp_path: Path) -> None:
+        ephemeral_gh_keys = {
+            "GITHUB_OUTPUT",
+            "GITHUB_ENV",
+            "GITHUB_PATH",
+            "GITHUB_STATE",
+            "GITHUB_STEP_SUMMARY",
+        }
+        for key in ephemeral_gh_keys:
+            assert key in IGNORED_ENV_KEYS, key
+
+        # Repo-facing CI metadata, runtime keys, and secret keys must NEVER be ignored.
+        for must_track in (
+            "GITHUB_BASE_REF",
+            "GITHUB_REF",
+            "GITHUB_REF_NAME",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_ACTIONS",
+            "ImageOS",
+            "GITHUB_TOKEN",
+            "HOME",
+        ):
+            assert must_track not in IGNORED_ENV_KEYS, must_track
+
+        tracer = PythonTracer(tmp_path, git_root=tmp_path)
+        tracer._active = True
+        tracer.reset_current()
+        for key in ephemeral_gh_keys:
+            tracer._record_env_key(key, f"/tmp/{key.lower()}")
+        assert tracer._current_env == set()
+        assert tracer._current_unskippable is False
+
+        tracer._record_env_key("GITHUB_BASE_REF", "main")
+        assert "GITHUB_BASE_REF" in tracer._current_env
+        assert tracer._current_unskippable is False
+
+
+class TestSecretEnvReasonPropagation:
+    def test_first_specific_reason_wins_and_merges(self, tmp_path: Path) -> None:
+        tracer = PythonTracer(tmp_path, git_root=tmp_path)
+        tracer.reset_current()
+        frame = tracer.push_dep_frame()
+        tracer._mark_unskippable("secret-env")
+        snap = tracer.snapshot_current()
+        assert snap["unskippable"] is True
+        assert snap["unskippable_reason"] == "secret-env"
+        assert frame["unskippable_reason"] == "secret-env"
+        tracer._mark_unskippable("external-socket")
+        assert tracer.snapshot_current()["unskippable_reason"] == "secret-env"
+
+        dst = _new_dep_frame()
+        dst["unskippable"] = True
+        dst["unskippable_reason"] = "full-env"
+        merge_frame_into(dst, frame)
+        assert dst["unskippable_reason"] == "full-env"
+        fresh = _new_dep_frame()
+        merge_frame_into(fresh, frame)
+        assert fresh["unskippable_reason"] == "secret-env"
+
+    def _load_helper(self, tmp_path: Path):
+        helper = tmp_path / "secret_helper.py"
+        helper.write_text(
+            "def read_it(tracer):\n    tracer._record_env_key('MY_API_TOKEN', 'ambient-live-value')\n",
+            encoding="utf-8",
+        )
+        spec = importlib.util.spec_from_file_location("sfci_test_secret_helper", helper)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_repo_secret_read_marks_secret_env_reason(self, tmp_path: Path) -> None:
+        helper = self._load_helper(tmp_path)
+        tracer = PythonTracer(tmp_path, git_root=tmp_path)
+        tracer._active = True
+        tracer.reset_current()
+        tracer.push_dep_frame()
+        helper.read_it(tracer)
+        snap = tracer.snapshot_current()
+        assert snap["unskippable"] is True
+        assert snap["unskippable_reason"] == "secret-env"
+        assert "MY_API_TOKEN" not in snap["env"]
+
+    def test_hmac_tracked_secret_read_records_env_without_taint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SFCI_HMAC_KEY", "k" * 32)
+        monkeypatch.setenv("SFCI_HMAC_TRACKED_ENV_KEYS", "MY_API_TOKEN")
+        monkeypatch.delenv("SFCI_INPUT_HMAC_TRACKED_ENV_KEYS", raising=False)
+        helper = self._load_helper(tmp_path)
+        tracer = PythonTracer(tmp_path, git_root=tmp_path)
+        tracer._active = True
+        tracer.reset_current()
+        helper.read_it(tracer)
+        snap = tracer.snapshot_current()
+        assert snap["unskippable"] is False
+        assert "MY_API_TOKEN" in snap["env"]
+
+
+class TestVerifiedCompleteNoSmear:
+    def _served_log(self, repo_root: Path) -> str:
+        def p(rel: str) -> str:
+            return str(repo_root / rel)
+
+        return "\n".join(
+            [
+                '[pid 100] lstat("/__sfci_scope_push__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] clone(child_stack=NULL, flags=SIGCHLD) = 200',
+                '[pid 200] execve("/usr/bin/python3", ["python3", "app.py"], 0x1) = 0',
+                f'[pid 200] openat(AT_FDCWD, "{p("app.py")}", O_RDONLY) = 3',
+                f'[pid 200] openat(AT_FDCWD, "{p("static/features.js")}", O_RDONLY) = 4',
+                f'[pid 200] openat(AT_FDCWD, "{p("templates/card.html")}", O_RDONLY) = 5',
+                f'[pid 200] openat(AT_FDCWD, "{p("data.json")}", O_RDONLY) = 6',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] lstat("/__sfci_scope_push__/test:2", 0x1) = -1 ENOENT',
+                f'[pid 200] openat(AT_FDCWD, "{p("static/other.txt")}", O_RDONLY) = 7',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:2", 0x1) = -1 ENOENT',
+            ]
+        )
+
+    def test_complete_server_served_assets_stay_with_serving_test(self, tmp_path: Path) -> None:
+        (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (tmp_path / "static").mkdir()
+        (tmp_path / "static" / "features.js").write_text("export const v = 1;\n", encoding="utf-8")
+        (tmp_path / "static" / "other.txt").write_text("other\n", encoding="utf-8")
+        (tmp_path / "templates").mkdir()
+        (tmp_path / "templates" / "card.html").write_text("<p>card</p>", encoding="utf-8")
+        (tmp_path / "data.json").write_text("{}\n", encoding="utf-8")
+        log_text = self._served_log(tmp_path)
+
+        complete = parse_strace_per_scope(
+            log_text,
+            tmp_path,
+            verified_server_pids={"200"},
+            complete_server_pids={"200"},
+        )
+        for served in ("static/features.js", "templates/card.html", "data.json"):
+            assert served in complete["test:1"]["assets"], served
+            assert served not in complete["test:2"]["assets"], served
+        assert "static/other.txt" in complete["test:2"]["assets"]
+        assert "app.py" not in complete["test:1"]["assets"]
+
+        unverified = parse_strace_per_scope(log_text, tmp_path)
+        assert "static/features.js" in unverified["test:2"]["assets"]
+        assert "app.py" in unverified["test:2"]["assets"]
+
+    def test_complete_server_preserves_dir_reads_taint_and_execs_backstop(self, tmp_path: Path) -> None:
+        (tmp_path / "static").mkdir()
+        (tmp_path / "static" / "app.js").write_text("export const x = 1;\n", encoding="utf-8")
+        (tmp_path / "migrations").mkdir()
+        ext_file = tmp_path.parent / f"ext-{tmp_path.name}.cfg"
+        ext_file.write_text("k=v\n", encoding="utf-8")
+        try:
+            log_text = "\n".join(
+                [
+                    '[pid 100] lstat("/__sfci_scope_push__/test:1", 0x1) = -1 ENOENT',
+                    '[pid 100] clone(child_stack=NULL, flags=SIGCHLD) = 200',
+                    '[pid 200] execve("/usr/bin/python3", ["python3", "app.py"], 0x1) = 0',
+                    f'[pid 200] openat(AT_FDCWD, "{tmp_path / "static" / "app.js"}", O_RDONLY) = 4',
+                    f'[pid 200] openat(AT_FDCWD, "{tmp_path / "migrations"}", O_RDONLY|O_DIRECTORY) = 5',
+                    '[pid 200] getdents64(5, 0x1, 32768) = 48',
+                    f'[pid 200] openat(AT_FDCWD, "{ext_file}", O_RDONLY) = 6',
+                    '[pid 200] connect(7, {sa_family=AF_INET, sin_port=htons(5432), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                    '[pid 100] lstat("/__sfci_scope_pop__/test:1", 0x1) = -1 ENOENT',
+                    '[pid 100] lstat("/__sfci_scope_push__/test:2", 0x1) = -1 ENOENT',
+                    '[pid 100] lstat("/__sfci_scope_pop__/test:2", 0x1) = -1 ENOENT',
+                ]
+            )
+            res = parse_strace_per_scope(
+                log_text,
+                tmp_path,
+                complete_server_pids={"200"},
+                defer_loopback_sockets=True,
+            )
+            # Served asset stays with test:1 and does not smear into test:2.
+            assert "static/app.js" in res["test:1"]["assets"]
+            assert "static/app.js" not in res["test:2"]["assets"]
+            # Non-asset backstop signals (dirReads, unskippable, execs, deferred loopback)
+            # MUST still carry into test:2 via _LongLivedChildren.
+            assert "migrations" in res["test:2"]["dirReads"]
+            assert res["test:2"]["unskippable"] is True
+            assert res["test:2"]["execs"] is True
+            assert ("200", "127.0.0.1", 5432) in res["test:2"]["deferredLoopbackConnects"]
+        finally:
+            ext_file.unlink(missing_ok=True)
+
+    def test_complete_server_per_request_getsockname_does_not_link_later_tests(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "static").mkdir()
+        (tmp_path / "static" / "app.js").write_text("export const x = 1;\n", encoding="utf-8")
+        log_text = "\n".join(
+            [
+                '[pid 100] lstat("/__sfci_scope_push__/fix:server", 0x1) = -1 ENOENT',
+                '[pid 100] clone(child_stack=NULL, flags=SIGCHLD) = 200',
+                '[pid 200] execve("/usr/bin/python3", ["python3", "app.py"], 0x1) = 0',
+                '[pid 200] bind(3, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '[pid 100] lstat("/__sfci_scope_pop__/fix:server", 0x1) = -1 ENOENT',
+                '[pid 100] lstat("/__sfci_scope_push__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] connect(4, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '[pid 200] getsockname(5, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, [16]) = 0',
+                f'[pid 200] openat(AT_FDCWD, "{tmp_path / "static" / "app.js"}", O_RDONLY) = 6',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] lstat("/__sfci_scope_push__/test:2", 0x1) = -1 ENOENT',
+                '[pid 100] connect(7, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '[pid 200] getsockname(8, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, [16]) = 0',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:2", 0x1) = -1 ENOENT',
+            ]
+        )
+        res = parse_strace_per_scope(
+            log_text,
+            tmp_path,
+            verified_server_pids={"200"},
+            complete_server_pids={"200"},
+        )
+        assert "static/app.js" in res["test:1"]["assets"]
+        assert "static/app.js" not in res["test:2"]["assets"]
+
+    def test_promoted_js_stripped_only_when_test_has_module_edge(self) -> None:
+        io_data = {
+            "assets": ["static/features.js", "data.json"],
+            "dirReads": [],
+            "unskippable": False,
+            "execs": False,
+        }
+        browser_entry = {
+            "assets": [],
+            "envKeys": [],
+            "dirReads": [],
+            "modules": ["static/features.js"],
+            "unskippable": False,
+        }
+        new_assets_browser: set[str] = set()
+        _merge_io_into_test(
+            browser_entry, io_data, new_assets_browser, set(), {"static/features.js"}
+        )
+        assert browser_entry["assets"] == ["data.json"]
+        assert new_assets_browser == {"data.json"}
+
+        contract_entry = {
+            "assets": [],
+            "envKeys": [],
+            "dirReads": [],
+            "modules": [],
+            "unskippable": False,
+        }
+        new_assets_contract: set[str] = set()
+        _merge_io_into_test(
+            contract_entry, io_data, new_assets_contract, set(), {"static/features.js"}
+        )
+        assert contract_entry["assets"] == ["data.json", "static/features.js"]
+        assert new_assets_contract == {"data.json", "static/features.js"}
+
+
+class TestScrubTrackedParam:
+    def test_hmac_tracked_redacted_param_stays_skippable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        val = "sk_live_tracked_value_445566"
+        monkeypatch.setenv("MY_API_TOKEN", val)
+        monkeypatch.setenv("SFCI_HMAC_TRACKED_ENV_KEYS", "MY_API_TOKEN")
+        monkeypatch.delenv("SFCI_INPUT_HMAC_TRACKED_ENV_KEYS", raising=False)
+        monkeypatch.setenv("SFCI_HMAC_KEY", "k" * 32)
+        graph = {
+            "tests": [
+                {
+                    "id": f"t.py::test_p[{val}]",
+                    "name": "test_p",
+                    "envKeys": ["MY_API_TOKEN"],
+                    "unskippable": False,
+                }
+            ]
+        }
+        scrub_secret_values_in_graph(graph)
+        t = graph["tests"][0]
+        assert val not in t["id"]
+        assert "<redacted:" in t["id"]
+        assert t["unskippable"] is False
+        assert "unskippableReason" not in t
+
+    def test_tracked_secret_with_url_cred_untracked_secret_or_missing_env_key_taints(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tracked_val = "sk_live_tracked_value_445566"
+        untracked_val = "sk_live_untracked_value_998877"
+        monkeypatch.setenv("MY_API_TOKEN", tracked_val)
+        monkeypatch.setenv("OTHER_SECRET_TOKEN", untracked_val)
+        monkeypatch.setenv("SFCI_HMAC_TRACKED_ENV_KEYS", "MY_API_TOKEN")
+        monkeypatch.delenv("SFCI_INPUT_HMAC_TRACKED_ENV_KEYS", raising=False)
+        monkeypatch.setenv("SFCI_HMAC_KEY", "k" * 32)
+        graph = {
+            "tests": [
+                # Tracked secret + URL credential in same test ID -> MUST taint!
+                {
+                    "id": f"t.py::test_url[{tracked_val}-https://user:pass123@db.local/app]",
+                    "name": "test_url",
+                    "envKeys": ["MY_API_TOKEN"],
+                    "unskippable": False,
+                },
+                # Tracked secret + untracked secret in same test ID -> MUST taint!
+                {
+                    "id": f"t.py::test_both[{tracked_val}-{untracked_val}]",
+                    "name": "test_both",
+                    "envKeys": ["MY_API_TOKEN"],
+                    "unskippable": False,
+                },
+                # Tracked secret in ID but NOT in test's envKeys -> MUST taint!
+                {
+                    "id": f"t.py::test_missing_env[{tracked_val}]",
+                    "name": "test_missing_env",
+                    "envKeys": [],
+                    "unskippable": False,
+                },
+            ]
+        }
+        scrub_secret_values_in_graph(graph)
+        for t in graph["tests"]:
+            assert tracked_val not in t["id"]
+            assert untracked_val not in t["id"]
+            assert "user:pass123@" not in t["id"]
+            assert t["unskippable"] is True, t
+            assert t["unskippableReason"] == "redacted-secret", t
+
+    def test_untracked_redacted_param_taints_preserving_earlier_reason(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        val = "sk_live_tracked_value_445566"
+        monkeypatch.setenv("MY_API_TOKEN", val)
+        monkeypatch.delenv("SFCI_HMAC_TRACKED_ENV_KEYS", raising=False)
+        monkeypatch.delenv("SFCI_INPUT_HMAC_TRACKED_ENV_KEYS", raising=False)
+        graph = {
+            "tests": [
+                {"id": f"t.py::test_p[{val}]", "name": "test_p", "unskippable": False},
+                {
+                    "id": f"t.py::test_q[{val}]",
+                    "name": "test_q",
+                    "unskippable": True,
+                    "unskippableReason": "secret-env",
+                },
+            ]
+        }
+        scrub_secret_values_in_graph(graph)
+        first, second = graph["tests"]
+        assert first["unskippable"] is True
+        assert first["unskippableReason"] == "redacted-secret"
+        assert second["unskippableReason"] == "secret-env"
+
+    def test_scrubbed_id_map_and_keep_only_match_graph_form(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        val = "sk_live_tracked_value_445566"
+        monkeypatch.setenv("MY_API_TOKEN", val)
+        raw = f"t.py::test_p[{val}]"
+        scrubbed = _scrubbed_id_map([raw])[raw]
+        assert val not in scrubbed
+        assert scrubbed.startswith("t.py::test_p[<redacted:")
+
+        plugin = SfciPytestPlugin.__new__(SfciPytestPlugin)
+        plugin._stats = {"selectedTests": 0, "skippedTests": 0, "runAll": False}
+        plugin._canonical_id = lambda item: item["id"]  # type: ignore[method-assign]
+        config = types.SimpleNamespace(
+            option=types.SimpleNamespace(),
+            hook=types.SimpleNamespace(pytest_deselected=lambda items: None),
+        )
+        items = [{"id": raw}, {"id": "t.py::test_plain"}]
+        plugin._keep_only(config, items, {scrubbed})
+        assert items == [{"id": raw}]
+
+        new_val = "sk_live_rotated_value_778899"
+        monkeypatch.setenv("MY_API_TOKEN", new_val)
+        raw_new = f"t.py::test_p[{new_val}]"
+        items_new = [{"id": raw_new}, {"id": "t.py::test_plain"}]
+        plugin._keep_only(config, items_new, {_scrubbed_id_map([raw_new])[raw_new]})
+        assert items_new == [{"id": raw_new}]
+
+
+class TestSfciCliIoUringExemption:
+    """Round 2 Finding 3: io_uring_setup exemption is bound to harness-spawned cli.ts PIDs outside test scopes."""
+
+    def test_spoofed_argv_and_in_scope_cli_stay_tainted(self, tmp_path: Path) -> None:
+        from sfci_py.runner import CLI_SCRIPT
+
+        cli_str = str(CLI_SCRIPT.resolve())
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "secret.txt").write_text("data", encoding="utf-8")
+
+        # 1) User binary ./uring_reader passing CLI_SCRIPT in argv inside test scope -> MUST taint & set io_uring_flag
+        log_spoof_bin = "\n".join(
+            [
+                '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                "100 clone3({flags=0}, 88) = 200",
+                f'200 execve("./uring_reader", ["./uring_reader", "{cli_str}", "hash"], 0x0) = 0',
+                "200 io_uring_setup(256, 0x0) = 4",
+                '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+            ]
+        )
+        obs1: set[str] = set()
+        uring1 = [False]
+        res1 = parse_strace_per_scope(
+            log_spoof_bin, repo, repo, observed_repo_paths=obs1, io_uring_flag=uring1, sfci_cli_pids={"200"}
+        )
+        assert res1["test:0"]["unskippable"] is True
+        assert uring1[0] is True
+
+        # 2) node -e '...' <CLI_SCRIPT> inside test scope -> MUST taint & set io_uring_flag
+        log_spoof_node = "\n".join(
+            [
+                '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                "100 clone3({flags=0}, 88) = 201",
+                f'201 execve("/usr/bin/node", ["node", "-e", "process.exit(0)", "{cli_str}"], 0x0) = 0',
+                "201 io_uring_setup(256, 0x0) = 4",
+                '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+            ]
+        )
+        obs2: set[str] = set()
+        uring2 = [False]
+        res2 = parse_strace_per_scope(
+            log_spoof_node, repo, repo, observed_repo_paths=obs2, io_uring_flag=uring2, sfci_cli_pids={"201"}
+        )
+        assert res2["test:0"]["unskippable"] is True
+        assert uring2[0] is True
+
+        # 3) Even exact `node <CLI_SCRIPT> hash` spawned INSIDE a test scope MUST taint!
+        log_in_scope = "\n".join(
+            [
+                '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                "100 clone3({flags=0}, 88) = 202",
+                f'202 execve("/usr/bin/node", ["node", "{cli_str}", "hash", "--repo", "{repo}"], 0x0) = 0',
+                "202 io_uring_setup(256, 0x0) = 4",
+                '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+            ]
+        )
+        obs3: set[str] = set()
+        uring3 = [False]
+        res3 = parse_strace_per_scope(
+            log_in_scope, repo, repo, observed_repo_paths=obs3, io_uring_flag=uring3, sfci_cli_pids={"202"}
+        )
+        assert res3["test:0"]["unskippable"] is True
+        assert uring3[0] is True
+
+        # 4) Unregistered PID running `node <CLI_SCRIPT> hash` outside test scopes MUST still set io_uring_flag!
+        log_unreg = "\n".join(
+            [
+                '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                "100 clone3({flags=0}, 88) = 203",
+                f'203 execve("/usr/bin/node", ["node", "{cli_str}", "hash", "--repo", "{repo}"], 0x0) = 0',
+                "203 io_uring_setup(256, 0x0) = 4",
+            ]
+        )
+        obs4: set[str] = set()
+        uring4 = [False]
+        parse_strace_per_scope(log_unreg, repo, repo, observed_repo_paths=obs4, io_uring_flag=uring4)
+        assert uring4[0] is True
+
+        # 5) Genuine harness-spawned `node <CLI_SCRIPT> hash` registered in sfci_cli_pids outside scopes stays clean!
+        obs5: set[str] = set()
+        uring5 = [False]
+        res5 = parse_strace_per_scope(
+            log_unreg, repo, repo, observed_repo_paths=obs5, io_uring_flag=uring5, sfci_cli_pids={"203"}
+        )
+        assert res5["test:0"]["unskippable"] is False
+        assert uring5[0] is False
+
+    def test_dualstack_localhost_refused_probe_does_not_taint(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        # Server binds 127.0.0.1:45123; client resolving "localhost" probes ::1:45123 (ECONNREFUSED)
+        # before succeeding on 127.0.0.1:45123 -> MUST stay skippable.
+        log_ok = "\n".join(
+            [
+                '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                '100 bind(3, {sa_family=AF_INET, sin_port=htons(45123), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '100 connect(4, {sa_family=AF_INET6, sin6_port=htons(45123), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "::1", &sin6_addr), sin6_scope_id=0}, 28) = -1 ECONNREFUSED (Connection refused)',
+                '100 connect(5, {sa_family=AF_INET, sin_port=htons(45123), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+            ]
+        )
+        res_ok = parse_strace_per_scope(log_ok, repo, repo)
+        assert res_ok["test:0"]["unskippable"] is False
+
+        # Successful connect to unbound ::1:45123 MUST still taint!
+        log_succ = log_ok.replace("= -1 ECONNREFUSED (Connection refused)", "= 0")
+        res_succ = parse_strace_per_scope(log_succ, repo, repo)
+        assert res_succ["test:0"]["unskippable"] is True
+
+        # Refused connect to an unbound port MUST still taint!
+        log_other_port = log_ok.replace("sin6_port=htons(45123)", "sin6_port=htons(45999)")
+        res_other = parse_strace_per_scope(log_other_port, repo, repo)
+        assert res_other["test:0"]["unskippable"] is True

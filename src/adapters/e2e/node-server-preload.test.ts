@@ -19,6 +19,7 @@ import { createModuleAnalysisCache, resolveV8FunctionSymbols } from "./node-ast-
 import {
   clearDbCatalogCache,
   findModuleMutators,
+  isNonServerCliProcess,
   parseHmacTrackedEnvKeys,
   SecretEnvProvenance,
   wrapBetterSqlite3Export,
@@ -5403,6 +5404,454 @@ srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
         importOnly?.assets?.includes("plugins/sz.mjs") ?? false,
         false,
         `dynamic import should not record JS/TS asset edge via stat, got ${JSON.stringify(importOnly?.assets)}`,
+      );
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips V8 coverage drains on static servers with zero repo scripts and activates automatically when a repo script loads later", async () => {
+    const repoDir = makeTempDir("sfci-static-skip-repo-");
+    const extDir = makeTempDir("sfci-static-skip-ext-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(collectorDir, { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "public"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "plugins"), { recursive: true });
+    try {
+      NodeFS.writeFileSync(NodePath.join(repoDir, "public/hello.txt"), "hello-static\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "plugins/lazy-handler.mjs"),
+        "export function computeAnswer() { return 'answer-42'; }\n",
+      );
+
+      // Spy preload installed BEFORE node-server-preload.ts to count real Profiler.takePreciseCoverage calls.
+      const spyPreloadPath = NodePath.join(extDir, "inspector-spy.mjs");
+      NodeFS.writeFileSync(
+        spyPreloadPath,
+        `import inspector from "node:inspector";
+globalThis.__sfciTestTakeCoverageCalls = 0;
+const origPost = inspector.Session.prototype.post;
+inspector.Session.prototype.post = function patchedPost(method, ...rest) {
+  if (method === "Profiler.takePreciseCoverage") {
+    globalThis.__sfciTestTakeCoverageCalls += 1;
+  }
+  return origPost.call(this, method, ...rest);
+};
+`,
+      );
+
+      // Server script lives OUTSIDE the repo (mimicking node_modules/vite preview):
+      // before /load-repo, zero repo scripts are compiled so V8 coverage drains must stay 0;
+      // after /load-repo dynamically imports a repo script, V8 drain activates automatically.
+      const extServerPath = NodePath.join(extDir, "static-server.mjs");
+      NodeFS.writeFileSync(
+        extServerPath,
+        `import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const REPO = process.env.TARGET_REPO;
+let lazyMod = null;
+const srv = http.createServer(async (req, res) => {
+  const url = (req.url || "/").split("?")[0];
+  if (url === "/static") {
+    const body = fs.readFileSync(path.join(REPO, "public/hello.txt"), "utf-8");
+    res.writeHead(200);
+    res.end(body);
+    return;
+  }
+  if (url === "/drain-count") {
+    res.writeHead(200);
+    res.end(String(globalThis.__sfciTestTakeCoverageCalls ?? -1));
+    return;
+  }
+  if (url === "/load-repo") {
+    if (!lazyMod) {
+      lazyMod = await import(pathToFileURL(path.join(REPO, "plugins/lazy-handler.mjs")).href);
+    }
+    res.writeHead(200);
+    res.end(lazyMod.computeAnswer());
+    return;
+  }
+  res.writeHead(404);
+  res.end("not found");
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+
+      const existingNodeOpts = process.env["NODE_OPTIONS"] ?? "";
+      const spyFlag = `--import ${NodeURL.pathToFileURL(spyPreloadPath).href}`;
+      const importFlag = `--import ${NodeURL.pathToFileURL(PRELOAD_PATH).href}`;
+      const nodeOptions = existingNodeOpts
+        ? `${existingNodeOpts} ${spyFlag} ${importFlag}`
+        : `${spyFlag} ${importFlag}`;
+      const proc = spawn(process.execPath, [extServerPath], {
+        cwd: repoDir,
+        env: {
+          ...process.env,
+          TARGET_REPO: repoDir,
+          NODE_OPTIONS: nodeOptions,
+          SFCI_GIT_ROOT: repoDir,
+          SFCI_TRACE_COLLECTOR_DIR: collectorDir,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      proc.stderr?.on("data", (d: Buffer) => {
+        stderrBuf += d.toString("utf-8");
+      });
+      const port = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          proc.kill("SIGKILL");
+          reject(new Error(`Static server failed to start:\n${stderrBuf}`));
+        }, 10_000);
+        proc.stdout?.on("data", (d: Buffer) => {
+          stdoutBuf += d.toString("utf-8");
+          const m = /READY:(\d+)/.exec(stdoutBuf);
+          if (m?.[1]) {
+            clearTimeout(timer);
+            resolve(Number(m[1]));
+          }
+        });
+      });
+
+      try {
+        // 1. Static requests before any repo script compiles: must trace HTTP + fs IO with 0 V8 drains
+        for (let i = 0; i < 3; i++) {
+          const rStatic = await httpRequest(port, {
+            path: "/static",
+            headers: { "X-SFCI-Test-Id": "t-static", "X-SFCI-Req-Id": `r-static-${i}` },
+          });
+          assert.equal(rStatic.status, 200);
+          assert.equal(rStatic.body.trim(), "hello-static");
+        }
+        const beforeCount = await httpRequest(port, { path: "/drain-count" });
+        assert.equal(
+          Number(beforeCount.body),
+          0,
+          `expected 0 Profiler.takePreciseCoverage calls before any repo script compiled, got ${beforeCount.body}`,
+        );
+
+        // 2. Dynamic import of repo script activates V8 drain automatically
+        const rRepo = await httpRequest(port, {
+          path: "/load-repo",
+          headers: { "X-SFCI-Test-Id": "t-repo", "X-SFCI-Req-Id": "r-repo" },
+        });
+        assert.equal(rRepo.status, 200);
+        assert.equal(rRepo.body, "answer-42");
+
+        await httpRequest(port, { method: "HEAD", path: "/__sfci_flush" });
+        const afterCount = await httpRequest(port, { path: "/drain-count" });
+        assert.ok(
+          Number(afterCount.body) > 0,
+          `expected >0 Profiler.takePreciseCoverage calls after repo script compiled, got ${afterCount.body}`,
+        );
+      } finally {
+        const exitPromise = new Promise<void>((res) => proc.once("exit", () => res()));
+        proc.kill("SIGKILL");
+        await exitPromise;
+      }
+
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const staticSpan = reqs.find((s) => s.testToken === "t-static");
+      const repoSpan = reqs.find((s) => s.testToken === "t-repo");
+      assert.ok(staticSpan, "static request span must be recorded");
+      assert.ok(
+        staticSpan.assets?.includes("public/hello.txt"),
+        `static span must record public/hello.txt IO, got ${JSON.stringify(staticSpan.assets)}`,
+      );
+      assert.equal(staticSpan.modules?.length ?? 0, 0);
+
+      assert.ok(repoSpan, "repo request span must be recorded");
+      assert.ok(
+        repoSpan.modules?.includes("plugins/lazy-handler.mjs"),
+        `repo span must activate V8 drain and record plugins/lazy-handler.mjs, got ${JSON.stringify(repoSpan.modules)}`,
+      );
+      assert.ok(
+        repoSpan.functions?.includes("plugins/lazy-handler.mjs::computeAnswer"),
+        `repo span must attribute computeAnswer, got ${JSON.stringify(repoSpan.functions)}`,
+      );
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+      NodeFS.rmSync(extDir, { recursive: true, force: true });
+    }
+  });
+
+  it("marks prematurely destroyed HTTP/1 and HTTP/2 responses completed:false and fails open while clean responses stay completed:true", async () => {
+    const repoDir = makeTempDir("sfci-premature-close-");
+    const collectorDir = NodePath.join(repoDir, "collector");
+    NodeFS.mkdirSync(collectorDir, { recursive: true });
+    try {
+      // HTTP/1 server with clean /ok and prematurely destroyed /partial
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "h1-server.mjs"),
+        `import http from "node:http";
+const srv = http.createServer((req, res) => {
+  if (req.url === "/ok") {
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("complete");
+    return;
+  }
+  if (req.url === "/partial") {
+    res.writeHead(200, { "content-length": "1000" });
+    res.write("x");
+    res.destroy();
+    return;
+  }
+  res.writeHead(404);
+  res.end("nope");
+});
+srv.listen(0, "127.0.0.1", () => {
+  console.log("READY:" + srv.address().port);
+});
+`,
+      );
+      // HTTP/2 server with clean /ok, destroyed /partial, and reset /rst
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "h2-server.mjs"),
+        `import http2 from "node:http2";
+const srv = http2.createServer();
+srv.on("stream", (stream, headers) => {
+  stream.on("error", Function.prototype);
+  const p = headers[":path"];
+  if (p === "/ok") {
+    stream.respond({ ":status": 200 });
+    stream.end("ok");
+    return;
+  }
+  if (p === "/partial") {
+    stream.respond({ ":status": 200, "content-length": "1000" });
+    stream.write("x");
+    stream.destroy();
+    return;
+  }
+  if (p === "/rst") {
+    stream.respond({ ":status": 200 });
+    stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
+    return;
+  }
+  stream.respond({ ":status": 404 });
+  stream.end();
+});
+srv.listen(0, "127.0.0.1", () => {
+  console.log("READY:" + srv.address().port);
+});
+`,
+      );
+
+      const h1 = await startPreloadedServer(repoDir, "h1-server.mjs", collectorDir);
+      const h2 = await startPreloadedServer(repoDir, "h2-server.mjs", collectorDir);
+      try {
+        const ok1 = await httpRequest(h1.port, {
+          path: "/ok",
+          headers: { "X-SFCI-Test-Id": "t-h1-ok", "X-SFCI-Req-Id": "r-h1-ok" },
+        });
+        assert.equal(ok1.status, 200);
+        await new Promise<void>((resolve) => {
+          const req = NodeHttp.request(
+            {
+              host: "127.0.0.1",
+              port: h1.port,
+              path: "/partial",
+              headers: { "X-SFCI-Test-Id": "t-h1-partial", "X-SFCI-Req-Id": "r-h1-partial" },
+            },
+            (res) => {
+              res.resume();
+              res.once("close", () => resolve());
+              res.once("error", () => resolve());
+            },
+          );
+          req.once("error", () => resolve());
+          req.end();
+        });
+        await httpRequest(h1.port, { method: "HEAD", path: "/__sfci_flush" });
+
+        const client2 = NodeHttp2.connect(`http://127.0.0.1:${h2.port}`);
+        try {
+          for (const [path, tok, rid] of [
+            ["/ok", "t-h2-ok", "r-h2-ok"],
+            ["/partial", "t-h2-partial", "r-h2-partial"],
+            ["/rst", "t-h2-rst", "r-h2-rst"],
+          ] as const) {
+            await new Promise<void>((resolve) => {
+              const s = client2.request({
+                ":path": path,
+                "x-sfci-test-id": tok,
+                "x-sfci-req-id": rid,
+              });
+              s.on("data", () => {});
+              s.once("close", () => resolve());
+              s.once("error", () => resolve());
+              s.end();
+            });
+          }
+          await new Promise<void>((resolve) => {
+            const s = client2.request({ ":method": "HEAD", ":path": "/__sfci_flush" });
+            s.once("close", () => resolve());
+            s.once("error", () => resolve());
+            s.end();
+          });
+        } finally {
+          client2.close();
+        }
+      } finally {
+        await h1.killAndWait("SIGKILL");
+        await h2.killAndWait("SIGKILL");
+      }
+
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const byReq = new Map(reqs.map((s) => [s.reqId, s]));
+      assert.equal(
+        byReq.get("r-h1-ok")?.completed,
+        true,
+        "clean HTTP/1 response must be completed:true",
+      );
+      assert.equal(
+        byReq.get("r-h1-partial")?.completed,
+        false,
+        "destroyed partial HTTP/1 response must be completed:false",
+      );
+      assert.equal(
+        byReq.get("r-h2-ok")?.completed,
+        true,
+        "clean HTTP/2 response must be completed:true",
+      );
+      assert.equal(
+        byReq.get("r-h2-partial")?.completed,
+        false,
+        "destroyed partial HTTP/2 stream must be completed:false",
+      );
+      assert.equal(
+        byReq.get("r-h2-rst")?.completed,
+        false,
+        "RST_STREAM HTTP/2 response must be completed:false",
+      );
+
+      // Verify mergeDistributedTraces fails open for partial HTTP/1 & HTTP/2 while keeping clean ok skippable
+      const tests = [
+        makeBaseTestRecord("h1-ok", "h1-ok"),
+        makeBaseTestRecord("h1-partial", "h1-partial"),
+        makeBaseTestRecord("h2-ok", "h2-ok"),
+        makeBaseTestRecord("h2-partial", "h2-partial"),
+        makeBaseTestRecord("h2-rst", "h2-rst"),
+      ];
+      const clientReqs: ClientRequestRecord[] = [
+        {
+          testToken: "t-h1-ok",
+          reqId: "r-h1-ok",
+          host: "127.0.0.1",
+          port: h1.port,
+          finished: false,
+        },
+        {
+          testToken: "t-h1-partial",
+          reqId: "r-h1-partial",
+          host: "127.0.0.1",
+          port: h1.port,
+          finished: false,
+        },
+        {
+          testToken: "t-h2-ok",
+          reqId: "r-h2-ok",
+          host: "127.0.0.1",
+          port: h2.port,
+          finished: false,
+        },
+        {
+          testToken: "t-h2-partial",
+          reqId: "r-h2-partial",
+          host: "127.0.0.1",
+          port: h2.port,
+          finished: false,
+        },
+        {
+          testToken: "t-h2-rst",
+          reqId: "r-h2-rst",
+          host: "127.0.0.1",
+          port: h2.port,
+          finished: false,
+        },
+      ];
+      const merged = mergeDistributedTraces(tests, col.spans, clientReqs, {
+        "t-h1-ok": "h1-ok",
+        "t-h1-partial": "h1-partial",
+        "t-h2-ok": "h2-ok",
+        "t-h2-partial": "h2-partial",
+        "t-h2-rst": "h2-rst",
+      });
+      const byId = new Map(merged.map((t) => [t.id, t]));
+      assert.equal(byId.get("h1-ok")?.unskippable, false);
+      assert.equal(byId.get("h2-ok")?.unskippable, false);
+      assert.equal(byId.get("h1-partial")?.unskippable, true);
+      assert.equal(byId.get("h1-partial")?.unskippableReason, "incomplete-server-trace");
+      assert.equal(byId.get("h2-partial")?.unskippable, true);
+      assert.equal(byId.get("h2-partial")?.unskippableReason, "incomplete-server-trace");
+      assert.equal(byId.get("h2-rst")?.unskippable, true);
+      assert.equal(byId.get("h2-rst")?.unskippableReason, "incomplete-server-trace");
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("isNonServerCliProcess never skips repo paths like apps/npm/dist/server.js while skipping package managers in node_modules or global dirs", () => {
+    const repoDir = makeTempDir("sfci-cli-skip-");
+    try {
+      const env = { SFCI_GIT_ROOT: repoDir };
+      // Repo paths must NEVER be skipped, even if named npm/dist/ or yarn/bin/ or pnpm.mjs
+      assert.equal(
+        isNonServerCliProcess(["node", NodePath.join(repoDir, "apps/npm/dist/server.js")], env),
+        false,
+      );
+      assert.equal(
+        isNonServerCliProcess(["node", NodePath.join(repoDir, "apps/yarn/bin/server.js")], env),
+        false,
+      );
+      assert.equal(
+        isNonServerCliProcess(["node", NodePath.join(repoDir, "tools/pnpm.mjs")], env),
+        false,
+      );
+      assert.equal(
+        isNonServerCliProcess(["node", "/tmp/external-app/npm/dist/server.js"], env),
+        false,
+      );
+      // Package managers & build CLIs inside node_modules or global manager dirs MUST be skipped
+      assert.equal(
+        isNonServerCliProcess(
+          ["node", NodePath.join(repoDir, "node_modules/npm/dist/cli.js")],
+          env,
+        ),
+        true,
+      );
+      assert.equal(
+        isNonServerCliProcess(["node", "/usr/lib/node_modules/npm/bin/npm-cli.js"], env),
+        true,
+      );
+      assert.equal(isNonServerCliProcess(["node", "/home/user/.local/share/pnpm/pnpm"], env), true);
+      assert.equal(
+        isNonServerCliProcess(
+          ["node", NodePath.join(repoDir, "node_modules/typescript/bin/tsc")],
+          env,
+        ),
+        true,
+      );
+      assert.equal(
+        isNonServerCliProcess(
+          ["node", NodePath.join(repoDir, "node_modules/vite/bin/vite.js"), "build"],
+          env,
+        ),
+        true,
+      );
+      assert.equal(
+        isNonServerCliProcess(
+          ["node", NodePath.join(repoDir, "node_modules/vite/bin/vite.js"), "preview"],
+          env,
+        ),
+        false,
       );
     } finally {
       NodeFS.rmSync(repoDir, { recursive: true, force: true });

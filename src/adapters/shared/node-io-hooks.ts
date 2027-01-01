@@ -23,7 +23,7 @@ export const SFCI_NODE_MODULES = NodePath.join(SFCI_ROOT, "node_modules").replac
 const MIN_HMAC_KEY_BYTES = 32;
 
 const IGNORED_NATIVE_ADDON_RE =
-  /\/node_modules\/(?:@oxc-[^/]+|oxc-parser|oxc-transform|fsevents|esbuild|@esbuild\/[^/]+|rollup|@rollup\/[^/]+|lightningcss|@lightningcss\/[^/]+)\//;
+  /\/node_modules\/(?:@oxc-[^/]+|oxc-parser|oxc-transform|fsevents|esbuild|@esbuild\/[^/]+|rollup|@rollup\/[^/]+|rolldown|@rolldown\/[^/]+|lightningcss(?:-[^/]+)?|@lightningcss\/[^/]+|@tailwindcss\/oxide(?:-[^/]+)?|@swc\/[^/]+|@parcel\/watcher(?:-[^/]+)?)\//;
 
 const HOOKED_NATIVE_DB_ADDON_RE = /\/node_modules\/better-sqlite3\//;
 
@@ -56,6 +56,9 @@ const TEST_OR_FIXTURE_PATH_RE =
   /(?:^|\/)(?:tests?|__tests__|fixtures?|__fixtures__|e2e|spec)\/|\.(?:test|spec|fixture)\.[cm]?[jt]sx?$/i;
 
 const NON_FILE_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
+// Vite 6+ compiles `vite.config.*` to `node_modules/.vite-temp/<config>.<hash>.mjs` before importing it.
+// Frames inside `.vite-temp/` are repository config code, NEVER third-party `node_modules/` packages.
+const VITE_CONFIG_TEMP_FRAME_RE = /[\\/]node_modules[\\/]\.vite-temp[\\/]/;
 
 export interface RawFsSnapshot {
   existsSync: typeof NodeFS.existsSync;
@@ -105,6 +108,7 @@ export function isAmbientNoiseKey(key: string): boolean {
   if (key.startsWith("SFCI_TRACE_") || key.startsWith("SFCI_INPUT_")) return true;
   if (IGNORED_NODE_ENV_KEYS.has(key) || AMBIENT_NOISE_EXACT.has(key)) return true;
   if (ambientNoise.harnessPrefixes.some((p) => key.startsWith(p))) return true;
+  if (isSecretEnvKey(key)) return false;
   if (ambientNoise.volatilePrefixes.some((p) => key.startsWith(p))) return true;
   return false;
 }
@@ -428,7 +432,13 @@ export function createRepoPathMapper(options: RepoPathMapperOptions): RepoPathMa
   const callerIsRepoCode = (extraSkipFragments?: readonly string[]): boolean => {
     const stack = new Error().stack ?? "";
     for (const line of stack.split("\n").slice(2, 20)) {
-      if (line.includes("node_modules") || isInternalPreloadFrame(line, extraSkipFragments)) {
+      if (isInternalPreloadFrame(line, extraSkipFragments)) {
+        continue;
+      }
+      if (VITE_CONFIG_TEMP_FRAME_RE.test(line)) {
+        return true;
+      }
+      if (line.includes("node_modules")) {
         continue;
       }
       if (line.includes(realGitRoot) || line.includes(gitRoot) || line.includes(gitRootUrl)) {
@@ -442,7 +452,8 @@ export function createRepoPathMapper(options: RepoPathMapperOptions): RepoPathMa
    * Direct-caller check matching Python `_direct_caller_is_repo_code`: inspects
    * the first non-internal stack frame outside sfci preload/hooks, returning
    * `false` if that direct caller is in `node_modules`, `node:` internals, or
-   * outside the repository, and `true` if it resolves to a repository file.
+   * outside the repository, and `true` if it resolves to a repository file
+   * (or a Vite-compiled repo config in `node_modules/.vite-temp/`).
    */
   const isDirectRepoCodeCaller = (extraSkipFragments?: readonly string[]): boolean => {
     const stack = new Error().stack ?? "";
@@ -455,6 +466,7 @@ export function createRepoPathMapper(options: RepoPathMapperOptions): RepoPathMa
       ) {
         continue;
       }
+      if (VITE_CONFIG_TEMP_FRAME_RE.test(line)) return true;
       if (line.includes("node_modules")) return false;
       const framePath = extractFramePath(line);
       if (!framePath) return false;
@@ -627,12 +639,12 @@ export function installNodeFsHooks(
   cjsRequire: NodeRequire,
   rawFs: RawFsSnapshot,
 ): void {
-  const recordAsset = (p: unknown): void => {
+  const recordAsset = (p: unknown, servedByStream = false): void => {
     const s = pathToString(p);
     if (!s) return;
     for (const rel of mapper.toRecordedRels(s)) {
       if (rel === ".") continue;
-      if (!/\.[cm]?[jt]sx?$/i.test(rel) || mapper.callerIsRepoCode()) {
+      if (!/\.[cm]?[jt]sx?$/i.test(rel) || servedByStream || mapper.callerIsRepoCode()) {
         sink.onAssetRead(rel);
       }
     }
@@ -731,7 +743,9 @@ export function installNodeFsHooks(
   if (isObject(mutableFS)) {
     for (const fnName of ["readFileSync", "readFile", "createReadStream", "openSync", "open"]) {
       patchMethod(mutableFS, fnName, (orig) => (p, ...rest) => {
-        recordAsset(p);
+        // Module loaders never stream, so a script streamed during a request is a static file
+        // served by `sirv`, `send`, or similar even with no repo frame on the stack.
+        recordAsset(p, fnName === "createReadStream" && sink.isRequestContextActive?.() === true);
         return orig(p, ...rest);
       });
     }
@@ -907,7 +921,10 @@ function isViteEsbuildServiceSpawn(
     const absFrame = mapper.toAbsolutePath(framePath);
     if (!absFrame) continue;
     const realFrame = mapper.realpathOrSelf(absFrame);
-    // (a) Any repo frame anywhere on the call stack disqualifies the exemption!
+    // (a) Any repo or Vite config frame anywhere on the call stack disqualifies the exemption!
+    if (VITE_CONFIG_TEMP_FRAME_RE.test(absFrame) || VITE_CONFIG_TEMP_FRAME_RE.test(realFrame)) {
+      return false;
+    }
     const relRepo = mapper.relInsideRepo(realFrame);
     if (relRepo !== undefined && relRepo !== ".") return false;
 

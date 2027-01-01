@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-21-case adversarial TypeScript/Node @playwright/test E2E battle-test gauntlet.
+25-case adversarial TypeScript/Node @playwright/test E2E battle-test gauntlet.
 
 Every case drives the REAL shipping path:
   `node src/action-entry.ts` -> `playwright-runner.ts` -> `playwright-preload.ts` /
@@ -16,6 +16,7 @@ Every bug case:
 from __future__ import annotations
 
 import json
+import shutil
 import socket
 import subprocess
 import sys
@@ -47,7 +48,7 @@ PW_BIN = SFCI_ROOT / "node_modules" / ".bin" / "playwright"
 ESBUILD_BIN = SFCI_ROOT / "node_modules" / ".bin" / "esbuild"
 VITE_BIN = SFCI_ROOT / "node_modules" / ".bin" / "vite"
 
-EXPECTED_TS_E2E_CASES = 21
+EXPECTED_TS_E2E_CASES = 27
 GAUNTLET_HMAC_KEY = "sfci-ts-e2e-gauntlet-hmac-key-never-leak-32b"
 
 
@@ -2528,6 +2529,1049 @@ def run_ts_e2e_cases() -> int:
                     and t_unrel is not None
                     and "plugins/sz.mjs" not in t_unrel["assets"],
                     f"t_stat={t_stat} t_imp={t_imp} t_unrel={t_unrel}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-22: MASKED monorepo subdirectory scope + workspace package
+    #            symlink exports + rolldown-runtime + dist/client SPA ENOENT fallback
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-22-") as td:
+        r = Path(td)
+        port = _free_port()
+        app_dir = r / "apps" / "web"
+        pkg_dir = r / "packages" / "shared"
+        (app_dir / "src").mkdir(parents=True)
+        (app_dir / "dist" / "client" / "assets").mkdir(parents=True)
+        (app_dir / "tests").mkdir(parents=True)
+        (pkg_dir / "esm").mkdir(parents=True)
+        (r / "package.json").write_text('{"name":"mono-root","private":true,"type":"module"}\n', encoding="utf-8")
+        (app_dir / "package.json").write_text('{"name":"mono-web","private":true,"type":"module"}\n', encoding="utf-8")
+        (pkg_dir / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@mono/shared",
+                    "type": "module",
+                    "exports": {
+                        ".": {"import": {"types": "./esm/index.d.ts", "default": "./esm/index.js"}},
+                        "./format": {"default": "./esm/format.js"},
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (pkg_dir / "esm" / "format.js").write_text(
+            "export function formatLabel(name) { return 'mono-v1:' + name; }\n",
+            encoding="utf-8",
+        )
+        (pkg_dir / "esm" / "index.js").write_text(
+            "export { formatLabel } from './format.js';\n",
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "app.ts").write_text(
+            "import { formatLabel } from '@mono/shared/format';\n"
+            "const el = document.getElementById('out');\n"
+            "if (el) el.textContent = formatLabel('alpha');\n",
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "decoy.ts").write_text(
+            "const el = document.getElementById('out');\n"
+            "if (el) el.textContent = 'decoy-ok';\n",
+            encoding="utf-8",
+        )
+        (app_dir / "index.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/app.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (app_dir / "decoy.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/decoy.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (app_dir / "server.mjs").write_text(
+            'import fs from "node:fs";\n'
+            'import http from "node:http";\n'
+            'import path from "node:path";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            'const CLIENT_DIR = path.resolve("dist/client");\n'
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  const rel = p.replace(/^\\/+/, "") || "index.html";\n'
+            "  const exact = path.join(CLIENT_DIR, rel);\n"
+            "  if (fs.existsSync(exact) && fs.statSync(exact).isFile()) {\n"
+            '    const ct = rel.endsWith(".js") ? "application/javascript" : rel.endsWith(".map") ? "application/json" : "text/html";\n'
+            '    res.writeHead(200, { "content-type": ct });\n'
+            "    return res.end(fs.readFileSync(exact));\n"
+            "  }\n"
+            "  // Mimic Vite preview / sirv SPA fallback: probe dist/client/<route>.html (ENOENT) before index.html\n"
+            '  const probeHtml = path.join(CLIENT_DIR, rel + ".html");\n'
+            "  if (fs.existsSync(probeHtml)) {\n"
+            '    res.writeHead(200, { "content-type": "text/html" });\n'
+            "    return res.end(fs.readFileSync(probeHtml));\n"
+            "  }\n"
+            '  res.writeHead(200, { "content-type": "text/html" });\n'
+            '  res.end(fs.readFileSync(path.join(CLIENT_DIR, "index.html")));\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (app_dir / "tests" / "01_app.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('renders workspace label on SPA route', async ({ page }) => {\n"
+            "  await page.goto('/spa-route');\n"
+            "  await expect(page.locator('#out')).toHaveText('mono-v1:alpha');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "tests" / "02_decoy.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('renders unrelated decoy page', async ({ page }) => {\n"
+            "  await page.goto('/decoy.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('decoy-ok');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+        (r / "node_modules" / "@mono").mkdir(parents=True, exist_ok=True)
+        (r / "node_modules" / "@mono" / "shared").symlink_to(pkg_dir)
+
+        def build_22() -> None:
+            _run_esbuild(
+                app_dir,
+                [
+                    "src/app.ts",
+                    "src/decoy.ts",
+                    "--bundle",
+                    "--minify",
+                    "--sourcemap",
+                    "--outdir=dist/client/assets",
+                    "--format=esm",
+                ],
+            )
+            (app_dir / "dist" / "client" / "assets" / "rolldown-runtime-test1.js").write_text(
+                "var t=Object.defineProperty;export var r=(e)=>t(e,Symbol.toStringTag,{value:'Module'}),x='__esModule';\n",
+                encoding="utf-8",
+            )
+            (app_dir / "dist" / "client" / "index.html").write_text(
+                "<!doctype html><html><body><div id='out'></div>"
+                "<script type='module' src='/assets/rolldown-runtime-test1.js'></script>"
+                "<script type='module' src='/assets/app.js'></script></body></html>\n",
+                encoding="utf-8",
+            )
+            (app_dir / "dist" / "client" / "decoy.html").write_text(
+                "<!doctype html><html><body><div id='out'></div>"
+                "<script type='module' src='/assets/decoy.js'></script></body></html>\n",
+                encoding="utf-8",
+            )
+            (app_dir / "dist" / "client" / ".vite").mkdir(parents=True, exist_ok=True)
+            (app_dir / "dist" / "client" / ".vite" / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "index.html": {
+                            "file": "assets/app.js",
+                            "src": "index.html",
+                            "isEntry": True,
+                        },
+                        "decoy.html": {
+                            "file": "assets/decoy.js",
+                            "src": "decoy.html",
+                            "isEntry": True,
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+        _init_git(r)
+        build_22()
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(app_dir, "record")
+        gpath = app_dir / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-22 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            unskip_22 = sum(1 for v in dec.values() if v["unskippable"])
+            reset = _make_resetter(app_dir, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-22. MASKED monorepo subdir + workspace symlink exports + SPA ENOENT fallback",
+                root=app_dir,
+                reset=reset,
+                mutate=lambda: (
+                    _edit(r, "packages/shared/esm/format.js", "mono-v1:", "mono-BROKEN:"),
+                    build_22(),
+                ),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=50.0,
+                must_catch_substr={"01_app.spec.ts"},
+                must_not_catch_substr={"02_decoy.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    unskip_22 == 0,
+                    f"expected 0 unskippable tests in monorepo subdir record, got {unskip_22}: {dec}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-23: MASKED webServer writes gitignored dist/ and test-results/
+    #            inside scopeRoot -> clean PR skips without dir-hash churn,
+    #            while adding a tracked file in scopeRoot DOES trigger selection
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-23-") as td:
+        r = Path(td)
+        port = _free_port()
+        app_dir = r / "apps" / "site"
+        (app_dir / "src").mkdir(parents=True)
+        (app_dir / "tests").mkdir(parents=True)
+        (r / ".gitignore").write_text(
+            "node_modules/\n.sfci/\ndist/\ntest-results/\nplaywright-report/\n",
+            encoding="utf-8",
+        )
+        (r / "package.json").write_text('{"name":"dir-root","private":true,"type":"module"}\n', encoding="utf-8")
+        (r / "docs.md").write_text("# Docs\n", encoding="utf-8")
+        (app_dir / "package.json").write_text('{"name":"site","private":true,"type":"module"}\n', encoding="utf-8")
+        (app_dir / "src" / "a.js").write_text("export const A = 'a-v1';\n", encoding="utf-8")
+        (app_dir / "src" / "b.js").write_text("export const B = 'b-v1';\n", encoding="utf-8")
+        # Server creates gitignored dist/ on startup (like `vite build && vite preview`) and reads
+        # both scopeRoot (to list tracked manifest files) and dist/ (to serve built output).
+        (app_dir / "server.mjs").write_text(
+            'import fs from "node:fs";\n'
+            'import http from "node:http";\n'
+            'import path from "node:path";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            'const DIST = path.resolve("dist");\n'
+            "fs.mkdirSync(DIST, { recursive: true });\n"
+            'fs.writeFileSync(path.join(DIST, "ready.txt"), "built");\n'
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (p === "/api/dir-check") {\n'
+            "    fs.readdirSync(DIST);\n"
+            '    const entries = fs.readdirSync(process.cwd()).filter((n) => n.endsWith(".txt"));\n'
+            '    res.writeHead(200, { "content-type": "application/json" });\n'
+            "    return res.end(JSON.stringify({ flags: entries.sort() }));\n"
+            "  }\n"
+            '  if (p === "/api/b") {\n'
+            '    const txt = fs.readFileSync(path.resolve("src/b.js"), "utf-8");\n'
+            '    res.writeHead(200); return res.end(txt.trim());\n'
+            "  }\n"
+            '  res.writeHead(404); res.end("not found");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (app_dir / "tests" / "01_dir.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('reads scopeRoot directory listing', async ({ page }) => {\n"
+            "  const data = await (await page.request.get('/api/dir-check')).json();\n"
+            "  expect(data.flags).toEqual([]);\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "tests" / "02_other.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('reads unrelated file', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/b')).text()).toContain('b-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "playwright.config.ts").write_text(
+            _pw_config_ts(
+                port,
+                f"PORT={port} node server.mjs",
+                '  outputDir: "./test-results",\n  workers: 1,\n  fullyParallel: false,\n',
+            ),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(app_dir, "record")
+        gpath = app_dir / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-23 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            # Confirm webServer + Playwright actually created dist/ and test-results/ during record,
+            # then wipe them to simulate a fresh PR checkout before select runs!
+            created_dist = (app_dir / "dist").is_dir()
+            (app_dir / "test-results").mkdir(exist_ok=True)
+            (app_dir / "test-results" / "artifact.txt").write_text("trace", encoding="utf-8")
+            # Re-record once with test-results already present on disk to mimic multi-run/artifact dir
+            rec2_rc, _, _, rec2_out, _, _ = _run_action_entry(app_dir, "record")
+            if rec2_rc != 0 or not gpath.exists():
+                report(False, "TS-E2E-23 second record failed", rec2_out)
+            else:
+                raw_g2 = gpath.read_text(encoding="utf-8")
+                reset = _make_resetter(app_dir, gpath, raw_g2)
+
+                # Sub-check A: Clean PR (fresh checkout without dist/ or test-results/, unrelated doc edit)
+                # MUST achieve 100% skip with run-all=false!
+                reset()
+                shutil.rmtree(app_dir / "dist", ignore_errors=True)
+                shutil.rmtree(app_dir / "test-results", ignore_errors=True)
+                (r / "docs.md").write_text("# Docs updated\n", encoding="utf-8")
+                clean_rc, clean_out_d, clean_sum, clean_out, _, _ = _run_action_entry(app_dir, "select")
+                clean_skip_ok = (
+                    created_dist
+                    and clean_rc == 0
+                    and clean_out_d.get("run-all") == "false"
+                    and clean_out_d.get("selected-tests") == "0"
+                    and float(clean_out_d.get("skip-pct", "0") or "0") == 100.0
+                )
+
+                # Sub-check B: Positive soundness check: adding a real non-ignored tracked file
+                # inside scopeRoot (absent dist/ and test-results/) MUST fail GT and trigger selection!
+                def mutate_add_flag() -> None:
+                    shutil.rmtree(app_dir / "dist", ignore_errors=True)
+                    shutil.rmtree(app_dir / "test-results", ignore_errors=True)
+                    (app_dir / "break.txt").write_text("boom\n", encoding="utf-8")
+
+                verify_select_case(
+                    label="TS-E2E-23. MASKED gitignored dist/ + test-results/ clean-PR skip & tracked file invalidation",
+                    root=app_dir,
+                    reset=reset,
+                    mutate=mutate_add_flag,
+                    expect_fail=True,
+                    expect_run_all=False,
+                    min_skip_pct=50.0,
+                    must_catch_substr={"01_dir.spec.ts"},
+                    must_not_catch_substr={"02_other.spec.ts"},
+                    extra_check=lambda _o, _s, _l, _gt: (
+                        clean_skip_ok,
+                        f"clean PR skip failed: created_dist={created_dist} rc={clean_rc} out={clean_out_d} sum={clean_sum}\n{clean_out}",
+                    ),
+                )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-24: MASKED bundler-inlined functions (Vite 8 / Rolldown shape:
+    #            0 VLQ segments into callee file, partial workspace barrel
+    #            inlining, and same-file helper inlining)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-24-") as td:
+        r = Path(td)
+        port = _free_port()
+        app_dir = r / "apps" / "web"
+        pkg_dir = r / "packages" / "shared"
+        (app_dir / "src").mkdir(parents=True)
+        (app_dir / "dist" / "assets").mkdir(parents=True)
+        (app_dir / "tests").mkdir(parents=True)
+        (pkg_dir / "esm").mkdir(parents=True)
+        (r / ".gitignore").write_text(
+            "node_modules/\n.sfci/\ndist/\ntest-results/\nplaywright-report/\n",
+            encoding="utf-8",
+        )
+        (r / "package.json").write_text('{"name":"inline-root","private":true,"type":"module"}\n', encoding="utf-8")
+        (app_dir / "package.json").write_text('{"name":"inline-web","private":true,"type":"module"}\n', encoding="utf-8")
+        (pkg_dir / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@mono/shared",
+                    "type": "module",
+                    "exports": {".": {"default": "./esm/index.js"}},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (pkg_dir / "esm" / "other.js").write_text(
+            'export function wsInlined() { return "ws-o1"; }\n'
+            'export function wsKept() { return "kept-v1"; }\n'
+            'export function wsUnused() { return "unused-v1"; }\n',
+            encoding="utf-8",
+        )
+        (pkg_dir / "esm" / "index.js").write_text(
+            'export { wsInlined, wsKept, wsUnused } from "./other.js";\n',
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "other.ts").write_text(
+            'export function other() { return "o1"; }\n',
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "lazy.ts").write_text(
+            'import { other } from "./other.ts";\n'
+            'function localHelper() { return "lh1"; }\n'
+            'export function lazyText() { return "lazy-" + other() + "-" + localHelper(); }\n',
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "ws.ts").write_text(
+            'import { wsInlined, wsKept } from "@mono/shared";\n'
+            'export function wsText() { return wsKept() + ":" + wsInlined(); }\n',
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "home.ts").write_text(
+            'export function homeText() { return "home-v1"; }\n',
+            encoding="utf-8",
+        )
+        (app_dir / "lazy.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/lazy.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (app_dir / "ws.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/ws.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (app_dir / "home.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/home.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (app_dir / "server.mjs").write_text(_static_http_server_mjs(), encoding="utf-8")
+        (app_dir / "tests" / "01_lazy.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('lazy inlined route', async ({ page }) => {\n"
+            "  await page.goto('/lazy.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('lazy-o1-lh1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "tests" / "02_ws.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('workspace partial-inlined route', async ({ page }) => {\n"
+            "  await page.goto('/ws.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('kept-v1:ws-o1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "tests" / "03_home.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('unrelated home route', async ({ page }) => {\n"
+            "  await page.goto('/home.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('home-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+        (r / "node_modules" / "@mono").mkdir(parents=True, exist_ok=True)
+        (r / "node_modules" / "@mono" / "shared").symlink_to(pkg_dir)
+
+        def _enc_vlq(val: int) -> str:
+            b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            v = (-val << 1) | 1 if val < 0 else (val << 1)
+            s = ""
+            while True:
+                d = v & 31
+                v >>= 5
+                if v > 0:
+                    d |= 32
+                s += b64[d]
+                if v == 0:
+                    break
+            return s
+
+        def _extract_ret(src_text: str, fn_name: str) -> str:
+            import re as _re
+
+            m = _re.search(rf'function {fn_name}\(\)\s*\{{\s*return\s*"([^"]+)"', src_text)
+            assert m is not None, f"missing return string for {fn_name}"
+            return m.group(1)
+
+        def build_24() -> None:
+            o_val = _extract_ret((app_dir / "src" / "other.ts").read_text(encoding="utf-8"), "other")
+            lh_val = _extract_ret((app_dir / "src" / "lazy.ts").read_text(encoding="utf-8"), "localHelper")
+            ws_in = _extract_ret((pkg_dir / "esm" / "other.js").read_text(encoding="utf-8"), "wsInlined")
+            ws_kept = _extract_ret((pkg_dir / "esm" / "other.js").read_text(encoding="utf-8"), "wsKept")
+
+            # Lazy chunk mimics Vite 8 / Rolldown: other() and localHelper() inlined into lazyText(),
+            # sources[] lists other.ts and lazy.ts, with ZERO VLQ segments pointing into other.ts or localHelper().
+            lazy_js = (
+                f'function lazyText(){{return`lazy-{o_val}-{lh_val}`;}}'
+                'document.getElementById("out").textContent=lazyText();\n'
+                "//# sourceMappingURL=lazy.js.map\n"
+            )
+            lazy_col = lazy_js.index("return`")
+            lazy_map = {
+                "version": 3,
+                "sources": ["../../src/other.ts", "../../src/lazy.ts"],
+                "names": [],
+                # Map lazy_col -> src 1 (lazy.ts), origLine 2 (lazyText), origCol 29
+                "mappings": _enc_vlq(lazy_col) + _enc_vlq(1) + _enc_vlq(2) + _enc_vlq(29),
+            }
+            (app_dir / "dist" / "assets" / "lazy.js").write_text(lazy_js, encoding="utf-8")
+            (app_dir / "dist" / "assets" / "lazy.js.map").write_text(json.dumps(lazy_map), encoding="utf-8")
+
+            # Workspace chunk mimics partial inlining: wsKept() HAS a segment into packages/shared/esm/other.js,
+            # while wsInlined() is folded directly into wsText() with ZERO segments into wsInlined().
+            ws_js = (
+                f'function wsKept(){{return"{ws_kept}";}}'
+                f'function wsText(){{return wsKept()+":{ws_in}";}}'
+                'document.getElementById("out").textContent=wsText();\n'
+                "//# sourceMappingURL=ws.js.map\n"
+            )
+            c1 = ws_js.index('return"')
+            c2 = ws_js.index("return wsKept")
+            seg1 = _enc_vlq(c1) + _enc_vlq(0) + _enc_vlq(1) + _enc_vlq(26)
+            seg2 = _enc_vlq(c2 - c1) + _enc_vlq(1) + _enc_vlq(0) + _enc_vlq(27 - 26)
+            ws_map = {
+                "version": 3,
+                "sources": ["../../../../packages/shared/esm/other.js", "../../src/ws.ts"],
+                "names": [],
+                "mappings": f"{seg1},{seg2}",
+            }
+            (app_dir / "dist" / "assets" / "ws.js").write_text(ws_js, encoding="utf-8")
+            (app_dir / "dist" / "assets" / "ws.js.map").write_text(json.dumps(ws_map), encoding="utf-8")
+
+            home_js = (
+                'function homeText(){return"home-v1";}'
+                'document.getElementById("out").textContent=homeText();\n'
+                "//# sourceMappingURL=home.js.map\n"
+            )
+            hcol = home_js.index('return"')
+            home_map = {
+                "version": 3,
+                "sources": ["../../src/home.ts"],
+                "names": [],
+                "mappings": _enc_vlq(hcol) + _enc_vlq(0) + _enc_vlq(0) + _enc_vlq(28),
+            }
+            (app_dir / "dist" / "assets" / "home.js").write_text(home_js, encoding="utf-8")
+            (app_dir / "dist" / "assets" / "home.js.map").write_text(json.dumps(home_map), encoding="utf-8")
+
+            for name in ("lazy", "ws", "home"):
+                (app_dir / "dist" / f"{name}.html").write_text(
+                    f"<!doctype html><html><body><div id='out'></div>"
+                    f"<script type='module' src='/assets/{name}.js'></script></body></html>\n",
+                    encoding="utf-8",
+                )
+            (app_dir / "dist" / ".vite").mkdir(parents=True, exist_ok=True)
+            (app_dir / "dist" / ".vite" / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        f"{name}.html": {"file": f"assets/{name}.js", "src": f"{name}.html", "isEntry": True}
+                        for name in ("lazy", "ws", "home")
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+        _init_git(r)
+        build_24()
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(app_dir, "record")
+        gpath = app_dir / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-24 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            unskip_24 = sum(1 for v in dec.values() if v["unskippable"])
+            base_reset = _make_resetter(r, gpath, raw_g)
+
+            def reset() -> None:
+                base_reset()
+                build_24()
+
+            ok_rel, _s1, d1 = sub_check_select(
+                root=app_dir,
+                reset=reset,
+                mutate=lambda: (_edit(r, "apps/web/src/other.ts", '"o1"', '"oX"'), build_24()),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=50.0,
+                must_catch_substr={"01_lazy.spec.ts"},
+                must_not_catch_substr={"02_ws.spec.ts", "03_home.spec.ts"},
+            )
+            ok_ws, _s2, d2 = sub_check_select(
+                root=app_dir,
+                reset=reset,
+                mutate=lambda: (_edit(r, "packages/shared/esm/other.js", '"ws-o1"', '"ws-oX"'), build_24()),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=50.0,
+                must_catch_substr={"02_ws.spec.ts"},
+                must_not_catch_substr={"01_lazy.spec.ts", "03_home.spec.ts"},
+            )
+            ok_same, _s3, d3 = sub_check_select(
+                root=app_dir,
+                reset=reset,
+                mutate=lambda: (_edit(r, "apps/web/src/lazy.ts", '"lh1"', '"lhX"'), build_24()),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=50.0,
+                must_catch_substr={"01_lazy.spec.ts"},
+                must_not_catch_substr={"02_ws.spec.ts", "03_home.spec.ts"},
+            )
+            ok24 = unskip_24 == 0 and ok_rel and ok_ws and ok_same
+            report(
+                ok24,
+                "TS-E2E-24. MASKED bundler-inlined functions (0-segment callee, partial workspace barrel, same-file)",
+                ""
+                if ok24
+                else f"unskip={unskip_24} rel=({ok_rel}) {d1[:250]} ws=({ok_ws}) {d2[:250]} same=({ok_same}) {d3[:250]}",
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-25: MASKED real minified esbuild partial inlining where fmt() is
+    #            inlined at a direct call site in a.ts AND kept as a value ref
+    #            (["1","2"].map(fmt)) in b.ts (segments exist elsewhere in chunk)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-25-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "src").mkdir(parents=True)
+        (r / "tests").mkdir(parents=True)
+        (r / "package.json").write_text('{"name":"esbuild-inline-mixed","type":"module"}\n', encoding="utf-8")
+        (r / "src" / "fmt.ts").write_text(
+            "export function fmt(x: string): string { return x; }\n",
+            encoding="utf-8",
+        )
+        (r / "src" / "a.ts").write_text(
+            'import { fmt } from "./fmt.ts";\n'
+            'export function runA(): string { return fmt("val"); }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "b.ts").write_text(
+            'import { fmt } from "./fmt.ts";\n'
+            'export function runB(): string { return ["1", "2"].map(fmt).join(","); }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "c.ts").write_text(
+            'export function runC(): string { return "decoy"; }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "entry.ts").write_text(
+            'import { runA } from "./a.ts";\n'
+            'import { runB } from "./b.ts";\n'
+            'import { runC } from "./c.ts";\n'
+            'const ROUTES: Record<string, () => string> = { "/a": runA, "/b": runB, "/c": runC };\n'
+            'const el = document.getElementById("out");\n'
+            "const handler = ROUTES[window.location.pathname] ?? runC;\n"
+            "if (el) el.textContent = handler();\n",
+            encoding="utf-8",
+        )
+        (r / "index.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/entry.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (r / "server.mjs").write_text(
+            "import fs from 'node:fs';\n"
+            "import http from 'node:http';\n"
+            "import path from 'node:path';\n"
+            "const DIST = path.resolve('dist');\n"
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            "  const p = (req.url || '/').split('?')[0];\n"
+            "  if (p === '/health') { res.writeHead(200); return res.end('ok'); }\n"
+            "  let rel = p.replace(/^\\/+/, '');\n"
+            "  let fp = path.join(DIST, rel || 'index.html');\n"
+            "  if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) fp = path.join(DIST, 'index.html');\n"
+            "  const ct = fp.endsWith('.js') ? 'application/javascript' : fp.endsWith('.map') ? 'application/json' : 'text/html';\n"
+            "  res.writeHead(200, { 'content-type': ct });\n"
+            "  res.end(fs.readFileSync(fp));\n"
+            "}).listen(PORT, '127.0.0.1');\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "a.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('direct inlined call to fmt', async ({ page }) => {\n"
+            "  await page.goto('/a');\n"
+            "  await expect(page.locator('#out')).toHaveText('val');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "b.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('value-ref call to fmt', async ({ page }) => {\n"
+            "  await page.goto('/b');\n"
+            "  await expect(page.locator('#out')).toHaveText('1,2');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "c.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('unrelated decoy route', async ({ page }) => {\n"
+            "  await page.goto('/c');\n"
+            "  await expect(page.locator('#out')).toHaveText('decoy');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+
+        def build_25() -> None:
+            (r / "dist" / "assets").mkdir(parents=True, exist_ok=True)
+            (r / "dist" / ".vite").mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                [
+                    str(ESBUILD_BIN),
+                    "src/entry.ts",
+                    "--bundle",
+                    "--minify",
+                    "--sourcemap",
+                    "--format=esm",
+                    "--outfile=dist/assets/app.js",
+                ],
+                cwd=str(r),
+                env=_clean_base_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert res.returncode == 0, f"esbuild build_25 failed: {res.stderr}"
+            (r / "dist" / "index.html").write_text(
+                "<!doctype html><html><body><div id='out'></div>"
+                "<script type='module' src='/assets/app.js'></script></body></html>\n",
+                encoding="utf-8",
+            )
+            (r / "dist" / ".vite" / "manifest.json").write_text(
+                json.dumps({"index.html": {"file": "assets/app.js", "src": "index.html", "isEntry": True}}) + "\n",
+                encoding="utf-8",
+            )
+
+        _init_git(r)
+        build_25()
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-25 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            unskip_25 = sum(1 for v in dec.values() if v["unskippable"])
+            base_reset = _make_resetter(r, gpath, raw_g)
+
+            def reset_25() -> None:
+                base_reset()
+                build_25()
+
+            verify_select_case(
+                label="TS-E2E-25. MASKED minified esbuild callee inlined at direct call + retained as value ref",
+                root=r,
+                reset=reset_25,
+                mutate=lambda: (
+                    _edit(r, "src/fmt.ts", "return x;", 'return x === "val" ? "BAD" : x;'),
+                    build_25(),
+                ),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=30.0,
+                must_catch_substr={"a.spec.ts"},
+                must_not_catch_substr={"c.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    unskip_25 == 0,
+                    f"expected 0 unskippable tests, got {unskip_25}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-26: MASKED minified esbuild indirect (0, fmt)() + conditional
+    #            define alias `const fn = process.env.NODE_ENV === "production" ? prodFmt : dbgFmt`
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-26-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "src").mkdir(parents=True)
+        (r / "tests").mkdir(parents=True)
+        (r / "package.json").write_text('{"name":"esbuild-indirect-inline","type":"module"}\n', encoding="utf-8")
+        (r / "src" / "fmt.ts").write_text(
+            "export function fmt(x: string): string { return x; }\n",
+            encoding="utf-8",
+        )
+        (r / "src" / "prod-fmt.ts").write_text(
+            'export function prodFmt(x: string): string { return "P:" + x; }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "dbg-fmt.ts").write_text(
+            'export function dbgFmt(x: string): string { return "D:" + x; }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "a.ts").write_text(
+            'import { fmt } from "./fmt.ts";\n'
+            'import { prodFmt } from "./prod-fmt.ts";\n'
+            'import { dbgFmt } from "./dbg-fmt.ts";\n'
+            "export function runA(): string {\n"
+            '  const chosen = process.env.NODE_ENV === "production" ? prodFmt : dbgFmt;\n'
+            '  return chosen((0, fmt)("val"));\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        (r / "src" / "b.ts").write_text(
+            'import { fmt } from "./fmt.ts";\n'
+            'import { prodFmt } from "./prod-fmt.ts";\n'
+            'export function runB(): string { return ["1", "2"].map(fmt).join(",") + "|" + ["3"].map(prodFmt).join(""); }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "c.ts").write_text(
+            'export function runC(): string { return "decoy"; }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "entry.ts").write_text(
+            'import { runA } from "./a.ts";\n'
+            'import { runB } from "./b.ts";\n'
+            'import { runC } from "./c.ts";\n'
+            'const ROUTES: Record<string, () => string> = { "/a": runA, "/b": runB, "/c": runC };\n'
+            'const el = document.getElementById("out");\n'
+            "const handler = ROUTES[window.location.pathname] ?? runC;\n"
+            "if (el) el.textContent = handler();\n",
+            encoding="utf-8",
+        )
+        (r / "index.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/entry.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (r / "server.mjs").write_text(
+            "import fs from 'node:fs';\n"
+            "import http from 'node:http';\n"
+            "import path from 'node:path';\n"
+            "const DIST = path.resolve('dist');\n"
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            "  const p = (req.url || '/').split('?')[0];\n"
+            "  if (p === '/health') { res.writeHead(200); return res.end('ok'); }\n"
+            "  let rel = p.replace(/^\\/+/, '');\n"
+            "  let fp = path.join(DIST, rel || 'index.html');\n"
+            "  if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) fp = path.join(DIST, 'index.html');\n"
+            "  const ct = fp.endsWith('.js') ? 'application/javascript' : fp.endsWith('.map') ? 'application/json' : 'text/html';\n"
+            "  res.writeHead(200, { 'content-type': ct });\n"
+            "  res.end(fs.readFileSync(fp));\n"
+            "}).listen(PORT, '127.0.0.1');\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "a.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('indirect sequence and conditional alias inlined calls', async ({ page }) => {\n"
+            "  await page.goto('/a');\n"
+            "  await expect(page.locator('#out')).toHaveText('P:val');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "b.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('value-ref call retains uninlined fmt copies', async ({ page }) => {\n"
+            "  await page.goto('/b');\n"
+            "  await expect(page.locator('#out')).toHaveText('1,2|P:3');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "c.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('unrelated decoy route', async ({ page }) => {\n"
+            "  await page.goto('/c');\n"
+            "  await expect(page.locator('#out')).toHaveText('decoy');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+
+        def build_26() -> None:
+            (r / "dist" / "assets").mkdir(parents=True, exist_ok=True)
+            (r / "dist" / ".vite").mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                [
+                    str(ESBUILD_BIN),
+                    "src/entry.ts",
+                    "--bundle",
+                    "--minify",
+                    "--sourcemap",
+                    "--format=esm",
+                    '--define:process.env.NODE_ENV="production"',
+                    "--outfile=dist/assets/app.js",
+                ],
+                cwd=str(r),
+                env=_clean_base_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert res.returncode == 0, f"esbuild build_26 failed: {res.stderr}"
+            (r / "dist" / "index.html").write_text(
+                "<!doctype html><html><body><div id='out'></div>"
+                "<script type='module' src='/assets/app.js'></script></body></html>\n",
+                encoding="utf-8",
+            )
+            (r / "dist" / ".vite" / "manifest.json").write_text(
+                json.dumps({"index.html": {"file": "assets/app.js", "src": "index.html", "isEntry": True}}) + "\n",
+                encoding="utf-8",
+            )
+
+        _init_git(r)
+        build_26()
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-26 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            unskip_26 = sum(1 for v in dec.values() if v["unskippable"])
+            base_reset = _make_resetter(r, gpath, raw_g)
+
+            def reset_26() -> None:
+                base_reset()
+                build_26()
+
+            verify_select_case(
+                label="TS-E2E-26. MASKED minified esbuild indirect (0,fmt)() and conditional define alias inlining",
+                root=r,
+                reset=reset_26,
+                mutate=lambda: (
+                    _edit(r, "src/fmt.ts", "return x;", 'return x === "val" ? "BAD" : x;'),
+                    build_26(),
+                ),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=30.0,
+                must_catch_substr={"a.spec.ts"},
+                must_not_catch_substr={"c.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    unskip_26 == 0,
+                    f"expected 0 unskippable tests, got {unskip_26}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-27: Separate HTTP server 1 + WebSocket server 2 (`Page.enable`
+    #            required for WS_INIT_SCRIPT to inject `__sfci_tid`)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-27-") as td:
+        r = Path(td)
+        http_port = _free_port()
+        ws_port = _free_port()
+        (r / "src").mkdir(parents=True)
+        (r / "tests").mkdir(parents=True)
+        (r / "package.json").write_text('{"name":"separate-ws-server","type":"module"}\n', encoding="utf-8")
+        (r / "src" / "ws-reply.mjs").write_text(
+            'export function wsReply(msg) { return "ECHO:" + msg; }\n',
+            encoding="utf-8",
+        )
+        (r / "server-ws.mjs").write_text(
+            "import crypto from 'node:crypto';\n"
+            "import http from 'node:http';\n"
+            "import { wsReply } from './src/ws-reply.mjs';\n"
+            "const WS_PORT = Number(process.env.WS_PORT);\n"
+            "const srv = http.createServer((_req, res) => { res.writeHead(200); res.end('ws'); });\n"
+            "srv.on('upgrade', (req, socket) => {\n"
+            "  const key = req.headers['sec-websocket-key'] || '';\n"
+            "  const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');\n"
+            "  socket.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept + '\\r\\n\\r\\n');\n"
+            "  socket.on('data', (buf) => {\n"
+            "    if (buf.length < 2) return;\n"
+            "    const op = buf[0] & 0x0f;\n"
+            "    if (op === 0x8) { socket.end(); return; }\n"
+            "    if (op !== 0x1) return;\n"
+            "    const masked = (buf[1] & 0x80) !== 0;\n"
+            "    const len = buf[1] & 0x7f;\n"
+            "    let off = 2;\n"
+            "    const mask = masked ? buf.subarray(off, off + 4) : null;\n"
+            "    if (masked) off += 4;\n"
+            "    const data = Buffer.from(buf.subarray(off, off + len));\n"
+            "    if (mask) for (let i = 0; i < data.length; i++) data[i] ^= mask[i & 3];\n"
+            "    const reply = Buffer.from(wsReply(data.toString('utf-8')), 'utf-8');\n"
+            "    socket.write(Buffer.concat([Buffer.from([0x81, reply.length]), reply]));\n"
+            "  });\n"
+            "});\n"
+            "srv.listen(WS_PORT, '127.0.0.1');\n",
+            encoding="utf-8",
+        )
+        (r / "server-http.mjs").write_text(
+            "import http from 'node:http';\n"
+            "const PORT = Number(process.env.PORT);\n"
+            "const WS_PORT = Number(process.env.WS_PORT);\n"
+            "http.createServer((req, res) => {\n"
+            "  const p = (req.url || '/').split('?')[0];\n"
+            "  if (p === '/health') { res.writeHead(200); return res.end('ok'); }\n"
+            "  if (p === '/ws-client') {\n"
+            "    res.writeHead(200, { 'content-type': 'text/html' });\n"
+            "    return res.end(`<!doctype html><body><div id='out'></div><script>const ws=new WebSocket('ws://127.0.0.1:${WS_PORT}/ws');ws.onopen=()=>ws.send('ping');ws.onmessage=e=>{document.getElementById('out').textContent=e.data;ws.close();};</script></body>`);\n"
+            "  }\n"
+            "  if (p === '/decoy') {\n"
+            "    res.writeHead(200, { 'content-type': 'text/html' });\n"
+            "    return res.end('<!doctype html><body><div id=\"out\">decoy</div></body>');\n"
+            "  }\n"
+            "  res.writeHead(404); res.end('404');\n"
+            "}).listen(PORT, '127.0.0.1');\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "ws.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('connects to separate WS server', async ({ page }) => {\n"
+            "  await page.goto('/ws-client');\n"
+            "  await expect(page.locator('#out')).toHaveText('ECHO:ping');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "decoy.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('decoy page without WS', async ({ page }) => {\n"
+            "  await page.goto('/decoy');\n"
+            "  await expect(page.locator('#out')).toHaveText('decoy');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            'import { defineConfig } from "@playwright/test";\n'
+            "export default defineConfig({\n"
+            '  testDir: "./tests",\n'
+            "  workers: 1,\n"
+            "  fullyParallel: false,\n"
+            "  webServer: [\n"
+            "    {\n"
+            f'      command: "WS_PORT={ws_port} node server-ws.mjs",\n'
+            f'      url: "http://127.0.0.1:{ws_port}/",\n'
+            "      reuseExistingServer: false,\n"
+            "    },\n"
+            "    {\n"
+            f'      command: "PORT={http_port} WS_PORT={ws_port} node server-http.mjs",\n'
+            f'      url: "http://127.0.0.1:{http_port}/health",\n'
+            "      reuseExistingServer: false,\n"
+            "    },\n"
+            "  ],\n"
+            "  use: {\n"
+            f'    baseURL: "http://127.0.0.1:{http_port}",\n'
+            '    browserName: "chromium",\n'
+            "  },\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-27 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            unskip_27 = sum(1 for v in dec.values() if v["unskippable"])
+            reset_27 = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-27. Separate HTTP server + WebSocket server __sfci_tid injection",
+                root=r,
+                reset=reset_27,
+                mutate=lambda: _edit(r, "src/ws-reply.mjs", '"ECHO:" + msg', '"BROKEN:" + msg'),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=40.0,
+                must_catch_substr={"ws.spec.ts"},
+                must_not_catch_substr={"decoy.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    unskip_27 == 0,
+                    f"expected 0 unskippable tests, got {unskip_27}",
                 ),
             )
 

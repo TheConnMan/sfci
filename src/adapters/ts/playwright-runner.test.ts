@@ -14,13 +14,16 @@ import {
   UNMAPPED_SYMBOL,
   VlqSourceMapResolver,
 } from "../e2e/sourcemap-resolver.ts";
-import { isRecord } from "../shared/node-io-hooks.ts";
+import { ambientEnvMaterial, hashDirListing, isEphemeralOutputDir } from "../shared/crypto.ts";
+import { isAmbientNoiseKey, isRecord } from "../shared/node-io-hooks.ts";
+import { CURRENT_ADAPTER_VERSION } from "../shared/runtime.ts";
 import { JsonGraphStore } from "../store/json-store.ts";
 import { OxcAstHasher } from "./oxc-hasher.ts";
 import {
   buildPreloadNodeOptions,
   type CdpOwner,
   canonicalPlaywrightTestId,
+  computeScriptSourceHash,
   flattenV8ExecutedRanges,
   injectRemoteDebuggingArgs,
   isLoopbackHost,
@@ -30,12 +33,18 @@ import {
   WS_INIT_SCRIPT,
 } from "./playwright-preload.ts";
 import {
+  discoverPlaywrightTests,
   escapePlaywrightFileArg,
   findPlaywrightConfig,
   formatUnskippableSummaryLines,
+  forwardFilterFlags,
+  hasDynamicSubsetPlaywrightFlag,
   hasPlaywrightConfig,
+  mergeSerializedBuckets,
   parsePlaywrightJsonReport,
+  recordPlaywrightGraph,
   resolveBrowserScriptCoverage,
+  runPlaywrightFiles,
 } from "./playwright-runner.ts";
 
 const REPO_ROOT = NodePath.resolve(
@@ -1520,11 +1529,355 @@ describe("Step Summary unskippableReason diagnostics and action.yml wiring", () 
     const text = lines.join("\n");
     assert.match(text, /Unskippable Test Breakdown \(3 of 4\)/);
     assert.match(text, /`missing-sourcemap` \| 2 \|/);
-    assert.match(text, /build: \{ sourcemap: true \}/);
+    assert.match(text, /build: \{ sourcemap: true, manifest: true \}/);
     assert.match(text, /`non-chromium` \| 1 \|/);
     assert.match(text, /http:\/\/127\.0\.0\.1:4173\/assets\/index\.js/);
 
     assert.deepEqual(formatUnskippableSummaryLines([tests[0] as TestRecord]), []);
+
+    const ymlText = NodeFS.readFileSync(ACTION_YML, "utf-8");
+    const verMatch = /ADAPTER_VER="v([^"]+)"/.exec(ymlText);
+    assert.ok(verMatch?.[1], "expected ADAPTER_VER in action.yml");
+    assert.equal(
+      verMatch[1],
+      CURRENT_ADAPTER_VERSION,
+      `action.yml ADAPTER_VER (v${verMatch[1]}) must match CURRENT_ADAPTER_VERSION (${CURRENT_ADAPTER_VERSION})`,
+    );
+  });
+
+  it("forwards Playwright flags and positional spec filters verbatim to --list while stripping only list-conflicting flags", () => {
+    assert.deepEqual(
+      forwardFilterFlags([
+        "--project=chromium",
+        "--browser",
+        "chromium",
+        "--workers",
+        "4",
+        "--retries=2",
+        "--headed",
+        "--add-reporter",
+        "html",
+        "--ui",
+        "--ui-host",
+        "127.0.0.1",
+        "--ui-port=9323",
+        "--debug",
+        "cli",
+        "--shuffle",
+        "42",
+        "-u",
+        "changed",
+        "e2e/alpha.spec.ts",
+        "e2e/beta.spec.ts",
+      ]),
+      [
+        "--project=chromium",
+        "--browser",
+        "chromium",
+        "--workers",
+        "4",
+        "--retries=2",
+        "--headed",
+        "--debug",
+        "cli",
+        "--shuffle",
+        "42",
+        "-u",
+        "changed",
+        "e2e/alpha.spec.ts",
+        "e2e/beta.spec.ts",
+      ],
+    );
+    assert.deepEqual(
+      forwardFilterFlags([
+        "--project",
+        "p1",
+        "p2",
+        "-g",
+        "smoke",
+        "--reporter",
+        "dot",
+        "--add-reporter=line",
+        "--",
+        "--reporter",
+        "e2e/-weird.spec.ts",
+      ]),
+      ["--project", "p1", "p2", "-g", "smoke", "--", "--reporter", "e2e/-weird.spec.ts"],
+    );
+    assert.equal(hasDynamicSubsetPlaywrightFlag(["--only-changed"]), true);
+    assert.equal(hasDynamicSubsetPlaywrightFlag(["--only-changed=main"]), true);
+    assert.equal(hasDynamicSubsetPlaywrightFlag(["--last-failed"]), true);
+    assert.equal(hasDynamicSubsetPlaywrightFlag(["--last-failed-file", "lf.json"]), false);
+    assert.equal(hasDynamicSubsetPlaywrightFlag(["--", "--only-changed"]), false);
+  });
+
+  it("does not leak value-taking, optional-value, variadic, or unknown Playwright flags as positional --list filters (Round 1 regression)", () => {
+    const installedPwNodeModules = findInstalledPlaywrightNodeModules();
+    if (!installedPwNodeModules) return;
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-flags-r1-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "pw-flags-r1", type: "module" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/feature.ts"),
+        "export function featureVal(): string { return 'v1'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/chromium.spec.ts"),
+        'import { test, expect } from "@playwright/test";\n' +
+          'test("chromium path", async () => { expect(1 + 1).toBe(2); });\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/other.spec.ts"),
+        'import { test, expect } from "@playwright/test";\n' +
+          'import { featureVal } from "../src/feature.ts";\n' +
+          'test("other path", async () => { expect(featureVal()).toBe("v1"); });\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        'export default { testDir: "./e2e", workers: 1, retries: 0 };\n',
+      );
+      commitAll(dir, "init");
+
+      // 1. Exact Round 1 failing input through real action-entry.ts:
+      //    SFCI_INPUT_PLAYWRIGHT_ARGS="--browser chromium" must discover BOTH specs and catch other.spec.ts.
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_INPUT_SCOPE: dir,
+        SFCI_INPUT_PLAYWRIGHT_ARGS: "--browser chromium",
+      });
+      assert.equal(rec.status, 0, `record failed:\n${rec.stdout}\n${rec.stderr}`);
+      assert.equal(rec.outputs["total-tests"], "2");
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/feature.ts"),
+        "export function featureVal(): string { return 'BROKEN'; }\n",
+      );
+      const sel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_INPUT_SCOPE: dir,
+        SFCI_INPUT_PLAYWRIGHT_ARGS: "--browser chromium",
+      });
+      assert.notEqual(
+        sel.status,
+        0,
+        `expected select with --browser chromium to fail on broken other.spec.ts, got exit 0: ${JSON.stringify(sel.outputs)}`,
+      );
+      assert.equal(sel.outputs["run-all"], "false");
+      assert.equal(sel.outputs["total-tests"], "2");
+      assert.equal(sel.outputs["selected-tests"], "1");
+      assert.equal(sel.outputs["skipped-tests"], "1");
+
+      // 2. Value-taking, optional-value, UI/reporter, and unknown flags in discoverPlaywrightTests
+      for (const extra of [
+        ["--browser", "chromium"],
+        ["--add-reporter", "chromium"],
+        ["--last-failed-file", "chromium.json"],
+        ["--debug", "cli"],
+        ["--shuffle", "42"],
+        ["-u", "changed"],
+        ["--ui"],
+        ["--ui-host", "chromium"],
+        ["--ui-port", "9323"],
+      ]) {
+        const res = discoverPlaywrightTests(dir, dir, undefined, extra);
+        assert.ok(res, `expected discovery to succeed for ${JSON.stringify(extra)}`);
+        assert.equal(
+          res.tests.length,
+          2,
+          `expected 2 tests for ${JSON.stringify(extra)}, got ${res.tests.map((t) => t.id).join(", ")}`,
+        );
+      }
+
+      // Dynamic subset flags and unknown future options must fail open (undefined -> runAll=true),
+      // never leak option values as positional filters.
+      for (const failOpenArgs of [
+        ["--only-changed"],
+        ["--only-changed", "HEAD"],
+        ["--last-failed"],
+        ["--unknown-future-flag", "chromium"],
+      ]) {
+        const res = discoverPlaywrightTests(dir, dir, undefined, failOpenArgs);
+        assert.equal(
+          res,
+          undefined,
+          `expected fail-open undefined for ${JSON.stringify(failOpenArgs)}, got ${res?.tests.length} tests`,
+        );
+      }
+
+      // 3. Variadic --project p1 p2 must discover and execute BOTH projects cleanly
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/feature.ts"),
+        "export function featureVal(): string { return 'v1'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        'export default { testDir: "./e2e", workers: 1, retries: 0, projects: [{ name: "p1" }, { name: "p2" }] };\n',
+      );
+      const multiDisc = discoverPlaywrightTests(dir, dir, undefined, ["--project", "p1", "p2"]);
+      assert.ok(multiDisc, "expected variadic --project p1 p2 discovery to succeed");
+      assert.equal(multiDisc.tests.length, 4);
+      const multiRun = runPlaywrightFiles(dir, dir, ["e2e/other.spec.ts"], undefined, [
+        "--project",
+        "p1",
+        "p2",
+      ]);
+      assert.equal(multiRun.exitCode, 0);
+      assert.equal(multiRun.executedCount, 2);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes Playwright output dirs and gitignored build dirs from hashDirListing while keeping tracked dirs and real files", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-hashdir-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, ".gitignore"), "dist/\n.vite/\n.turbo/\nbuild/\n");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/app.ts"), "export const x = 1;\n");
+      commitAll(dir, "init");
+
+      const baseHash = hashDirListing(dir, dir);
+
+      // Creating Playwright output dirs and gitignored build dirs must NOT change hashDirListing
+      for (const ephemeral of [
+        "test-results",
+        "playwright-report",
+        "blob-report",
+        "dist",
+        ".vite",
+        ".turbo",
+        "build",
+      ]) {
+        NodeFS.mkdirSync(NodePath.join(dir, ephemeral), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(dir, ephemeral, "out.txt"), "generated\n");
+      }
+      assert.equal(hashDirListing(dir, dir), baseHash);
+      assert.equal(hashDirListing(dir), baseHash);
+      assert.equal(isEphemeralOutputDir(dir, "dist"), true);
+      assert.equal(isEphemeralOutputDir(dir, "dist/client"), true);
+      assert.equal(isEphemeralOutputDir(dir, "test-results"), true);
+      assert.equal(isEphemeralOutputDir(dir, "src"), false);
+
+      // Adding a real non-ignored file MUST change hashDirListing
+      NodeFS.writeFileSync(NodePath.join(dir, "extra.txt"), "real\n");
+      const withExtra = hashDirListing(dir, dir);
+      assert.notEqual(withExtra, baseHash);
+      NodeFS.rmSync(NodePath.join(dir, "extra.txt"));
+      assert.equal(hashDirListing(dir, dir), baseHash);
+
+      // A non-gitignored `.next` directory MUST NOT be ignored
+      NodeFS.mkdirSync(NodePath.join(dir, ".next"), { recursive: true });
+      assert.notEqual(hashDirListing(dir, dir), baseHash);
+      assert.equal(isEphemeralOutputDir(dir, ".next"), false);
+      NodeFS.rmSync(NodePath.join(dir, ".next"), { recursive: true, force: true });
+      assert.equal(hashDirListing(dir, dir), baseHash);
+
+      // A force-added tracked file inside a gitignored `dist/` MUST NOT be ignored
+      NodeFS.writeFileSync(NodePath.join(dir, "dist/tracked.js"), "export const t = 1;\n");
+      execFileSync("git", ["add", "-f", "dist/tracked.js"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-q", "-m", "force track dist"], {
+        cwd: dir,
+        stdio: "ignore",
+      });
+      assert.notEqual(hashDirListing(dir, dir), baseHash);
+      assert.equal(isEphemeralOutputDir(dir, "dist"), false);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles Vite 8 rolldown-runtime and preload-helper chunks cleanly while failing open on oversized or unknown chunks", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-vite8-"));
+    try {
+      const hasher = new OxcAstHasher(dir);
+      const resolver = new VlqSourceMapResolver(dir, { hasher });
+      const rolldownCode =
+        "var t=Object.defineProperty;export var r=(e)=>t(e,Symbol.toStringTag,{value:'Module'}),m='__esModule';\n";
+      const preloadCode =
+        "const rel='modulepreload';export function __vitePreload(fn){return fn();}\n";
+
+      const okRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/assets/rolldown-runtime-abc123.js": [
+            {
+              functionName: "",
+              ranges: [{ startOffset: 0, endOffset: rolldownCode.length, count: 1 }],
+            },
+          ],
+          "http://127.0.0.1:4173/assets/preload-helper-def456.js": [
+            {
+              functionName: "",
+              ranges: [{ startOffset: 0, endOffset: preloadCode.length, count: 1 }],
+            },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/assets/rolldown-runtime-abc123.js": { code: rolldownCode },
+          "http://127.0.0.1:4173/assets/preload-helper-def456.js": { code: preloadCode },
+        },
+        resolver,
+        hasher,
+      });
+      assert.equal(okRes.missingSourcemap, false);
+
+      // Oversized or non-matching chunk named rolldown-runtime MUST fail open
+      const badCode = `console.log('user-code');${" ".repeat(4200)}`;
+      const badRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/assets/rolldown-runtime-evil.js": [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: badCode.length, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/assets/rolldown-runtime-evil.js": { code: badCode },
+        },
+        resolver,
+        hasher,
+      });
+      assert.equal(badRes.missingSourcemap, true);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores ephemeral GITHUB_ARTIFACTS* env noise without suppressing secret-matching GITHUB_ARTIFACTS_TOKEN", () => {
+    assert.equal(isAmbientNoiseKey("GITHUB_ARTIFACTS"), true);
+    assert.equal(isAmbientNoiseKey("GITHUB_ARTIFACTS_LIST"), true);
+    assert.equal(isAmbientNoiseKey("GITHUB_ARTIFACTS_DIR"), true);
+    assert.equal(isAmbientNoiseKey("GITHUB_ARTIFACTS_TOKEN"), false);
+
+    const base = ambientEnvMaterial({ APP_MODE: "prod" });
+    const withNoise = ambientEnvMaterial({
+      APP_MODE: "prod",
+      GITHUB_ARTIFACTS: "/tmp/a",
+      GITHUB_ARTIFACTS_LIST: "/tmp/b",
+      GITHUB_ARTIFACTS_DIR: "/tmp/c",
+    });
+    assert.equal(withNoise, base);
+    const withSecret = ambientEnvMaterial({
+      APP_MODE: "prod",
+      GITHUB_ARTIFACTS_TOKEN: "top-secret-val",
+    });
+    assert.ok(withSecret.includes("GITHUB_ARTIFACTS_TOKEN\0"));
+    assert.equal(withSecret.includes("top-secret-val"), false);
   });
 
   it("exposes playwright language, record-workers, playwright-config, and playwright-args in action.yml", () => {
@@ -2262,7 +2615,7 @@ test("loads bundle without sourcemap", async ({ page }) => {
       assert.equal(noMap.unskippable, true);
       assert.equal(noMap.unskippableReason, "missing-sourcemap");
       assert.match(rec.summary, /`missing-sourcemap` \| 1 \|/);
-      assert.match(rec.summary, /build: \{ sourcemap: true \}/);
+      assert.match(rec.summary, /build: \{ sourcemap: true, manifest: true \}/);
 
       // 2. Edit server/beta.mjs -> PR select skips ui-alpha.spec.mjs and runs api-beta + nomap!
       NodeFS.writeFileSync(
@@ -4619,6 +4972,1012 @@ test("ambiguous-inline-html", async ({ page }) => {
       assert.equal(tAmbig.unskippableReason, "missing-sourcemap");
     } finally {
       NodeFS.rmSync(appDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function allocateFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const s = NodeHttp.createServer();
+    s.once("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const addr = s.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      s.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+describe("Playwright hardening: noopener popups and 20-test amortized overhead", {
+  skip: installedPwNodeModules === undefined,
+}, () => {
+  it("records noopener popups without CDP stall and attributes popup JS cleanly", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-noopener-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "public"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "server"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "noopener-app", type: "module" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "public/popup.js"),
+        "export function popupBanner() { return 'popup-ready'; }\ndocument.getElementById('pop').textContent = popupBanner();\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "public/popup.html"),
+        "<!doctype html><html><body><div id='pop'></div><script type='module' src='/public/popup.js'></script></body></html>\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "public/index.html"),
+        "<!doctype html><html><body><a id='open' href='/public/popup.html' target='_blank' rel='noopener noreferrer'>Open</a></body></html>\n",
+      );
+      const port = await allocateFreePort();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/app.mjs"),
+        `import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+http.createServer((req, res) => {
+  const p = (req.url || "/").split("?")[0];
+  if (p === "/health") { res.writeHead(200); return res.end("ok"); }
+  const fp = path.resolve(p.replace(/^\\/+/, "") || "public/index.html");
+  if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) { res.writeHead(404); return res.end("404"); }
+  const ct = fp.endsWith(".js") ? "application/javascript" : "text/html";
+  res.writeHead(200, { "content-type": ct });
+  res.end(fs.readFileSync(fp));
+}).listen(${port}, "127.0.0.1");
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  timeout: 15000,
+  webServer: {
+    command: "node server/app.mjs",
+    url: "http://127.0.0.1:${port}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/noopener.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("opens noopener popup without stalling", async ({ context, page }) => {
+  await page.goto("/public/index.html");
+  const popupPromise = context.waitForEvent("page");
+  await page.click("#open");
+  const popup = await popupPromise;
+  await expect(popup.locator("#pop")).toHaveText("popup-ready");
+  await popup.close();
+});
+`,
+      );
+      commitAll(dir, "init noopener");
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `noopener record failed:\n${rec.stdout}\n${rec.stderr}`);
+      const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      assert.ok(graph);
+      assert.equal(graph.tests.length, 1);
+      const t = graph.tests[0];
+      assert.ok(t);
+      assert.equal(
+        t.unskippable,
+        false,
+        `noopener test unexpectedly tainted: ${JSON.stringify(t)}`,
+      );
+      assert.ok(
+        t.functions.includes("public/popup.js::popupBanner"),
+        `expected popup.js::popupBanner, got ${JSON.stringify(t.functions)}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps TS Playwright amortized 20-test record overhead <= 1.35x on a realistic static-server + minified-sourcemap app", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-overhead20-"));
+    const extSrvDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-extsrv-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/assets"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/.vite"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "overhead-app", type: "module" }),
+      );
+
+      // Generate realistic 500-function source + single-line minified bundle + VLQ sourcemap
+      const srcLines = [
+        "export function usedFn(x) { return x * 2; }",
+        "export function unusedFn(x) { return x + 999; }",
+      ];
+      for (let i = 0; i < 400; i++) {
+        srcLines.push(`export function helper${i}(v) { return v + ${i}; }`);
+      }
+      srcLines.push("window.__val = usedFn(21);");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/app.js"), `${srcLines.join("\n")}\n`);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "index.html"),
+        '<!doctype html><html><body><div id="out"></div><script type="module" src="/src/app.js"></script></body></html>\n',
+      );
+
+      const encVlq = (val: number): string => {
+        const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let v = val < 0 ? (-val << 1) | 1 : val << 1;
+        let s = "";
+        do {
+          let d = v & 31;
+          v >>>= 5;
+          if (v > 0) d |= 32;
+          s += b64[d] ?? "";
+        } while (v > 0);
+        return s;
+      };
+      const bundleChunks = srcLines.map((line) => line.replace(/^export /, ""));
+      const exactSegs: string[] = [];
+      let curOffset = 0;
+      let lastSegCol = 0;
+      let lastOrigLine = 0;
+      for (let i = 0; i < bundleChunks.length; i++) {
+        exactSegs.push(
+          encVlq(curOffset - lastSegCol) + encVlq(0) + encVlq(i - lastOrigLine) + encVlq(0),
+        );
+        lastSegCol = curOffset;
+        lastOrigLine = i;
+        curOffset += (bundleChunks[i] ?? "").length;
+      }
+      const bundleCode = `${bundleChunks.join("")}\n//# sourceMappingURL=app.js.map\n`;
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["../../src/app.js"],
+        names: [],
+        mappings: exactSegs.join(","),
+      });
+      NodeFS.writeFileSync(NodePath.join(dir, "dist/assets/app.js"), bundleCode);
+      NodeFS.writeFileSync(NodePath.join(dir, "dist/assets/app.js.map"), mapText);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "dist/index.html"),
+        '<!doctype html><html><body><div id="out"></div><input id="note" /><button id="inc">Inc</button>' +
+          '<div id="count">0</div><script src="/assets/app.js"></script>' +
+          '<script>let c=0;document.getElementById("out").textContent="used:"+window.__val;' +
+          'document.getElementById("inc").addEventListener("click",()=>{c+=1;document.getElementById("count").textContent=String(c);});' +
+          'fetch("/api/ping").then(r=>r.json()).then(()=>{document.body.dataset.ping="pong";});</script></body></html>\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "dist/.vite/manifest.json"),
+        JSON.stringify({
+          "index.html": { file: "assets/app.js", src: "index.html", isEntry: true },
+        }),
+      );
+
+      // External static server (outside repo, mimicking `vite preview`) with ZERO artificial delays
+      const extServerPath = NodePath.join(extSrvDir, "preview-server.mjs");
+      NodeFS.writeFileSync(
+        extServerPath,
+        `import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+const DIST = path.resolve(process.env.DIST_DIR);
+const PORT = Number(process.env.PORT);
+http.createServer((req, res) => {
+  const p = (req.url || "/").split("?")[0];
+  if (p === "/health") { res.writeHead(200); return res.end("ok"); }
+  if (p === "/api/ping") {
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end('{"ok":true}');
+  }
+  const rel = p.replace(/^\\/+/, "") || "index.html";
+  const fp = path.join(DIST, rel);
+  if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) { res.writeHead(404); return res.end("404"); }
+  const ct = rel.endsWith(".js") ? "application/javascript" : rel.endsWith(".map") ? "application/json" : "text/html";
+  res.writeHead(200, { "content-type": ct });
+  res.end(fs.readFileSync(fp));
+}).listen(PORT, "127.0.0.1");
+`,
+      );
+
+      const port = await allocateFreePort();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  fullyParallel: false,
+  webServer: {
+    command: "PORT=${port} DIST_DIR=./dist node ${extServerPath.replaceAll("\\", "/")}",
+    url: "http://127.0.0.1:${port}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+      // Realistic interactive E2E work (input fill, button clicks, DOM assertions) with ZERO artificial delays
+      const specLines = [
+        'import { test, expect } from "@playwright/test";',
+        "async function runCase(page, n) {",
+        '  await page.goto("/index.html?n=" + n);',
+        '  await page.waitForFunction(() => document.body.dataset.ping === "pong");',
+        '  await expect(page.locator("#out")).toHaveText("used:42");',
+        '  const input = page.locator("#note");',
+        '  const btn = page.locator("#inc");',
+        '  const count = page.locator("#count");',
+        "  for (let s = 1; s <= 4; s++) {",
+        '    await input.fill("step-" + n + "-" + s);',
+        "    await btn.click();",
+        "    await expect(count).toHaveText(String(s));",
+        "  }",
+        "}",
+      ];
+      for (let i = 1; i <= 20; i++) {
+        specLines.push(
+          `test("case_${String(i).padStart(2, "0")}", async ({ page }) => { await runCase(page, ${i}); });`,
+        );
+      }
+      NodeFS.writeFileSync(NodePath.join(dir, "e2e/bench20.spec.ts"), `${specLines.join("\n")}\n`);
+      commitAll(dir, "init overhead 20");
+
+      const pwBin = NodePath.join(installedPwNodeModules, ".bin/playwright");
+      const runRaw = (): number => {
+        const t0 = performance.now();
+        const res = spawnSync(pwBin, ["test", "--reporter=dot"], {
+          cwd: dir,
+          encoding: "utf-8",
+          timeout: 120_000,
+        });
+        const dt = performance.now() - t0;
+        assert.equal(res.status, 0, `raw playwright failed:\n${res.stdout}\n${res.stderr}`);
+        return dt;
+      };
+      const rawBest = Math.min(runRaw(), runRaw());
+      assert.ok(rawBest >= 2_000, `expected >=2000ms raw 20-test baseline, got ${rawBest}ms`);
+
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      const runRecord = async (): Promise<number> => {
+        const t0 = performance.now();
+        await recordPlaywrightGraph(dir, graphPath);
+        return performance.now() - t0;
+      };
+      const recBest = Math.min(await runRecord(), await runRecord());
+      const ratio = recBest / rawBest;
+
+      const graph = new JsonGraphStore().load(graphPath);
+      assert.ok(graph);
+      assert.equal(graph.tests.length, 20);
+      for (const t of graph.tests) {
+        assert.equal(t.unskippable, false, `${t.name} unexpectedly tainted: ${JSON.stringify(t)}`);
+        assert.ok(t.functions.includes("src/app.js::usedFn"), `${t.name} missing usedFn`);
+        assert.equal(
+          t.functions.includes("src/app.js::unusedFn"),
+          false,
+          `${t.name} included unusedFn`,
+        );
+      }
+      assert.ok(
+        ratio <= 1.35,
+        `TS Playwright 20-test amortized record overhead ${ratio.toFixed(2)}x exceeded 1.35x (raw=${rawBest.toFixed(0)}ms, sfci=${recBest.toFixed(0)}ms)`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+      NodeFS.rmSync(extSrvDir, { recursive: true, force: true });
+    }
+  });
+
+  it("injects __sfci_tid on separate WebSocket server, attributes mapped inline <script> in HTML, and keeps Cache-Control:max-age repeat fetch skippable", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-cdp-domains-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/assets"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/.vite"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "cdp-domains-app", type: "module" }),
+      );
+
+      // Build minified bundle with external .map, then inline the bundle into HTML with sourceMappingURL
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/inline-fmt.ts"),
+        'export function inlineFmt(x: string): string { return "INLINE:" + x; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/inline-entry.ts"),
+        'import { inlineFmt } from "./inline-fmt.ts";\n' +
+          'const el = document.getElementById("inline-out");\n' +
+          'if (el) el.textContent = inlineFmt("ok");\n',
+      );
+      const esbuildBin = NodePath.join(installedPwNodeModules, ".bin/esbuild");
+      const build = spawnSync(
+        esbuildBin,
+        [
+          "src/inline-entry.ts",
+          "--bundle",
+          "--minify",
+          "--sourcemap=external",
+          "--format=iife",
+          "--outfile=dist/assets/inline-app.js",
+        ],
+        { cwd: dir, encoding: "utf-8" },
+      );
+      assert.equal(build.status, 0, `esbuild failed: ${build.stderr}`);
+      const inlineBundle = NodeFS.readFileSync(
+        NodePath.join(dir, "dist/assets/inline-app.js"),
+        "utf-8",
+      ).trim();
+
+      // Separate backend WS module + server 2 (WS) + server 1 (HTTP)
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/ws-reply.mjs"),
+        'export function wsReply(msg) { return "WS:" + msg; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/api-handler.mjs"),
+        "export function apiPayload() { return JSON.stringify({ value: 7 }); }\n",
+      );
+      const httpPort = await allocateFreePort();
+      const wsPort = await allocateFreePort();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server-ws.mjs"),
+        `import crypto from "node:crypto";
+import http from "node:http";
+import { wsReply } from "./src/ws-reply.mjs";
+const WS_PORT = Number(process.env.WS_PORT);
+const srv = http.createServer((req, res) => {
+  res.writeHead(200);
+  res.end("ws-ok");
+});
+srv.on("upgrade", (req, socket) => {
+  const key = req.headers["sec-websocket-key"] || "";
+  const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  socket.write(
+    "HTTP/1.1 101 Switching Protocols\\r\\n" +
+      "Upgrade: websocket\\r\\n" +
+      "Connection: Upgrade\\r\\n" +
+      "Sec-WebSocket-Accept: " + accept + "\\r\\n\\r\\n"
+  );
+  socket.on("data", (buf) => {
+    if (buf.length < 2) return;
+    const opcode = buf[0] & 0x0f;
+    if (opcode === 0x8) { socket.end(); return; }
+    if (opcode !== 0x1) return;
+    const masked = (buf[1] & 0x80) !== 0;
+    const len = buf[1] & 0x7f;
+    let off = 2;
+    const mask = masked ? buf.subarray(off, off + 4) : null;
+    if (masked) off += 4;
+    const data = Buffer.from(buf.subarray(off, off + len));
+    if (mask) for (let i = 0; i < data.length; i++) data[i] ^= mask[i & 3];
+    const reply = Buffer.from(wsReply(data.toString("utf-8")), "utf-8");
+    const frame = Buffer.concat([Buffer.from([0x81, reply.length]), reply]);
+    socket.write(frame);
+  });
+});
+srv.listen(WS_PORT, "127.0.0.1");
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server-http.mjs"),
+        `import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { apiPayload } from "./src/api-handler.mjs";
+const PORT = Number(process.env.PORT);
+const WS_PORT = Number(process.env.WS_PORT);
+const INLINE_CODE = ${JSON.stringify(inlineBundle)};
+http.createServer((req, res) => {
+  const p = (req.url || "/").split("?")[0];
+  if (p === "/health") { res.writeHead(200); return res.end("ok"); }
+  if (p === "/ws-page") {
+    res.writeHead(200, { "content-type": "text/html" });
+    return res.end(
+      "<!doctype html><body><div id='ws-out'></div><script>" +
+      "const ws = new WebSocket('ws://127.0.0.1:" + WS_PORT + "/ws');" +
+      "ws.onopen = () => ws.send('hello');" +
+      "ws.onmessage = (e) => { document.getElementById('ws-out').textContent = e.data; ws.close(); };" +
+      "</script></body>"
+    );
+  }
+  if (p === "/inline-page") {
+    res.writeHead(200, { "content-type": "text/html" });
+    return res.end(
+      "<!doctype html><body><div id='inline-out'></div><script>" +
+      INLINE_CODE + "\\n//# sourceMappingURL=/assets/inline-app.js.map\\n</script></body>"
+    );
+  }
+  if (p === "/assets/inline-app.js.map") {
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(fs.readFileSync(path.resolve("dist/assets/inline-app.js.map")));
+  }
+  if (p === "/cache-page") {
+    res.writeHead(200, { "content-type": "text/html" });
+    return res.end("<!doctype html><body><div id='c-out'>ready</div></body>");
+  }
+  if (p === "/api/cached") {
+    res.writeHead(200, {
+      "content-type": "application/json",
+      "cache-control": "public, max-age=600",
+    });
+    return res.end(apiPayload());
+  }
+  res.writeHead(404);
+  res.end("404");
+}).listen(PORT, "127.0.0.1");
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  fullyParallel: false,
+  webServer: [
+    {
+      command: "WS_PORT=${wsPort} node server-ws.mjs",
+      url: "http://127.0.0.1:${wsPort}/",
+      reuseExistingServer: false,
+    },
+    {
+      command: "PORT=${httpPort} WS_PORT=${wsPort} node server-http.mjs",
+      url: "http://127.0.0.1:${httpPort}/health",
+      reuseExistingServer: false,
+    },
+  ],
+  use: { baseURL: "http://127.0.0.1:${httpPort}", browserName: "chromium" },
+};
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/cdp-domains.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+
+test("separate WS server receives __sfci_tid and attributes wsReply", async ({ page }) => {
+  await page.goto("/ws-page");
+  await expect(page.locator("#ws-out")).toHaveText("WS:hello");
+});
+
+test("inlined minified script inside HTML resolves external sourceMappingURL", async ({ page }) => {
+  await page.goto("/inline-page");
+  await expect(page.locator("#inline-out")).toHaveText("INLINE:ok");
+});
+
+test("repeat fetch with Cache-Control max-age=600 stays skippable", async ({ page }) => {
+  await page.goto("/cache-page");
+  const vals = await page.evaluate(async () => {
+    const a = await fetch("/api/cached").then((r) => r.json());
+    const b = await fetch("/api/cached").then((r) => r.json());
+    return [a.value, b.value];
+  });
+  expect(vals).toEqual([7, 7]);
+});
+`,
+      );
+      commitAll(dir, "init cdp domains regression");
+
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      await recordPlaywrightGraph(dir, graphPath);
+      const graph = new JsonGraphStore().load(graphPath);
+      assert.ok(graph);
+      assert.equal(graph.tests.length, 3);
+      for (const t of graph.tests) {
+        assert.equal(t.unskippable, false, `${t.name} must stay skippable: ${JSON.stringify(t)}`);
+      }
+      const wsTest = graph.tests.find((t) => t.name.includes("separate WS server"));
+      const inlineTest = graph.tests.find((t) => t.name.includes("inlined minified script"));
+      const cacheTest = graph.tests.find((t) => t.name.includes("Cache-Control"));
+      assert.ok(wsTest && inlineTest && cacheTest);
+
+      assert.ok(
+        wsTest.functions.includes("src/ws-reply.mjs::wsReply"),
+        `WS test must attribute src/ws-reply.mjs::wsReply, got ${JSON.stringify(wsTest.functions)}`,
+      );
+      assert.equal(
+        inlineTest.functions.includes("src/ws-reply.mjs::wsReply"),
+        false,
+        "non-WS test must not be smeared with wsReply",
+      );
+      assert.ok(
+        inlineTest.functions.includes("src/inline-fmt.ts::inlineFmt"),
+        `inline <script> test must attribute src/inline-fmt.ts::inlineFmt, got ${JSON.stringify(inlineTest.functions)}`,
+      );
+      assert.ok(
+        cacheTest.functions.includes("src/api-handler.mjs::apiPayload"),
+        `cached fetch test must attribute apiPayload, got ${JSON.stringify(cacheTest.functions)}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves vite.config.ts env, fs, and taint reads during vite preview resolveConfig while ignoring third-party plugin route scans", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-vite-preview-cfg-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.mkdirSync(NodePath.join(dir, "node_modules"), { recursive: true });
+      for (const entry of NodeFS.readdirSync(installedPwNodeModules)) {
+        NodeFS.symlinkSync(
+          NodePath.join(installedPwNodeModules, entry),
+          NodePath.join(dir, "node_modules", entry),
+        );
+      }
+      // Fake third-party plugin inside node_modules scanning src/routes/** during configResolved
+      NodeFS.mkdirSync(NodePath.join(dir, "node_modules/fake-route-scanner"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "node_modules/fake-route-scanner/package.json"),
+        JSON.stringify({ name: "fake-route-scanner", type: "module", main: "index.js" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "node_modules/fake-route-scanner/index.js"),
+        `import fs from "node:fs";
+import path from "node:path";
+export function fakeRouteScanner() {
+  return {
+    name: "fake-route-scanner",
+    configResolved(cfg) {
+      const routesDir = path.join(cfg.root, "src/routes");
+      if (fs.existsSync(routesDir)) {
+        for (const f of fs.readdirSync(routesDir)) {
+          fs.readFileSync(path.join(routesDir, f), "utf-8");
+        }
+      }
+    },
+  };
+}
+`,
+      );
+
+      NodeFS.mkdirSync(NodePath.join(dir, "src/routes"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "content"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "vite-preview-cfg-app", type: "module" }),
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "banner.json"), '{"banner":"HELLO-BANNER"}\n');
+      NodeFS.writeFileSync(NodePath.join(dir, "content/hello.md"), "# Hello Markdown\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/routes/unused-leaf.ts"),
+        "export const LEAF = 'unused';\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/main.ts"),
+        'Promise.all([fetch("/api/hello").then(r => r.text()), fetch("/api/banner").then(r => r.text())]).then(([h, b]) => { document.getElementById("out")!.textContent = h + "|" + b; });\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "index.html"),
+        '<!doctype html><html><body><div id="out"></div><script type="module" src="/src/main.ts"></script></body></html>\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vite.config.ts"),
+        `import fs from "node:fs";
+import path from "node:path";
+import { defineConfig } from "vite";
+import { fakeRouteScanner } from "fake-route-scanner";
+
+const greeting = process.env.APP_GREETING || "default-hi";
+let bannerVal = "";
+
+export default defineConfig({
+  build: { sourcemap: true, manifest: true },
+  plugins: [
+    fakeRouteScanner(),
+    {
+      name: "repo-config-plugin",
+      configResolved(cfg) {
+        const bannerRaw = fs.readFileSync(path.join(cfg.root, "banner.json"), "utf-8");
+        const mdRaw = fs.readFileSync(path.join(cfg.root, "content/hello.md"), "utf-8");
+        bannerVal = JSON.parse(bannerRaw).banner + ":" + mdRaw.trim();
+      },
+      configurePreviewServer(server) {
+        server.middlewares.use((req, res, next) => {
+          if (req.url === "/api/hello") {
+            res.setHeader("content-type", "text/plain");
+            res.end(greeting);
+            return;
+          }
+          if (req.url === "/api/banner") {
+            res.setHeader("content-type", "text/plain");
+            res.end(bannerVal);
+            return;
+          }
+          next();
+        });
+      },
+    },
+  ],
+});
+`,
+      );
+
+      const viteBin = NodePath.join(dir, "node_modules/.bin/vite");
+      const buildRes = spawnSync(viteBin, ["build"], { cwd: dir, encoding: "utf-8" });
+      assert.equal(buildRes.status, 0, `vite build failed: ${buildRes.stderr}`);
+
+      const port = await allocateFreePort();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  fullyParallel: false,
+  webServer: {
+    command: "APP_GREETING=hi-from-env ./node_modules/.bin/vite preview --host 127.0.0.1 --port ${port} --strictPort",
+    url: "http://127.0.0.1:${port}/",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/preview.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("serves config env and configResolved assets", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#out")).toHaveText("hi-from-env|HELLO-BANNER:# Hello Markdown");
+});
+`,
+      );
+      commitAll(dir, "init vite preview config test");
+
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      await recordPlaywrightGraph(dir, graphPath);
+      const graph = new JsonGraphStore().load(graphPath);
+      assert.ok(graph);
+      assert.equal(graph.tests.length, 1);
+      const t = graph.tests[0];
+      assert.ok(t);
+      assert.equal(t.unskippable, false, `expected skippable test, got ${JSON.stringify(t)}`);
+      assert.ok(
+        t.envKeys.includes("APP_GREETING"),
+        `expected APP_GREETING in envKeys, got ${JSON.stringify(t.envKeys)}`,
+      );
+      assert.ok(
+        t.assets.includes("banner.json"),
+        `expected banner.json in assets, got ${JSON.stringify(t.assets)}`,
+      );
+      assert.ok(
+        t.assets.includes("content/hello.md"),
+        `expected content/hello.md in assets, got ${JSON.stringify(t.assets)}`,
+      );
+      assert.equal(
+        t.assets.includes("src/routes/unused-leaf.ts"),
+        false,
+        `third-party plugin route scan must NOT taint assets: ${JSON.stringify(t.assets)}`,
+      );
+      assert.equal(
+        t.dirReads.includes("src/routes"),
+        false,
+        `third-party plugin route scan must NOT taint dirReads: ${JSON.stringify(t.dirReads)}`,
+      );
+
+      // Repro C: full-env / subprocess taint during vite.config.ts resolveConfig must NOT be dropped!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vite.config.ts"),
+        `import { defineConfig } from "vite";
+const _keys = Object.keys(process.env);
+export default defineConfig({
+  build: { sourcemap: true, manifest: true },
+  plugins: [
+    {
+      name: "taint-plugin",
+      configurePreviewServer(server) {
+        server.middlewares.use((req, res, next) => {
+          if (req.url === "/api/hello") { res.end("ok:" + _keys.length); return; }
+          if (req.url === "/api/banner") { res.end("b"); return; }
+          next();
+        });
+      },
+    },
+  ],
+});
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/preview.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("tainted resolveConfig marks test unskippable", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#out")).toContainText("ok:");
+});
+`,
+      );
+      commitAll(dir, "add full-env taint to vite.config.ts");
+
+      const graphPath2 = NodePath.join(dir, ".sfci/graph2.json");
+      await recordPlaywrightGraph(dir, graphPath2);
+      const graph2 = new JsonGraphStore().load(graphPath2);
+      assert.ok(graph2);
+      const t2 = graph2.tests[0];
+      assert.ok(t2);
+      assert.equal(t2.unskippable, true, "full-env during vite preview resolveConfig must taint");
+      assert.equal(t2.unskippableReason, "full-env");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates script-<hash>.json by full content hash so equal-length ?tenant=a and ?tenant=b bundles never collide", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-script-hash-dedup-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "tenant-dedup-app", type: "module" }),
+      );
+
+      // Equal-length source modules & bundles for tenant=a and tenant=b
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/tenant-a.ts"),
+        'export function runA(): string { return "TENANT-A"; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/tenant-b.ts"),
+        'export function runB(): string { return "TENANT-B"; }\n',
+      );
+      const codeA =
+        'function runA(){return"TENANT-A"}document.getElementById("out").textContent=runA();';
+      const codeB =
+        'function runB(){return"TENANT-B"}document.getElementById("out").textContent=runB();';
+      assert.equal(codeA.length, codeB.length, "bundles must have identical byte length");
+
+      const mapA = JSON.stringify({
+        version: 3,
+        sources: ["../src/tenant-a.ts"],
+        names: [],
+        mappings: "AAAA,SAAS",
+      });
+      const mapB = JSON.stringify({
+        version: 3,
+        sources: ["../src/tenant-b.ts"],
+        names: [],
+        mappings: "AAAA,SAAS",
+      });
+
+      // Unit check on PlaywrightBrowserTracer shardDir persistence (zero filename collision)
+      const tmpShardDir = NodePath.join(dir, ".sfci/tmp-shards");
+      const tracer = new PlaywrightBrowserTracer({
+        gitRoot: dir,
+        role: "worker",
+        workerId: "w0",
+        shardDir: tmpShardDir,
+      });
+      const hA = tracer.recordScriptSource(
+        "http://127.0.0.1:4100/bundle.js?tenant=a",
+        codeA,
+        "/a.js.map",
+        mapA,
+      );
+      const hB = tracer.recordScriptSource(
+        "http://127.0.0.1:4100/bundle.js?tenant=b",
+        codeB,
+        "/b.js.map",
+        mapB,
+      );
+      assert.notEqual(hA, hB, "equal-length different-content bundles must get distinct hashes");
+      assert.equal(
+        hA,
+        computeScriptSourceHash("http://127.0.0.1:4100/bundle.js", codeA, "/a.js.map", mapA),
+      );
+      const scriptFiles = NodeFS.readdirSync(tmpShardDir).filter((f) => f.startsWith("script-"));
+      assert.equal(
+        scriptFiles.length,
+        2,
+        `expected 2 script files, got ${JSON.stringify(scriptFiles)}`,
+      );
+      NodeFS.rmSync(tmpShardDir, { recursive: true, force: true });
+
+      // End-to-end Playwright + Chromium check with /bundle.js?tenant=a vs /bundle.js?tenant=b
+      const port = await allocateFreePort();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server.mjs"),
+        `import http from "node:http";
+const PORT = Number(process.env.PORT);
+const CODE_A = ${JSON.stringify(`${codeA}\n//# sourceMappingURL=/bundle-a.js.map\n`)};
+const CODE_B = ${JSON.stringify(`${codeB}\n//# sourceMappingURL=/bundle-b.js.map\n`)};
+const MAP_A = ${JSON.stringify(mapA)};
+const MAP_B = ${JSON.stringify(mapB)};
+http.createServer((req, res) => {
+  const u = new URL(req.url || "/", "http://127.0.0.1");
+  if (u.pathname === "/health") { res.writeHead(200); return res.end("ok"); }
+  if (u.pathname === "/page") {
+    const t = u.searchParams.get("tenant") || "a";
+    res.writeHead(200, { "content-type": "text/html" });
+    return res.end("<!doctype html><body><div id='out'></div><script src='/bundle.js?tenant=" + t + "'></script></body>");
+  }
+  if (u.pathname === "/bundle.js") {
+    const t = u.searchParams.get("tenant") || "a";
+    res.writeHead(200, { "content-type": "application/javascript" });
+    return res.end(t === "b" ? CODE_B : CODE_A);
+  }
+  if (u.pathname === "/bundle-a.js.map") {
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(MAP_A);
+  }
+  if (u.pathname === "/bundle-b.js.map") {
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(MAP_B);
+  }
+  res.writeHead(404);
+  res.end("404");
+}).listen(PORT, "127.0.0.1");
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  fullyParallel: false,
+  webServer: {
+    command: "PORT=${port} node server.mjs",
+    url: "http://127.0.0.1:${port}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/tenants.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("tenant A bundle", async ({ page }) => {
+  await page.goto("/page?tenant=a");
+  await expect(page.locator("#out")).toHaveText("TENANT-A");
+});
+test("tenant B bundle", async ({ page }) => {
+  await page.goto("/page?tenant=b");
+  await expect(page.locator("#out")).toHaveText("TENANT-B");
+});
+`,
+      );
+      commitAll(dir, "init tenant dedup e2e");
+
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      await recordPlaywrightGraph(dir, graphPath);
+      const graph = new JsonGraphStore().load(graphPath);
+      assert.ok(graph);
+      const tA = graph.tests.find((t) => t.name.includes("tenant A"));
+      const tB = graph.tests.find((t) => t.name.includes("tenant B"));
+      assert.ok(tA && tB);
+      assert.equal(tA.unskippable, false);
+      assert.equal(tB.unskippable, false);
+      assert.ok(
+        tA.modules.includes("src/tenant-a.ts") && !tA.modules.includes("src/tenant-b.ts"),
+        `tenant A must map only to src/tenant-a.ts, got ${JSON.stringify(tA.modules)}`,
+      );
+      assert.ok(
+        tB.modules.includes("src/tenant-b.ts") && !tB.modules.includes("src/tenant-a.ts"),
+        `tenant B must map only to src/tenant-b.ts, got ${JSON.stringify(tB.modules)}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("merges NDJSON buckets without overwriting and preserves tracer state if appendCompletedTestSync fails", () => {
+    const merged = mergeSerializedBuckets(
+      {
+        scripts: {
+          "http://127.0.0.1:3000/a.js": [
+            { functionName: "a", ranges: [{ startOffset: 0, endOffset: 5, count: 1 }] },
+          ],
+        },
+        scriptSourcemaps: { "http://127.0.0.1:3000/a.js": "a.js.map" },
+        scriptHashes: { "http://127.0.0.1:3000/a.js": "hash-a" },
+        assets: ["a.json"],
+        dirReads: ["dir-a"],
+        envKeys: ["ENV_A"],
+        unskippable: true,
+        unskippableReason: "subprocess",
+        contextsUsed: ["ctx-1"],
+        contextMutated: [],
+        contextClosed: [],
+        storageStateAssets: [],
+      },
+      {
+        scripts: {
+          "http://127.0.0.1:3000/b.js": [
+            { functionName: "b", ranges: [{ startOffset: 0, endOffset: 5, count: 1 }] },
+          ],
+        },
+        scriptSourcemaps: { "http://127.0.0.1:3000/b.js": "b.js.map" },
+        scriptHashes: { "http://127.0.0.1:3000/b.js": "hash-b" },
+        assets: ["b.json"],
+        dirReads: ["dir-b"],
+        envKeys: ["ENV_B"],
+        unskippable: false,
+        contextsUsed: ["ctx-2"],
+        contextMutated: ["ctx-2"],
+        contextClosed: ["ctx-1"],
+        storageStateAssets: ["auth.json"],
+      },
+    );
+    assert.deepEqual(Object.keys(merged.scripts).sort(), [
+      "http://127.0.0.1:3000/a.js",
+      "http://127.0.0.1:3000/b.js",
+    ]);
+    assert.deepEqual(merged.assets, ["a.json", "b.json"]);
+    assert.deepEqual(merged.dirReads, ["dir-a", "dir-b"]);
+    assert.deepEqual(merged.envKeys, ["ENV_A", "ENV_B"]);
+    assert.equal(merged.unskippable, true);
+    assert.equal(merged.unskippableReason, "subprocess");
+    assert.deepEqual(merged.scriptHashes, {
+      "http://127.0.0.1:3000/a.js": "hash-a",
+      "http://127.0.0.1:3000/b.js": "hash-b",
+    });
+
+    // Write-before-delete check: block shardDir with a regular file so appendFileSync fails
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-append-fail-"));
+    try {
+      const blockingFile = NodePath.join(dir, "not-a-dir");
+      NodeFS.writeFileSync(blockingFile, "block");
+      const tracer = new PlaywrightBrowserTracer({
+        gitRoot: dir,
+        role: "worker",
+        workerId: "w0",
+      });
+      tracer.recordEnvKey("KEEP_ME", "t-w0-0");
+      tracer.recordClientRequest("t-w0-0", "r-1", "127.0.0.1", 4000, true);
+      tracer.appendCompletedTestSync(blockingFile, "t-w0-0");
+      const shard = tracer.serializeShard();
+      assert.ok(
+        shard.buckets["t-w0-0"]?.envKeys.includes("KEEP_ME"),
+        "failed appendCompletedTestSync must preserve in-memory bucket",
+      );
+      assert.equal(
+        shard.clientRequests.length,
+        1,
+        "failed appendCompletedTestSync must preserve in-memory clientRequests",
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

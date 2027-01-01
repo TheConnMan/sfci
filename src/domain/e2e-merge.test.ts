@@ -1205,4 +1205,129 @@ describe("mergeDistributedTraces", () => {
     assert.deepEqual(a.modules, ["srv/a.ts"]);
     assert.deepEqual(b.modules, ["srv/b.ts"]);
   });
+
+  it("completes non-redirect server_requests when browser closes on navigation commit while failing open on unfinished redirects", () => {
+    const merged = mergeDistributedTraces(
+      [makeTest("t-ok"), makeTest("t-redir")],
+      [
+        {
+          kind: "server_request",
+          serverId: "srv",
+          host: "127.0.0.1",
+          port: 4600,
+          reqId: "r-ok",
+          testToken: "tok-ok",
+          completed: true,
+          modules: ["srv/page.ts"],
+        },
+        {
+          kind: "server_request",
+          serverId: "srv",
+          host: "127.0.0.1",
+          port: 4600,
+          reqId: "r-redir",
+          testToken: "tok-redir",
+          completed: true,
+          isRedirect: true,
+          modules: ["srv/redir.ts"],
+        },
+      ],
+      [
+        { testToken: "tok-ok", reqId: "r-ok", host: "127.0.0.1", port: 4600, finished: false },
+        {
+          testToken: "tok-redir",
+          reqId: "r-redir",
+          host: "127.0.0.1",
+          port: 4600,
+          finished: false,
+        },
+      ],
+      {
+        "tok-ok": { testId: "t-ok", workerId: "w0", order: 1 },
+        "tok-redir": { testId: "t-redir", workerId: "w0", order: 2 },
+      },
+    );
+    const okTest = merged.find((t) => t.id === "t-ok");
+    const redirTest = merged.find((t) => t.id === "t-redir");
+    assert.ok(okTest && redirTest);
+    assert.equal(okTest.unskippable, false);
+    assert.equal(redirTest.unskippable, true);
+    assert.equal(redirTest.unskippableReason, "incomplete-server-trace");
+  });
+
+  it("fails open on premature server close (completed: false) regardless of client finished flag for both tests and suite_setup", () => {
+    const merged = mergeDistributedTraces(
+      [makeTest("t-partial-unfin"), makeTest("t-partial-fin"), makeTest("t-setup-dep")],
+      [
+        {
+          kind: "suite_setup",
+          setupId: "__suite_setup__:file:setup.spec.ts",
+          dependentTestIds: ["t-setup-dep"],
+        },
+        {
+          kind: "server_request",
+          serverId: "srv",
+          host: "127.0.0.1",
+          port: 4601,
+          reqId: "r-unfin",
+          testToken: "tok-unfin",
+          completed: false,
+          modules: ["srv/partial.ts"],
+        },
+        {
+          kind: "server_request",
+          serverId: "srv",
+          host: "127.0.0.1",
+          port: 4601,
+          reqId: "r-fin",
+          testToken: "tok-fin",
+          completed: false,
+          modules: ["srv/partial.ts"],
+        },
+        {
+          kind: "server_request",
+          serverId: "srv",
+          host: "127.0.0.1",
+          port: 4601,
+          reqId: "r-setup",
+          testToken: "__suite_setup__:file:setup.spec.ts",
+          completed: false,
+          modules: ["srv/setup.ts"],
+        },
+      ],
+      [
+        {
+          testToken: "tok-unfin",
+          reqId: "r-unfin",
+          host: "127.0.0.1",
+          port: 4601,
+          finished: false,
+        },
+        {
+          testToken: "tok-fin",
+          reqId: "r-fin",
+          host: "127.0.0.1",
+          port: 4601,
+          finished: true,
+        },
+        {
+          testToken: "__suite_setup__:file:setup.spec.ts",
+          reqId: "r-setup",
+          host: "127.0.0.1",
+          port: 4601,
+          finished: false,
+        },
+      ],
+      {
+        "tok-unfin": { testId: "t-partial-unfin", workerId: "w0", order: 1 },
+        "tok-fin": { testId: "t-partial-fin", workerId: "w0", order: 2 },
+      },
+    );
+    for (const id of ["t-partial-unfin", "t-partial-fin", "t-setup-dep"]) {
+      const rec = merged.find((t) => t.id === id);
+      assert.ok(rec, `missing ${id}`);
+      assert.equal(rec.unskippable, true, `${id} must fail open on completed:false`);
+      assert.equal(rec.unskippableReason, "incomplete-server-trace");
+    }
+  });
 });

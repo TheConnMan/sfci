@@ -59,6 +59,7 @@ export interface ParsedSourceMap {
   sourceRoot: string | undefined;
   names: string[];
   lines: MapSegment[][];
+  lineSorted?: boolean[] | undefined;
 }
 
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -113,6 +114,7 @@ export function parseSourceMapText(text: string): ParsedSourceMap {
   const sources = [...sourcesRaw];
 
   const lines: MapSegment[][] = [];
+  const lineSorted: boolean[] = [];
   let sourceIdx = 0;
   let origLine = 0;
   let origCol = 0;
@@ -120,12 +122,16 @@ export function parseSourceMapText(text: string): ParsedSourceMap {
   for (const lineText of mappingsRaw.split(";")) {
     const segments: MapSegment[] = [];
     let genCol = 0;
+    let prevGenCol = -1;
+    let isSorted = true;
     if (lineText.length > 0) {
       for (const segText of lineText.split(",")) {
         if (segText.length === 0) throw new Error("empty source map segment");
         const fields = decodeVlqValues(segText);
         genCol += fields[0] ?? 0;
         if (genCol < 0) throw new Error("negative generated column in source map");
+        if (genCol < prevGenCol) isSorted = false;
+        prevGenCol = genCol;
         if (fields.length === 1) {
           segments.push({ genCol });
           continue;
@@ -152,8 +158,9 @@ export function parseSourceMapText(text: string): ParsedSourceMap {
       }
     }
     lines.push(segments);
+    lineSorted.push(isSorted);
   }
-  return { sources, sourceRoot, names, lines };
+  return { sources, sourceRoot, names, lines, lineSorted };
 }
 
 function computeLineStarts(code: string): number[] {
@@ -229,6 +236,26 @@ function comparePos(a: LineCol, b: LineCol): number {
   return a.col - b.col;
 }
 
+function lowerBoundSegment(
+  segments: readonly MapSegment[],
+  col: number,
+  strictGreater: boolean,
+): number {
+  let lo = 0;
+  let hi = segments.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const seg = segments[mid];
+    if (seg === undefined) break;
+    if (strictGreater ? seg.genCol <= col : seg.genCol < col) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 /**
  * All segments governing an executed range: the segment active at the range
  * start plus every segment starting strictly inside `(start, end)`. The end
@@ -242,17 +269,39 @@ function segmentsInRange(
   skipGoverning = false,
 ): MapSegment[] {
   const out: MapSegment[] = [];
+  const seen = new Set<MapSegment>();
   if (!skipGoverning) {
     const governing = findSegment(map, start.line, start.col);
-    if (governing !== undefined) out.push(governing);
+    if (governing !== undefined) {
+      out.push(governing);
+      seen.add(governing);
+    }
   }
   const lastLine = Math.min(end.line, map.lines.length - 1);
   for (let line = start.line; line <= lastLine; line++) {
-    for (const seg of map.lines[line] ?? []) {
-      const pos: LineCol = { line, col: seg.genCol };
-      const afterStart = skipGoverning ? comparePos(pos, start) >= 0 : comparePos(pos, start) > 0;
-      if (afterStart && comparePos(pos, end) < 0 && !out.includes(seg)) {
-        out.push(seg);
+    const segs = map.lines[line];
+    if (segs === undefined || segs.length === 0) continue;
+    const isSorted = map.lineSorted?.[line] !== false;
+    if (isSorted) {
+      const startIdx = line === start.line ? lowerBoundSegment(segs, start.col, !skipGoverning) : 0;
+      const isEndLine = line === end.line;
+      for (let i = startIdx; i < segs.length; i++) {
+        const seg = segs[i];
+        if (seg === undefined) break;
+        if (isEndLine && seg.genCol >= end.col) break;
+        if (!seen.has(seg)) {
+          seen.add(seg);
+          out.push(seg);
+        }
+      }
+    } else {
+      for (const seg of segs) {
+        const pos: LineCol = { line, col: seg.genCol };
+        const afterStart = skipGoverning ? comparePos(pos, start) >= 0 : comparePos(pos, start) > 0;
+        if (afterStart && comparePos(pos, end) < 0 && !seen.has(seg)) {
+          seen.add(seg);
+          out.push(seg);
+        }
       }
     }
   }
@@ -821,24 +870,91 @@ function matchTsConfigPathRules(
   return { matched: true, candidateAbsBases: bases };
 }
 
-function collectPackageImportTargets(val: unknown, out: string[]): void {
+function collectPackageConditionTargets(val: unknown, out: string[], skipTypes = false): void {
   if (typeof val === "string") {
-    if (val.length > 0 && !out.includes(val)) out.push(val);
+    if (val.length > 0 && (!skipTypes || !/\.d\.[cm]?ts$/i.test(val)) && !out.includes(val)) {
+      out.push(val);
+    }
     return;
   }
   if (Array.isArray(val)) {
-    for (const item of val) collectPackageImportTargets(item, out);
+    for (const item of val) collectPackageConditionTargets(item, out, skipTypes);
     return;
   }
   if (isRecord(val)) {
     const priority = ["import", "browser", "module", "default", "node", "require"];
     for (const k of priority) {
-      if (k in val) collectPackageImportTargets(val[k], out);
+      if (k in val) collectPackageConditionTargets(val[k], out, skipTypes);
     }
     for (const [k, v] of Object.entries(val)) {
-      if (!priority.includes(k)) collectPackageImportTargets(v, out);
+      if ((skipTypes && k === "types") || priority.includes(k)) continue;
+      collectPackageConditionTargets(v, out, skipTypes);
     }
   }
+}
+
+function matchPackageSubpathPattern(
+  map: Record<string, unknown>,
+  keyPrefix: string,
+  target: string,
+): { key: string; star: string } | undefined {
+  let bestKey: string | undefined;
+  let bestStar = "";
+  let bestPrefixLen = -1;
+  let exact = false;
+  for (const key of Object.keys(map)) {
+    if (!key.startsWith(keyPrefix)) continue;
+    const starIdx = key.indexOf("*");
+    if (starIdx === -1) {
+      if (key === target) {
+        bestKey = key;
+        bestStar = "";
+        exact = true;
+        break;
+      }
+    } else {
+      const prefix = key.slice(0, starIdx);
+      const suffix = key.slice(starIdx + 1);
+      if (
+        target.length >= prefix.length + suffix.length &&
+        target.startsWith(prefix) &&
+        target.endsWith(suffix)
+      ) {
+        if (!exact && prefix.length > bestPrefixLen) {
+          bestKey = key;
+          bestStar = target.slice(prefix.length, target.length - suffix.length);
+          bestPrefixLen = prefix.length;
+        }
+      }
+    }
+  }
+  return bestKey === undefined ? undefined : { key: bestKey, star: bestStar };
+}
+
+function matchPackageExportSubpath(
+  exportsField: unknown,
+  subpath: string,
+): { matched: boolean; targets: string[] } {
+  if (typeof exportsField === "string" || Array.isArray(exportsField)) {
+    if (subpath !== ".") return { matched: false, targets: [] };
+    const targets: string[] = [];
+    collectPackageConditionTargets(exportsField, targets, true);
+    return { matched: true, targets };
+  }
+  if (!isRecord(exportsField)) return { matched: false, targets: [] };
+  const isSubpathMap = Object.keys(exportsField).some((k) => k.startsWith("."));
+  if (!isSubpathMap) {
+    if (subpath !== ".") return { matched: false, targets: [] };
+    const targets: string[] = [];
+    collectPackageConditionTargets(exportsField, targets, true);
+    return { matched: true, targets };
+  }
+  const hit = matchPackageSubpathPattern(exportsField, ".", subpath);
+  if (!hit) return { matched: false, targets: [] };
+  const rawTargets: string[] = [];
+  collectPackageConditionTargets(exportsField[hit.key], rawTargets, true);
+  const targets = rawTargets.map((t) => (t.includes("*") ? t.replaceAll("*", hit.star) : t));
+  return { matched: true, targets };
 }
 
 const PURE_LEAF_ASSET_EXT_RE =
@@ -868,12 +984,1003 @@ export interface VlqSourceMapResolverOptions {
  * Unproven `manifest.json` shapes and dist-hash guesses are dropped. When
  * nothing is proven the result is `missingSourcemap: true` (fail open).
  */
+interface CachedRangeResolution {
+  anyMappedSegment: boolean;
+  touchedModules: string[];
+  functions: string[];
+  diagnostics: string[];
+}
+
+interface CachedPreparedMap {
+  mapText: string;
+  map: ParsedSourceMap;
+  sourceRels: Array<string | undefined>;
+  sourceRelSet: ReadonlySet<string>;
+  modules: string[];
+  missingSourcemapBase: boolean;
+  mapHasSourceSegments: boolean;
+  unsegmentedFunctionSources: string[];
+  baseDiagnostics: string[];
+  rangeCache: Map<string, CachedRangeResolution>;
+  seedClosureCache: Map<string, string[]>;
+  specTargetCache: Map<string, string[]>;
+}
+
+type ModuleImportBinding =
+  | { kind: "named"; specifier: string; importedName: string }
+  | { kind: "default"; specifier: string }
+  | { kind: "namespace"; specifier: string };
+
+type ModuleExportTarget =
+  | { kind: "local"; localName: string }
+  | { kind: "reexport"; specifier: string; importedName: string }
+  | { kind: "namespaceReexport"; specifier: string };
+
+interface LocalSymbolInfo {
+  symbolNames: string[];
+  refs: Set<string>;
+  memberRefs: Array<{ obj: string; prop: string }>;
+  directValueRefs: Set<string>;
+}
+
+interface ModuleSymbolIndex {
+  code: string;
+  parseError: boolean;
+  hasFunctions: boolean;
+  imports: Map<string, ModuleImportBinding>;
+  exports: Map<string, ModuleExportTarget>;
+  starReexports: string[];
+  symbols: Map<string, LocalSymbolInfo>;
+}
+
+function makeLocalSymbolInfo(symbolNames: string[] = []): LocalSymbolInfo {
+  return {
+    symbolNames,
+    refs: new Set<string>(),
+    memberRefs: [],
+    directValueRefs: new Set<string>(),
+  };
+}
+
+function astIdentOrStringName(node: unknown): string | undefined {
+  if (!isRecord(node)) return undefined;
+  if (node["type"] === "Identifier" && typeof node["name"] === "string") return node["name"];
+  if (node["type"] === "Literal" && typeof node["value"] === "string") return node["value"];
+  return undefined;
+}
+
+function astPropertyKeyName(key: unknown): string | undefined {
+  if (!isRecord(key)) return undefined;
+  if (key["type"] === "Identifier" && typeof key["name"] === "string") return key["name"];
+  if (key["type"] === "PrivateIdentifier" && typeof key["name"] === "string") {
+    return `#${key["name"]}`;
+  }
+  if (
+    key["type"] === "Literal" &&
+    (typeof key["value"] === "string" || typeof key["value"] === "number")
+  ) {
+    return String(key["value"]);
+  }
+  return undefined;
+}
+
+function isAstFunctionLike(node: unknown): boolean {
+  if (!isRecord(node)) return false;
+  const t = node["type"];
+  return (
+    t === "FunctionExpression" || t === "ArrowFunctionExpression" || t === "FunctionDeclaration"
+  );
+}
+
+const RUNTIME_TS_WRAPPER_TYPES = new Set([
+  "TSAsExpression",
+  "TSSatisfiesExpression",
+  "TSTypeAssertion",
+  "TSNonNullExpression",
+  "TSInstantiationExpression",
+]);
+
+function collectPatternDefaultRefs(pattern: unknown, out: LocalSymbolInfo): void {
+  if (!pattern || typeof pattern !== "object") return;
+  if (Array.isArray(pattern)) {
+    for (const item of pattern) collectPatternDefaultRefs(item, out);
+    return;
+  }
+  if (!isRecord(pattern)) return;
+  const t = pattern["type"];
+  if (t === "AssignmentPattern") {
+    collectPatternDefaultRefs(pattern["left"], out);
+    collectAstIdentifierRefs(pattern["right"], out);
+    return;
+  }
+  if (t === "RestElement") {
+    collectPatternDefaultRefs(pattern["argument"], out);
+    return;
+  }
+  if (t === "ArrayPattern" && Array.isArray(pattern["elements"])) {
+    for (const el of pattern["elements"]) collectPatternDefaultRefs(el, out);
+    return;
+  }
+  if (t === "ObjectPattern" && Array.isArray(pattern["properties"])) {
+    for (const prop of pattern["properties"]) {
+      if (!isRecord(prop)) continue;
+      if (prop["computed"] === true) collectAstIdentifierRefs(prop["key"], out);
+      collectPatternDefaultRefs(prop["value"] ?? prop["argument"], out);
+    }
+  }
+}
+
+function collectJsxNameRefs(node: unknown, out: LocalSymbolInfo): void {
+  if (!isRecord(node)) return;
+  if (node["type"] === "JSXIdentifier" && typeof node["name"] === "string") {
+    const name = node["name"];
+    if (/^[A-Z_$]/.test(name)) {
+      out.refs.add(name);
+      out.directValueRefs.add(name);
+    }
+    return;
+  }
+  if (node["type"] === "JSXMemberExpression") {
+    const obj = node["object"];
+    const prop = node["property"];
+    if (
+      isRecord(obj) &&
+      obj["type"] === "JSXIdentifier" &&
+      typeof obj["name"] === "string" &&
+      isRecord(prop) &&
+      prop["type"] === "JSXIdentifier" &&
+      typeof prop["name"] === "string"
+    ) {
+      out.refs.add(obj["name"]);
+      out.memberRefs.push({ obj: obj["name"], prop: prop["name"] });
+      return;
+    }
+    let cur: unknown = obj;
+    while (isRecord(cur) && cur["type"] === "JSXMemberExpression") {
+      cur = cur["object"];
+    }
+    if (isRecord(cur) && cur["type"] === "JSXIdentifier" && typeof cur["name"] === "string") {
+      out.refs.add(cur["name"]);
+      out.directValueRefs.add(cur["name"]);
+    }
+  }
+}
+
+function collectAstIdentifierRefs(node: unknown, out: LocalSymbolInfo): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectAstIdentifierRefs(item, out);
+    return;
+  }
+  if (!isRecord(node)) return;
+  const t = typeof node["type"] === "string" ? node["type"] : "";
+  if (t.startsWith("TS")) {
+    if (RUNTIME_TS_WRAPPER_TYPES.has(t)) {
+      collectAstIdentifierRefs(node["expression"], out);
+    }
+    return;
+  }
+  if (t === "Identifier") {
+    if (typeof node["name"] === "string") {
+      out.refs.add(node["name"]);
+      out.directValueRefs.add(node["name"]);
+    }
+    return;
+  }
+  if (t === "MemberExpression") {
+    const obj = node["object"];
+    const prop = node["property"];
+    if (node["computed"] !== true) {
+      if (
+        isRecord(obj) &&
+        obj["type"] === "Identifier" &&
+        typeof obj["name"] === "string" &&
+        isRecord(prop) &&
+        prop["type"] === "Identifier" &&
+        typeof prop["name"] === "string"
+      ) {
+        out.refs.add(obj["name"]);
+        out.memberRefs.push({ obj: obj["name"], prop: prop["name"] });
+        return;
+      }
+      collectAstIdentifierRefs(obj, out);
+      return;
+    }
+    collectAstIdentifierRefs(obj, out);
+    collectAstIdentifierRefs(prop, out);
+    return;
+  }
+  if (t === "Property") {
+    if (node["computed"] === true) collectAstIdentifierRefs(node["key"], out);
+    collectAstIdentifierRefs(node["value"], out);
+    return;
+  }
+  if (t === "VariableDeclarator") {
+    collectPatternDefaultRefs(node["id"], out);
+    collectAstIdentifierRefs(node["init"], out);
+    return;
+  }
+  if (
+    t === "FunctionDeclaration" ||
+    t === "FunctionExpression" ||
+    t === "ArrowFunctionExpression"
+  ) {
+    collectPatternDefaultRefs(node["params"], out);
+    collectAstIdentifierRefs(node["body"], out);
+    return;
+  }
+  if (t === "ClassDeclaration" || t === "ClassExpression") {
+    collectAstIdentifierRefs(node["decorators"], out);
+    collectAstIdentifierRefs(node["superClass"], out);
+    collectAstIdentifierRefs(node["body"], out);
+    return;
+  }
+  if (t === "MethodDefinition" || t === "PropertyDefinition") {
+    collectAstIdentifierRefs(node["decorators"], out);
+    if (node["computed"] === true) collectAstIdentifierRefs(node["key"], out);
+    collectAstIdentifierRefs(node["value"], out);
+    return;
+  }
+  if (t === "CatchClause") {
+    collectPatternDefaultRefs(node["param"], out);
+    collectAstIdentifierRefs(node["body"], out);
+    return;
+  }
+  if (t === "JSXOpeningElement") {
+    collectJsxNameRefs(node["name"], out);
+    collectAstIdentifierRefs(node["attributes"], out);
+    return;
+  }
+  if (t === "JSXClosingElement" || t === "JSXAttribute") {
+    if (t === "JSXAttribute") collectAstIdentifierRefs(node["value"], out);
+    return;
+  }
+  if (t === "LabeledStatement" || t === "BreakStatement" || t === "ContinueStatement") {
+    if (t === "LabeledStatement") collectAstIdentifierRefs(node["body"], out);
+    return;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "type" || k === "start" || k === "end" || k === "loc" || k === "span") continue;
+    if (v && typeof v === "object") collectAstIdentifierRefs(v, out);
+  }
+}
+
+interface LocalAliasTargets {
+  idents: Set<string>;
+  members: Array<{ obj: string; prop: string }>;
+}
+
+function unwrapRuntimeExpr(expr: unknown): unknown {
+  let cur = expr;
+  while (
+    isRecord(cur) &&
+    (cur["type"] === "ParenthesizedExpression" ||
+      cur["type"] === "ChainExpression" ||
+      (typeof cur["type"] === "string" && RUNTIME_TS_WRAPPER_TYPES.has(cur["type"])))
+  ) {
+    cur = cur["expression"];
+  }
+  return cur;
+}
+
+function extractMemberPropName(node: Record<string, unknown>): string | undefined {
+  const prop = node["property"];
+  if (!isRecord(prop)) return undefined;
+  if (node["computed"] !== true) {
+    return prop["type"] === "Identifier" && typeof prop["name"] === "string"
+      ? prop["name"]
+      : undefined;
+  }
+  return prop["type"] === "Literal" && typeof prop["value"] === "string"
+    ? prop["value"]
+    : undefined;
+}
+
+function collectAliasTargetsFromExpr(expr: unknown, target: LocalAliasTargets): void {
+  const cur = unwrapRuntimeExpr(expr);
+  if (!isRecord(cur)) return;
+  const t = typeof cur["type"] === "string" ? cur["type"] : "";
+  if (t === "Identifier") {
+    if (typeof cur["name"] === "string") target.idents.add(cur["name"]);
+    return;
+  }
+  if (t === "MemberExpression") {
+    const propName = extractMemberPropName(cur);
+    if (propName !== undefined) {
+      const objTargets: LocalAliasTargets = { idents: new Set(), members: [] };
+      collectAliasTargetsFromExpr(cur["object"], objTargets);
+      for (const objName of objTargets.idents) {
+        target.members.push({ obj: objName, prop: propName });
+      }
+      for (const mem of objTargets.members) {
+        target.members.push(mem);
+      }
+      return;
+    }
+    collectAliasTargetsFromExpr(cur["object"], target);
+    return;
+  }
+  if (t === "ConditionalExpression") {
+    collectAliasTargetsFromExpr(cur["consequent"], target);
+    collectAliasTargetsFromExpr(cur["alternate"], target);
+    return;
+  }
+  if (t === "LogicalExpression") {
+    if (cur["operator"] === "&&") {
+      collectAliasTargetsFromExpr(cur["right"], target);
+    } else {
+      collectAliasTargetsFromExpr(cur["left"], target);
+      collectAliasTargetsFromExpr(cur["right"], target);
+    }
+    return;
+  }
+  if (t === "SequenceExpression") {
+    const exprs = cur["expressions"];
+    if (Array.isArray(exprs) && exprs.length > 0) {
+      collectAliasTargetsFromExpr(exprs[exprs.length - 1], target);
+    }
+    return;
+  }
+  if (t === "AssignmentExpression") {
+    collectAliasTargetsFromExpr(cur["right"], target);
+  }
+}
+
+function mergeAliasTargets(
+  aliases: Map<string, LocalAliasTargets>,
+  name: string,
+  incoming: LocalAliasTargets,
+): void {
+  if (incoming.idents.size === 0 && incoming.members.length === 0) return;
+  let existing = aliases.get(name);
+  if (!existing) {
+    existing = { idents: new Set(), members: [] };
+    aliases.set(name, existing);
+  }
+  for (const id of incoming.idents) existing.idents.add(id);
+  for (const mem of incoming.members) {
+    if (!existing.members.some((m) => m.obj === mem.obj && m.prop === mem.prop)) {
+      existing.members.push(mem);
+    }
+  }
+}
+
+function expandAliasIdentNames(
+  name: string,
+  localAliases?: ReadonlyMap<string, LocalAliasTargets>,
+): Set<string> {
+  const seen = new Set<string>([name]);
+  if (!localAliases) return seen;
+  const queue = [name];
+  while (queue.length > 0) {
+    const cur = queue.pop();
+    if (!cur) continue;
+    const targets = localAliases.get(cur);
+    if (!targets) continue;
+    for (const tgt of targets.idents) {
+      if (!seen.has(tgt)) {
+        seen.add(tgt);
+        queue.push(tgt);
+      }
+    }
+  }
+  return seen;
+}
+
+function recordIdentCalleeTarget(
+  name: string,
+  out: LocalSymbolInfo,
+  localAliases?: ReadonlyMap<string, LocalAliasTargets>,
+): void {
+  out.refs.add(name);
+  out.directValueRefs.add(name);
+  if (!localAliases) return;
+  const seen = new Set<string>([name]);
+  const queue = [name];
+  while (queue.length > 0) {
+    const cur = queue.pop();
+    if (!cur) continue;
+    const targets = localAliases.get(cur);
+    if (!targets) continue;
+    for (const tgt of targets.idents) {
+      out.refs.add(tgt);
+      out.directValueRefs.add(tgt);
+      if (!seen.has(tgt)) {
+        seen.add(tgt);
+        queue.push(tgt);
+      }
+    }
+    for (const mem of targets.members) {
+      for (const objAlias of expandAliasIdentNames(mem.obj, localAliases)) {
+        out.refs.add(objAlias);
+        out.memberRefs.push({ obj: objAlias, prop: mem.prop });
+      }
+    }
+  }
+}
+
+function collectModuleCalleeRef(
+  callee: unknown,
+  out: LocalSymbolInfo,
+  localAliases?: ReadonlyMap<string, LocalAliasTargets>,
+): void {
+  if (!isRecord(callee)) return;
+  const t = typeof callee["type"] === "string" ? callee["type"] : "";
+  if (t.startsWith("TS")) {
+    if (RUNTIME_TS_WRAPPER_TYPES.has(t)) {
+      collectModuleCalleeRef(callee["expression"], out, localAliases);
+    }
+    return;
+  }
+  if (t === "ParenthesizedExpression" || t === "ChainExpression") {
+    collectModuleCalleeRef(callee["expression"], out, localAliases);
+    return;
+  }
+  if (t === "Identifier") {
+    if (typeof callee["name"] === "string") {
+      recordIdentCalleeTarget(callee["name"], out, localAliases);
+    }
+    return;
+  }
+  if (t === "SequenceExpression") {
+    const exprs = callee["expressions"];
+    if (Array.isArray(exprs) && exprs.length > 0) {
+      for (let i = 0; i < exprs.length - 1; i++) {
+        collectInvokedRefs(exprs[i], out, false, localAliases);
+      }
+      collectModuleCalleeRef(exprs[exprs.length - 1], out, localAliases);
+    }
+    return;
+  }
+  if (t === "ConditionalExpression") {
+    collectInvokedRefs(callee["test"], out, false, localAliases);
+    collectModuleCalleeRef(callee["consequent"], out, localAliases);
+    collectModuleCalleeRef(callee["alternate"], out, localAliases);
+    return;
+  }
+  if (t === "LogicalExpression") {
+    if (callee["operator"] === "&&") {
+      collectInvokedRefs(callee["left"], out, false, localAliases);
+      collectModuleCalleeRef(callee["right"], out, localAliases);
+    } else {
+      collectModuleCalleeRef(callee["left"], out, localAliases);
+      collectModuleCalleeRef(callee["right"], out, localAliases);
+    }
+    return;
+  }
+  if (t === "AssignmentExpression") {
+    collectModuleCalleeRef(callee["right"], out, localAliases);
+    return;
+  }
+  if (t === "MemberExpression") {
+    const obj = callee["object"];
+    const prop = callee["property"];
+    const propName = extractMemberPropName(callee);
+    if (propName !== undefined) {
+      const objTargets: LocalAliasTargets = { idents: new Set(), members: [] };
+      collectAliasTargetsFromExpr(obj, objTargets);
+      if (objTargets.idents.size > 0 || objTargets.members.length > 0) {
+        for (const objName of objTargets.idents) {
+          for (const aliasObj of expandAliasIdentNames(objName, localAliases)) {
+            out.refs.add(aliasObj);
+            out.memberRefs.push({ obj: aliasObj, prop: propName });
+          }
+        }
+        for (const mem of objTargets.members) {
+          for (const aliasObj of expandAliasIdentNames(mem.obj, localAliases)) {
+            out.refs.add(aliasObj);
+            out.memberRefs.push({ obj: aliasObj, prop: mem.prop });
+          }
+        }
+        collectInvokedRefs(obj, out, false, localAliases);
+        return;
+      }
+      collectModuleCalleeRef(obj, out, localAliases);
+      return;
+    }
+    collectModuleCalleeRef(obj, out, localAliases);
+    collectInvokedRefs(prop, out, false, localAliases);
+    return;
+  }
+  collectInvokedRefs(callee, out, false, localAliases);
+}
+
+function collectLocalAliases(
+  node: unknown,
+  aliases: Map<string, LocalAliasTargets>,
+  skipNestedFunctions = false,
+): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectLocalAliases(item, aliases, skipNestedFunctions);
+    return;
+  }
+  if (!isRecord(node)) return;
+  const t = typeof node["type"] === "string" ? node["type"] : "";
+  if (t.startsWith("TS") && !RUNTIME_TS_WRAPPER_TYPES.has(t)) return;
+  if (
+    skipNestedFunctions &&
+    (t === "FunctionDeclaration" ||
+      t === "FunctionExpression" ||
+      t === "ArrowFunctionExpression" ||
+      t === "ClassDeclaration" ||
+      t === "ClassExpression")
+  ) {
+    return;
+  }
+  if (t === "VariableDeclarator") {
+    const idNode = node["id"];
+    const id = astIdentOrStringName(idNode);
+    if (id) {
+      const targets: LocalAliasTargets = { idents: new Set(), members: [] };
+      collectAliasTargetsFromExpr(node["init"], targets);
+      mergeAliasTargets(aliases, id, targets);
+    } else if (
+      isRecord(idNode) &&
+      idNode["type"] === "ObjectPattern" &&
+      Array.isArray(idNode["properties"])
+    ) {
+      const initTargets: LocalAliasTargets = { idents: new Set(), members: [] };
+      collectAliasTargetsFromExpr(node["init"], initTargets);
+      if (initTargets.idents.size > 0) {
+        for (const prop of idNode["properties"]) {
+          if (!isRecord(prop) || prop["type"] !== "Property" || prop["computed"] === true) continue;
+          const propName = astPropertyKeyName(prop["key"]);
+          const localName = astIdentOrStringName(prop["value"]);
+          if (!propName || !localName) continue;
+          const destructured: LocalAliasTargets = { idents: new Set(), members: [] };
+          for (const objName of initTargets.idents) {
+            destructured.members.push({ obj: objName, prop: propName });
+          }
+          mergeAliasTargets(aliases, localName, destructured);
+        }
+      }
+    }
+  } else if (t === "AssignmentExpression") {
+    const left = node["left"];
+    if (isRecord(left) && left["type"] === "Identifier" && typeof left["name"] === "string") {
+      const targets: LocalAliasTargets = { idents: new Set(), members: [] };
+      collectAliasTargetsFromExpr(node["right"], targets);
+      mergeAliasTargets(aliases, left["name"], targets);
+    }
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "type" || k === "start" || k === "end" || k === "loc" || k === "span") continue;
+    if (v && typeof v === "object") collectLocalAliases(v, aliases, skipNestedFunctions);
+  }
+}
+
+function collectInvokedRefs(
+  node: unknown,
+  out: LocalSymbolInfo,
+  skipNestedFunctions: boolean,
+  localAliases?: ReadonlyMap<string, LocalAliasTargets>,
+): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectInvokedRefs(item, out, skipNestedFunctions, localAliases);
+    return;
+  }
+  if (!isRecord(node)) return;
+  const t = typeof node["type"] === "string" ? node["type"] : "";
+  if (t.startsWith("TS")) {
+    if (RUNTIME_TS_WRAPPER_TYPES.has(t)) {
+      collectInvokedRefs(node["expression"], out, skipNestedFunctions, localAliases);
+    }
+    return;
+  }
+  if (
+    skipNestedFunctions &&
+    (t === "FunctionDeclaration" ||
+      t === "FunctionExpression" ||
+      t === "ArrowFunctionExpression" ||
+      t === "ClassDeclaration" ||
+      t === "ClassExpression")
+  ) {
+    return;
+  }
+  if (t === "CallExpression" || t === "NewExpression") {
+    collectModuleCalleeRef(node["callee"], out, localAliases);
+    collectInvokedRefs(node["arguments"], out, skipNestedFunctions, localAliases);
+    return;
+  }
+  if (t === "TaggedTemplateExpression") {
+    collectModuleCalleeRef(node["tag"], out, localAliases);
+    collectInvokedRefs(node["quasi"], out, skipNestedFunctions, localAliases);
+    return;
+  }
+  if (t === "JSXOpeningElement") {
+    collectJsxNameRefs(node["name"], out);
+    collectInvokedRefs(node["attributes"], out, skipNestedFunctions, localAliases);
+    return;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "type" || k === "start" || k === "end" || k === "loc" || k === "span") continue;
+    if (v && typeof v === "object") {
+      collectInvokedRefs(v, out, skipNestedFunctions, localAliases);
+    }
+  }
+}
+
+function collectFunctionInvokedRefs(node: unknown, out: LocalSymbolInfo): void {
+  const aliases = new Map<string, LocalAliasTargets>();
+  collectLocalAliases(node, aliases, false);
+  collectInvokedRefs(node, out, false, aliases.size > 0 ? aliases : undefined);
+}
+
+function collectModuleInvokedRefs(
+  node: unknown,
+  out: LocalSymbolInfo,
+  moduleAliases?: ReadonlyMap<string, LocalAliasTargets>,
+): void {
+  collectInvokedRefs(node, out, true, moduleAliases);
+}
+
+function collectNestedFunctionNames(node: unknown, out: Set<string>): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectNestedFunctionNames(item, out);
+    return;
+  }
+  if (!isRecord(node)) return;
+  const t = typeof node["type"] === "string" ? node["type"] : "";
+  if (t.startsWith("TS") && !RUNTIME_TS_WRAPPER_TYPES.has(t)) return;
+  if (t === "FunctionDeclaration") {
+    const name = astIdentOrStringName(node["id"]);
+    if (name) out.add(name);
+  } else if (t === "FunctionExpression") {
+    const name = astIdentOrStringName(node["id"]);
+    if (name) out.add(name);
+  } else if (t === "VariableDeclarator" && isAstFunctionLike(node["init"])) {
+    const name = astIdentOrStringName(node["id"]);
+    if (name) out.add(name);
+  } else if (t === "MethodDefinition") {
+    const name = astPropertyKeyName(node["key"]);
+    if (name && node["value"]) out.add(name);
+  } else if (t === "Property" && isAstFunctionLike(node["value"])) {
+    const name = astPropertyKeyName(node["key"]);
+    if (name) out.add(name);
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "type" || k === "start" || k === "end" || k === "loc" || k === "span") continue;
+    if (v && typeof v === "object") collectNestedFunctionNames(v, out);
+  }
+}
+
+function buildModuleSymbolIndex(relPath: string, code: string): ModuleSymbolIndex {
+  const imports = new Map<string, ModuleImportBinding>();
+  const exports = new Map<string, ModuleExportTarget>();
+  const starReexports: string[] = [];
+  const symbols = new Map<string, LocalSymbolInfo>();
+  const moduleEntry = makeLocalSymbolInfo();
+  symbols.set("<module>", moduleEntry);
+
+  let parsed = parseSync(relPath, code);
+  if (parsed.errors && parsed.errors.length > 0 && !/\.(?:[cm]?tsx?|jsx)$/i.test(relPath)) {
+    parsed = parseSync("module.tsx", code);
+  }
+  if (parsed.errors && parsed.errors.length > 0) {
+    return {
+      code,
+      parseError: true,
+      hasFunctions: true,
+      imports,
+      exports,
+      starReexports,
+      symbols,
+    };
+  }
+
+  let hasFunctions = false;
+  const program: unknown = parsed.program;
+  const body = isRecord(program) && Array.isArray(program["body"]) ? program["body"] : [];
+  const moduleAliases = new Map<string, LocalAliasTargets>();
+  collectLocalAliases(body, moduleAliases, true);
+  const effectiveModuleAliases = moduleAliases.size > 0 ? moduleAliases : undefined;
+
+  const registerSymbol = (key: string, info: LocalSymbolInfo): void => {
+    const prev = symbols.get(key);
+    if (!prev) {
+      symbols.set(key, info);
+      return;
+    }
+    for (const sn of info.symbolNames) {
+      if (!prev.symbolNames.includes(sn)) prev.symbolNames.push(sn);
+    }
+    for (const r of info.refs) prev.refs.add(r);
+    for (const m of info.memberRefs) prev.memberRefs.push(m);
+    for (const d of info.directValueRefs) prev.directValueRefs.add(d);
+  };
+
+  const registerDeclaration = (
+    stmt: Record<string, unknown>,
+    exportKind: "none" | "named" | "default",
+  ): void => {
+    const t = stmt["type"];
+    if (t === "FunctionDeclaration" || (exportKind === "default" && isAstFunctionLike(stmt))) {
+      hasFunctions = true;
+      const explicitName = astIdentOrStringName(stmt["id"]);
+      const canonical = explicitName ?? "default";
+      const info = makeLocalSymbolInfo([canonical]);
+      collectFunctionInvokedRefs(stmt, info);
+      registerSymbol(canonical, info);
+      if (exportKind === "default") {
+        exports.set("default", { kind: "local", localName: canonical });
+        if (canonical !== "default") {
+          registerSymbol("default", info);
+        }
+      } else if (exportKind === "named" && explicitName) {
+        exports.set(explicitName, { kind: "local", localName: explicitName });
+      }
+      return;
+    }
+
+    if (t === "VariableDeclaration" && Array.isArray(stmt["declarations"])) {
+      for (const d of stmt["declarations"]) {
+        if (!isRecord(d)) continue;
+        const idName = astIdentOrStringName(d["id"]);
+        const init = d["init"];
+        if (idName && isRecord(init) && isAstFunctionLike(init)) {
+          hasFunctions = true;
+          const info = makeLocalSymbolInfo([idName]);
+          collectFunctionInvokedRefs(init, info);
+          registerSymbol(idName, info);
+          if (exportKind === "named") {
+            exports.set(idName, { kind: "local", localName: idName });
+          }
+          continue;
+        }
+        const nested = new Set<string>();
+        collectNestedFunctionNames(init, nested);
+        if (nested.size > 0) hasFunctions = true;
+        collectModuleInvokedRefs(d["id"], moduleEntry, effectiveModuleAliases);
+        collectModuleInvokedRefs(init, moduleEntry, effectiveModuleAliases);
+        if (idName) {
+          const unwrappedInit = unwrapRuntimeExpr(init);
+          const initType = isRecord(unwrappedInit) ? unwrappedInit["type"] : undefined;
+          if (
+            initType === "Identifier" ||
+            initType === "MemberExpression" ||
+            initType === "ConditionalExpression" ||
+            initType === "LogicalExpression" ||
+            initType === "SequenceExpression"
+          ) {
+            const info = makeLocalSymbolInfo();
+            collectModuleCalleeRef(unwrappedInit, info, effectiveModuleAliases);
+            registerSymbol(idName, info);
+          } else if (initType === "ObjectExpression") {
+            const info = makeLocalSymbolInfo([...nested]);
+            collectFunctionInvokedRefs(unwrappedInit, info);
+            registerSymbol(idName, info);
+          } else {
+            const info = makeLocalSymbolInfo();
+            collectModuleInvokedRefs(unwrappedInit, info, effectiveModuleAliases);
+            registerSymbol(idName, info);
+          }
+          if (exportKind === "named") {
+            exports.set(idName, { kind: "local", localName: idName });
+          }
+        } else if (
+          isRecord(d["id"]) &&
+          d["id"]["type"] === "ObjectPattern" &&
+          Array.isArray(d["id"]["properties"])
+        ) {
+          const initTargets: LocalAliasTargets = { idents: new Set(), members: [] };
+          collectAliasTargetsFromExpr(init, initTargets);
+          for (const prop of d["id"]["properties"]) {
+            if (!isRecord(prop) || prop["type"] !== "Property" || prop["computed"] === true) {
+              continue;
+            }
+            const propName = astPropertyKeyName(prop["key"]);
+            const localName = astIdentOrStringName(prop["value"]);
+            if (!propName || !localName) continue;
+            const info = makeLocalSymbolInfo();
+            for (const objName of initTargets.idents) {
+              for (const objAlias of expandAliasIdentNames(objName, effectiveModuleAliases)) {
+                info.refs.add(objAlias);
+                info.memberRefs.push({ obj: objAlias, prop: propName });
+              }
+            }
+            if (info.refs.size > 0) registerSymbol(localName, info);
+            if (exportKind === "named") {
+              exports.set(localName, { kind: "local", localName });
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (t === "ClassDeclaration" || (exportKind === "default" && t === "ClassExpression")) {
+      const explicitName = astIdentOrStringName(stmt["id"]);
+      const className = explicitName ?? "default";
+      const classBodyNode = stmt["body"];
+      const members =
+        isRecord(classBodyNode) && Array.isArray(classBodyNode["body"])
+          ? classBodyNode["body"]
+          : [];
+      const classInfo = makeLocalSymbolInfo();
+      collectAstIdentifierRefs(stmt["decorators"], moduleEntry);
+      collectAstIdentifierRefs(stmt["superClass"], moduleEntry);
+      collectAstIdentifierRefs(stmt["superClass"], classInfo);
+      for (const member of members) {
+        if (!isRecord(member)) continue;
+        if (member["type"] === "MethodDefinition") {
+          const mname = astPropertyKeyName(member["key"]);
+          if (mname && member["value"]) {
+            hasFunctions = true;
+            const fullName = `${className}.${mname}`;
+            const methodInfo = makeLocalSymbolInfo([fullName]);
+            collectFunctionInvokedRefs(member, methodInfo);
+            registerSymbol(fullName, methodInfo);
+            if (!classInfo.symbolNames.includes(fullName)) classInfo.symbolNames.push(fullName);
+            for (const r of methodInfo.refs) classInfo.refs.add(r);
+            for (const m of methodInfo.memberRefs) classInfo.memberRefs.push(m);
+            for (const d of methodInfo.directValueRefs) classInfo.directValueRefs.add(d);
+            continue;
+          }
+        }
+        const nested = new Set<string>();
+        collectNestedFunctionNames(member, nested);
+        if (nested.size > 0) hasFunctions = true;
+        collectAstIdentifierRefs(member, classInfo);
+        if (member["static"] === true) {
+          collectModuleInvokedRefs(member, moduleEntry, effectiveModuleAliases);
+        }
+      }
+      registerSymbol(className, classInfo);
+      if (exportKind === "default") {
+        exports.set("default", { kind: "local", localName: className });
+      } else if (exportKind === "named" && explicitName) {
+        exports.set(explicitName, { kind: "local", localName: explicitName });
+      }
+      return;
+    }
+
+    if (exportKind === "default") {
+      if (t === "Identifier" && typeof stmt["name"] === "string") {
+        exports.set("default", { kind: "local", localName: stmt["name"] });
+        return;
+      }
+      const nested = new Set<string>();
+      collectNestedFunctionNames(stmt, nested);
+      if (nested.size > 0) hasFunctions = true;
+      const info = makeLocalSymbolInfo([...nested]);
+      collectAstIdentifierRefs(stmt, info);
+      collectModuleInvokedRefs(stmt, moduleEntry, effectiveModuleAliases);
+      registerSymbol("default", info);
+      exports.set("default", { kind: "local", localName: "default" });
+      return;
+    }
+
+    const nested = new Set<string>();
+    collectNestedFunctionNames(stmt, nested);
+    if (nested.size > 0) hasFunctions = true;
+    collectModuleInvokedRefs(stmt, moduleEntry, effectiveModuleAliases);
+  };
+
+  for (const rawItem of body) {
+    if (!isRecord(rawItem)) continue;
+    const t = rawItem["type"];
+    if (t === "ImportDeclaration") {
+      if (rawItem["importKind"] === "type") continue;
+      const src = rawItem["source"];
+      const spec = isRecord(src) && typeof src["value"] === "string" ? src["value"] : undefined;
+      if (!spec) continue;
+      const specs = Array.isArray(rawItem["specifiers"]) ? rawItem["specifiers"] : [];
+      for (const sp of specs) {
+        if (!isRecord(sp) || sp["importKind"] === "type") continue;
+        const localName = astIdentOrStringName(sp["local"]);
+        if (!localName) continue;
+        if (sp["type"] === "ImportSpecifier") {
+          const importedName = astIdentOrStringName(sp["imported"]);
+          if (importedName) {
+            imports.set(localName, { kind: "named", specifier: spec, importedName });
+          }
+        } else if (sp["type"] === "ImportDefaultSpecifier") {
+          imports.set(localName, { kind: "default", specifier: spec });
+        } else if (sp["type"] === "ImportNamespaceSpecifier") {
+          imports.set(localName, { kind: "namespace", specifier: spec });
+        }
+      }
+      continue;
+    }
+
+    if (t === "ExportAllDeclaration") {
+      if (rawItem["exportKind"] === "type") continue;
+      const src = rawItem["source"];
+      const spec = isRecord(src) && typeof src["value"] === "string" ? src["value"] : undefined;
+      if (!spec) continue;
+      const exportedName = astIdentOrStringName(rawItem["exported"]);
+      if (exportedName) {
+        exports.set(exportedName, { kind: "namespaceReexport", specifier: spec });
+      } else if (!starReexports.includes(spec)) {
+        starReexports.push(spec);
+      }
+      continue;
+    }
+
+    if (t === "ExportNamedDeclaration") {
+      if (rawItem["exportKind"] === "type") continue;
+      const src = rawItem["source"];
+      const sourceSpec =
+        isRecord(src) && typeof src["value"] === "string" ? src["value"] : undefined;
+      if (sourceSpec) {
+        const specs = Array.isArray(rawItem["specifiers"]) ? rawItem["specifiers"] : [];
+        for (const sp of specs) {
+          if (!isRecord(sp) || sp["exportKind"] === "type") continue;
+          const localName = astIdentOrStringName(sp["local"]);
+          const exportedName = astIdentOrStringName(sp["exported"]);
+          if (localName && exportedName) {
+            exports.set(exportedName, {
+              kind: "reexport",
+              specifier: sourceSpec,
+              importedName: localName,
+            });
+          }
+        }
+        continue;
+      }
+      if (isRecord(rawItem["declaration"])) {
+        registerDeclaration(rawItem["declaration"], "named");
+        continue;
+      }
+      const specs = Array.isArray(rawItem["specifiers"]) ? rawItem["specifiers"] : [];
+      for (const sp of specs) {
+        if (!isRecord(sp) || sp["exportKind"] === "type") continue;
+        const localName = astIdentOrStringName(sp["local"]);
+        const exportedName = astIdentOrStringName(sp["exported"]);
+        if (localName && exportedName) {
+          exports.set(exportedName, { kind: "local", localName });
+        }
+      }
+      continue;
+    }
+
+    if (t === "ExportDefaultDeclaration") {
+      if (isRecord(rawItem["declaration"])) {
+        registerDeclaration(rawItem["declaration"], "default");
+      }
+      continue;
+    }
+
+    registerDeclaration(rawItem, "none");
+  }
+
+  return {
+    code,
+    parseError: false,
+    hasFunctions,
+    imports,
+    exports,
+    starReexports,
+    symbols,
+  };
+}
+
 export class VlqSourceMapResolver implements SourceMapResolverPort {
   private readonly repoAbs: string;
   private readonly hasher: OxcAstHasher;
   private readonly injectedReadText: ((relPath: string) => string | undefined) | undefined;
   private readonly originalCache = new Map<string, string | undefined>();
   private readonly tsConfigCache = new Map<string, ResolvedTsConfigPaths | null>();
+  private readonly preparedMapByDir = new Map<string, Map<string, CachedPreparedMap>>();
+  private preparedMapCount = 0;
+  private readonly origLineStartsCache = new Map<string, { code: string; starts: number[] }>();
+  private readonly resolvePointCache = new Map<
+    string,
+    { code: string; entries: Map<string, string> }
+  >();
+  private readonly bundleMetaCache = new Map<
+    string,
+    { id: number; starts: number[]; hasExternalImports: boolean }
+  >();
+  private nextBundleId = 0;
+  private readonly fileStaticImportsCache = new Map<
+    string,
+    { code: string; specs: string[]; unresolvable: boolean; diagnostics: string[] }
+  >();
+  private readonly moduleSymbolIndexCache = new Map<string, ModuleSymbolIndex>();
 
   constructor(repoRoot: string, options: VlqSourceMapResolverOptions = {}) {
     this.repoAbs = NodePath.resolve(repoRoot);
@@ -999,10 +2106,71 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     return sawExternal ? { kind: "external" } : undefined;
   }
 
+  private resolveWorkspacePackage(
+    pkgDirAbs: string,
+    subpath: string,
+    isStylesheet: boolean,
+  ): { kind: "repo_multi"; rels: string[] } | { kind: "unresolvable" } {
+    const resolvedRels: string[] = [];
+    const addRel = (rel: string): void => {
+      if (isUsableRepoRel(rel) && !resolvedRels.includes(rel)) {
+        resolvedRels.push(rel);
+      }
+    };
+    const tryTarget = (rawTarget: string): void => {
+      const hit = this.tryResolveCandidateBase(
+        NodePath.resolve(pkgDirAbs, rawTarget),
+        isStylesheet,
+      );
+      if (hit?.kind === "repo") addRel(hit.rel);
+    };
+
+    const pkgPath = NodePath.join(pkgDirAbs, "package.json");
+    let pkgJson: Record<string, unknown> | undefined;
+    try {
+      if (NodeFS.existsSync(pkgPath) && NodeFS.statSync(pkgPath).isFile()) {
+        const parsed: unknown = JSON.parse(NodeFS.readFileSync(pkgPath, "utf-8"));
+        if (isRecord(parsed)) pkgJson = parsed;
+      }
+    } catch {
+      // ignore malformed workspace package.json; fall through to unresolvable if nothing resolves
+    }
+
+    if (pkgJson && "exports" in pkgJson && pkgJson["exports"] !== undefined) {
+      const matched = matchPackageExportSubpath(pkgJson["exports"], subpath);
+      if (matched.matched) {
+        for (const t of matched.targets) {
+          if (t.startsWith("./") || t.startsWith("../")) {
+            tryTarget(t);
+          }
+        }
+      }
+    } else if (subpath === ".") {
+      if (pkgJson) {
+        for (const field of ["browser", "module", "main"]) {
+          const val = pkgJson[field];
+          if (typeof val === "string" && val.length > 0) tryTarget(val);
+        }
+      }
+      tryTarget("./index");
+    } else {
+      tryTarget(subpath);
+    }
+
+    return resolvedRels.length === 0
+      ? { kind: "unresolvable" }
+      : { kind: "repo_multi", rels: resolvedRels };
+  }
+
   private resolveInstalledNodeModule(
     fromDirAbs: string,
     spec: string,
-  ): { kind: "external" } | { kind: "unresolvable" } {
+    isStylesheet = false,
+  ):
+    | { kind: "external" }
+    | { kind: "repo"; rel: string }
+    | { kind: "repo_multi"; rels: string[] }
+    | { kind: "unresolvable" } {
     if (spec.startsWith("node:") || NodeModule.isBuiltin(spec)) {
       return { kind: "external" };
     }
@@ -1032,8 +2200,24 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
           if (!NodeFS.existsSync(cand)) continue;
           const realCand = NodeFS.realpathSync(cand);
           const relFromRepo = toPosixRelative(realRepoAbs, realCand);
-          // A workspace symlink pointing back into repo source outside node_modules is NOT external!
+          // A workspace symlink pointing back into repo source outside node_modules is NOT external:
+          // resolve its package.json exports/module/main so monorepo workspace imports stay sound
+          // without forcing false `missing-sourcemap` fail-opens.
           if (isUsableRepoRel(relFromRepo)) {
+            const st = NodeFS.statSync(realCand);
+            if (st.isDirectory()) {
+              const rest = spec.slice(pkgName.length);
+              const subpath =
+                rest.length === 0 ? "." : `.${rest.startsWith("/") ? rest : `/${rest}`}`;
+              return this.resolveWorkspacePackage(
+                NodePath.join(this.repoAbs, relFromRepo),
+                subpath,
+                isStylesheet,
+              );
+            }
+            if (st.isFile() && spec === pkgName) {
+              return { kind: "repo", rel: relFromRepo };
+            }
             return { kind: "unresolvable" };
           }
           if (hasNodeModulesSegment(cand)) {
@@ -1054,7 +2238,11 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     fromDirAbs: string,
     spec: string,
     isStylesheet: boolean,
-  ): { kind: "repo"; rel: string } | { kind: "external" } | undefined {
+  ):
+    | { kind: "repo"; rel: string }
+    | { kind: "repo_multi"; rels: string[] }
+    | { kind: "external" }
+    | undefined {
     let cur = NodePath.resolve(fromDirAbs);
     while (true) {
       const pkgPath = NodePath.join(cur, "package.json");
@@ -1063,42 +2251,13 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
           const parsed: unknown = JSON.parse(NodeFS.readFileSync(pkgPath, "utf-8"));
           if (isRecord(parsed) && isRecord(parsed["imports"])) {
             const importsMap = parsed["imports"];
-            let bestKey: string | undefined;
-            let bestStar = "";
-            let bestPrefixLen = -1;
-            let exact = false;
-            for (const key of Object.keys(importsMap)) {
-              if (!key.startsWith("#")) continue;
-              const starIdx = key.indexOf("*");
-              if (starIdx === -1) {
-                if (key === spec) {
-                  bestKey = key;
-                  bestStar = "";
-                  exact = true;
-                  break;
-                }
-              } else {
-                const prefix = key.slice(0, starIdx);
-                const suffix = key.slice(starIdx + 1);
-                if (
-                  spec.length >= prefix.length + suffix.length &&
-                  spec.startsWith(prefix) &&
-                  spec.endsWith(suffix)
-                ) {
-                  if (!exact && prefix.length > bestPrefixLen) {
-                    bestKey = key;
-                    bestStar = spec.slice(prefix.length, spec.length - suffix.length);
-                    bestPrefixLen = prefix.length;
-                  }
-                }
-              }
-            }
-            if (bestKey !== undefined) {
+            const matched = matchPackageSubpathPattern(importsMap, "#", spec);
+            if (matched !== undefined) {
               const rawTargets: string[] = [];
-              collectPackageImportTargets(importsMap[bestKey], rawTargets);
+              collectPackageConditionTargets(importsMap[matched.key], rawTargets, false);
               for (const rawTarget of rawTargets) {
                 const target = rawTarget.includes("*")
-                  ? rawTarget.replace("*", bestStar)
+                  ? rawTarget.replaceAll("*", matched.star)
                   : rawTarget;
                 if (target.startsWith("./") || target.startsWith("../")) {
                   const hit = this.tryResolveCandidateBase(
@@ -1107,8 +2266,8 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
                   );
                   if (hit) return hit;
                 } else {
-                  const ext = this.resolveInstalledNodeModule(cur, target);
-                  if (ext.kind === "external") return ext;
+                  const ext = this.resolveInstalledNodeModule(cur, target, isStylesheet);
+                  if (ext.kind !== "unresolvable") return ext;
                 }
               }
             }
@@ -1132,7 +2291,11 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     fromRel: string,
     rawSpec: string,
     isStylesheet: boolean,
-  ): { kind: "repo"; rel: string } | { kind: "external" } | { kind: "unresolvable" } {
+  ):
+    | { kind: "repo"; rel: string }
+    | { kind: "repo_multi"; rels: string[] }
+    | { kind: "external" }
+    | { kind: "unresolvable" } {
     const trimmed = rawSpec.trim();
     if (!trimmed || trimmed.startsWith("//") || isExternalScheme(trimmed)) {
       return { kind: "external" };
@@ -1229,9 +2392,10 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
 
     // 7. Only treat a bare specifier as external if it is a Node builtin OR resolves
     //    to an actual installed package under `node_modules/` outside repo source;
+    //    workspace symlinks into the repo resolve via package.json exports/module/main;
     //    otherwise fail open (`unresolvable`).
     if (clean.startsWith("#")) return { kind: "unresolvable" };
-    return this.resolveInstalledNodeModule(fromDirAbs, clean);
+    return this.resolveInstalledNodeModule(fromDirAbs, clean, isStylesheet);
   }
 
   /**
@@ -1272,22 +2436,41 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       if (code === undefined) continue;
 
       let specs: string[];
-      if (isJsTs) {
-        const extracted = extractJsTsStaticImports(curRel, code);
-        if (extracted.parseError) {
-          unresolvable = true;
-          diagnostics.push(`${curRel}: failed to parse imports; failing open`);
-          continue;
-        }
-        if (extracted.hasDynamicImport) {
-          unresolvable = true;
-          diagnostics.push(
-            `${curRel}: dynamic import/require or import.meta.glob detected; failing open`,
-          );
-        }
-        specs = extracted.imports;
+      const cachedImports = this.fileStaticImportsCache.get(curRel);
+      if (cachedImports !== undefined && cachedImports.code === code) {
+        if (cachedImports.unresolvable) unresolvable = true;
+        for (const d of cachedImports.diagnostics) diagnostics.push(d);
+        specs = cachedImports.specs;
       } else {
-        specs = extractCssImports(code, SASS_EXT_RE.test(curRel));
+        let fileUnresolvable = false;
+        const fileDiags: string[] = [];
+        if (isJsTs) {
+          const extracted = extractJsTsStaticImports(curRel, code);
+          if (extracted.parseError) {
+            fileUnresolvable = true;
+            fileDiags.push(`${curRel}: failed to parse imports; failing open`);
+            specs = [];
+          } else {
+            if (extracted.hasDynamicImport) {
+              fileUnresolvable = true;
+              fileDiags.push(
+                `${curRel}: dynamic import/require or import.meta.glob detected; failing open`,
+              );
+            }
+            specs = extracted.imports;
+          }
+        } else {
+          specs = extractCssImports(code, SASS_EXT_RE.test(curRel));
+        }
+        if (this.fileStaticImportsCache.size >= 4000) this.fileStaticImportsCache.clear();
+        this.fileStaticImportsCache.set(curRel, {
+          code,
+          specs,
+          unresolvable: fileUnresolvable,
+          diagnostics: fileDiags,
+        });
+        if (fileUnresolvable) unresolvable = true;
+        for (const d of fileDiags) diagnostics.push(d);
       }
 
       for (const spec of specs) {
@@ -1296,6 +2479,13 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
           if (!visited.has(resolved.rel)) {
             visited.add(resolved.rel);
             queue.push(resolved.rel);
+          }
+        } else if (resolved.kind === "repo_multi") {
+          for (const rel of resolved.rels) {
+            if (!visited.has(rel)) {
+              visited.add(rel);
+              queue.push(rel);
+            }
           }
         } else if (resolved.kind === "unresolvable") {
           unresolvable = true;
@@ -1475,13 +2665,134 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     }
   }
 
+  private getModuleSymbolIndex(rel: string): ModuleSymbolIndex | undefined {
+    const code = this.readOriginal(rel);
+    if (code === undefined) return undefined;
+    const cached = this.moduleSymbolIndexCache.get(rel);
+    if (cached !== undefined && cached.code === code) {
+      return cached;
+    }
+    const built = buildModuleSymbolIndex(rel, code);
+    if (this.moduleSymbolIndexCache.size >= 2000) {
+      this.moduleSymbolIndexCache.clear();
+    }
+    this.moduleSymbolIndexCache.set(rel, built);
+    return built;
+  }
+
+  private getPreparedMap(mapText: string, mapDirAbs: string): CachedPreparedMap {
+    const byText = this.preparedMapByDir.get(mapDirAbs);
+    const cached = byText?.get(mapText);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const map = parseSourceMapText(mapText);
+    const baseDiagnostics: string[] = [];
+    const classified = map.sources.map((raw) =>
+      this.classifySource(raw, map.sourceRoot, mapDirAbs),
+    );
+    const sourceRels: Array<string | undefined> = classified.map((c) =>
+      c.kind === "repo" ? c.rel : undefined,
+    );
+    const seedModules = sortUnique(sourceRels.filter((r): r is string => r !== undefined));
+    const closure = this.collectStaticImportClosure(seedModules, baseDiagnostics);
+    const modules = closure.modules;
+    let missingSourcemapBase = closure.unresolvable;
+    if (map.sources.length === 0) {
+      missingSourcemapBase = true;
+      baseDiagnostics.push("source map lists no sources; inputs unproven");
+    }
+    if (classified.some((c) => c.kind === "unprovable")) {
+      missingSourcemapBase = true;
+      baseDiagnostics.push("source map lists a source that cannot be proven inside the repository");
+    }
+    const segmentedSourceIndices = new Set<number>();
+    for (const line of map.lines) {
+      for (const seg of line) {
+        if (seg.sourceIdx === undefined) continue;
+        segmentedSourceIndices.add(seg.sourceIdx);
+      }
+    }
+    const sourceRelSet = new Set<string>(seedModules);
+    const mapHasSourceSegments = segmentedSourceIndices.size > 0;
+    const unsegmentedFunctionSources: string[] = [];
+    for (let idx = 0; idx < sourceRels.length; idx++) {
+      if (segmentedSourceIndices.has(idx)) continue;
+      const rel = sourceRels[idx];
+      if (rel === undefined || !/\.[cm]?[jt]sx?$/i.test(rel)) continue;
+      const symIdx = this.getModuleSymbolIndex(rel);
+      if (symIdx === undefined || symIdx.parseError || symIdx.hasFunctions) {
+        if (!unsegmentedFunctionSources.includes(rel)) unsegmentedFunctionSources.push(rel);
+      }
+    }
+    const prepared: CachedPreparedMap = {
+      mapText,
+      map,
+      sourceRels,
+      sourceRelSet,
+      modules,
+      missingSourcemapBase,
+      mapHasSourceSegments,
+      unsegmentedFunctionSources,
+      baseDiagnostics,
+      rangeCache: new Map(),
+      seedClosureCache: new Map(),
+      specTargetCache: new Map(),
+    };
+    if (this.preparedMapCount >= 256) {
+      this.preparedMapByDir.clear();
+      this.preparedMapCount = 0;
+    }
+    let dirMap = this.preparedMapByDir.get(mapDirAbs);
+    if (dirMap === undefined) {
+      dirMap = new Map();
+      this.preparedMapByDir.set(mapDirAbs, dirMap);
+    }
+    dirMap.set(mapText, prepared);
+    this.preparedMapCount += 1;
+    return prepared;
+  }
+
+  private getBundleMeta(bundleCode: string): {
+    id: number;
+    starts: number[];
+    hasExternalImports: boolean;
+  } {
+    const cached = this.bundleMetaCache.get(bundleCode);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const starts = computeLineStarts(bundleCode);
+    const hasExternalImports = /(?:^|[;}\n])\s*import(?:\s+|[{*"'])/.test(bundleCode);
+    if (this.bundleMetaCache.size >= 256) {
+      this.bundleMetaCache.clear();
+    }
+    this.nextBundleId += 1;
+    const entry = { id: this.nextBundleId, starts, hasExternalImports };
+    this.bundleMetaCache.set(bundleCode, entry);
+    return entry;
+  }
+
+  private getOrigLineStarts(rel: string, code: string): number[] {
+    const cached = this.origLineStartsCache.get(rel);
+    if (cached !== undefined && cached.code === code) {
+      return cached.starts;
+    }
+    const starts = computeLineStarts(code);
+    if (this.origLineStartsCache.size >= 2000) {
+      this.origLineStartsCache.clear();
+    }
+    this.origLineStartsCache.set(rel, { code, starts });
+    return starts;
+  }
+
   resolve(req: ResolveSourceMapRequest): SourceMapResolution {
     const diagnostics: string[] = [];
     const loaded = this.loadSourceMapText(req, diagnostics);
     if (loaded !== undefined) {
       try {
-        const map = parseSourceMapText(loaded.text);
-        return this.resolveWithMap(req, map, loaded.mapDirAbs, diagnostics);
+        const prepared = this.getPreparedMap(loaded.text, loaded.mapDirAbs);
+        return this.resolveWithPreparedMap(req, prepared, diagnostics);
       } catch (err) {
         diagnostics.push(
           `source map could not be decoded (${err instanceof Error ? err.message : "unknown error"})`,
@@ -1504,45 +2815,19 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     return { modules: [], functions: [], missingSourcemap: true, diagnostics };
   }
 
-  private resolveWithMap(
+  private resolveWithPreparedMap(
     req: ResolveSourceMapRequest,
-    map: ParsedSourceMap,
-    mapDirAbs: string,
+    prepared: CachedPreparedMap,
     diagnostics: string[],
   ): SourceMapResolution {
-    const classified = map.sources.map((raw) =>
-      this.classifySource(raw, map.sourceRoot, mapDirAbs),
-    );
-    const sourceRels: Array<string | undefined> = classified.map((c) =>
-      c.kind === "repo" ? c.rel : undefined,
-    );
-    const seedModules = sortUnique(sourceRels.filter((r): r is string => r !== undefined));
-    const closure = this.collectStaticImportClosure(seedModules, diagnostics);
-    const modules = closure.modules;
+    const { map, sourceRels, modules, mapHasSourceSegments } = prepared;
+    for (const d of prepared.baseDiagnostics) diagnostics.push(d);
     const functions = new Set<string>();
-    let missingSourcemap = closure.unresolvable;
-    if (map.sources.length === 0) {
-      missingSourcemap = true;
-      diagnostics.push("source map lists no sources; inputs unproven");
-    }
-    if (classified.some((c) => c.kind === "unprovable")) {
-      missingSourcemap = true;
-      diagnostics.push("source map lists a source that cannot be proven inside the repository");
-    }
-    const mapHasSourceSegments = map.lines.some((line) =>
-      line.some((seg) => seg.sourceIdx !== undefined),
-    );
+    let missingSourcemap = prepared.missingSourcemapBase;
 
-    const bundleStarts = computeLineStarts(req.bundleCode);
-    const origStarts = new Map<string, number[]>();
-    const startsFor = (rel: string, code: string): number[] => {
-      let starts = origStarts.get(rel);
-      if (starts === undefined) {
-        starts = computeLineStarts(code);
-        origStarts.set(rel, starts);
-      }
-      return starts;
-    };
+    const bundleMeta = this.getBundleMeta(req.bundleCode);
+    const bundleStarts = bundleMeta.starts;
+    const startsFor = (rel: string, code: string): number[] => this.getOrigLineStarts(rel, code);
 
     const resolvePoint = (
       origCode: string,
@@ -1551,49 +2836,67 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       v8FunctionName: string | undefined,
       skipBackwardProbe: boolean,
     ): string => {
-      const clamped = Math.max(0, Math.min(offset, origCode.length));
-      const forwardEnd = Math.min(clamped + 1, origCode.length);
-      const forward =
-        forwardEnd > clamped
-          ? this.hasher.resolveSymbolAtRange(origCode, clamped, forwardEnd, rel, v8FunctionName)
-          : "<module>";
-      if (forward !== "<module>") return forward;
-      if (v8FunctionName === "<instance_members_initializer>") return forward;
-      // Never probe backward across a boundary immediately following a subtracted
-      // zero-count range (`afterHole === true`), because `offset - 1` can land on
-      // the closing brace of the preceding unexecuted function.
-      if (!skipBackwardProbe && clamped > 0) {
-        const backward = this.hasher.resolveSymbolAtRange(
-          origCode,
-          clamped - 1,
-          clamped,
-          rel,
-          undefined,
-        );
-        if (backward !== "<module>") return backward;
+      let relCache = this.resolvePointCache.get(rel);
+      if (relCache === undefined || relCache.code !== origCode) {
+        if (this.resolvePointCache.size >= 2000) this.resolvePointCache.clear();
+        relCache = { code: origCode, entries: new Map() };
+        this.resolvePointCache.set(rel, relCache);
       }
-      // Governing segments often point at the `export` keyword (col 0) before
-      // the declaration span begins. Probe word starts later on the same line
-      // (for example `function` in `export function add`) only for named/non-top-level
-      // executed ranges so top-level `const unused = () => {}` bindings never probe
-      // into an unexecuted function body whose count=0 range was subtracted out.
-      if (v8FunctionName === "") return "<module>";
-      const newlineIdx = origCode.indexOf("\n", clamped);
-      const lineEnd = newlineIdx === -1 ? origCode.length : newlineIdx;
-      let probes = 0;
-      for (let i = clamped + 1; i < lineEnd && probes < 8; i++) {
-        const ch = origCode[i] ?? "";
-        const isWordStart = /[A-Za-z_$]/.test(ch) && !/[A-Za-z0-9_$]/.test(origCode[i - 1] ?? " ");
-        if (!isWordStart) continue;
-        probes += 1;
-        const probed = this.hasher.resolveSymbolAtRange(origCode, i, i + 1, rel, undefined);
-        if (probed !== "<module>") return probed;
-      }
-      return "<module>";
+      const cacheKey = `${offset}\0${v8FunctionName ?? ""}\0${skipBackwardProbe ? 1 : 0}`;
+      const hit = relCache.entries.get(cacheKey);
+      if (hit !== undefined) return hit;
+
+      const compute = (): string => {
+        const clamped = Math.max(0, Math.min(offset, origCode.length));
+        const forwardEnd = Math.min(clamped + 1, origCode.length);
+        const forward =
+          forwardEnd > clamped
+            ? this.hasher.resolveSymbolAtRange(origCode, clamped, forwardEnd, rel, v8FunctionName)
+            : "<module>";
+        if (forward !== "<module>") return forward;
+        if (v8FunctionName === "<instance_members_initializer>") return forward;
+        // Never probe backward across a boundary immediately following a subtracted
+        // zero-count range (`afterHole === true`), because `offset - 1` can land on
+        // the closing brace of the preceding unexecuted function.
+        if (!skipBackwardProbe && clamped > 0) {
+          const backward = this.hasher.resolveSymbolAtRange(
+            origCode,
+            clamped - 1,
+            clamped,
+            rel,
+            undefined,
+          );
+          if (backward !== "<module>") return backward;
+        }
+        // Governing segments often point at the `export` keyword (col 0) before
+        // the declaration span begins. Probe word starts later on the same line
+        // (for example `function` in `export function add`) only for named/non-top-level
+        // executed ranges so top-level `const unused = () => {}` bindings never probe
+        // into an unexecuted function body whose count=0 range was subtracted out.
+        if (v8FunctionName === "") return "<module>";
+        const newlineIdx = origCode.indexOf("\n", clamped);
+        const lineEnd = newlineIdx === -1 ? origCode.length : newlineIdx;
+        let probes = 0;
+        for (let i = clamped + 1; i < lineEnd && probes < 8; i++) {
+          const ch = origCode[i] ?? "";
+          const isWordStart =
+            /[A-Za-z_$]/.test(ch) && !/[A-Za-z0-9_$]/.test(origCode[i - 1] ?? " ");
+          if (!isWordStart) continue;
+          probes += 1;
+          const probed = this.hasher.resolveSymbolAtRange(origCode, i, i + 1, rel, undefined);
+          if (probed !== "<module>") return probed;
+        }
+        return "<module>";
+      };
+
+      const resolved = compute();
+      relCache.entries.set(cacheKey, resolved);
+      return resolved;
     };
 
     const ranges = req.executedRanges ?? [];
     let anyMappedSegment = false;
+    const touchedModules = new Set<string>();
     for (const range of ranges) {
       if (
         range.startOffset < 0 ||
@@ -1604,63 +2907,112 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
         diagnostics.push("executed range lies outside the bundle; inputs unproven");
         continue;
       }
-      let effStart = range.startOffset;
-      let effEnd = Math.min(range.endOffset, req.bundleCode.length);
-      // Trim leading/trailing whitespace so indentation-only gaps between functions
-      // (where bundlers like esbuild emit a col-0 segment for the next function's line)
-      // never falsely attribute an adjacent count=0 function.
-      while (effStart < effEnd && /\s/.test(req.bundleCode[effStart] ?? "")) effStart += 1;
-      while (effEnd > effStart && /\s/.test(req.bundleCode[effEnd - 1] ?? "")) effEnd -= 1;
-      if (effStart >= effEnd) continue;
-      const startPos = offsetToLineCol(bundleStarts, req.bundleCode.length, effStart);
-      const endPos = offsetToLineCol(bundleStarts, req.bundleCode.length, effEnd);
-      // Unmapped wrapper ranges and ranges into external (node_modules)
-      // sources prove nothing about repository code and never force fail-open
-      // on their own; repository segments inside real ranges still resolve.
-      for (const seg of segmentsInRange(
-        map,
-        startPos,
-        endPos,
-        range.skipGoverningSegment === true,
-      )) {
-        if (seg.sourceIdx === undefined) continue;
-        anyMappedSegment = true;
-        const rel = sourceRels[seg.sourceIdx];
-        if (rel === undefined) continue;
-        const origCode = this.readOriginal(rel);
-        if (origCode === undefined) {
-          functions.add(`${rel}::${UNMAPPED_SYMBOL}`);
-          diagnostics.push(`${rel}: original source unreadable; failing open per file`);
-          continue;
+      const rangeKey = `${bundleMeta.id}:${range.startOffset}:${range.endOffset}:${range.functionName ?? ""}:${range.skipGoverningSegment === true ? 1 : 0}`;
+      let cachedRange = prepared.rangeCache.get(rangeKey);
+      if (cachedRange === undefined) {
+        let effStart = range.startOffset;
+        let effEnd = Math.min(range.endOffset, req.bundleCode.length);
+        // Trim leading/trailing whitespace so indentation-only gaps between functions
+        // (where bundlers like esbuild emit a col-0 segment for the next function's line)
+        // never falsely attribute an adjacent count=0 function.
+        while (effStart < effEnd && /\s/.test(req.bundleCode[effStart] ?? "")) effStart += 1;
+        while (effEnd > effStart && /\s/.test(req.bundleCode[effEnd - 1] ?? "")) effEnd -= 1;
+        const rangeTouched = new Set<string>();
+        const rangeFuncs = new Set<string>();
+        const rangeDiags: string[] = [];
+        let rangeMapped = false;
+        if (effStart < effEnd) {
+          const startPos = offsetToLineCol(bundleStarts, req.bundleCode.length, effStart);
+          const endPos = offsetToLineCol(bundleStarts, req.bundleCode.length, effEnd);
+          // Unmapped wrapper ranges and ranges into external (node_modules)
+          // sources prove nothing about repository code and never force fail-open
+          // on their own; repository segments inside real ranges still resolve.
+          const seenOffsets = new Set<string>();
+          for (const seg of segmentsInRange(
+            map,
+            startPos,
+            endPos,
+            range.skipGoverningSegment === true,
+          )) {
+            if (seg.sourceIdx === undefined) continue;
+            rangeMapped = true;
+            const rel = sourceRels[seg.sourceIdx];
+            if (rel === undefined) continue;
+            rangeTouched.add(rel);
+            const origCode = this.readOriginal(rel);
+            if (origCode === undefined) {
+              rangeFuncs.add(`${rel}::${UNMAPPED_SYMBOL}`);
+              rangeDiags.push(`${rel}: original source unreadable; failing open per file`);
+              continue;
+            }
+            const starts = startsFor(rel, origCode);
+            const origOffset = lineColToOffset(
+              starts,
+              origCode,
+              seg.origLine ?? 0,
+              seg.origCol ?? 0,
+            );
+            const posKey = `${seg.sourceIdx}:${origOffset}`;
+            if (seenOffsets.has(posKey)) continue;
+            seenOffsets.add(posKey);
+            const symbol = resolvePoint(
+              origCode,
+              origOffset,
+              rel,
+              range.functionName,
+              range.skipGoverningSegment === true,
+            );
+            if (symbol !== "<module>") {
+              rangeFuncs.add(`${rel}::${symbol}`);
+            } else if (
+              range.functionName !== undefined &&
+              range.functionName !== "" &&
+              range.functionName !== "<instance_members_initializer>"
+            ) {
+              // A named executed function whose segment still cannot pin to a
+              // canonical symbol must fail open per file instead of dropping.
+              rangeFuncs.add(`${rel}::${UNMAPPED_SYMBOL}`);
+              rangeDiags.push(
+                `${rel}: executed segment could not pin a symbol; failing open per file`,
+              );
+            }
+          }
         }
-        const starts = startsFor(rel, origCode);
-        const origOffset = lineColToOffset(starts, origCode, seg.origLine ?? 0, seg.origCol ?? 0);
-        const symbol = resolvePoint(
-          origCode,
-          origOffset,
-          rel,
-          range.functionName,
-          range.skipGoverningSegment === true,
-        );
-        if (symbol !== "<module>") {
-          functions.add(`${rel}::${symbol}`);
-        } else if (
-          range.functionName !== undefined &&
-          range.functionName !== "" &&
-          range.functionName !== "<instance_members_initializer>"
-        ) {
-          // A named executed function whose segment still cannot pin to a
-          // canonical symbol must fail open per file instead of dropping.
-          functions.add(`${rel}::${UNMAPPED_SYMBOL}`);
-          diagnostics.push(
-            `${rel}: executed segment could not pin a symbol; failing open per file`,
-          );
-        }
+        cachedRange = {
+          anyMappedSegment: rangeMapped,
+          touchedModules: [...rangeTouched],
+          functions: [...rangeFuncs],
+          diagnostics: rangeDiags,
+        };
+        if (prepared.rangeCache.size >= 50_000) prepared.rangeCache.clear();
+        prepared.rangeCache.set(rangeKey, cachedRange);
       }
+      if (cachedRange.anyMappedSegment) anyMappedSegment = true;
+      for (const rel of cachedRange.touchedModules) touchedModules.add(rel);
+      for (const fn of cachedRange.functions) functions.add(fn);
+      for (const d of cachedRange.diagnostics) diagnostics.push(d);
     }
     if (ranges.length > 0 && !anyMappedSegment && !mapHasSourceSegments) {
       missingSourcemap = true;
       diagnostics.push("source map has no source segments; executed ranges unprovable");
+    }
+
+    if (ranges.length > 0) {
+      // Bundlers such as Rolldown (Vite 8) and esbuild can inline a function completely
+      // into its caller so the callee file appears in sources[] with zero VLQ segments,
+      // or inline one direct call site while retaining an uninlined copy for a value
+      // reference elsewhere in the chunk. Fail open per file for any unsegmented repo
+      // source that defines functions, AND compute the transitive static symbol-call
+      // closure from executed symbols across symbols tracked in this chunk.
+      for (const unsegRel of prepared.unsegmentedFunctionSources) {
+        functions.add(`${unsegRel}::${UNMAPPED_SYMBOL}`);
+      }
+      this.expandStaticSymbolClosure(
+        functions,
+        touchedModules,
+        prepared,
+        bundleMeta.hasExternalImports,
+      );
     }
 
     return {
@@ -1669,6 +3021,221 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       missingSourcemap,
       diagnostics,
     };
+  }
+
+  private expandStaticSymbolClosure(
+    functions: Set<string>,
+    touchedModules: ReadonlySet<string>,
+    prepared: CachedPreparedMap,
+    bundleHasExternalImports: boolean,
+  ): void {
+    const isTrackedInThisChunk = (rel: string): boolean =>
+      prepared.sourceRelSet.has(rel) || !bundleHasExternalImports;
+
+    const resolveRepoTargets = (fromRel: string, spec: string): string[] => {
+      const ck = `${fromRel}\0${spec}`;
+      const hit = prepared.specTargetCache.get(ck);
+      if (hit !== undefined) return hit;
+      const res = this.resolveStaticImport(fromRel, spec, false);
+      const out = res.kind === "repo" ? [res.rel] : res.kind === "repo_multi" ? res.rels : [];
+      prepared.specTargetCache.set(ck, out);
+      return out;
+    };
+
+    const computeSingleSeedClosure = (seedRel: string, seedSymKey: string): string[] => {
+      const cacheKey = `${bundleHasExternalImports ? 1 : 0}\0${seedRel}\0${seedSymKey}`;
+      const cached = prepared.seedClosureCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+
+      const added = new Set<string>();
+      const work: Array<{ rel: string; symKey: string }> = [{ rel: seedRel, symKey: seedSymKey }];
+      const visited = new Set<string>([`${seedRel}\0${seedSymKey}`]);
+      const enqueue = (rel: string, symKey: string): void => {
+        const k = `${rel}\0${symKey}`;
+        if (visited.has(k)) return;
+        visited.add(k);
+        work.push({ rel, symKey });
+      };
+
+      const resolveExportedSymbol = (
+        targetRel: string,
+        exportName: string,
+        exportSeen: Set<string>,
+      ): boolean => {
+        const ek = `${targetRel}\0${exportName}`;
+        if (exportSeen.has(ek)) return true;
+        exportSeen.add(ek);
+
+        const tIdx = this.getModuleSymbolIndex(targetRel);
+        if (tIdx === undefined || tIdx.parseError) {
+          if (isTrackedInThisChunk(targetRel)) added.add(`${targetRel}::${UNMAPPED_SYMBOL}`);
+          return true;
+        }
+
+        const exp = tIdx.exports.get(exportName);
+        if (exp !== undefined) {
+          if (exp.kind === "local") {
+            const sym = tIdx.symbols.get(exp.localName);
+            if (sym !== undefined) {
+              if (sym.symbolNames.length === 0) {
+                enqueue(targetRel, exp.localName);
+                enqueue(targetRel, "<module>");
+              } else if (isTrackedInThisChunk(targetRel)) {
+                for (const sn of sym.symbolNames) {
+                  added.add(`${targetRel}::${sn}`);
+                }
+                enqueue(targetRel, exp.localName);
+                enqueue(targetRel, "<module>");
+              }
+              return true;
+            }
+            const imported = tIdx.imports.get(exp.localName);
+            if (imported !== undefined) {
+              followImportBinding(targetRel, imported, undefined, true, exportSeen);
+              return true;
+            }
+            if (tIdx.hasFunctions && isTrackedInThisChunk(targetRel)) {
+              added.add(`${targetRel}::${UNMAPPED_SYMBOL}`);
+            }
+            return true;
+          }
+          if (exp.kind === "reexport") {
+            let resolvedAny = false;
+            for (const nextRel of resolveRepoTargets(targetRel, exp.specifier)) {
+              if (resolveExportedSymbol(nextRel, exp.importedName, exportSeen)) {
+                resolvedAny = true;
+              }
+            }
+            return resolvedAny;
+          }
+          // namespaceReexport (`export * as ns from "./sub"`)
+          for (const nextRel of resolveRepoTargets(targetRel, exp.specifier)) {
+            if (isTrackedInThisChunk(nextRel)) added.add(`${nextRel}::${UNMAPPED_SYMBOL}`);
+          }
+          return true;
+        }
+
+        for (const starSpec of tIdx.starReexports) {
+          for (const nextRel of resolveRepoTargets(targetRel, starSpec)) {
+            if (resolveExportedSymbol(nextRel, exportName, exportSeen)) {
+              return true;
+            }
+          }
+        }
+
+        // CommonJS / dynamic export fallback: fail open per file if the target defines functions
+        // inside this chunk.
+        if (tIdx.hasFunctions && isTrackedInThisChunk(targetRel)) {
+          added.add(`${targetRel}::${UNMAPPED_SYMBOL}`);
+        }
+        return false;
+      };
+
+      const followImportBinding = (
+        fromRel: string,
+        binding: ModuleImportBinding,
+        memberProps: readonly string[] | undefined,
+        escapedNamespace: boolean,
+        exportSeen: Set<string>,
+      ): void => {
+        const targetRels = resolveRepoTargets(fromRel, binding.specifier);
+        if (targetRels.length === 0) return;
+        if (binding.kind === "named") {
+          for (const tr of targetRels) {
+            resolveExportedSymbol(tr, binding.importedName, exportSeen);
+          }
+          return;
+        }
+        if (binding.kind === "default") {
+          for (const tr of targetRels) {
+            resolveExportedSymbol(tr, "default", exportSeen);
+          }
+          return;
+        }
+        // Namespace import (`import * as ns from "..."`)
+        if (escapedNamespace || !memberProps || memberProps.length === 0) {
+          for (const tr of targetRels) {
+            if (!isTrackedInThisChunk(tr)) continue;
+            const tIdx = this.getModuleSymbolIndex(tr);
+            if (tIdx === undefined || tIdx.parseError || tIdx.hasFunctions) {
+              added.add(`${tr}::${UNMAPPED_SYMBOL}`);
+            }
+          }
+          return;
+        }
+        for (const tr of targetRels) {
+          for (const prop of memberProps) {
+            resolveExportedSymbol(tr, prop, exportSeen);
+          }
+        }
+      };
+
+      while (work.length > 0) {
+        const item = work.pop();
+        if (!item) continue;
+        if (!/\.[cm]?[jt]sx?$/i.test(item.rel)) continue;
+        const idx = this.getModuleSymbolIndex(item.rel);
+        if (idx === undefined || idx.parseError) {
+          if (isTrackedInThisChunk(item.rel)) added.add(`${item.rel}::${UNMAPPED_SYMBOL}`);
+          continue;
+        }
+        const entry = idx.symbols.get(item.symKey);
+        if (entry === undefined) continue;
+
+        for (const refName of entry.refs) {
+          const imported = idx.imports.get(refName);
+          if (imported !== undefined) {
+            const props =
+              imported.kind === "namespace"
+                ? entry.memberRefs.filter((m) => m.obj === refName).map((m) => m.prop)
+                : undefined;
+            followImportBinding(
+              item.rel,
+              imported,
+              props,
+              entry.directValueRefs.has(refName),
+              new Set<string>(),
+            );
+            continue;
+          }
+          const localSym = idx.symbols.get(refName);
+          if (localSym !== undefined) {
+            if (localSym.symbolNames.length === 0) {
+              enqueue(item.rel, refName);
+            } else if (isTrackedInThisChunk(item.rel)) {
+              for (const sn of localSym.symbolNames) {
+                added.add(`${item.rel}::${sn}`);
+              }
+              enqueue(item.rel, refName);
+            }
+          }
+        }
+      }
+
+      const out = [...added];
+      if (prepared.seedClosureCache.size >= 20_000) prepared.seedClosureCache.clear();
+      prepared.seedClosureCache.set(cacheKey, out);
+      return out;
+    };
+
+    const seeds: Array<{ rel: string; symKey: string }> = [];
+    for (const edge of functions) {
+      const sep = edge.lastIndexOf("::");
+      if (sep <= 0) continue;
+      const rel = edge.slice(0, sep);
+      const sym = edge.slice(sep + 2);
+      if (sym === UNMAPPED_SYMBOL) continue;
+      seeds.push({ rel, symKey: sym });
+    }
+    for (const rel of touchedModules) {
+      seeds.push({ rel, symKey: "<module>" });
+    }
+
+    for (const { rel, symKey } of seeds) {
+      for (const edge of computeSingleSeedClosure(rel, symKey)) {
+        functions.add(edge);
+      }
+    }
   }
 
   private resolveWithMetafile(

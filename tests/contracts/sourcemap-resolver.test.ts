@@ -1716,6 +1716,705 @@ export const total = [path.sep, EXT, RATE, C, B].join(":");
       repo.cleanup();
     }
   });
+
+  it("resolves symlinked monorepo workspace package.json exports and fails open on missing subpaths", () => {
+    const repo = makeRepo();
+    try {
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "apps/web/src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "packages/shared/dist/esm"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "node_modules/@mono"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/package.json"),
+        JSON.stringify({
+          name: "@mono/shared",
+          type: "module",
+          exports: {
+            ".": { import: { types: "./dist/esm/index.d.ts", default: "./dist/esm/index.js" } },
+            "./fmt": { default: "./dist/esm/fmt.js" },
+            "./sub/*": { default: "./dist/esm/*.js" },
+          },
+        }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/dist/esm/index.js"),
+        'export { fmt } from "./fmt.js";\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/dist/esm/fmt.js"),
+        'export function fmt(x) { return "v1:" + x; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/dist/esm/wild.js"),
+        'export const wild = "ok";\n',
+      );
+      NodeFS.symlinkSync(
+        NodePath.join(repo.dir, "packages/shared"),
+        NodePath.join(repo.dir, "node_modules/@mono/shared"),
+        "dir",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "apps/web/src/ok.ts"),
+        'import { fmt } from "@mono/shared";\nimport { fmt as fmt2 } from "@mono/shared/fmt";\nimport { wild } from "@mono/shared/sub/wild";\nexport const out = fmt("a") + fmt2("b") + wild;\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "apps/web/src/broken.ts"),
+        'import { x } from "@mono/shared/missing";\nexport const out = x;\n',
+      );
+
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const okDiag: string[] = [];
+      const okRes = resolver.collectStaticImportClosure(["apps/web/src/ok.ts"], okDiag);
+      assert.equal(okRes.unresolvable, false, `unexpected diag: ${okDiag.join("; ")}`);
+      assert.deepEqual(okRes.modules, [
+        "apps/web/src/ok.ts",
+        "packages/shared/dist/esm/fmt.js",
+        "packages/shared/dist/esm/index.js",
+        "packages/shared/dist/esm/wild.js",
+      ]);
+
+      const brokenDiag: string[] = [];
+      const brokenRes = resolver.collectStaticImportClosure(["apps/web/src/broken.ts"], brokenDiag);
+      assert.equal(brokenRes.unresolvable, true);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("handles large single-line minified source maps with O(log S) VLQ lookup and exact afterHole semantics", () => {
+    const repo = makeRepo();
+    try {
+      const fnCount = 2000;
+      const origLines: string[] = [];
+      for (let i = 0; i < fnCount; i++) {
+        origLines.push(`function f${i}(){return ${i};}`);
+      }
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src.js"), `${origLines.join("\n")}\n`);
+
+      const encVlq = (val: number): string => {
+        const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let v = val < 0 ? (-val << 1) | 1 : val << 1;
+        let s = "";
+        do {
+          let d = v & 31;
+          v >>>= 5;
+          if (v > 0) d |= 32;
+          s += b64[d] ?? "";
+        } while (v > 0);
+        return s;
+      };
+      const segs: string[] = ["AAAA"];
+      const chunks: string[] = ["function f0(){return 0;}"];
+      const offsets: number[] = [0];
+      let prevCol = 0;
+      for (let i = 1; i < fnCount; i++) {
+        const chunk = `function f${i}(){return ${i};}`;
+        const curCol = prevCol + (chunks[i - 1]?.length ?? 0);
+        offsets.push(curCol);
+        segs.push(encVlq(curCol - prevCol) + encVlq(0) + encVlq(1) + encVlq(0));
+        chunks.push(chunk);
+        prevCol = curCol;
+      }
+      const bundleCode = chunks.join("");
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["src.js"],
+        names: [],
+        mappings: segs.join(","),
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const t0 = performance.now();
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/bundle.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/bundle.js.map",
+        executedRanges: [
+          { startOffset: 0, endOffset: bundleCode.length, functionName: "" },
+          { startOffset: 0, endOffset: chunks[0]?.length ?? 0, functionName: "f0" },
+        ],
+      });
+      const elapsedMs = performance.now() - t0;
+      assert.equal(res.missingSourcemap, false);
+      assert.ok(res.functions.includes("src.js::f0"));
+      assert.ok(res.functions.includes(`src.js::f${fnCount - 1}`));
+      assert.ok(
+        elapsedMs < 2000,
+        `expected <2000ms for 2000-segment minified map, took ${elapsedMs}ms`,
+      );
+
+      // Verify skipGoverningSegment (afterHole) starts at f1000 without pulling in f999
+      const holeStart = offsets[1000] ?? 0;
+      const holeEnd = offsets[1001] ?? bundleCode.length;
+      const holeRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/bundle.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/bundle.js.map",
+        executedRanges: [
+          {
+            startOffset: holeStart,
+            endOffset: holeEnd,
+            functionName: "",
+            skipGoverningSegment: true,
+          },
+        ],
+      });
+      assert.equal(holeRes.missingSourcemap, false);
+      assert.ok(holeRes.functions.includes("src.js::f1000"));
+      assert.equal(holeRes.functions.includes("src.js::f999"), false);
+      assert.equal(holeRes.functions.includes("src.js::f1001"), false);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("attributes bundler-inlined cross-file, workspace-barrel, partial, same-file, and JSX functions without losing sibling precision", () => {
+    const repo = makeRepo();
+    try {
+      // 1. Exact Vite 8 / Rolldown failing input: other() inlined into lazyText() with 0 VLQ segments into src/other.ts
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/other.ts"),
+        'export function other() { return "o1"; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/lazy.ts"),
+        'import { other } from "./other.ts";\nexport function lazyText() { return "lazy-" + other(); }\n',
+      );
+      const bundleCode = "export function lazyText(){return`lazy-o1`}";
+      const lazyPos = posOf(
+        'import { other } from "./other.ts";\nexport function lazyText() { return "lazy-" + other(); }\n',
+        'return "lazy-"',
+      );
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["../src/other.ts", "../src/lazy.ts"],
+        names: [],
+        mappings: buildMappings([
+          [
+            {
+              genCol: genColOf(bundleCode, "return`lazy-o1`"),
+              src: 1,
+              origLine: lazyPos.line,
+              origCol: lazyPos.col,
+            },
+          ],
+        ]),
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/lazy.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/lazy.js.map",
+        executedRanges: [
+          { startOffset: 0, endOffset: bundleCode.length, functionName: "lazyText" },
+        ],
+      });
+      assert.equal(res.missingSourcemap, false);
+      assert.ok(res.modules.includes("src/other.ts"));
+      assert.ok(res.functions.includes("src/lazy.ts::lazyText"));
+      assert.ok(
+        res.functions.includes("src/other.ts::other"),
+        `expected inlined src/other.ts::other in ${JSON.stringify(res.functions)}`,
+      );
+      assert.ok(
+        res.functions.includes(`src/other.ts::${UNMAPPED_SYMBOL}`),
+        `expected unsegmented source fail-open for src/other.ts in ${JSON.stringify(res.functions)}`,
+      );
+
+      // 2. Partial inlining through a symlinked workspace barrel + same-file helper inlining + JSX
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "packages/shared/esm"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "node_modules/@mono"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/package.json"),
+        JSON.stringify({
+          name: "@mono/shared",
+          type: "module",
+          exports: { ".": { default: "./esm/index.js" } },
+        }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/esm/other.js"),
+        'export function inlined() { return "ws1"; }\n' +
+          'export function kept() { return "k1"; }\n' +
+          'export function unrelated() { return "u1"; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/esm/index.js"),
+        'export { inlined, kept, unrelated } from "./other.js";\n',
+      );
+      NodeFS.symlinkSync(
+        NodePath.join(repo.dir, "packages/shared"),
+        NodePath.join(repo.dir, "node_modules/@mono/shared"),
+        "dir",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/badge.tsx"),
+        'export function Badge() { return "badge-v1"; }\nexport function unusedBadge() { return "ub"; }\n',
+      );
+      const appCode =
+        'import { inlined, kept } from "@mono/shared";\n' +
+        'import { Badge } from "./badge.tsx";\n' +
+        'function localHelper() { return "lh1"; }\n' +
+        'export function unusedSibling() { return "us"; }\n' +
+        "export function renderView() { return kept() + inlined() + localHelper() + String(<Badge />); }\n";
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/view.tsx"), appCode);
+
+      // Bundle keeps kept() (so other.js HAS a segment) and inlines inlined(), localHelper(), and Badge()
+      const viewBundle = 'function k(){return"k1"}export function r(){return k()+"ws1lh1badge-v1"}';
+      const keptPos = posOf(
+        'export function inlined() { return "ws1"; }\nexport function kept() { return "k1"; }\nexport function unrelated() { return "u1"; }\n',
+        'return "k1"',
+      );
+      const viewPos = posOf(appCode, "return kept()");
+      const viewMap = JSON.stringify({
+        version: 3,
+        sources: ["../packages/shared/esm/other.js", "../src/view.tsx"],
+        names: [],
+        mappings: buildMappings([
+          [
+            {
+              genCol: genColOf(viewBundle, 'return"k1"'),
+              src: 0,
+              origLine: keptPos.line,
+              origCol: keptPos.col,
+            },
+            {
+              genCol: genColOf(viewBundle, "return k()"),
+              src: 1,
+              origLine: viewPos.line,
+              origCol: viewPos.col,
+            },
+          ],
+        ]),
+      });
+      const rStart = viewBundle.indexOf("export function r");
+      const viewRes = resolver.resolve({
+        bundleCode: viewBundle,
+        bundlePath: "dist/view.js",
+        sourceMapText: viewMap,
+        sourceMapPath: "dist/view.js.map",
+        executedRanges: [
+          { startOffset: rStart, endOffset: viewBundle.length, functionName: "r" },
+          { startOffset: 0, endOffset: rStart, functionName: "k" },
+        ],
+      });
+      assert.equal(viewRes.missingSourcemap, false);
+      assert.ok(viewRes.functions.includes("src/view.tsx::renderView"));
+      assert.ok(viewRes.functions.includes("src/view.tsx::localHelper"));
+      assert.ok(viewRes.functions.includes("packages/shared/esm/other.js::inlined"));
+      assert.ok(viewRes.functions.includes("packages/shared/esm/other.js::kept"));
+      assert.ok(viewRes.functions.includes("src/badge.tsx::Badge"));
+      // Unreferenced sibling functions must remain skipped
+      assert.equal(viewRes.functions.includes("src/view.tsx::unusedSibling"), false);
+      assert.equal(viewRes.functions.includes("packages/shared/esm/other.js::unrelated"), false);
+      assert.equal(viewRes.functions.includes("src/badge.tsx::unusedBadge"), false);
+
+      // 3. Top-level bare function reference assignment (e.g. window.__keep = neverCalledFn)
+      //    must NOT pull in the uncalled function, while top-level calls MUST still pull in callees.
+      const keepCode =
+        'export function usedTop() { return "u1"; }\n' +
+        'export function neverCalledTop() { return "n1"; }\n' +
+        "(globalThis as Record<string, unknown>).__keep = neverCalledTop;\n" +
+        "const out = usedTop();\nexport const RES = out;\n";
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/keep.ts"), keepCode);
+      const keepBundle =
+        'function u(){return"u1"}function n(){return"n1"}globalThis.__keep=n;export const RES=u();';
+      const uPos = posOf(keepCode, 'return "u1"');
+      const gPos = posOf(keepCode, "(globalThis");
+      const keepMap = JSON.stringify({
+        version: 3,
+        sources: ["../src/keep.ts"],
+        names: [],
+        mappings: buildMappings([
+          [
+            {
+              genCol: genColOf(keepBundle, 'return"u1"'),
+              src: 0,
+              origLine: uPos.line,
+              origCol: uPos.col,
+            },
+            {
+              genCol: genColOf(keepBundle, "globalThis.__keep"),
+              src: 0,
+              origLine: gPos.line,
+              origCol: gPos.col,
+            },
+          ],
+        ]),
+      });
+      const keepRes = resolver.resolve({
+        bundleCode: keepBundle,
+        bundlePath: "dist/keep.js",
+        sourceMapText: keepMap,
+        sourceMapPath: "dist/keep.js.map",
+        executedRanges: [
+          { startOffset: 0, endOffset: keepBundle.indexOf("function n"), functionName: "u" },
+          {
+            startOffset: keepBundle.indexOf("globalThis.__keep"),
+            endOffset: keepBundle.length,
+            functionName: "",
+          },
+        ],
+      });
+      assert.equal(keepRes.missingSourcemap, false);
+      assert.ok(keepRes.functions.includes("src/keep.ts::usedTop"));
+      assert.equal(
+        keepRes.functions.includes("src/keep.ts::neverCalledTop"),
+        false,
+        `bare top-level ref must not attribute neverCalledTop: ${JSON.stringify(keepRes.functions)}`,
+      );
+
+      // 4. Conditional dispatch in a router/split chunk must attribute same-chunk static
+      //    callees (sound even when a callee also has segments elsewhere in the chunk) while
+      //    still NOT smearing external split-chunk callees profiled in their own chunks.
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/tiny-inlined.ts"),
+        'export function tinyInlined() { return "t1"; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/untaken-local.ts"),
+        'export function untakenLocal() { return "ul1"; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/split-shared.ts"),
+        'export function splitShared(x: number) { return "s-" + x; }\n',
+      );
+      const routerCode =
+        'import { tinyInlined } from "./tiny-inlined.ts";\n' +
+        'import { untakenLocal } from "./untaken-local.ts";\n' +
+        'import { splitShared } from "./split-shared.ts";\n' +
+        "export function dispatch(mode: number) {\n" +
+        '  if (mode === 0) return "ok-" + tinyInlined();\n' +
+        "  if (mode === 1) return untakenLocal();\n" +
+        "  return splitShared(mode);\n" +
+        "}\n";
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/router.ts"), routerCode);
+      const routerBundle =
+        'import{s}from"./shared-chunk.js";' +
+        'function u(){return"ul1"}' +
+        'export function d(m){if(m===0)return"ok-t1";if(m===1)return u();return s(m)}';
+      const uLocPos = posOf('export function untakenLocal() { return "ul1"; }\n', 'return "ul1"');
+      const dPos = posOf(routerCode, "export function dispatch");
+      const routerMap = JSON.stringify({
+        version: 3,
+        sources: ["../src/tiny-inlined.ts", "../src/untaken-local.ts", "../src/router.ts"],
+        names: [],
+        mappings: buildMappings([
+          [
+            {
+              genCol: genColOf(routerBundle, 'return"ul1"'),
+              src: 1,
+              origLine: uLocPos.line,
+              origCol: uLocPos.col,
+            },
+            {
+              genCol: genColOf(routerBundle, "export function d"),
+              src: 2,
+              origLine: dPos.line,
+              origCol: dPos.col,
+            },
+          ],
+        ]),
+      });
+      const dStart = routerBundle.indexOf("export function d");
+      const routerRes = resolver.resolve({
+        bundleCode: routerBundle,
+        bundlePath: "dist/router.js",
+        sourceMapText: routerMap,
+        sourceMapPath: "dist/router.js.map",
+        executedRanges: [
+          { startOffset: dStart, endOffset: routerBundle.length, functionName: "d" },
+        ],
+      });
+      assert.equal(routerRes.missingSourcemap, false);
+      assert.ok(routerRes.functions.includes("src/router.ts::dispatch"));
+      assert.ok(
+        routerRes.functions.includes("src/tiny-inlined.ts::tinyInlined"),
+        `expected inlined tinyInlined in ${JSON.stringify(routerRes.functions)}`,
+      );
+      assert.ok(
+        routerRes.functions.includes("src/untaken-local.ts::untakenLocal"),
+        `same-chunk static callee must be attributed even when segmented elsewhere: ${JSON.stringify(routerRes.functions)}`,
+      );
+      assert.equal(
+        routerRes.functions.includes("src/split-shared.ts::splitShared"),
+        false,
+        `external split-chunk callee must not be attributed: ${JSON.stringify(routerRes.functions)}`,
+      );
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("attributes a minified esbuild callee inlined at a direct call site even when also referenced as a value elsewhere in the chunk", () => {
+    const repo = makeRepo();
+    try {
+      const esbuildBin = NodePath.resolve(
+        NodePath.dirname(fileURLToPath(import.meta.url)),
+        "../../node_modules/.bin/esbuild",
+      );
+      assert.ok(NodeFS.existsSync(esbuildBin), `expected esbuild binary at ${esbuildBin}`);
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/fmt.ts"),
+        "export function fmt(x: string): string { return x; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/a.ts"),
+        'import { fmt } from "./fmt.ts";\nexport function runA(): string { return fmt("val"); }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/b.ts"),
+        'import { fmt } from "./fmt.ts";\nexport function runB(): string { return ["1", "2"].map(fmt).join(","); }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/entry.ts"),
+        'import { runA } from "./a.ts";\nimport { runB } from "./b.ts";\n' +
+          "(globalThis as Record<string, unknown>).__runA = runA;\n" +
+          "(globalThis as Record<string, unknown>).__runB = runB;\n",
+      );
+
+      const build = spawnSync(
+        esbuildBin,
+        [
+          "src/entry.ts",
+          "--bundle",
+          "--minify",
+          "--sourcemap",
+          "--format=esm",
+          "--outfile=dist/app.js",
+        ],
+        { cwd: repo.dir, encoding: "utf-8" },
+      );
+      assert.equal(build.status, 0, `esbuild failed: ${build.stderr}`);
+
+      const bundleCode = NodeFS.readFileSync(NodePath.join(repo.dir, "dist/app.js"), "utf-8");
+      const mapText = NodeFS.readFileSync(NodePath.join(repo.dir, "dist/app.js.map"), "utf-8");
+      // Locate only runA's minified function body (`function X(){return"val"}`), simulating
+      // test A executing runA() without executing runB() or the uninlined fmt() copy.
+      const runAMatch = /function [A-Za-z_$][A-Za-z0-9_$]*\(\)\{return"val"\}/.exec(bundleCode);
+      assert.ok(
+        runAMatch && runAMatch.index !== undefined,
+        `expected inlined runA in: ${bundleCode}`,
+      );
+
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [
+          {
+            startOffset: runAMatch.index,
+            endOffset: runAMatch.index + runAMatch[0].length,
+            functionName: "runA",
+          },
+        ],
+      });
+      assert.equal(res.missingSourcemap, false);
+      assert.ok(
+        res.functions.includes("src/a.ts::runA"),
+        `missing runA: ${JSON.stringify(res.functions)}`,
+      );
+      assert.ok(
+        res.functions.includes("src/fmt.ts::fmt"),
+        `expected inlined src/fmt.ts::fmt to be attributed even when fmt has segments elsewhere in the chunk: ${JSON.stringify(res.functions)}`,
+      );
+      assert.equal(
+        res.functions.includes("src/b.ts::runB"),
+        false,
+        `unrelated runB must not be attributed: ${JSON.stringify(res.functions)}`,
+      );
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("attributes indirect sequence, conditional, logical, and member-alias callees in minified esbuild without smearing route tables", () => {
+    const repo = makeRepo();
+    try {
+      const esbuildBin = NodePath.resolve(
+        NodePath.dirname(fileURLToPath(import.meta.url)),
+        "../../node_modules/.bin/esbuild",
+      );
+      assert.ok(NodeFS.existsSync(esbuildBin), `expected esbuild binary at ${esbuildBin}`);
+
+      // Repro A: (0, fmt)("val") in a.ts with ["1","2"].map(fmt) in b.ts
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/fmt.ts"),
+        "export function fmt(x: string): string { return x; }\n" +
+          "export function unusedFmt(x: string): string { return x + '!'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/prod-fmt.ts"),
+        "export function prodFmt(x: string): string { return 'P:' + x; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/dbg-fmt.ts"),
+        "export function dbgFmt(x: string): string { return 'D:' + x; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/decoy.ts"),
+        "export function decoyRoute(): string { return 'decoy'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/a.ts"),
+        'import { fmt } from "./fmt.ts";\n' +
+          'export function runSeq(): string { return (0, fmt)("val-seq"); }\n' +
+          'export function runLog(): string { return (true && fmt)("val-log"); }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/cond.ts"),
+        'import { prodFmt } from "./prod-fmt.ts";\n' +
+          'import { dbgFmt } from "./dbg-fmt.ts";\n' +
+          "export function runCond(): string {\n" +
+          '  const chosen = process.env.NODE_ENV === "production" ? prodFmt : dbgFmt;\n' +
+          '  return chosen("val-cond");\n' +
+          "}\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/ns-user.ts"),
+        'import * as ns from "./fmt.ts";\n' +
+          "export function runAliasMember(): string {\n" +
+          "  const g = ns.fmt;\n" +
+          '  return g("val-mem");\n' +
+          "}\n" +
+          "export function runSeqMember(): string {\n" +
+          '  return (0, ns.fmt)("val-seq-mem");\n' +
+          "}\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/b.ts"),
+        'import { fmt } from "./fmt.ts";\n' +
+          'import { prodFmt } from "./prod-fmt.ts";\n' +
+          'export function runB(): string { return ["1", "2"].map(fmt).join(",") + ["3"].map(prodFmt).join(""); }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/entry.ts"),
+        'import { runSeq, runLog } from "./a.ts";\n' +
+          'import { runCond } from "./cond.ts";\n' +
+          'import { runAliasMember, runSeqMember } from "./ns-user.ts";\n' +
+          'import { runB } from "./b.ts";\n' +
+          'import { decoyRoute } from "./decoy.ts";\n' +
+          "export const ROUTES = { seq: runSeq, log: runLog, cond: runCond, mem: runAliasMember, seqMem: runSeqMember, b: runB, decoy: decoyRoute };\n" +
+          "(globalThis as Record<string, unknown>).__ROUTES = ROUTES;\n",
+      );
+
+      const build = spawnSync(
+        esbuildBin,
+        [
+          "src/entry.ts",
+          "--bundle",
+          "--minify",
+          "--sourcemap",
+          "--format=esm",
+          '--define:process.env.NODE_ENV="production"',
+          "--outfile=dist/app.js",
+        ],
+        { cwd: repo.dir, encoding: "utf-8" },
+      );
+      assert.equal(build.status, 0, `esbuild failed: ${build.stderr}`);
+
+      const bundleCode = NodeFS.readFileSync(NodePath.join(repo.dir, "dist/app.js"), "utf-8");
+      const mapText = NodeFS.readFileSync(NodePath.join(repo.dir, "dist/app.js.map"), "utf-8");
+      const resolver = new VlqSourceMapResolver(repo.dir);
+
+      const rangeForLiteral = (lit: string): { startOffset: number; endOffset: number } => {
+        const idx = bundleCode.indexOf(lit);
+        assert.ok(idx >= 0, `expected ${lit} in minified bundle:\n${bundleCode}`);
+        return { startOffset: idx, endOffset: idx + lit.length };
+      };
+
+      // 1. Sequence callee `(0, fmt)("val-seq")`
+      const seqRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"val-seq"'), functionName: "runSeq" }],
+      });
+      assert.ok(
+        seqRes.functions.includes("src/fmt.ts::fmt"),
+        `expected src/fmt.ts::fmt for (0, fmt)(), got ${JSON.stringify(seqRes.functions)}`,
+      );
+      assert.equal(seqRes.functions.includes("src/b.ts::runB"), false);
+      assert.equal(seqRes.functions.includes("src/decoy.ts::decoyRoute"), false);
+
+      // 2. Logical callee `(true && fmt)("val-log")`
+      const logRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"val-log"'), functionName: "runLog" }],
+      });
+      assert.ok(
+        logRes.functions.includes("src/fmt.ts::fmt"),
+        `expected src/fmt.ts::fmt for (true && fmt)(), got ${JSON.stringify(logRes.functions)}`,
+      );
+
+      // 3. Conditional alias `const chosen = process.env.NODE_ENV === "production" ? prodFmt : dbgFmt; return chosen("val-cond");`
+      const condRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"val-cond"'), functionName: "runCond" }],
+      });
+      assert.ok(
+        condRes.functions.includes("src/prod-fmt.ts::prodFmt"),
+        `expected src/prod-fmt.ts::prodFmt for conditional alias, got ${JSON.stringify(condRes.functions)}`,
+      );
+      assert.equal(condRes.functions.includes("src/decoy.ts::decoyRoute"), false);
+
+      // 4. Member alias `const g = ns.fmt; g("val-mem")` keeps namespace precision (no unusedFmt!)
+      const memRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"val-mem"'), functionName: "runAliasMember" }],
+      });
+      assert.ok(
+        memRes.functions.includes("src/fmt.ts::fmt"),
+        `expected src/fmt.ts::fmt for const g = ns.fmt; g(), got ${JSON.stringify(memRes.functions)}`,
+      );
+      assert.equal(
+        memRes.functions.includes("src/fmt.ts::unusedFmt"),
+        false,
+        `member alias must not smear unusedFmt: ${JSON.stringify(memRes.functions)}`,
+      );
+
+      // 5. Sequence member callee `(0, ns.fmt)("val-seq-mem")` keeps namespace precision
+      const seqMemRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"val-seq-mem"'), functionName: "runSeqMember" }],
+      });
+      assert.ok(
+        seqMemRes.functions.includes("src/fmt.ts::fmt"),
+        `expected src/fmt.ts::fmt for (0, ns.fmt)(), got ${JSON.stringify(seqMemRes.functions)}`,
+      );
+      assert.equal(seqMemRes.functions.includes("src/fmt.ts::unusedFmt"), false);
+
+      // 6. Inert route table in entry.ts must NOT smear runSeq/runCond/fmt into decoyRoute!
+      const decoyRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [{ ...rangeForLiteral('"decoy"'), functionName: "decoyRoute" }],
+      });
+      assert.ok(decoyRes.functions.includes("src/decoy.ts::decoyRoute"));
+      assert.equal(decoyRes.functions.includes("src/fmt.ts::fmt"), false);
+      assert.equal(decoyRes.functions.includes("src/prod-fmt.ts::prodFmt"), false);
+    } finally {
+      repo.cleanup();
+    }
+  });
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -10,6 +10,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeInspector from "node:inspector";
@@ -47,11 +48,7 @@ import {
   SecretEnvProvenance,
   wrapCustomPromisify,
 } from "../shared/node-io-hooks.ts";
-import {
-  createModuleAnalysisCache,
-  findModuleMutators,
-  resolveV8FunctionSymbols,
-} from "./node-ast-mutators.ts";
+import type { ModuleAnalysisCache } from "./node-ast-mutators.ts";
 import {
   clearDbCatalogCache,
   type DbHookSink,
@@ -63,10 +60,37 @@ import {
   wrapPostgresExport,
 } from "./node-db-hooks.ts";
 
+const lazyAstMutatorsCjsRequire = NodeModule.createRequire(import.meta.url);
+type NodeAstMutatorsModule = typeof import("./node-ast-mutators.ts");
+let cachedAstMutatorsMod: NodeAstMutatorsModule | undefined;
+function isNodeAstMutatorsModule(value: unknown): value is NodeAstMutatorsModule {
+  return (
+    isRecord(value) &&
+    typeof value["createModuleAnalysisCache"] === "function" &&
+    typeof value["findModuleMutators"] === "function" &&
+    typeof value["resolveV8FunctionSymbols"] === "function"
+  );
+}
+function loadAstMutatorsMod(): NodeAstMutatorsModule {
+  if (!cachedAstMutatorsMod) {
+    const loaded: unknown = lazyAstMutatorsCjsRequire("./node-ast-mutators.ts");
+    if (!isNodeAstMutatorsModule(loaded)) {
+      throw new Error("Invalid node-ast-mutators module exports");
+    }
+    cachedAstMutatorsMod = loaded;
+  }
+  return cachedAstMutatorsMod;
+}
+
+export function findModuleMutators(
+  ...args: Parameters<NodeAstMutatorsModule["findModuleMutators"]>
+): ReturnType<NodeAstMutatorsModule["findModuleMutators"]> {
+  return loadAstMutatorsMod().findModuleMutators(...args);
+}
+
 export {
   clearDbCatalogCache,
   type DbHookSink,
-  findModuleMutators,
   parseHmacTrackedEnvKeys,
   SecretEnvProvenance,
   wrapBetterSqlite3Export,
@@ -113,6 +137,7 @@ interface RequestContext extends EdgeBucket {
   startedAtMs: number;
   finished: boolean;
   isWebSocket: boolean;
+  isRedirect?: boolean | undefined;
   lazyInitMods: Set<string>;
 }
 
@@ -291,11 +316,92 @@ function rewriteHeaderMapForCors(
   return next;
 }
 
+const GLOBAL_PKG_MGR_PREFIX_RE =
+  /(?:^|\/)(?:\.local\/share\/pnpm|\.cache\/node\/corepack|\.nvm|\.volta|\.fnm|\.asdf|\.mise|corepack|homebrew|usr|opt)\//;
+
+export function isNonServerCliProcess(
+  argv: readonly string[] = process.argv,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const rawEntry = argv[1];
+  if (!rawEntry) return false;
+  const absEntry = NodePath.resolve(rawEntry);
+  const norm = absEntry.replaceAll("\\", "/");
+  const base = NodePath.posix.basename(norm).toLowerCase();
+  const inNodeModules = norm.includes("/node_modules/") || norm.includes("/.pnpm/");
+
+  // NEVER skip a script residing inside the repository source tree outside node_modules/.pnpm
+  // (for example `<repo>/apps/npm/dist/server.js` or `<repo>/tools/yarn/bin/server.js`).
+  if (!inNodeModules) {
+    const repoRootRaw = env["SFCI_GIT_ROOT"] || env["SFCI_REPO_ROOT"] || process.cwd();
+    const repoRoot = NodePath.resolve(repoRootRaw);
+    const repoNorm = repoRoot.replaceAll("\\", "/");
+    if (norm === repoNorm || norm.startsWith(`${repoNorm}/`)) {
+      return false;
+    }
+    try {
+      const realRepo = NodeFS.existsSync(repoRoot)
+        ? NodeFS.realpathSync(repoRoot).replaceAll("\\", "/")
+        : repoNorm;
+      const realEntry = NodeFS.existsSync(absEntry)
+        ? NodeFS.realpathSync(absEntry).replaceAll("\\", "/")
+        : norm;
+      if (realEntry === realRepo || realEntry.startsWith(`${realRepo}/`)) {
+        return false;
+      }
+    } catch {
+      // keep lexical check above
+    }
+  }
+
+  // Package managers and task runners never listen as application HTTP servers;
+  // they spawn child commands that still inherit NODE_OPTIONS.
+  const isKnownPkgMgrBin =
+    base === "pnpm" ||
+    base === "pnpm.cjs" ||
+    base === "pnpm.mjs" ||
+    base === "npm-cli.js" ||
+    base === "npx-cli.js" ||
+    base === "yarn.js" ||
+    base === "yarnpkg" ||
+    base === "corepack";
+  const isPkgMgrSubdir = /(?:^|\/)(?:pnpm|npm|yarn|corepack)(?:\/bin\/|\/dist\/)/.test(norm);
+  if (isKnownPkgMgrBin) {
+    return true;
+  }
+  if (isPkgMgrSubdir && (inNodeModules || GLOBAL_PKG_MGR_PREFIX_RE.test(norm))) {
+    return true;
+  }
+  if (!inNodeModules) return false;
+  if (
+    base === "tsc" ||
+    base === "tsc.js" ||
+    base === "tsgo" ||
+    base === "tsdown" ||
+    base === "esbuild" ||
+    base === "rollup" ||
+    base === "biome" ||
+    base === "eslint" ||
+    base === "prettier"
+  ) {
+    return true;
+  }
+  if ((base === "vite.js" || base === "vite") && (argv[2] === "build" || argv[2] === "optimize")) {
+    return true;
+  }
+  return false;
+}
+
 const collectorDirEnv = process.env["SFCI_TRACE_COLLECTOR_DIR"];
 const traceModeEnv = process.env["SFCI_TRACE_MODE"];
 const INSTALLED_KEY = Symbol.for("sfci.nodeServerPreload.installed");
 
-if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALLED_KEY) !== true) {
+if (
+  collectorDirEnv &&
+  traceModeEnv !== "off" &&
+  !isNonServerCliProcess() &&
+  Reflect.get(globalThis, INSTALLED_KEY) !== true
+) {
   Reflect.set(globalThis, INSTALLED_KEY, true);
 
   const cjsRequire = NodeModule.createRequire(import.meta.url);
@@ -330,7 +436,13 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       NodePath.join(preloadDir, "node-db-hooks.ts"),
     ],
   });
-  const astCache = createModuleAnalysisCache(mapper, rawFs);
+  let astCacheInstance: ModuleAnalysisCache | undefined;
+  const getAstCache = (): ModuleAnalysisCache => {
+    if (!astCacheInstance) {
+      astCacheInstance = loadAstMutatorsMod().createModuleAnalysisCache(mapper, rawFs);
+    }
+    return astCacheInstance;
+  };
 
   const pid = process.pid;
   const nonce = rawEnv["SFCI_TRACE_NONCE"] || NodeCrypto.randomBytes(8).toString("hex");
@@ -390,7 +502,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     while (queue.length > 0) {
       const cur = queue.pop();
       if (!cur) continue;
-      const meta = astCache.getModuleAst(cur);
+      const meta = getAstCache().getModuleAst(cur);
       if (!meta) continue;
       for (const imp of meta.staticImports) {
         if (!visited.has(imp)) {
@@ -426,6 +538,54 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     const realEntry = mapper.realpathOrSelf(NodePath.resolve(entryScript)).replaceAll("\\", "/");
     return VITE_REALPATH_RE.test(realEntry);
   })();
+  // `vite preview` loads `vite.config.*` and invokes build/dev plugins' `configResolved` hooks
+  // (for example route generators or CSS scanners) BEFORE creating its HTTP server. Ignore
+  // that `resolveConfig` phase (covered globally by `vite.config.*` + static imports and per-test
+  // by built bundle sourcemaps + manifest) while recording everything from `http.createServer`
+  // onward (`configurePreviewServer` hooks and every served HTTP request).
+  const isVitePreviewProcess = isViteCliProcess && process.argv[2] === "preview";
+  let previewServerCreated = !isVitePreviewProcess;
+  const inVitePreviewResolveConfig = (): boolean => isVitePreviewProcess && !previewServerCreated;
+  const scopeRoot = NodePath.resolve(
+    rawEnv["SFCI_REPO_ROOT"] || rawEnv["SFCI_GIT_ROOT"] || process.cwd(),
+  );
+  const realScopeRoot = mapper.realpathOrSelf(scopeRoot);
+  const scopeRootUrl = NodeURL.pathToFileURL(realScopeRoot).href;
+  const VITE_TEMP_STACK_RE = /[\\/]node_modules[\\/]\.vite-temp[\\/]/;
+  const callerIsScopeRepoCode = (): boolean => {
+    const stack = new Error().stack ?? "";
+    for (const line of stack.split("\n").slice(2, 20)) {
+      if (
+        line.includes("node-io-hooks.ts") ||
+        line.includes("node-server-preload.ts") ||
+        line.includes("node:internal") ||
+        line.includes("node:async_hooks")
+      ) {
+        continue;
+      }
+      if (VITE_TEMP_STACK_RE.test(line)) return true;
+      if (line.includes("node_modules")) continue;
+      if (line.includes(realScopeRoot) || line.includes(scopeRoot) || line.includes(scopeRootUrl)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const pendingPreviewResolveConfigAssets = new Set<string>();
+  const pendingPreviewResolveConfigDirs = new Set<string>();
+  const flushPendingPreviewResolveConfigReads = (): void => {
+    if (
+      pendingPreviewResolveConfigAssets.size === 0 &&
+      pendingPreviewResolveConfigDirs.size === 0
+    ) {
+      return;
+    }
+    for (const a of pendingPreviewResolveConfigAssets) bootBucket.assets.add(a);
+    for (const d of pendingPreviewResolveConfigDirs) bootBucket.dirReads.add(d);
+    pendingPreviewResolveConfigAssets.clear();
+    pendingPreviewResolveConfigDirs.clear();
+    bootDirty = true;
+  };
 
   const ESBUILD_ENV_CLONE_RE = /(?:^|\/)node_modules\/esbuild\//;
   const isEsbuildInternalEnvClone = (): boolean => {
@@ -524,11 +684,29 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
 
   let inspectorSession: NodeInspector.Session | undefined;
   let profilerBroken = false;
+  let repoScriptCompiled = false;
+  let watchingScripts = false;
   try {
     const sess = new NodeInspector.Session();
     sess.connect();
     sess.post("Profiler.enable");
     sess.post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+    // Each drain walks every function V8 ever ran. A static server such as `vite preview`
+    // holds thousands of framework functions but zero repository code, so drain only once
+    // a repository script is compiled; fail safe to always draining if Debugger is unavailable.
+    try {
+      sess.on("Debugger.scriptParsed", ({ params }) => {
+        if (repoScriptCompiled || inVitePreviewResolveConfig()) return;
+        const rel = mapper.toRepoRelFromScriptUrl(params.url);
+        if (rel !== undefined && rel !== ".") repoScriptCompiled = true;
+      });
+      sess.post("Debugger.enable");
+      sess.post("Debugger.setSkipAllPauses", { skip: true });
+      watchingScripts = true;
+    } catch {
+      repoScriptCompiled = true;
+      watchingScripts = false;
+    }
     inspectorSession = sess;
   } catch {
     profilerBroken = true;
@@ -548,7 +726,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
   ): void => {
     for (const m of deltaModules) {
       bucket.modules.add(m);
-      for (const imp of astCache.getTransitiveTopLevelValueImports(m)) {
+      for (const imp of getAstCache().getTransitiveTopLevelValueImports(m)) {
         bucket.modules.add(imp);
       }
       if (!deltaModuleInits.has(m)) {
@@ -562,7 +740,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       if (sep > 0) {
         const rel = f.slice(0, sep);
         const sym = f.slice(sep + 2);
-        for (const imp of astCache.getReferencedValueImportsForSymbol(rel, sym)) {
+        for (const imp of getAstCache().getReferencedValueImportsForSymbol(rel, sym)) {
           bucket.modules.add(imp);
         }
       }
@@ -585,7 +763,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
         for (const m of deltaModules) {
           if (closure.has(m)) {
             initBucket.modules.add(m);
-            for (const imp of astCache.getTransitiveTopLevelValueImports(m)) {
+            for (const imp of getAstCache().getTransitiveTopLevelValueImports(m)) {
               initBucket.modules.add(imp);
             }
           }
@@ -597,7 +775,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
             initBucket.functions.add(f);
             if (sep > 0) {
               const sym = f.slice(sep + 2);
-              for (const imp of astCache.getReferencedValueImportsForSymbol(rel, sym)) {
+              for (const imp of getAstCache().getReferencedValueImportsForSymbol(rel, sym)) {
                 initBucket.modules.add(imp);
               }
             }
@@ -636,9 +814,13 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
   };
 
   const drainCoverageSync = (forceBgAttribution = false, suppressForInternalSync = false): void => {
-    if (!inspectorSession || inCoverageDrain) return;
+    if (!inspectorSession || inCoverageDrain || !repoScriptCompiled) return;
     inCoverageDrain = true;
     try {
+      if (watchingScripts) {
+        watchingScripts = false;
+        inspectorSession.post("Debugger.disable");
+      }
       let rawResult: unknown;
       inspectorSession.post("Profiler.takePreciseCoverage", (err, res) => {
         if (err) profilerBroken = true;
@@ -669,7 +851,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
         }
 
         let fileTouched = false;
-        const meta = astCache.getModuleAst(rel);
+        const meta = getAstCache().getModuleAst(rel);
 
         for (const fn of fns) {
           if (!isRecord(fn) || !Array.isArray(fn["ranges"])) continue;
@@ -691,7 +873,13 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
           }
 
           if (meta) {
-            const syms = resolveV8FunctionSymbols(meta, start, end, v8Name, scriptLength);
+            const syms = loadAstMutatorsMod().resolveV8FunctionSymbols(
+              meta,
+              start,
+              end,
+              v8Name,
+              scriptLength,
+            );
             for (const sym of syms) {
               deltaFuncs.push(`${rel}::${sym}`);
               const targets = meta.mutators.get(sym);
@@ -708,10 +896,15 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
               }
             }
             // Catch anonymous top-level route/event callbacks mutating or reading module state
-            const anonMut = astCache.getAnonymousMutatorHits(meta, start, end, scriptLength);
+            const anonMut = getAstCache().getAnonymousMutatorHits(meta, start, end, scriptLength);
             for (const t of anonMut.moduleTargets) deltaMutatorTargets.add(t);
             for (const k of anonMut.stateKeys) deltaMutatorStateKeys.add(k);
-            for (const rk of astCache.getAnonymousReaderStateKeys(meta, start, end, scriptLength)) {
+            for (const rk of getAstCache().getAnonymousReaderStateKeys(
+              meta,
+              start,
+              end,
+              scriptLength,
+            )) {
               deltaReaderStateKeys.add(rk);
             }
           } else if (
@@ -896,7 +1089,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     while (expandedLazy) {
       expandedLazy = false;
       for (const mod of [...req.modules]) {
-        for (const imp of astCache.getTransitiveTopLevelValueImports(mod)) {
+        for (const imp of getAstCache().getTransitiveTopLevelValueImports(mod)) {
           if (!req.modules.has(imp)) {
             req.modules.add(imp);
             expandedLazy = true;
@@ -960,6 +1153,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       kind: "server_request",
       serverId,
       completed,
+      ...(req.isRedirect ? { isRedirect: true } : {}),
       startedAtMs: req.startedAtMs,
       endedAtMs: Date.now(),
       ...(req.host !== undefined ? { host: req.host } : {}),
@@ -998,6 +1192,20 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     onAssetRead(rel) {
       if (inInternalReqAls.getStore() === true) return;
       const { bucket, mode, req } = currentTargetBucket();
+      // During `vite preview`'s pre-server `resolveConfig`:
+      // 1. Skip reads whose stack has ZERO repo/config frames (third-party node_modules plugins).
+      // 2. Buffer reads from sibling monorepo workspace build plugins (outside `scopeRoot`,
+      //    e.g. `@tanstack/router-plugin` in a workspace monorepo scanning `src/routes/**`)
+      //    and flush them into `server_boot` ONLY if repo/config code registers preview
+      //    middleware (`configurePreviewServer`).
+      // 3. Always record reads originating from `scopeRoot` or `vite.config.*` immediately.
+      if (inVitePreviewResolveConfig()) {
+        if (!mapper.callerIsRepoCode()) return;
+        if (!callerIsScopeRepoCode()) {
+          pendingPreviewResolveConfigAssets.add(rel);
+          return;
+        }
+      }
       if (mode !== "request" && isViteDevToolingNonRepoStack()) return;
       bucket.assets.add(rel);
       if (req && (req.method === "GET" || req.method === "HEAD") && req.urlPath) {
@@ -1018,6 +1226,13 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     onDirRead(rel) {
       if (inInternalReqAls.getStore() === true) return;
       const { bucket, mode } = currentTargetBucket();
+      if (inVitePreviewResolveConfig()) {
+        if (!mapper.callerIsRepoCode()) return;
+        if (!callerIsScopeRepoCode()) {
+          pendingPreviewResolveConfigDirs.add(rel);
+          return;
+        }
+      }
       if (mode !== "request" && isViteDevToolingNonRepoStack()) return;
       bucket.dirReads.add(rel);
     },
@@ -1403,12 +1618,39 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
 
     bindEmitterToRequest(params.bodyEmitter, ctx, params.bodyEvents);
 
+    const computeCompleted = (): boolean => {
+      if (params.isWebSocket) return true;
+      if (!isRecord(params.completionTarget)) return false;
+      if (params.completionTarget["writableFinished"] !== true) return false;
+      if (params.completionTarget["aborted"] === true) return false;
+      const rstCode = params.completionTarget["rstCode"];
+      if (typeof rstCode === "number" && rstCode !== 0) return false;
+      return true;
+    };
+
     const finish = (): void => {
       if (ctx.finished) return;
+      const statusRaw = isRecord(params.completionTarget)
+        ? params.completionTarget["statusCode"]
+        : undefined;
+      const sentHeaders = isRecord(params.completionTarget)
+        ? params.completionTarget["sentHeaders"]
+        : undefined;
+      const h2Status = isRecord(sentHeaders) ? Number(sentHeaders[":status"]) : undefined;
+      const statusCode =
+        typeof statusRaw === "number"
+          ? statusRaw
+          : typeof h2Status === "number" && Number.isFinite(h2Status)
+            ? h2Status
+            : undefined;
+      if (statusCode !== undefined && statusCode >= 300 && statusCode < 400) {
+        ctx.isRedirect = true;
+      }
+      const completed = computeCompleted();
       drainCoverageSync();
       ctx.finished = true;
       activeRequests.delete(ctx);
-      finalizeAndEmitRequest(ctx, true);
+      finalizeAndEmitRequest(ctx, completed);
     };
     const onceFn = Reflect.get(params.completionTarget, "once");
     if (typeof onceFn === "function") {
@@ -1633,6 +1875,37 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     );
   };
 
+  const onPreviewHttpServerCreated = (args: readonly unknown[]): void => {
+    if (!isVitePreviewProcess || previewServerCreated) return;
+    previewServerCreated = true;
+    if (inspectorSession) {
+      try {
+        inspectorSession.post("Profiler.takePreciseCoverage");
+      } catch {
+        // ignore
+      }
+    }
+    for (const arg of args) {
+      if (isObject(arg) && typeof Reflect.get(arg, "use") === "function") {
+        patchMethod(arg, "use", (origUse) => (...uArgs) => {
+          if (mapper.callerIsRepoCode()) {
+            repoScriptCompiled = true;
+            flushPendingPreviewResolveConfigReads();
+          }
+          return origUse(...uArgs);
+        });
+      }
+    }
+  };
+
+  for (const mod of [mutableHttp, mutableHttps]) {
+    if (!isObject(mod)) continue;
+    patchMethod(mod, "createServer", (orig) => (...args) => {
+      onPreviewHttpServerCreated(args);
+      return orig(...args);
+    });
+  }
+
   patchServerEmit(NodeHttp.Server.prototype);
   patchServerEmit(NodeHttps.Server.prototype);
 
@@ -1640,6 +1913,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
   if (isObject(mutableHttp2)) {
     for (const fnName of ["createServer", "createSecureServer"]) {
       patchMethod(mutableHttp2, fnName, (orig) => (...args) => {
+        onPreviewHttpServerCreated(args);
         const srv = orig(...args);
         if (isObject(srv)) {
           const proto = Object.getPrototypeOf(srv);

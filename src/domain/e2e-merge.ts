@@ -43,6 +43,7 @@ export interface ServerRequestSpan extends SpanEdges {
   reqId?: string | undefined;
   testToken?: string | undefined;
   completed: boolean;
+  isRedirect?: boolean | undefined;
   startedAtMs?: number | undefined;
   endedAtMs?: number | undefined;
   mutatesState?: boolean | undefined;
@@ -640,10 +641,13 @@ export function mergeDistributedTraces(
         }
         continue;
       }
-      let allCompleted = cr.finished !== false;
+      let allCompleted =
+        cr.finished !== false ||
+        (matches.length > 0 &&
+          matches.every((sr) => sr.completed === true && sr.isRedirect !== true));
       for (const sr of matches) {
         attributedServerSpans.add(sr);
-        if (!sr.completed) allCompleted = false;
+        if (sr.completed !== true) allCompleted = false;
         for (const tid of targets) {
           const mt = working.get(tid);
           if (!mt) continue;
@@ -708,14 +712,17 @@ export function mergeDistributedTraces(
       continue;
     }
 
-    let allCompleted = cr.finished !== false;
+    let allCompleted =
+      cr.finished !== false ||
+      (matches.length > 0 &&
+        matches.every((sr) => sr.completed === true && sr.isRedirect !== true));
     for (const sr of matches) {
       linkTestToServer(testId, sr.serverId);
       mergeSpanEdges(mt, sr);
       emitSpanDbRefs(testId, sr.serverId, sr.dbReads, "read", sr.startedAtMs, sr.endedAtMs);
       emitSpanDbRefs(testId, sr.serverId, sr.dbWrites, "write", sr.startedAtMs, sr.endedAtMs);
       if (win) extendWindow(win, sr.startedAtMs, sr.endedAtMs);
-      if (!sr.completed) {
+      if (sr.completed !== true) {
         allCompleted = false;
       }
 

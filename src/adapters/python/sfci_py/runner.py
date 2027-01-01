@@ -101,6 +101,8 @@ IGNORED_ENV_KEYS = {
     "UV_USE_IO_URING",
     # Ephemeral per-job GitHub Actions file-command paths probed internally by
     # Playwright/tools; never ignore repo-facing CI metadata like GITHUB_BASE_REF.
+    "GITHUB_ARTIFACTS",
+    "GITHUB_ARTIFACTS_LIST",
     "GITHUB_OUTPUT",
     "GITHUB_ENV",
     "GITHUB_PATH",
@@ -208,6 +210,7 @@ class SecretEnvProvenance:
             if k != "SFCI_HMAC_KEY" and (
                 k in IGNORED_ENV_KEYS
                 or k.startswith(IGNORED_ENV_PREFIXES)
+                or (k.startswith("GITHUB_ARTIFACTS_") and not is_secret_env_key(k))
                 or k.startswith("SFCI_TRACE_")
                 or k in RUNTIME_ENV_KEYS
                 or k.startswith(RUNTIME_ENV_PREFIXES)
@@ -337,17 +340,102 @@ def get_git_head(repo_root: Path) -> str:
         return "NO_GIT_HEAD"
 
 
-IGNORED_DIR_ENTRIES = {"__pycache__", ".pytest_cache", ".git", ".sfci"}
+IGNORED_DIR_ENTRIES = {
+    "__pycache__",
+    ".pytest_cache",
+    ".git",
+    ".sfci",
+    "test-results",
+    "playwright-report",
+    "blob-report",
+}
+
+GITIGNORED_BUILD_DIR_NAMES = {
+    "dist",
+    "build",
+    ".vite",
+    ".turbo",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".parcel-cache",
+    ".output",
+    ".astro",
+    "out",
+    "coverage",
+    ".nyc_output",
+    "storybook-static",
+    ".cache",
+}
+
+
+def _find_git_root_for_dir(start_dir: Path) -> Path | None:
+    cur = start_dir.resolve()
+    while True:
+        if (cur / ".git").exists():
+            return cur
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
 
 
 def hash_dir_listing(dir_path: Path) -> str:
     if not dir_path.exists() or not dir_path.is_dir():
         return "MISSING"
-    entries = sorted(
-        e.name
+    dirents = [
+        e
         for e in os.scandir(dir_path)
         if e.name not in IGNORED_DIR_ENTRIES and not e.name.endswith(".pyc")
-    )
+    ]
+    build_candidates = [
+        e for e in dirents if e.name in GITIGNORED_BUILD_DIR_NAMES and e.is_dir(follow_symlinks=False)
+    ]
+    excluded: set[str] = set()
+    if build_candidates:
+        git_root = _find_git_root_for_dir(dir_path)
+        if git_root is not None:
+            try:
+                rel_dir = dir_path.resolve().relative_to(git_root.resolve()).as_posix()
+            except ValueError:
+                rel_dir = None
+            if rel_dir is not None:
+                rel_to_name = {
+                    (e.name if rel_dir == "." else f"{rel_dir}/{e.name}"): e.name
+                    for e in build_candidates
+                }
+                proc = subprocess.run(
+                    ["git", "check-ignore", "--stdin", "-z"],
+                    cwd=str(git_root),
+                    input=("\0".join(f"{r}/" for r in rel_to_name) + "\0").encode("utf-8"),
+                    capture_output=True,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    ignored_rels = {
+                        part.decode("utf-8", "surrogateescape").replace("\\", "/").rstrip("/")
+                        for part in proc.stdout.split(b"\0")
+                        if part
+                    }
+                    if ignored_rels:
+                        ls_proc = subprocess.run(
+                            ["git", "ls-files", "-z", "--", *sorted(ignored_rels)],
+                            cwd=str(git_root),
+                            capture_output=True,
+                        )
+                        tracked_rels: set[str] = set()
+                        if ls_proc.returncode != 0:
+                            tracked_rels.update(ignored_rels)
+                        else:
+                            for raw in ls_proc.stdout.split(b"\0"):
+                                if not raw:
+                                    continue
+                                norm = raw.decode("utf-8", "surrogateescape").replace("\\", "/")
+                                for r in ignored_rels:
+                                    if norm == r or norm.startswith(f"{r}/"):
+                                        tracked_rels.add(r)
+                        for r in ignored_rels:
+                            if r not in tracked_rels and r in rel_to_name:
+                                excluded.add(rel_to_name[r])
+    entries = sorted(e.name for e in dirents if e.name not in excluded)
     return sha16("\n".join(entries))
 
 
@@ -1457,6 +1545,8 @@ class PythonTracer:
                     return
                 self._mark_unskippable("secret-env")
             return
+        if key.startswith("GITHUB_ARTIFACTS_"):
+            return
         if key in RUNTIME_ENV_KEYS or key.startswith(RUNTIME_ENV_PREFIXES):
             self._runtime_env_keys.add(key)
         else:
@@ -2332,7 +2422,7 @@ class PythonTracer:
                 "os": sys.platform,
                 "arch": arch,
                 "runtimeVersion": f"python-{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-                "adapterVersion": "0.5.0",
+                "adapterVersion": "0.6.0",
             },
             "globalHashes": global_hashes,
             "envSnapshot": env_snapshot,

@@ -56,6 +56,7 @@ import {
   hasPlaywrightConfig,
   hmacEnvValue,
   hmacKeyFingerprint,
+  isEphemeralOutputDir,
   PLAYWRIGHT_CONFIG_CANDIDATES,
   resolveEnvValueForHmac,
 } from "../shared/crypto.ts";
@@ -67,6 +68,8 @@ import {
   buildPreloadNodeOptions,
   type CapturedScriptSource,
   canonicalPlaywrightTestId,
+  computeScriptSourceHash,
+  extractScriptHashFromKey,
   flattenV8ExecutedRanges,
   isLoopbackHost,
   isViteClientScriptCode,
@@ -74,6 +77,7 @@ import {
   type PlaywrightWorkerShard,
   parseNetworkUrl,
   type SerializedBrowserBucket,
+  stripScriptHashKey,
   type V8ExecutedFunctionEntry,
 } from "./playwright-preload.ts";
 
@@ -434,33 +438,74 @@ export function parsePlaywrightJsonReport(
   };
 }
 
-function forwardFilterFlags(extraArgs: readonly string[]): string[] {
+const PW_LIST_STRIP_BOOL_FLAGS = new Set(["--ui", "--list"]);
+const PW_LIST_STRIP_VALUE_FLAGS = new Set([
+  "--reporter",
+  "--add-reporter",
+  "--ui-host",
+  "--ui-port",
+]);
+const PW_BOOL_FLAGS = new Set([
+  "--fail-on-flaky-tests",
+  "--forbid-only",
+  "--fully-parallel",
+  "--headed",
+  "--ignore-snapshots",
+  "--last-failed",
+  "--list",
+  "--no-deps",
+  "--pass-with-no-tests",
+  "--quiet",
+  "--ui",
+  "-x",
+]);
+
+/**
+ * Returns true when `extraArgs` contains Playwright's own dynamic-subset flags
+ * (`--only-changed`, `--last-failed`) before `--`. Discovery must fail open
+ * because `--list` would otherwise return a non-empty strict subset of the suite.
+ */
+export function hasDynamicSubsetPlaywrightFlag(extraArgs: readonly string[]): boolean {
+  for (const a of extraArgs) {
+    if (a === "--") break;
+    if (a === "--only-changed" || a.startsWith("--only-changed=") || a === "--last-failed") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Prepare `playwright-args` for `playwright test --list --reporter=json`.
+ *
+ * Forward all options and positional filters verbatim so Playwright's own CLI
+ * parser handles value-taking, optional-value, variadic (`--project a b`), and
+ * future flags without ever leaking an option's value as a positional filter.
+ * Strip only the unambiguous flags that conflict with `--list --reporter=json`.
+ */
+export function forwardFilterFlags(extraArgs: readonly string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < extraArgs.length; i++) {
     const a = extraArgs[i] ?? "";
-    if (
-      a === "--project" ||
-      a === "-c" ||
-      a === "--config" ||
-      a === "-g" ||
-      a === "--grep" ||
-      a === "-G" ||
-      a === "--grep-invert"
-    ) {
-      if (i + 1 < extraArgs.length) {
-        out.push(a, extraArgs[i + 1] ?? "");
+    if (a === "--") {
+      out.push(...extraArgs.slice(i));
+      break;
+    }
+    if (PW_LIST_STRIP_BOOL_FLAGS.has(a)) continue;
+    if (PW_LIST_STRIP_VALUE_FLAGS.has(a)) {
+      if (i + 1 < extraArgs.length && !(extraArgs[i + 1] ?? "").startsWith("-")) {
         i += 1;
+        continue;
       }
+      // Preserve dangling value flags so Playwright rejects them and discovery fails open.
+      out.push(a);
       continue;
     }
-    if (
-      a.startsWith("--project=") ||
-      a.startsWith("--config=") ||
-      a.startsWith("--grep=") ||
-      a.startsWith("--grep-invert=")
-    ) {
-      out.push(a);
+    const eqIdx = a.indexOf("=");
+    if (eqIdx > 0 && PW_LIST_STRIP_VALUE_FLAGS.has(a.slice(0, eqIdx))) {
+      continue;
     }
+    out.push(a);
   }
   return out;
 }
@@ -503,6 +548,7 @@ export function discoverPlaywrightTests(
   explicitConfig?: string,
   extraArgs: readonly string[] = [],
 ): { tests: DiscoveredTest[]; configMeta: PlaywrightConfigMeta } | undefined {
+  if (hasDynamicSubsetPlaywrightFlag(extraArgs)) return undefined;
   const absScope = NodePath.resolve(scopeRoot);
   const absGit = NodePath.resolve(gitRoot);
   const pwCmd = resolvePlaywrightCommand(absScope);
@@ -561,8 +607,14 @@ export function reconcilePlaywrightTests(
 // Browser V8 Coverage Attribution Through SourceMapResolverPort
 // ---------------------------------------------------------------------------
 
+const sha256Memo = new Map<string, string>();
 function sha256Hex(text: string): string {
-  return NodeCrypto.createHash("sha256").update(text, "utf-8").digest("hex");
+  const hit = sha256Memo.get(text);
+  if (hit !== undefined) return hit;
+  const digest = NodeCrypto.createHash("sha256").update(text, "utf-8").digest("hex");
+  if (sha256Memo.size >= 512) sha256Memo.clear();
+  sha256Memo.set(text, digest);
+  return digest;
 }
 
 function isBuildOutputRel(rel: string): boolean {
@@ -570,12 +622,28 @@ function isBuildOutputRel(rel: string): boolean {
   return parts.some((seg) => BUILD_OUTPUT_SEGMENTS.has(seg));
 }
 
-function findBuildRootRel(rel: string): string | undefined {
+function findBuildRootRel(rel: string, gitRoot?: string): string | undefined {
   const parts = rel.replaceAll("\\", "/").split("/");
   for (let i = 0; i < parts.length; i++) {
     const seg = parts[i];
     if (seg !== undefined && BUILD_OUTPUT_SEGMENTS.has(seg)) {
-      return parts.slice(0, i + 1).join("/");
+      const baseRoot = parts.slice(0, i + 1).join("/");
+      const nextSeg = parts[i + 1];
+      if (
+        gitRoot !== undefined &&
+        (nextSeg === "client" || nextSeg === "public" || nextSeg === "browser")
+      ) {
+        const subRoot = `${baseRoot}/${nextSeg}`;
+        const subAbs = NodePath.join(NodePath.resolve(gitRoot), subRoot);
+        if (
+          NodeFS.existsSync(NodePath.join(subAbs, ".vite/manifest.json")) ||
+          NodeFS.existsSync(NodePath.join(subAbs, "manifest.json")) ||
+          NodeFS.existsSync(NodePath.join(subAbs, "index.html"))
+        ) {
+          return subRoot;
+        }
+      }
+      return baseRoot;
     }
   }
   return undefined;
@@ -836,8 +904,12 @@ function resolveDiskCandidateForUrl(
   url: string,
   gitRoot: string,
   serverAssetPaths?: ReadonlySet<string>,
+  scopeRoot?: string,
+  serverDirReads?: ReadonlySet<string>,
 ): string | undefined {
   const absGit = NodePath.resolve(gitRoot);
+  const absScope = scopeRoot ? NodePath.resolve(scopeRoot) : undefined;
+  const checkRoots = absScope && absScope !== absGit ? [absScope, absGit] : [absGit];
   if (url.startsWith("file://")) {
     try {
       const fsPath = NodeURL.fileURLToPath(url);
@@ -876,10 +948,12 @@ function resolveDiskCandidateForUrl(
   }
   const cleanPath = decodedPath.replace(/^\/+/, "");
   if (!cleanPath) return undefined;
-  const direct = NodePath.join(absGit, cleanPath);
-  if (NodeFS.existsSync(direct) && NodeFS.statSync(direct).isFile()) {
-    const rel = NodePath.relative(absGit, direct).replaceAll("\\", "/");
-    if (rel && !rel.startsWith("..") && !rel.includes("node_modules/")) return rel;
+  for (const baseRoot of checkRoots) {
+    const direct = NodePath.join(baseRoot, cleanPath);
+    if (NodeFS.existsSync(direct) && NodeFS.statSync(direct).isFile()) {
+      const rel = NodePath.relative(absGit, direct).replaceAll("\\", "/");
+      if (rel && !rel.startsWith("..") && !rel.includes("node_modules/")) return rel;
+    }
   }
   if (serverAssetPaths && serverAssetPaths.size > 0) {
     const matches: string[] = [];
@@ -890,30 +964,79 @@ function resolveDiskCandidateForUrl(
     }
     if (matches.length === 1 && matches[0]) return matches[0];
   }
-  for (const prefix of [
-    "dist",
-    "web/dist",
-    "client/dist",
-    "frontend/dist",
-    "app/dist",
-    "build",
-    "public",
-    "static",
-    "assets",
-    "client",
-    "web",
-    "frontend",
-  ]) {
-    const cand = NodePath.join(absGit, prefix, cleanPath);
-    if (NodeFS.existsSync(cand) && NodeFS.statSync(cand).isFile()) {
-      const rel = NodePath.relative(absGit, cand).replaceAll("\\", "/");
-      if (rel && !rel.startsWith("..") && !rel.includes("node_modules/")) return rel;
+  if (serverDirReads && serverDirReads.size > 0) {
+    const dirMatches: string[] = [];
+    for (const dirRel of serverDirReads) {
+      const cand = NodePath.join(absGit, dirRel, cleanPath);
+      if (NodeFS.existsSync(cand) && NodeFS.statSync(cand).isFile()) {
+        const rel = NodePath.relative(absGit, cand).replaceAll("\\", "/");
+        if (
+          rel &&
+          !rel.startsWith("..") &&
+          !rel.includes("node_modules/") &&
+          !dirMatches.includes(rel)
+        ) {
+          dirMatches.push(rel);
+        }
+      }
+    }
+    if (dirMatches.length === 1 && dirMatches[0]) return dirMatches[0];
+  }
+  for (const baseRoot of checkRoots) {
+    for (const prefix of [
+      "dist",
+      "dist/client",
+      "dist/public",
+      "build/client",
+      "web/dist",
+      "client/dist",
+      "frontend/dist",
+      "app/dist",
+      "build",
+      "public",
+      "static",
+      "assets",
+      "client",
+      "web",
+      "frontend",
+    ]) {
+      const cand = NodePath.join(baseRoot, prefix, cleanPath);
+      if (NodeFS.existsSync(cand) && NodeFS.statSync(cand).isFile()) {
+        const rel = NodePath.relative(absGit, cand).replaceAll("\\", "/");
+        if (rel && !rel.startsWith("..") && !rel.includes("node_modules/")) return rel;
+      }
     }
   }
   return undefined;
 }
 
-const VITE_PRELOAD_POLYFILL_FILE_RE = /^modulepreload-polyfill(?:-[A-Za-z0-9_-]+)?\.js$/i;
+const VITE_PRELOAD_POLYFILL_FILE_RE =
+  /^(?:modulepreload-polyfill|preload-helper)(?:-[A-Za-z0-9_-]+)?\.js$/i;
+const ROLLDOWN_RUNTIME_FILE_RE = /^rolldown-runtime(?:-[A-Za-z0-9_-]+)?\.js$/i;
+
+function isBundlerSyntheticRuntimeChunk(
+  url: string,
+  bundleCode: string,
+  sourceMapText: string | undefined,
+  adjacentMapPath: string | undefined,
+): boolean {
+  const urlBase = (() => {
+    const p = parseNetworkUrl(url);
+    return p ? NodePath.posix.basename(p.pathname) : NodePath.posix.basename(url);
+  })();
+  if (
+    ROLLDOWN_RUNTIME_FILE_RE.test(urlBase) &&
+    bundleCode.length <= 4_096 &&
+    sourceMapText === undefined &&
+    adjacentMapPath === undefined &&
+    extractSourceMappingUrl(bundleCode) === undefined &&
+    bundleCode.includes("Symbol.toStringTag") &&
+    bundleCode.includes("__esModule")
+  ) {
+    return true;
+  }
+  return isViteModulePreloadPolyfill(url, bundleCode, sourceMapText, adjacentMapPath);
+}
 
 function isViteModulePreloadPolyfill(
   url: string,
@@ -923,7 +1046,13 @@ function isViteModulePreloadPolyfill(
 ): boolean {
   if (bundleCode.length > 16_384) return false;
   if (!bundleCode.includes("modulepreload")) return false;
-  if (!bundleCode.includes("relList") && !bundleCode.includes("vite:preloadError")) return false;
+  if (
+    !bundleCode.includes("relList") &&
+    !bundleCode.includes("vite:preloadError") &&
+    !bundleCode.includes("__vitePreload")
+  ) {
+    return false;
+  }
 
   const urlBase = (() => {
     const p = parseNetworkUrl(url);
@@ -994,19 +1123,44 @@ function isViteDevCssAsJsModule(bundleCode: string): boolean {
   );
 }
 
+function isAlreadyFlattenedDisjoint(fnEntries: readonly V8ExecutedFunctionEntry[]): boolean {
+  let prevEnd = -1;
+  for (const fn of fnEntries) {
+    for (const r of fn.ranges) {
+      if (r.count <= 0 || r.startOffset < 0 || r.endOffset <= r.startOffset) return false;
+      if (r.startOffset < prevEnd) return false;
+      prevEnd = r.endOffset;
+    }
+  }
+  return prevEnd >= 0;
+}
+
+export interface BrowserScriptResolutionCache {
+  diskRelByUrl: Map<string, string | null>;
+  diskTextByRel: Map<string, string | null>;
+  adjacentMapByAbs: Map<string, string | null>;
+  existsFileByRel: Map<string, boolean>;
+}
+
 export function resolveBrowserScriptCoverage(options: {
   gitRoot: string;
+  scopeRoot?: string | undefined;
   bucketScripts: Readonly<Record<string, V8ExecutedFunctionEntry[]>>;
   bucketSourcemaps: Readonly<Record<string, string>>;
+  bucketScriptHashes?: Readonly<Record<string, string>> | undefined;
   scriptSources: Readonly<Record<string, CapturedScriptSource>>;
+  scriptSourcesByHash?: Readonly<Record<string, CapturedScriptSource>> | undefined;
   resolver: SourceMapResolverPort;
   hasher: OxcAstHasher;
   metafileText?: string | undefined;
   moduleGraphText?: string | undefined;
   serverAssetPaths?: ReadonlySet<string> | undefined;
+  serverDirReads?: ReadonlySet<string> | undefined;
   viteDevOrigins?: ReadonlySet<string> | undefined;
+  cache?: BrowserScriptResolutionCache | undefined;
 }): BrowserScriptResolutionResult {
   const absGit = NodePath.resolve(options.gitRoot);
+  const cache = options.cache;
   const modules = new Set<string>();
   const functions = new Set<string>();
   const assets = new Set<string>();
@@ -1028,8 +1182,21 @@ export function resolveBrowserScriptCoverage(options: {
       promotedAssets.add(rel);
     }
   };
+  const fileExistsOnDisk = (rel: string): boolean => {
+    if (cache) {
+      const hit = cache.existsFileByRel.get(rel);
+      if (hit !== undefined) return hit;
+    }
+    const mAbs = NodePath.join(absGit, rel);
+    const ok = NodeFS.existsSync(mAbs) && NodeFS.statSync(mAbs).isFile();
+    cache?.existsFileByRel.set(rel, ok);
+    return ok;
+  };
 
-  for (const [url, rawFnEntries] of Object.entries(options.bucketScripts)) {
+  for (const [scriptKey, rawFnEntries] of Object.entries(options.bucketScripts)) {
+    const url = stripScriptHashKey(scriptKey);
+    const scriptHash =
+      options.bucketScriptHashes?.[scriptKey] ?? extractScriptHashFromKey(scriptKey);
     const parsedNet = parseNetworkUrl(url);
     const isLocalFile = url.startsWith("file://");
     if (!isLocalFile && (!parsedNet || !isLoopbackHost(parsedNet.host))) {
@@ -1043,7 +1210,9 @@ export function resolveBrowserScriptCoverage(options: {
       options.viteDevOrigins?.has(parsedNet.origin) === true &&
       isViteDevInternalPath(parsedNet.pathname);
 
-    const fnEntries = flattenV8ExecutedRanges(rawFnEntries);
+    const fnEntries = isAlreadyFlattenedDisjoint(rawFnEntries)
+      ? rawFnEntries
+      : flattenV8ExecutedRanges(rawFnEntries);
     const executedRanges: ExecutedRange[] = [];
     for (const fn of fnEntries) {
       for (const r of fn.ranges) {
@@ -1058,13 +1227,36 @@ export function resolveBrowserScriptCoverage(options: {
       }
     }
 
-    const captured = options.scriptSources[url];
-    const diskRel = resolveDiskCandidateForUrl(url, absGit, options.serverAssetPaths);
+    const captured =
+      (scriptHash !== undefined ? options.scriptSourcesByHash?.[scriptHash] : undefined) ??
+      options.scriptSources[scriptKey] ??
+      options.scriptSources[url];
+    let diskRel: string | undefined;
+    if (cache?.diskRelByUrl.has(url)) {
+      diskRel = cache.diskRelByUrl.get(url) ?? undefined;
+    } else {
+      diskRel = resolveDiskCandidateForUrl(
+        url,
+        absGit,
+        options.serverAssetPaths,
+        options.scopeRoot,
+        options.serverDirReads,
+      );
+      cache?.diskRelByUrl.set(url, diskRel ?? null);
+    }
     const diskAbs = diskRel ? NodePath.join(absGit, diskRel) : undefined;
-    const diskText =
-      diskAbs && NodeFS.existsSync(diskAbs) && NodeFS.statSync(diskAbs).isFile()
-        ? NodeFS.readFileSync(diskAbs, "utf-8")
-        : undefined;
+    let diskText: string | undefined;
+    if (diskRel !== undefined && diskAbs !== undefined) {
+      if (cache?.diskTextByRel.has(diskRel)) {
+        diskText = cache.diskTextByRel.get(diskRel) ?? undefined;
+      } else {
+        diskText =
+          NodeFS.existsSync(diskAbs) && NodeFS.statSync(diskAbs).isFile()
+            ? NodeFS.readFileSync(diskAbs, "utf-8")
+            : undefined;
+        cache?.diskTextByRel.set(diskRel, diskText ?? null);
+      }
+    }
     const bundleCode = captured?.code ?? diskText;
 
     if (bundleCode === undefined) {
@@ -1095,10 +1287,18 @@ export function resolveBrowserScriptCoverage(options: {
 
     const mapRef =
       captured?.sourceMapUrl ??
+      options.bucketSourcemaps[scriptKey] ??
       options.bucketSourcemaps[url] ??
       extractSourceMappingUrl(bundleCode);
-    const adjacentMapPath =
-      diskAbs && NodeFS.existsSync(`${diskAbs}.map`) ? `${diskAbs}.map` : undefined;
+    let adjacentMapPath: string | undefined;
+    if (diskAbs) {
+      if (cache?.adjacentMapByAbs.has(diskAbs)) {
+        adjacentMapPath = cache.adjacentMapByAbs.get(diskAbs) ?? undefined;
+      } else {
+        adjacentMapPath = NodeFS.existsSync(`${diskAbs}.map`) ? `${diskAbs}.map` : undefined;
+        cache?.adjacentMapByAbs.set(diskAbs, adjacentMapPath ?? null);
+      }
+    }
     const hasExplicitMap =
       captured?.sourceMapText !== undefined ||
       mapRef !== undefined ||
@@ -1145,7 +1345,7 @@ export function resolveBrowserScriptCoverage(options: {
 
     // 2. Bundled / transformed JS (or anything with a source map, esbuild metafile, or Vite moduleGraph):
     //    always resolve through SourceMapResolverPort and fail open on missingSourcemap.
-    if (isViteModulePreloadPolyfill(url, bundleCode, captured?.sourceMapText, adjacentMapPath)) {
+    if (isBundlerSyntheticRuntimeChunk(url, bundleCode, captured?.sourceMapText, adjacentMapPath)) {
       recordPromotedDiskAsset(diskRel);
       recordPromotedDiskAsset(adjacentMapPath);
       continue;
@@ -1190,18 +1390,14 @@ export function resolveBrowserScriptCoverage(options: {
     // `/@vite/client` with synthetic source `"client"` or `/@fs/.../node_modules/vite/.../env.mjs`)
     // are safely exempt; if their source map points to ANY real repo source file on disk,
     // keep full repo attribution and fail-open rules.
-    const existingRepoModules = res.modules.filter((m) => {
-      const mAbs = NodePath.join(absGit, m);
-      return NodeFS.existsSync(mAbs) && NodeFS.statSync(mAbs).isFile();
-    });
+    const existingRepoModules = res.modules.filter((m) => fileExistsOnDisk(m));
     if (isProvenViteInternal && existingRepoModules.length === 0) {
       continue;
     }
 
     let missingOnDisk = false;
     for (const m of res.modules) {
-      const mAbs = NodePath.join(absGit, m);
-      if (NodeFS.existsSync(mAbs) && NodeFS.statSync(mAbs).isFile()) {
+      if (fileExistsOnDisk(m)) {
         modules.add(m);
       } else {
         missingOnDisk = true;
@@ -1297,6 +1493,142 @@ function parseUnskippableReason(raw: unknown): UnskippableReason | undefined {
   return undefined;
 }
 
+function parseSerializedBucket(bRaw: unknown): SerializedBrowserBucket | undefined {
+  if (!isRecord(bRaw)) return undefined;
+  const scripts: Record<string, V8ExecutedFunctionEntry[]> = {};
+  if (isRecord(bRaw["compactScripts"])) {
+    for (const [url, list] of Object.entries(bRaw["compactScripts"])) {
+      if (!Array.isArray(list)) continue;
+      const entries: V8ExecutedFunctionEntry[] = [];
+      for (const item of list) {
+        if (!Array.isArray(item) || typeof item[0] !== "string" || !Array.isArray(item[1])) {
+          continue;
+        }
+        const ranges: V8ExecutedFunctionEntry["ranges"] = [];
+        for (const r of item[1]) {
+          if (Array.isArray(r) && typeof r[0] === "number" && typeof r[1] === "number") {
+            ranges.push({
+              startOffset: r[0],
+              endOffset: r[1],
+              count: 1,
+              ...(r[2] === 1 ? { afterHole: true } : {}),
+            });
+          }
+        }
+        if (ranges.length > 0) entries.push({ functionName: item[0], ranges });
+      }
+      scripts[url] = entries;
+    }
+  } else if (isRecord(bRaw["scripts"])) {
+    for (const [url, list] of Object.entries(bRaw["scripts"])) {
+      if (!Array.isArray(list)) continue;
+      const entries: V8ExecutedFunctionEntry[] = [];
+      for (const e of list) {
+        if (!isRecord(e) || !Array.isArray(e["ranges"])) continue;
+        const ranges: V8ExecutedFunctionEntry["ranges"] = [];
+        for (const r of e["ranges"]) {
+          if (
+            isRecord(r) &&
+            typeof r["startOffset"] === "number" &&
+            typeof r["endOffset"] === "number" &&
+            typeof r["count"] === "number"
+          ) {
+            ranges.push({
+              startOffset: r["startOffset"],
+              endOffset: r["endOffset"],
+              count: r["count"],
+              ...(r["afterHole"] === true ? { afterHole: true } : {}),
+            });
+          }
+        }
+        entries.push({
+          functionName: typeof e["functionName"] === "string" ? e["functionName"] : "",
+          ranges,
+        });
+      }
+      scripts[url] = entries;
+    }
+  }
+  const scriptSourcemaps: Record<string, string> = {};
+  if (isRecord(bRaw["scriptSourcemaps"])) {
+    for (const [k, v] of Object.entries(bRaw["scriptSourcemaps"])) {
+      if (typeof v === "string") scriptSourcemaps[k] = v;
+    }
+  }
+  const scriptHashes: Record<string, string> = {};
+  if (isRecord(bRaw["scriptHashes"])) {
+    for (const [k, v] of Object.entries(bRaw["scriptHashes"])) {
+      if (typeof v === "string" && v.length > 0) scriptHashes[k] = v;
+    }
+  }
+  const strArr = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  const reason = parseUnskippableReason(bRaw["unskippableReason"]);
+  const nodeMods = strArr(bRaw["nodeModules"]);
+  const webUrls = strArr(bRaw["webUrls"]);
+  return {
+    scripts,
+    scriptSourcemaps,
+    ...(Object.keys(scriptHashes).length > 0 ? { scriptHashes } : {}),
+    ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
+    ...(webUrls.length > 0 ? { webUrls } : {}),
+    assets: strArr(bRaw["assets"]),
+    dirReads: strArr(bRaw["dirReads"]),
+    envKeys: strArr(bRaw["envKeys"]),
+    unskippable: bRaw["unskippable"] === true,
+    ...(reason !== undefined ? { unskippableReason: reason } : {}),
+    contextsUsed: strArr(bRaw["contextsUsed"]),
+    contextMutated: strArr(bRaw["contextMutated"]),
+    contextClosed: strArr(bRaw["contextClosed"]),
+    storageStateAssets: strArr(bRaw["storageStateAssets"]),
+  };
+}
+
+export function mergeSerializedBuckets(
+  base: SerializedBrowserBucket,
+  incoming: SerializedBrowserBucket,
+): SerializedBrowserBucket {
+  const scripts: Record<string, V8ExecutedFunctionEntry[]> = {};
+  for (const [k, v] of Object.entries(base.scripts)) scripts[k] = [...v];
+  for (const [k, v] of Object.entries(incoming.scripts)) {
+    const existing = scripts[k];
+    if (existing) existing.push(...v);
+    else scripts[k] = [...v];
+  }
+  const scriptSourcemaps: Record<string, string> = {
+    ...base.scriptSourcemaps,
+    ...incoming.scriptSourcemaps,
+  };
+  const scriptHashes: Record<string, string> = {
+    ...(base.scriptHashes ?? {}),
+    ...(incoming.scriptHashes ?? {}),
+  };
+  const unionSort = (
+    a: readonly string[] | undefined,
+    b: readonly string[] | undefined,
+  ): string[] => [...new Set([...(a ?? []), ...(b ?? [])])].sort();
+  const nodeMods = unionSort(base.nodeModules, incoming.nodeModules);
+  const webUrls = unionSort(base.webUrls, incoming.webUrls);
+  const unskippable = base.unskippable || incoming.unskippable;
+  const unskippableReason = base.unskippableReason ?? incoming.unskippableReason;
+  return {
+    scripts,
+    scriptSourcemaps,
+    ...(Object.keys(scriptHashes).length > 0 ? { scriptHashes } : {}),
+    ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
+    ...(webUrls.length > 0 ? { webUrls } : {}),
+    assets: unionSort(base.assets, incoming.assets),
+    dirReads: unionSort(base.dirReads, incoming.dirReads),
+    envKeys: unionSort(base.envKeys, incoming.envKeys),
+    unskippable,
+    ...(unskippableReason !== undefined ? { unskippableReason } : {}),
+    contextsUsed: unionSort(base.contextsUsed, incoming.contextsUsed),
+    contextMutated: unionSort(base.contextMutated, incoming.contextMutated),
+    contextClosed: unionSort(base.contextClosed, incoming.contextClosed),
+    storageStateAssets: unionSort(base.storageStateAssets, incoming.storageStateAssets),
+  };
+}
+
 function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
   if (!isRecord(raw)) return undefined;
   const pid = typeof raw["pid"] === "number" ? raw["pid"] : 0;
@@ -1344,64 +1676,8 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
   const buckets: Record<string, SerializedBrowserBucket> = {};
   if (isRecord(raw["buckets"])) {
     for (const [tok, bRaw] of Object.entries(raw["buckets"])) {
-      if (!isRecord(bRaw)) continue;
-      const scripts: Record<string, V8ExecutedFunctionEntry[]> = {};
-      if (isRecord(bRaw["scripts"])) {
-        for (const [url, list] of Object.entries(bRaw["scripts"])) {
-          if (!Array.isArray(list)) continue;
-          const entries: V8ExecutedFunctionEntry[] = [];
-          for (const e of list) {
-            if (!isRecord(e) || !Array.isArray(e["ranges"])) continue;
-            const ranges: V8ExecutedFunctionEntry["ranges"] = [];
-            for (const r of e["ranges"]) {
-              if (
-                isRecord(r) &&
-                typeof r["startOffset"] === "number" &&
-                typeof r["endOffset"] === "number" &&
-                typeof r["count"] === "number"
-              ) {
-                ranges.push({
-                  startOffset: r["startOffset"],
-                  endOffset: r["endOffset"],
-                  count: r["count"],
-                  ...(r["afterHole"] === true ? { afterHole: true } : {}),
-                });
-              }
-            }
-            entries.push({
-              functionName: typeof e["functionName"] === "string" ? e["functionName"] : "",
-              ranges,
-            });
-          }
-          scripts[url] = entries;
-        }
-      }
-      const scriptSourcemaps: Record<string, string> = {};
-      if (isRecord(bRaw["scriptSourcemaps"])) {
-        for (const [k, v] of Object.entries(bRaw["scriptSourcemaps"])) {
-          if (typeof v === "string") scriptSourcemaps[k] = v;
-        }
-      }
-      const strArr = (v: unknown): string[] =>
-        Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-      const reason = parseUnskippableReason(bRaw["unskippableReason"]);
-      const nodeMods = strArr(bRaw["nodeModules"]);
-      const webUrls = strArr(bRaw["webUrls"]);
-      buckets[tok] = {
-        scripts,
-        scriptSourcemaps,
-        ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
-        ...(webUrls.length > 0 ? { webUrls } : {}),
-        assets: strArr(bRaw["assets"]),
-        dirReads: strArr(bRaw["dirReads"]),
-        envKeys: strArr(bRaw["envKeys"]),
-        unskippable: bRaw["unskippable"] === true,
-        ...(reason !== undefined ? { unskippableReason: reason } : {}),
-        contextsUsed: strArr(bRaw["contextsUsed"]),
-        contextMutated: strArr(bRaw["contextMutated"]),
-        contextClosed: strArr(bRaw["contextClosed"]),
-        storageStateAssets: strArr(bRaw["storageStateAssets"]),
-      };
+      const parsedBucket = parseSerializedBucket(bRaw);
+      if (parsedBucket) buckets[tok] = parsedBucket;
     }
   }
   const clientRequests: ClientRequestRecord[] = [];
@@ -1431,6 +1707,20 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
     for (const [url, src] of Object.entries(raw["scriptSources"])) {
       if (isRecord(src) && typeof src["code"] === "string") {
         scriptSources[url] = {
+          code: src["code"],
+          ...(typeof src["sourceMapUrl"] === "string" ? { sourceMapUrl: src["sourceMapUrl"] } : {}),
+          ...(typeof src["sourceMapText"] === "string"
+            ? { sourceMapText: src["sourceMapText"] }
+            : {}),
+        };
+      }
+    }
+  }
+  const scriptSourcesByHash: Record<string, CapturedScriptSource> = {};
+  if (isRecord(raw["scriptSourcesByHash"])) {
+    for (const [hash, src] of Object.entries(raw["scriptSourcesByHash"])) {
+      if (isRecord(src) && typeof src["code"] === "string") {
+        scriptSourcesByHash[hash] = {
           code: src["code"],
           ...(typeof src["sourceMapUrl"] === "string" ? { sourceMapUrl: src["sourceMapUrl"] } : {}),
           ...(typeof src["sourceMapText"] === "string"
@@ -1479,6 +1769,7 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
     buckets,
     clientRequests,
     scriptSources,
+    ...(Object.keys(scriptSourcesByHash).length > 0 ? { scriptSourcesByHash } : {}),
     ...(Object.keys(moduleImportGraph).length > 0 ? { moduleImportGraph } : {}),
     ...(Object.keys(projectDependencies).length > 0 ? { projectDependencies } : {}),
     ...(Object.keys(projectStorageStates).length > 0 ? { projectStorageStates } : {}),
@@ -1600,25 +1891,180 @@ export async function recordPlaywrightGraph(
       throw new Error(`Playwright recording run exited with code ${proc.status ?? 1}`);
     }
 
-    // Load all preload shards (main + workers)
-    const shards: PlaywrightWorkerShard[] = [];
+    // Load all preload shards (final JSON summaries + incremental NDJSON per-test logs + deduped script sources)
+    const shardsByKey = new Map<string, PlaywrightWorkerShard>();
+    const dedupScriptSources: Record<string, CapturedScriptSource> = {};
+    const dedupScriptSourcesByHash: Record<string, CapturedScriptSource> = {};
     for (const name of NodeFS.readdirSync(shardDir).sort()) {
-      if (!name.startsWith("pw-") || !name.endsWith(".json")) continue;
-      try {
-        const parsed = parseShardFile(
-          JSON.parse(NodeFS.readFileSync(NodePath.join(shardDir, name), "utf-8")),
-        );
-        if (parsed) shards.push(parsed);
-      } catch {
-        // corrupt shard handled below via missing-test fail-open
+      if (name.startsWith("script-") && name.endsWith(".json")) {
+        try {
+          const parsed: unknown = JSON.parse(
+            NodeFS.readFileSync(NodePath.join(shardDir, name), "utf-8"),
+          );
+          if (
+            isRecord(parsed) &&
+            typeof parsed["url"] === "string" &&
+            typeof parsed["code"] === "string"
+          ) {
+            const sourceMapUrl =
+              typeof parsed["sourceMapUrl"] === "string" ? parsed["sourceMapUrl"] : undefined;
+            const sourceMapText =
+              typeof parsed["sourceMapText"] === "string" ? parsed["sourceMapText"] : undefined;
+            const entry: CapturedScriptSource = {
+              code: parsed["code"],
+              ...(sourceMapUrl !== undefined ? { sourceMapUrl } : {}),
+              ...(sourceMapText !== undefined ? { sourceMapText } : {}),
+            };
+            const contentHash =
+              typeof parsed["hash"] === "string" && parsed["hash"].length > 0
+                ? parsed["hash"]
+                : computeScriptSourceHash(
+                    parsed["url"],
+                    parsed["code"],
+                    sourceMapUrl,
+                    sourceMapText,
+                  );
+            dedupScriptSourcesByHash[contentHash] = entry;
+            if (!dedupScriptSources[parsed["url"]]) {
+              dedupScriptSources[parsed["url"]] = entry;
+            }
+          }
+        } catch {
+          // ignore corrupt/partial script source file
+        }
+        continue;
+      }
+      if (name.startsWith("pw-") && name.endsWith(".json")) {
+        try {
+          const parsed = parseShardFile(
+            JSON.parse(NodeFS.readFileSync(NodePath.join(shardDir, name), "utf-8")),
+          );
+          if (parsed) shardsByKey.set(`${parsed.role}-${parsed.pid}`, parsed);
+        } catch {
+          // corrupt shard handled below via missing-test fail-open
+        }
       }
     }
+    for (const name of NodeFS.readdirSync(shardDir).sort()) {
+      if (!name.startsWith("pw-") || !name.endsWith(".ndjson")) continue;
+      const lines = NodeFS.readFileSync(NodePath.join(shardDir, name), "utf-8")
+        .split("\n")
+        .filter((l) => l.length > 0);
+      for (const line of lines) {
+        try {
+          const rec: unknown = JSON.parse(line);
+          if (!isRecord(rec) || rec["kind"] !== "test") continue;
+          const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
+          const role = rec["role"] === "main" || rec["role"] === "worker" ? rec["role"] : "worker";
+          const workerId = typeof rec["workerId"] === "string" ? rec["workerId"] : String(pid);
+          const key = `${role}-${pid}`;
+          let shard = shardsByKey.get(key);
+          if (!shard) {
+            shard = {
+              pid,
+              role,
+              workerId,
+              tests: [],
+              tokenMap: {},
+              buckets: {},
+              clientRequests: [],
+              scriptSources: {},
+            };
+            shardsByKey.set(key, shard);
+          }
+          const tok = typeof rec["token"] === "string" ? rec["token"] : "";
+          const meta = rec["meta"];
+          if (
+            isRecord(meta) &&
+            typeof meta["token"] === "string" &&
+            typeof meta["id"] === "string" &&
+            typeof meta["file"] === "string" &&
+            typeof meta["name"] === "string"
+          ) {
+            if (!shard.tests.some((t) => t.token === meta["token"])) {
+              shard.tests.push({
+                token: meta["token"],
+                id: meta["id"],
+                file: meta["file"],
+                name: meta["name"],
+                ...(typeof meta["projectName"] === "string"
+                  ? { projectName: meta["projectName"] }
+                  : {}),
+                durationMs: typeof meta["durationMs"] === "number" ? meta["durationMs"] : 0,
+                workerId: typeof meta["workerId"] === "string" ? meta["workerId"] : workerId,
+                order: typeof meta["order"] === "number" ? meta["order"] : 0,
+                startedAtMs: typeof meta["startedAtMs"] === "number" ? meta["startedAtMs"] : 0,
+                endedAtMs: typeof meta["endedAtMs"] === "number" ? meta["endedAtMs"] : 0,
+                ...(typeof meta["status"] === "string" ? { status: meta["status"] } : {}),
+              });
+            }
+          }
+          const tmeta = rec["tokenMeta"];
+          if (tok && isRecord(tmeta) && typeof tmeta["testId"] === "string") {
+            if (!shard.tokenMap[tok]) {
+              shard.tokenMap[tok] = {
+                testId: tmeta["testId"],
+                ...(typeof tmeta["workerId"] === "string" ? { workerId: tmeta["workerId"] } : {}),
+                ...(typeof tmeta["order"] === "number" ? { order: tmeta["order"] } : {}),
+                ...(typeof tmeta["startedAtMs"] === "number"
+                  ? { startedAtMs: tmeta["startedAtMs"] }
+                  : {}),
+                ...(typeof tmeta["endedAtMs"] === "number"
+                  ? { endedAtMs: tmeta["endedAtMs"] }
+                  : {}),
+              };
+            }
+          }
+          if (tok && rec["bucket"] !== undefined) {
+            const parsedB = parseSerializedBucket(rec["bucket"]);
+            if (parsedB) {
+              const existingB = shard.buckets[tok];
+              shard.buckets[tok] = existingB ? mergeSerializedBuckets(existingB, parsedB) : parsedB;
+            }
+          }
+          if (Array.isArray(rec["clientRequests"])) {
+            for (const cr of rec["clientRequests"]) {
+              if (
+                isRecord(cr) &&
+                typeof cr["testToken"] === "string" &&
+                typeof cr["reqId"] === "string" &&
+                typeof cr["host"] === "string" &&
+                typeof cr["port"] === "number"
+              ) {
+                if (
+                  !shard.clientRequests.some(
+                    (existing) =>
+                      existing.reqId === cr["reqId"] && existing.testToken === cr["testToken"],
+                  )
+                ) {
+                  shard.clientRequests.push({
+                    testToken: cr["testToken"],
+                    reqId: cr["reqId"],
+                    host: cr["host"],
+                    port: cr["port"],
+                    ...(typeof cr["finished"] === "boolean" ? { finished: cr["finished"] } : {}),
+                    ...(typeof cr["startedAtMs"] === "number"
+                      ? { startedAtMs: cr["startedAtMs"] }
+                      : {}),
+                    ...(typeof cr["endedAtMs"] === "number" ? { endedAtMs: cr["endedAtMs"] } : {}),
+                  });
+                }
+              }
+            }
+          }
+        } catch {
+          // corrupt ndjson line handled via missing-test fail-open
+        }
+      }
+    }
+    const shards: PlaywrightWorkerShard[] = [...shardsByKey.values()];
 
     // Load all Node server NDJSON spans via TraceCollectorPort
     const collection = new NdjsonTraceCollector().load(collectorDir);
 
-    // Collect known server asset paths for script URL resolution
+    // Collect known server asset paths and directory reads for script URL resolution
     const serverAssetPaths = new Set<string>();
+    const serverDirReads = new Set<string>();
     for (const sp of collection.spans) {
       if (
         sp.kind === "server_boot" ||
@@ -1626,6 +2072,7 @@ export async function recordPlaywrightGraph(
         sp.kind === "background_frame"
       ) {
         for (const a of sp.assets ?? []) serverAssetPaths.add(a);
+        for (const d of sp.dirReads ?? []) serverDirReads.add(d);
       }
     }
 
@@ -1638,8 +2085,22 @@ export async function recordPlaywrightGraph(
     };
     let globalSetupRel = parsedReport?.configMeta.globalSetup;
 
-    const allScriptSources: Record<string, CapturedScriptSource> = {};
+    const allScriptSources: Record<string, CapturedScriptSource> = { ...dedupScriptSources };
+    const allScriptSourcesByHash: Record<string, CapturedScriptSource> = {
+      ...dedupScriptSourcesByHash,
+    };
     const allViteDevOrigins = new Set<string>();
+    for (const [url, src] of Object.entries(dedupScriptSources)) {
+      const parsedSrc = parseNetworkUrl(url);
+      if (
+        parsedSrc &&
+        isLoopbackHost(parsedSrc.host) &&
+        parsedSrc.pathname === "/@vite/client" &&
+        isViteClientScriptCode(src.code)
+      ) {
+        allViteDevOrigins.add(parsedSrc.origin);
+      }
+    }
     const allClientRequests: ClientRequestRecord[] = [];
     const tokenMap: TokenMap = {};
     const initialTestsById = new Map<string, TestRecord>();
@@ -1666,6 +2127,9 @@ export async function recordPlaywrightGraph(
         ) {
           allViteDevOrigins.add(parsedSrc.origin);
         }
+      }
+      for (const [hash, src] of Object.entries(shard.scriptSourcesByHash ?? {})) {
+        if (!allScriptSourcesByHash[hash]) allScriptSourcesByHash[hash] = src;
       }
       allClientRequests.push(...shard.clientRequests);
       for (const [tok, meta] of Object.entries(shard.tokenMap)) {
@@ -1785,19 +2249,30 @@ export async function recordPlaywrightGraph(
       return visited;
     };
 
+    const resolutionCache: BrowserScriptResolutionCache = {
+      diskRelByUrl: new Map(),
+      diskTextByRel: new Map(),
+      adjacentMapByAbs: new Map(),
+      existsFileByRel: new Map(),
+    };
     for (const shard of shards) {
       for (const [token, bucket] of Object.entries(shard.buckets)) {
         const resolved = resolveBrowserScriptCoverage({
           gitRoot,
+          scopeRoot: absScope,
           bucketScripts: bucket.scripts,
           bucketSourcemaps: bucket.scriptSourcemaps,
+          bucketScriptHashes: bucket.scriptHashes,
           scriptSources: allScriptSources,
+          scriptSourcesByHash: allScriptSourcesByHash,
           resolver,
           hasher: oxcHasher,
           metafileText,
           moduleGraphText,
           serverAssetPaths,
+          serverDirReads,
           viteDevOrigins: allViteDevOrigins,
+          cache: resolutionCache,
         });
         for (const u of resolved.missingSourcemapUrls) missingSourcemapUrls.add(u);
         for (const pa of resolved.promotedAssets) allPromotedBundleAssets.add(pa);
@@ -1815,7 +2290,13 @@ export async function recordPlaywrightGraph(
         const webUrlAssets: string[] = [];
         let webUrlUnresolvable = false;
         for (const webUrl of bucket.webUrls ?? []) {
-          const webRel = resolveDiskCandidateForUrl(webUrl, gitRoot, serverAssetPaths);
+          const webRel = resolveDiskCandidateForUrl(
+            webUrl,
+            gitRoot,
+            serverAssetPaths,
+            absScope,
+            serverDirReads,
+          );
           if (!webRel) continue;
           webUrlAssets.push(webRel);
           if (!isBuildOutputRel(webRel) && /\.(?:css|scss|sass)$/i.test(webRel)) {
@@ -2237,6 +2718,15 @@ export async function recordPlaywrightGraph(
       return entries;
     };
 
+    const builtHtmlSourcesCache = new Map<
+      string,
+      {
+        trackedHtmls: string[];
+        trackedCss: string[];
+        linkedBuiltCss: string[];
+        mapped: boolean;
+      }
+    >();
     const resolveBuiltHtmlSources = (
       htmlRel: string,
     ): {
@@ -2245,7 +2735,21 @@ export async function recordPlaywrightGraph(
       linkedBuiltCss: string[];
       mapped: boolean;
     } => {
-      const buildRootRel = findBuildRootRel(htmlRel);
+      const cached = builtHtmlSourcesCache.get(htmlRel);
+      if (cached) return cached;
+      const result = resolveBuiltHtmlSourcesUncached(htmlRel);
+      builtHtmlSourcesCache.set(htmlRel, result);
+      return result;
+    };
+    const resolveBuiltHtmlSourcesUncached = (
+      htmlRel: string,
+    ): {
+      trackedHtmls: string[];
+      trackedCss: string[];
+      linkedBuiltCss: string[];
+      mapped: boolean;
+    } => {
+      const buildRootRel = findBuildRootRel(htmlRel, gitRoot);
       if (!buildRootRel) {
         return { trackedHtmls: [], trackedCss: [], linkedBuiltCss: [], mapped: false };
       }
@@ -2315,7 +2819,33 @@ export async function recordPlaywrightGraph(
         }
       }
 
-      // 2. Without manifest.json, match served built HTML's DIRECT entry scripts uniquely
+      // 2. Without manifest.json (or for Vite `public/*.html` static copies omitted from
+      //    `.vite/manifest.json`), match an exact byte-identical tracked static copy under
+      //    `<buildParent>/public/<relInBuild>` or `public/<relInBuild>`.
+      if (trackedHtmls.size === 0 && htmlText.length > 0) {
+        const htmlHash = sha256Hex(htmlText);
+        const publicCands = [
+          ...(buildParentRel && buildParentRel !== "."
+            ? [NodePath.posix.normalize(`${buildParentRel}/public/${relInBuild}`)]
+            : []),
+          NodePath.posix.normalize(`public/${relInBuild}`),
+        ];
+        for (const pubRel of publicCands) {
+          if (trackedFiles !== undefined && !trackedFiles.has(pubRel)) continue;
+          const pubAbs = NodePath.join(gitRoot, pubRel);
+          if (!NodeFS.existsSync(pubAbs) || !NodeFS.statSync(pubAbs).isFile()) continue;
+          try {
+            if (sha256Hex(NodeFS.readFileSync(pubAbs, "utf-8")) === htmlHash) {
+              trackedHtmls.add(pubRel);
+              break;
+            }
+          } catch {
+            // ignore unreadable candidate
+          }
+        }
+      }
+
+      // 3. Without manifest.json, match served built HTML's DIRECT entry scripts uniquely
       //    across ALL tracked HTML candidates (including inline `<script type="module">`).
       //    Never treat transitive imported modules as entry scripts; fail open on ambiguity.
       if (trackedHtmls.size === 0 && linkedBuiltScripts.length > 0 && trackedHtmlList.length > 0) {
@@ -2371,8 +2901,18 @@ export async function recordPlaywrightGraph(
       };
     };
 
+    const builtCssSourcesCache = new Map<string, { trackedCss: string[]; mapped: boolean }>();
     const resolveBuiltCssSources = (cssRel: string): { trackedCss: string[]; mapped: boolean } => {
-      const buildRootRel = findBuildRootRel(cssRel);
+      const cached = builtCssSourcesCache.get(cssRel);
+      if (cached) return cached;
+      const result = resolveBuiltCssSourcesUncached(cssRel);
+      builtCssSourcesCache.set(cssRel, result);
+      return result;
+    };
+    const resolveBuiltCssSourcesUncached = (
+      cssRel: string,
+    ): { trackedCss: string[]; mapped: boolean } => {
+      const buildRootRel = findBuildRootRel(cssRel, gitRoot);
       if (!buildRootRel) return { trackedCss: [], mapped: false };
       const relInBuild = NodePath.posix
         .normalize(cssRel.slice(buildRootRel.length + 1))
@@ -2444,7 +2984,21 @@ export async function recordPlaywrightGraph(
                 entrySrc,
                 trackedFiles,
               );
-              if (!tracked) continue;
+              if (!tracked) {
+                // Code-split Vite shared chunks (e.g. `_ContentEditable-HASH.js`) have no
+                // single tracked `src` in manifest.json; resolve CSS sources through the
+                // chunk's own verified sourcemap + static import closure.
+                const chunkRel = NodePath.posix.normalize(`${buildRootRel}/${normEntryFile}`);
+                const chunkMods = resolveBuiltScriptSourceModules(chunkRel);
+                if (chunkMods.size > 0) {
+                  const closure = vlqResolver.collectStaticImportClosure(chunkMods, []);
+                  if (closure.unresolvable) closureUnresolvable = true;
+                  for (const dep of closure.modules) {
+                    if (/\.(?:css|scss|sass)$/i.test(dep)) addTrackedCssWithImports(dep);
+                  }
+                }
+                continue;
+              }
               if (/\.html?$/i.test(tracked)) {
                 const info = getTrackedHtmlInfo(tracked);
                 if (info.hasUnresolvable) closureUnresolvable = true;
@@ -2530,6 +3084,10 @@ export async function recordPlaywrightGraph(
       }
 
       for (const jsOrMap of untrackedBuildJsMaps) {
+        if (!NodeFS.existsSync(NodePath.join(gitRoot, jsOrMap))) {
+          keptAssets.add(jsOrMap);
+          continue;
+        }
         const isPromoted =
           allPromotedBundleAssets.has(jsOrMap) ||
           (jsOrMap.endsWith(".map") && allPromotedBundleAssets.has(jsOrMap.slice(0, -4)));
@@ -2540,6 +3098,12 @@ export async function recordPlaywrightGraph(
       }
 
       for (const builtHtml of untrackedBuildHtmls) {
+        if (!NodeFS.existsSync(NodePath.join(gitRoot, builtHtml))) {
+          // Negative ENOENT probe inside a build dir (for example Vite preview / sirv
+          // probing `dist/<spa-route>.html` before falling back to `dist/index.html`).
+          keptAssets.add(builtHtml);
+          continue;
+        }
         const res = resolveBuiltHtmlSources(builtHtml);
         if (res.mapped) {
           for (const h of res.trackedHtmls) keptAssets.add(h);
@@ -2552,6 +3116,10 @@ export async function recordPlaywrightGraph(
       }
 
       for (const builtCss of untrackedBuildCss) {
+        if (!NodeFS.existsSync(NodePath.join(gitRoot, builtCss))) {
+          keptAssets.add(builtCss);
+          continue;
+        }
         const res = resolveBuiltCssSources(builtCss);
         if (res.mapped) {
           for (const c of res.trackedCss) keptAssets.add(c);
@@ -2572,7 +3140,17 @@ export async function recordPlaywrightGraph(
     const refEnv = new Set<string>();
     const refTestFiles = new Set<string>();
 
+    const ephemeralDirCache = new Map<string, boolean>();
+    const isEphemeralDir = (relDir: string): boolean => {
+      const cached = ephemeralDirCache.get(relDir);
+      if (cached !== undefined) return cached;
+      const val = isEphemeralOutputDir(gitRoot, relDir, trackedFiles);
+      ephemeralDirCache.set(relDir, val);
+      return val;
+    };
+
     for (const t of mergedTests) {
+      t.dirReads = t.dirReads.filter((d) => !isEphemeralDir(d));
       refTestFiles.add(t.file);
       for (const m of t.modules) refSources.add(m);
       for (const a of t.assets) refAssets.add(a);
@@ -2629,7 +3207,7 @@ export async function recordPlaywrightGraph(
     }
     const dirHashes: Record<string, string> = {};
     for (const rel of [...refDirs].sort()) {
-      dirHashes[rel] = hashDirListing(NodePath.join(gitRoot, rel));
+      dirHashes[rel] = hashDirListing(NodePath.join(gitRoot, rel), gitRoot, trackedFiles);
     }
     const testFileHashes: Record<string, string> = {};
     for (const rel of [...refTestFiles].sort()) {
@@ -2661,6 +3239,22 @@ export async function recordPlaywrightGraph(
     if (globalSetupRel && !globalSetupRel.startsWith("..")) {
       closureSeeds.push(globalSetupRel);
     }
+    for (const base of [absScope, gitRoot]) {
+      for (const name of [
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.js",
+        "vite.config.mjs",
+      ]) {
+        const absCfg = NodePath.join(base, name);
+        if (NodeFS.existsSync(absCfg) && NodeFS.statSync(absCfg).isFile()) {
+          const cfgRel = NodePath.relative(gitRoot, absCfg).replaceAll("\\", "/");
+          if (cfgRel && !cfgRel.startsWith("..") && !closureSeeds.includes(cfgRel)) {
+            closureSeeds.push(cfgRel);
+          }
+        }
+      }
+    }
     for (const seedRel of closureSeeds) {
       const deps = new Set([
         ...computeStaticImportClosure(gitRoot, seedRel),
@@ -2681,7 +3275,7 @@ export async function recordPlaywrightGraph(
         os: process.platform,
         arch: process.arch,
         runtimeVersion: `node-${process.version}`,
-        adapterVersion: "0.5.0",
+        adapterVersion: "0.6.0",
         e2eMode: true,
       },
       globalHashes,
@@ -2735,21 +3329,6 @@ export function runPlaywrightFiles(
       args.push("--config", NodePath.resolve(absScope, explicitConfig));
     }
     if (files && files.length > 0) {
-      // Forward only flag arguments alongside explicit test files
-      for (let i = 0; i < cleanedExtra.length; i++) {
-        const a = cleanedExtra[i] ?? "";
-        if (a.startsWith("-")) {
-          args.push(a);
-          if (
-            !a.includes("=") &&
-            i + 1 < cleanedExtra.length &&
-            !(cleanedExtra[i + 1] ?? "").startsWith("-")
-          ) {
-            args.push(cleanedExtra[i + 1] ?? "");
-            i += 1;
-          }
-        }
-      }
       const scopeFilePatterns = files.map((f) => {
         const scopeRel = NodePath.relative(absScope, NodePath.join(absGit, f)).replaceAll(
           "\\",
@@ -2757,7 +3336,28 @@ export function runPlaywrightFiles(
         );
         return escapePlaywrightFileArg(scopeRel);
       });
+      // Place selected file filters before forwarded flags so variadic `--project p1 p2`
+      // never consumes a selected file pattern as a project name.
       args.push(...scopeFilePatterns);
+      // Forward flag arguments alongside explicit test files, preserving variadic `--project` values.
+      for (let i = 0; i < cleanedExtra.length; i++) {
+        const a = cleanedExtra[i] ?? "";
+        if (a === "--") break;
+        if (!a.startsWith("-")) continue;
+        args.push(a);
+        if (a.includes("=") || PW_BOOL_FLAGS.has(a)) continue;
+        if (a === "--project") {
+          while (i + 1 < cleanedExtra.length && !(cleanedExtra[i + 1] ?? "").startsWith("-")) {
+            args.push(cleanedExtra[i + 1] ?? "");
+            i += 1;
+          }
+          continue;
+        }
+        if (i + 1 < cleanedExtra.length && !(cleanedExtra[i + 1] ?? "").startsWith("-")) {
+          args.push(cleanedExtra[i + 1] ?? "");
+          i += 1;
+        }
+      }
     } else {
       args.push(...cleanedExtra);
     }
@@ -2821,7 +3421,7 @@ export function runPlaywrightFiles(
 
 const REASON_FIX_HINTS: Record<UnskippableReason, string> = {
   "missing-sourcemap":
-    "Enable sourcemaps in your bundler (Vite: `build: { sourcemap: true }`, esbuild: `sourcemap: true` or `metafile: true`, webpack: `devtool: 'source-map'`, Next.js: `productionBrowserSourceMaps: true`).",
+    "Enable sourcemaps and manifest in your bundler (Vite: `build: { sourcemap: true, manifest: true }`, esbuild: `sourcemap: true` or `metafile: true`, webpack: `devtool: 'source-map'`, Next.js: `productionBrowserSourceMaps: true`).",
   "external-socket": "Stub or mock non-loopback network calls so tests only contact local servers.",
   "secret-env":
     "Synthesize test credentials inside a tracked test/fixture file or opt in via `hmac-tracked-env-keys` with a >= 32-byte `hmac-key`.",

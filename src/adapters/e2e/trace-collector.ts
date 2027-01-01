@@ -371,6 +371,7 @@ export function parseTraceValue(raw: unknown): TraceSpan | undefined {
       const reqId = optString(raw, "reqId");
       const testToken = optString(raw, "testToken");
       const completed = optBool(raw, "completed");
+      const isRedirect = optBool(raw, "isRedirect");
       const startedAtMs = optNumber(raw, "startedAtMs");
       const endedAtMs = optNumber(raw, "endedAtMs");
       const mutatesState = optBool(raw, "mutatesState");
@@ -381,6 +382,7 @@ export function parseTraceValue(raw: unknown): TraceSpan | undefined {
         !reqId.ok ||
         !testToken.ok ||
         !completed.ok ||
+        !isRedirect.ok ||
         !startedAtMs.ok ||
         !endedAtMs.ok ||
         !mutatesState.ok
@@ -393,6 +395,7 @@ export function parseTraceValue(raw: unknown): TraceSpan | undefined {
         serverId: serverId.value,
         completed: completed.value ?? false,
       };
+      if (isRedirect.value !== undefined) span.isRedirect = isRedirect.value;
       if (host.value !== undefined) span.host = host.value;
       if (port.value !== undefined) span.port = port.value;
       if (reqId.value !== undefined) span.reqId = reqId.value;

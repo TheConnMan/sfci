@@ -1030,11 +1030,45 @@ describe("resolveBrowserScriptCoverage through SourceMapResolverPort", () => {
     }
   });
 
-  it("ignores Vite modulepreload-polyfill empty-source maps while still failing open on other empty-source bundles (Finding 5)", () => {
+  it("ignores Vite modulepreload-polyfill chunks (with no map or empty-sources map) while still failing open on other unmapped bundles (Finding 5)", () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-polyfill-"));
     try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/assets"), { recursive: true });
       const hasher = new OxcAstHasher(dir);
       const vlqResolver = new VlqSourceMapResolver(dir, { hasher });
+
+      // 1. Real Vite 8.4.6 shape: dist/assets/modulepreload-polyfill-BnyTyFZV.js with NO .map and NO sourceMappingURL
+      const vite8PolyfillCode =
+        '(function(){const e=document.createElement("link").relList;if(e&&e.supports&&e.supports("modulepreload"))return;for(const t of document.querySelectorAll(\'link[rel="modulepreload"]\'))r(t);new MutationObserver(t=>{for(const n of t)if(n.type==="childList")for(const i of n.addedNodes)i.tagName==="LINK"&&i.rel==="modulepreload"&&r(i)}).observe(document,{childList:!0,subtree:!0});function s(t){const n={};return t.integrity&&(n.integrity=t.integrity),t.referrerPolicy&&(n.referrerPolicy=t.referrerPolicy),t.crossOrigin==="use-credentials"?n.credentials="include":t.crossOrigin==="anonymous"?n.credentials="omit":n.credentials="same-origin",n}function r(t){if(t.ep)return;t.ep=!0;const n=s(t);fetch(t.href,n)}})();';
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "dist/assets/modulepreload-polyfill-BnyTyFZV.js"),
+        vite8PolyfillCode,
+      );
+      const vite8Res = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/assets/modulepreload-polyfill-BnyTyFZV.js": [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: 120, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/assets/modulepreload-polyfill-BnyTyFZV.js": {
+            code: vite8PolyfillCode,
+          },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(
+        vite8Res.missingSourcemap,
+        false,
+        `expected Vite 8 mapless modulepreload-polyfill to stay skippable, diagnostics: ${vite8Res.diagnostics.join("; ")}`,
+      );
+      assert.deepEqual(vite8Res.missingSourcemapUrls, []);
+
+      // 2. Empty-sources sourcemap shape also stays skippable
       const polyfillCode =
         '(function(){const t=document.createElement("link").relList;if(t&&t.supports&&t.supports("modulepreload"))return;window.dispatchEvent(new Event("vite:preloadError"));})();\n';
       const emptyMap = JSON.stringify({
@@ -1066,7 +1100,81 @@ describe("resolveBrowserScriptCoverage through SourceMapResolverPort", () => {
       assert.equal(polyRes.missingSourcemap, false);
       assert.deepEqual(polyRes.missingSourcemapUrls, []);
 
-      // Arbitrary chunk with empty sources[] MUST still fail open as missing-sourcemap
+      // 3. A modulepreload-polyfill-*.js that HAS real user sources in its sourcemap MUST still attribute them
+      const realSrc = "export function trackPreload(): number { return 1; }\n";
+      NodeFS.writeFileSync(NodePath.join(dir, "src/preload-hook.ts"), realSrc);
+      const realMap = JSON.stringify({
+        version: 3,
+        file: "modulepreload-polyfill-real.js",
+        sources: ["../../src/preload-hook.ts"],
+        names: [],
+        mappings: buildVlqMappings([[{ genCol: 0, src: 0, origLine: 0, origCol: 0 }]]),
+      });
+      const realPolyRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/dist/assets/modulepreload-polyfill-real.js": [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: 40, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/dist/assets/modulepreload-polyfill-real.js": {
+            code: `${polyfillCode}//# sourceMappingURL=modulepreload-polyfill-real.js.map\n`,
+            sourceMapText: realMap,
+          },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(realPolyRes.missingSourcemap, false);
+      assert.deepEqual(realPolyRes.modules, ["src/preload-hook.ts"]);
+
+      // 4. Non-polyfill chunk without a map MUST fail open even if it mentions modulepreload + relList
+      const spoofRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/assets/app-deadbeef.js": [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: 40, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/assets/app-deadbeef.js": {
+            code: vite8PolyfillCode,
+          },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(spoofRes.missingSourcemap, true);
+      assert.deepEqual(spoofRes.missingSourcemapUrls, [
+        "http://127.0.0.1:4173/assets/app-deadbeef.js",
+      ]);
+
+      // 5. Polyfill filename without Vite polyfill markers MUST still fail open
+      const fakeNameRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/assets/modulepreload-polyfill-fake.js": [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: 20, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/assets/modulepreload-polyfill-fake.js": {
+            code: "window.__userBundle = 1;\n",
+          },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(fakeNameRes.missingSourcemap, true);
+      assert.deepEqual(fakeNameRes.missingSourcemapUrls, [
+        "http://127.0.0.1:4173/assets/modulepreload-polyfill-fake.js",
+      ]);
+
+      // 6. Arbitrary chunk with empty sources[] MUST still fail open as missing-sourcemap
       const appCode = "window.__appRan = true;\n";
       const emptyAppMap = JSON.stringify({
         version: 3,

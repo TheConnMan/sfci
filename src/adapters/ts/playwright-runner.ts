@@ -629,6 +629,12 @@ function isViteModulePreloadPolyfill(
   if (!bundleCode.includes("modulepreload")) return false;
   if (!bundleCode.includes("relList") && !bundleCode.includes("vite:preloadError")) return false;
 
+  const urlBase = (() => {
+    const p = parseNetworkUrl(url);
+    return p ? NodePath.posix.basename(p.pathname) : NodePath.posix.basename(url);
+  })();
+  const urlMatches = VITE_PRELOAD_POLYFILL_FILE_RE.test(urlBase);
+
   let mapRaw = sourceMapText;
   if (mapRaw === undefined && adjacentMapPath && NodeFS.existsSync(adjacentMapPath)) {
     try {
@@ -637,24 +643,28 @@ function isViteModulePreloadPolyfill(
       return false;
     }
   }
-  if (mapRaw === undefined) {
-    const inlineUrl = extractSourceMappingUrl(bundleCode);
-    if (inlineUrl?.startsWith("data:")) {
-      const comma = inlineUrl.indexOf(",");
-      if (comma !== -1) {
-        try {
-          const header = inlineUrl.slice(0, comma);
-          const data = inlineUrl.slice(comma + 1);
-          mapRaw = header.includes(";base64")
-            ? Buffer.from(data, "base64").toString("utf-8")
-            : decodeURIComponent(data);
-        } catch {
-          return false;
-        }
+  const inlineUrl = mapRaw === undefined ? extractSourceMappingUrl(bundleCode) : undefined;
+  if (mapRaw === undefined && inlineUrl?.startsWith("data:")) {
+    const comma = inlineUrl.indexOf(",");
+    if (comma !== -1) {
+      try {
+        const header = inlineUrl.slice(0, comma);
+        const data = inlineUrl.slice(comma + 1);
+        mapRaw = header.includes(";base64")
+          ? Buffer.from(data, "base64").toString("utf-8")
+          : decodeURIComponent(data);
+      } catch {
+        return false;
       }
     }
   }
-  if (!mapRaw) return false;
+
+  // Current Vite builds emit no .map and no sourceMappingURL for the built-in
+  // modulepreload-polyfill chunk even when build.sourcemap is enabled.
+  if (mapRaw === undefined) {
+    return urlMatches && inlineUrl === undefined && adjacentMapPath === undefined;
+  }
+
   let parsedMap: unknown;
   try {
     parsedMap = JSON.parse(mapRaw);
@@ -667,11 +677,7 @@ function isViteModulePreloadPolyfill(
 
   const mapFile =
     typeof parsedMap["file"] === "string" ? NodePath.posix.basename(parsedMap["file"]) : "";
-  const urlBase = (() => {
-    const p = parseNetworkUrl(url);
-    return p ? NodePath.posix.basename(p.pathname) : NodePath.posix.basename(url);
-  })();
-  return VITE_PRELOAD_POLYFILL_FILE_RE.test(urlBase) || VITE_PRELOAD_POLYFILL_FILE_RE.test(mapFile);
+  return urlMatches || VITE_PRELOAD_POLYFILL_FILE_RE.test(mapFile);
 }
 
 export interface BrowserScriptResolutionResult {

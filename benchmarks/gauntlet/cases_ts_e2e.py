@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-23-case adversarial TypeScript/Node @playwright/test E2E battle-test gauntlet.
+24-case adversarial TypeScript/Node @playwright/test E2E battle-test gauntlet.
 
 Every case drives the REAL shipping path:
   `node src/action-entry.ts` -> `playwright-runner.ts` -> `playwright-preload.ts` /
@@ -48,7 +48,7 @@ PW_BIN = SFCI_ROOT / "node_modules" / ".bin" / "playwright"
 ESBUILD_BIN = SFCI_ROOT / "node_modules" / ".bin" / "esbuild"
 VITE_BIN = SFCI_ROOT / "node_modules" / ".bin" / "vite"
 
-EXPECTED_TS_E2E_CASES = 23
+EXPECTED_TS_E2E_CASES = 24
 GAUNTLET_HMAC_KEY = "sfci-ts-e2e-gauntlet-hmac-key-never-leak-32b"
 
 
@@ -2849,5 +2849,268 @@ def run_ts_e2e_cases() -> int:
                         f"clean PR skip failed: created_dist={created_dist} rc={clean_rc} out={clean_out_d} sum={clean_sum}\n{clean_out}",
                     ),
                 )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-24: MASKED bundler-inlined functions (Vite 8 / Rolldown shape:
+    #            0 VLQ segments into callee file, partial workspace barrel
+    #            inlining, and same-file helper inlining)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-24-") as td:
+        r = Path(td)
+        port = _free_port()
+        app_dir = r / "apps" / "web"
+        pkg_dir = r / "packages" / "shared"
+        (app_dir / "src").mkdir(parents=True)
+        (app_dir / "dist" / "assets").mkdir(parents=True)
+        (app_dir / "tests").mkdir(parents=True)
+        (pkg_dir / "esm").mkdir(parents=True)
+        (r / ".gitignore").write_text(
+            "node_modules/\n.sfci/\ndist/\ntest-results/\nplaywright-report/\n",
+            encoding="utf-8",
+        )
+        (r / "package.json").write_text('{"name":"inline-root","private":true,"type":"module"}\n', encoding="utf-8")
+        (app_dir / "package.json").write_text('{"name":"inline-web","private":true,"type":"module"}\n', encoding="utf-8")
+        (pkg_dir / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@mono/shared",
+                    "type": "module",
+                    "exports": {".": {"default": "./esm/index.js"}},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (pkg_dir / "esm" / "other.js").write_text(
+            'export function wsInlined() { return "ws-o1"; }\n'
+            'export function wsKept() { return "kept-v1"; }\n'
+            'export function wsUnused() { return "unused-v1"; }\n',
+            encoding="utf-8",
+        )
+        (pkg_dir / "esm" / "index.js").write_text(
+            'export { wsInlined, wsKept, wsUnused } from "./other.js";\n',
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "other.ts").write_text(
+            'export function other() { return "o1"; }\n',
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "lazy.ts").write_text(
+            'import { other } from "./other.ts";\n'
+            'function localHelper() { return "lh1"; }\n'
+            'export function lazyText() { return "lazy-" + other() + "-" + localHelper(); }\n',
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "ws.ts").write_text(
+            'import { wsInlined, wsKept } from "@mono/shared";\n'
+            'export function wsText() { return wsKept() + ":" + wsInlined(); }\n',
+            encoding="utf-8",
+        )
+        (app_dir / "src" / "home.ts").write_text(
+            'export function homeText() { return "home-v1"; }\n',
+            encoding="utf-8",
+        )
+        (app_dir / "lazy.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/lazy.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (app_dir / "ws.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/ws.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (app_dir / "home.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/home.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (app_dir / "server.mjs").write_text(_static_http_server_mjs(), encoding="utf-8")
+        (app_dir / "tests" / "01_lazy.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('lazy inlined route', async ({ page }) => {\n"
+            "  await page.goto('/lazy.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('lazy-o1-lh1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "tests" / "02_ws.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('workspace partial-inlined route', async ({ page }) => {\n"
+            "  await page.goto('/ws.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('kept-v1:ws-o1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "tests" / "03_home.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('unrelated home route', async ({ page }) => {\n"
+            "  await page.goto('/home.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('home-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (app_dir / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+        (r / "node_modules" / "@mono").mkdir(parents=True, exist_ok=True)
+        (r / "node_modules" / "@mono" / "shared").symlink_to(pkg_dir)
+
+        def _enc_vlq(val: int) -> str:
+            b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            v = (-val << 1) | 1 if val < 0 else (val << 1)
+            s = ""
+            while True:
+                d = v & 31
+                v >>= 5
+                if v > 0:
+                    d |= 32
+                s += b64[d]
+                if v == 0:
+                    break
+            return s
+
+        def _extract_ret(src_text: str, fn_name: str) -> str:
+            import re as _re
+
+            m = _re.search(rf'function {fn_name}\(\)\s*\{{\s*return\s*"([^"]+)"', src_text)
+            assert m is not None, f"missing return string for {fn_name}"
+            return m.group(1)
+
+        def build_24() -> None:
+            o_val = _extract_ret((app_dir / "src" / "other.ts").read_text(encoding="utf-8"), "other")
+            lh_val = _extract_ret((app_dir / "src" / "lazy.ts").read_text(encoding="utf-8"), "localHelper")
+            ws_in = _extract_ret((pkg_dir / "esm" / "other.js").read_text(encoding="utf-8"), "wsInlined")
+            ws_kept = _extract_ret((pkg_dir / "esm" / "other.js").read_text(encoding="utf-8"), "wsKept")
+
+            # Lazy chunk mimics Vite 8 / Rolldown: other() and localHelper() inlined into lazyText(),
+            # sources[] lists other.ts and lazy.ts, with ZERO VLQ segments pointing into other.ts or localHelper().
+            lazy_js = (
+                f'function lazyText(){{return`lazy-{o_val}-{lh_val}`;}}'
+                'document.getElementById("out").textContent=lazyText();\n'
+                "//# sourceMappingURL=lazy.js.map\n"
+            )
+            lazy_col = lazy_js.index("return`")
+            lazy_map = {
+                "version": 3,
+                "sources": ["../../src/other.ts", "../../src/lazy.ts"],
+                "names": [],
+                # Map lazy_col -> src 1 (lazy.ts), origLine 2 (lazyText), origCol 29
+                "mappings": _enc_vlq(lazy_col) + _enc_vlq(1) + _enc_vlq(2) + _enc_vlq(29),
+            }
+            (app_dir / "dist" / "assets" / "lazy.js").write_text(lazy_js, encoding="utf-8")
+            (app_dir / "dist" / "assets" / "lazy.js.map").write_text(json.dumps(lazy_map), encoding="utf-8")
+
+            # Workspace chunk mimics partial inlining: wsKept() HAS a segment into packages/shared/esm/other.js,
+            # while wsInlined() is folded directly into wsText() with ZERO segments into wsInlined().
+            ws_js = (
+                f'function wsKept(){{return"{ws_kept}";}}'
+                f'function wsText(){{return wsKept()+":{ws_in}";}}'
+                'document.getElementById("out").textContent=wsText();\n'
+                "//# sourceMappingURL=ws.js.map\n"
+            )
+            c1 = ws_js.index('return"')
+            c2 = ws_js.index("return wsKept")
+            seg1 = _enc_vlq(c1) + _enc_vlq(0) + _enc_vlq(1) + _enc_vlq(26)
+            seg2 = _enc_vlq(c2 - c1) + _enc_vlq(1) + _enc_vlq(0) + _enc_vlq(27 - 26)
+            ws_map = {
+                "version": 3,
+                "sources": ["../../../../packages/shared/esm/other.js", "../../src/ws.ts"],
+                "names": [],
+                "mappings": f"{seg1},{seg2}",
+            }
+            (app_dir / "dist" / "assets" / "ws.js").write_text(ws_js, encoding="utf-8")
+            (app_dir / "dist" / "assets" / "ws.js.map").write_text(json.dumps(ws_map), encoding="utf-8")
+
+            home_js = (
+                'function homeText(){return"home-v1";}'
+                'document.getElementById("out").textContent=homeText();\n'
+                "//# sourceMappingURL=home.js.map\n"
+            )
+            hcol = home_js.index('return"')
+            home_map = {
+                "version": 3,
+                "sources": ["../../src/home.ts"],
+                "names": [],
+                "mappings": _enc_vlq(hcol) + _enc_vlq(0) + _enc_vlq(0) + _enc_vlq(28),
+            }
+            (app_dir / "dist" / "assets" / "home.js").write_text(home_js, encoding="utf-8")
+            (app_dir / "dist" / "assets" / "home.js.map").write_text(json.dumps(home_map), encoding="utf-8")
+
+            for name in ("lazy", "ws", "home"):
+                (app_dir / "dist" / f"{name}.html").write_text(
+                    f"<!doctype html><html><body><div id='out'></div>"
+                    f"<script type='module' src='/assets/{name}.js'></script></body></html>\n",
+                    encoding="utf-8",
+                )
+            (app_dir / "dist" / ".vite").mkdir(parents=True, exist_ok=True)
+            (app_dir / "dist" / ".vite" / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        f"{name}.html": {"file": f"assets/{name}.js", "src": f"{name}.html", "isEntry": True}
+                        for name in ("lazy", "ws", "home")
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+        _init_git(r)
+        build_24()
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(app_dir, "record")
+        gpath = app_dir / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-24 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            unskip_24 = sum(1 for v in dec.values() if v["unskippable"])
+            base_reset = _make_resetter(r, gpath, raw_g)
+
+            def reset() -> None:
+                base_reset()
+                build_24()
+
+            ok_rel, _s1, d1 = sub_check_select(
+                root=app_dir,
+                reset=reset,
+                mutate=lambda: (_edit(r, "apps/web/src/other.ts", '"o1"', '"oX"'), build_24()),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=50.0,
+                must_catch_substr={"01_lazy.spec.ts"},
+                must_not_catch_substr={"02_ws.spec.ts", "03_home.spec.ts"},
+            )
+            ok_ws, _s2, d2 = sub_check_select(
+                root=app_dir,
+                reset=reset,
+                mutate=lambda: (_edit(r, "packages/shared/esm/other.js", '"ws-o1"', '"ws-oX"'), build_24()),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=50.0,
+                must_catch_substr={"02_ws.spec.ts"},
+                must_not_catch_substr={"01_lazy.spec.ts", "03_home.spec.ts"},
+            )
+            ok_same, _s3, d3 = sub_check_select(
+                root=app_dir,
+                reset=reset,
+                mutate=lambda: (_edit(r, "apps/web/src/lazy.ts", '"lh1"', '"lhX"'), build_24()),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=50.0,
+                must_catch_substr={"01_lazy.spec.ts"},
+                must_not_catch_substr={"02_ws.spec.ts", "03_home.spec.ts"},
+            )
+            ok24 = unskip_24 == 0 and ok_rel and ok_ws and ok_same
+            report(
+                ok24,
+                "TS-E2E-24. MASKED bundler-inlined functions (0-segment callee, partial workspace barrel, same-file)",
+                ""
+                if ok24
+                else f"unskip={unskip_24} rel=({ok_rel}) {d1[:250]} ws=({ok_ws}) {d2[:250]} same=({ok_same}) {d3[:250]}",
+            )
 
     return failures

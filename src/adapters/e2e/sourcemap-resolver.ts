@@ -988,10 +988,586 @@ interface CachedPreparedMap {
   mapText: string;
   map: ParsedSourceMap;
   sourceRels: Array<string | undefined>;
+  sourceRelSet: ReadonlySet<string>;
   modules: string[];
   missingSourcemapBase: boolean;
   mapHasSourceSegments: boolean;
+  unsegmentedFunctionSources: string[];
+  segmentedCoordsByRel: ReadonlyMap<string, ReadonlyArray<{ line: number; col: number }>>;
+  segmentedSymbolsCache: Map<string, ReadonlySet<string>>;
   baseDiagnostics: string[];
+}
+
+type ModuleImportBinding =
+  | { kind: "named"; specifier: string; importedName: string }
+  | { kind: "default"; specifier: string }
+  | { kind: "namespace"; specifier: string };
+
+type ModuleExportTarget =
+  | { kind: "local"; localName: string }
+  | { kind: "reexport"; specifier: string; importedName: string }
+  | { kind: "namespaceReexport"; specifier: string };
+
+interface LocalSymbolInfo {
+  symbolNames: string[];
+  refs: Set<string>;
+  memberRefs: Array<{ obj: string; prop: string }>;
+  directValueRefs: Set<string>;
+}
+
+interface ModuleSymbolIndex {
+  code: string;
+  parseError: boolean;
+  hasFunctions: boolean;
+  imports: Map<string, ModuleImportBinding>;
+  exports: Map<string, ModuleExportTarget>;
+  starReexports: string[];
+  symbols: Map<string, LocalSymbolInfo>;
+}
+
+function makeLocalSymbolInfo(symbolNames: string[] = []): LocalSymbolInfo {
+  return {
+    symbolNames,
+    refs: new Set<string>(),
+    memberRefs: [],
+    directValueRefs: new Set<string>(),
+  };
+}
+
+function astIdentOrStringName(node: unknown): string | undefined {
+  if (!isRecord(node)) return undefined;
+  if (node["type"] === "Identifier" && typeof node["name"] === "string") return node["name"];
+  if (node["type"] === "Literal" && typeof node["value"] === "string") return node["value"];
+  return undefined;
+}
+
+function astPropertyKeyName(key: unknown): string | undefined {
+  if (!isRecord(key)) return undefined;
+  if (key["type"] === "Identifier" && typeof key["name"] === "string") return key["name"];
+  if (key["type"] === "PrivateIdentifier" && typeof key["name"] === "string") {
+    return `#${key["name"]}`;
+  }
+  if (
+    key["type"] === "Literal" &&
+    (typeof key["value"] === "string" || typeof key["value"] === "number")
+  ) {
+    return String(key["value"]);
+  }
+  return undefined;
+}
+
+function isAstFunctionLike(node: unknown): boolean {
+  if (!isRecord(node)) return false;
+  const t = node["type"];
+  return (
+    t === "FunctionExpression" || t === "ArrowFunctionExpression" || t === "FunctionDeclaration"
+  );
+}
+
+const RUNTIME_TS_WRAPPER_TYPES = new Set([
+  "TSAsExpression",
+  "TSSatisfiesExpression",
+  "TSTypeAssertion",
+  "TSNonNullExpression",
+  "TSInstantiationExpression",
+]);
+
+function collectPatternDefaultRefs(pattern: unknown, out: LocalSymbolInfo): void {
+  if (!pattern || typeof pattern !== "object") return;
+  if (Array.isArray(pattern)) {
+    for (const item of pattern) collectPatternDefaultRefs(item, out);
+    return;
+  }
+  if (!isRecord(pattern)) return;
+  const t = pattern["type"];
+  if (t === "AssignmentPattern") {
+    collectPatternDefaultRefs(pattern["left"], out);
+    collectAstIdentifierRefs(pattern["right"], out);
+    return;
+  }
+  if (t === "RestElement") {
+    collectPatternDefaultRefs(pattern["argument"], out);
+    return;
+  }
+  if (t === "ArrayPattern" && Array.isArray(pattern["elements"])) {
+    for (const el of pattern["elements"]) collectPatternDefaultRefs(el, out);
+    return;
+  }
+  if (t === "ObjectPattern" && Array.isArray(pattern["properties"])) {
+    for (const prop of pattern["properties"]) {
+      if (!isRecord(prop)) continue;
+      if (prop["computed"] === true) collectAstIdentifierRefs(prop["key"], out);
+      collectPatternDefaultRefs(prop["value"] ?? prop["argument"], out);
+    }
+  }
+}
+
+function collectJsxNameRefs(node: unknown, out: LocalSymbolInfo): void {
+  if (!isRecord(node)) return;
+  if (node["type"] === "JSXIdentifier" && typeof node["name"] === "string") {
+    const name = node["name"];
+    if (/^[A-Z_$]/.test(name)) {
+      out.refs.add(name);
+      out.directValueRefs.add(name);
+    }
+    return;
+  }
+  if (node["type"] === "JSXMemberExpression") {
+    const obj = node["object"];
+    const prop = node["property"];
+    if (
+      isRecord(obj) &&
+      obj["type"] === "JSXIdentifier" &&
+      typeof obj["name"] === "string" &&
+      isRecord(prop) &&
+      prop["type"] === "JSXIdentifier" &&
+      typeof prop["name"] === "string"
+    ) {
+      out.refs.add(obj["name"]);
+      out.memberRefs.push({ obj: obj["name"], prop: prop["name"] });
+      return;
+    }
+    let cur: unknown = obj;
+    while (isRecord(cur) && cur["type"] === "JSXMemberExpression") {
+      cur = cur["object"];
+    }
+    if (isRecord(cur) && cur["type"] === "JSXIdentifier" && typeof cur["name"] === "string") {
+      out.refs.add(cur["name"]);
+      out.directValueRefs.add(cur["name"]);
+    }
+  }
+}
+
+function collectAstIdentifierRefs(node: unknown, out: LocalSymbolInfo): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectAstIdentifierRefs(item, out);
+    return;
+  }
+  if (!isRecord(node)) return;
+  const t = typeof node["type"] === "string" ? node["type"] : "";
+  if (t.startsWith("TS")) {
+    if (RUNTIME_TS_WRAPPER_TYPES.has(t)) {
+      collectAstIdentifierRefs(node["expression"], out);
+    }
+    return;
+  }
+  if (t === "Identifier") {
+    if (typeof node["name"] === "string") {
+      out.refs.add(node["name"]);
+      out.directValueRefs.add(node["name"]);
+    }
+    return;
+  }
+  if (t === "MemberExpression") {
+    const obj = node["object"];
+    const prop = node["property"];
+    if (node["computed"] !== true) {
+      if (
+        isRecord(obj) &&
+        obj["type"] === "Identifier" &&
+        typeof obj["name"] === "string" &&
+        isRecord(prop) &&
+        prop["type"] === "Identifier" &&
+        typeof prop["name"] === "string"
+      ) {
+        out.refs.add(obj["name"]);
+        out.memberRefs.push({ obj: obj["name"], prop: prop["name"] });
+        return;
+      }
+      collectAstIdentifierRefs(obj, out);
+      return;
+    }
+    collectAstIdentifierRefs(obj, out);
+    collectAstIdentifierRefs(prop, out);
+    return;
+  }
+  if (t === "Property") {
+    if (node["computed"] === true) collectAstIdentifierRefs(node["key"], out);
+    collectAstIdentifierRefs(node["value"], out);
+    return;
+  }
+  if (t === "VariableDeclarator") {
+    collectPatternDefaultRefs(node["id"], out);
+    collectAstIdentifierRefs(node["init"], out);
+    return;
+  }
+  if (
+    t === "FunctionDeclaration" ||
+    t === "FunctionExpression" ||
+    t === "ArrowFunctionExpression"
+  ) {
+    collectPatternDefaultRefs(node["params"], out);
+    collectAstIdentifierRefs(node["body"], out);
+    return;
+  }
+  if (t === "ClassDeclaration" || t === "ClassExpression") {
+    collectAstIdentifierRefs(node["decorators"], out);
+    collectAstIdentifierRefs(node["superClass"], out);
+    collectAstIdentifierRefs(node["body"], out);
+    return;
+  }
+  if (t === "MethodDefinition" || t === "PropertyDefinition") {
+    collectAstIdentifierRefs(node["decorators"], out);
+    if (node["computed"] === true) collectAstIdentifierRefs(node["key"], out);
+    collectAstIdentifierRefs(node["value"], out);
+    return;
+  }
+  if (t === "CatchClause") {
+    collectPatternDefaultRefs(node["param"], out);
+    collectAstIdentifierRefs(node["body"], out);
+    return;
+  }
+  if (t === "JSXOpeningElement") {
+    collectJsxNameRefs(node["name"], out);
+    collectAstIdentifierRefs(node["attributes"], out);
+    return;
+  }
+  if (t === "JSXClosingElement" || t === "JSXAttribute") {
+    if (t === "JSXAttribute") collectAstIdentifierRefs(node["value"], out);
+    return;
+  }
+  if (t === "LabeledStatement" || t === "BreakStatement" || t === "ContinueStatement") {
+    if (t === "LabeledStatement") collectAstIdentifierRefs(node["body"], out);
+    return;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "type" || k === "start" || k === "end" || k === "loc" || k === "span") continue;
+    if (v && typeof v === "object") collectAstIdentifierRefs(v, out);
+  }
+}
+
+function collectModuleInvokedRefs(node: unknown, out: LocalSymbolInfo): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectModuleInvokedRefs(item, out);
+    return;
+  }
+  if (!isRecord(node)) return;
+  const t = typeof node["type"] === "string" ? node["type"] : "";
+  if (t.startsWith("TS")) {
+    if (RUNTIME_TS_WRAPPER_TYPES.has(t)) {
+      collectModuleInvokedRefs(node["expression"], out);
+    }
+    return;
+  }
+  if (
+    t === "FunctionDeclaration" ||
+    t === "FunctionExpression" ||
+    t === "ArrowFunctionExpression" ||
+    t === "ClassDeclaration" ||
+    t === "ClassExpression"
+  ) {
+    return;
+  }
+  if (
+    t === "CallExpression" ||
+    t === "NewExpression" ||
+    t === "TaggedTemplateExpression" ||
+    t === "JSXOpeningElement"
+  ) {
+    collectAstIdentifierRefs(node, out);
+    return;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "type" || k === "start" || k === "end" || k === "loc" || k === "span") continue;
+    if (v && typeof v === "object") collectModuleInvokedRefs(v, out);
+  }
+}
+
+function collectNestedFunctionNames(node: unknown, out: Set<string>): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectNestedFunctionNames(item, out);
+    return;
+  }
+  if (!isRecord(node)) return;
+  const t = typeof node["type"] === "string" ? node["type"] : "";
+  if (t.startsWith("TS") && !RUNTIME_TS_WRAPPER_TYPES.has(t)) return;
+  if (t === "FunctionDeclaration") {
+    const name = astIdentOrStringName(node["id"]);
+    if (name) out.add(name);
+  } else if (t === "FunctionExpression") {
+    const name = astIdentOrStringName(node["id"]);
+    if (name) out.add(name);
+  } else if (t === "VariableDeclarator" && isAstFunctionLike(node["init"])) {
+    const name = astIdentOrStringName(node["id"]);
+    if (name) out.add(name);
+  } else if (t === "MethodDefinition") {
+    const name = astPropertyKeyName(node["key"]);
+    if (name && node["value"]) out.add(name);
+  } else if (t === "Property" && isAstFunctionLike(node["value"])) {
+    const name = astPropertyKeyName(node["key"]);
+    if (name) out.add(name);
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "type" || k === "start" || k === "end" || k === "loc" || k === "span") continue;
+    if (v && typeof v === "object") collectNestedFunctionNames(v, out);
+  }
+}
+
+function buildModuleSymbolIndex(relPath: string, code: string): ModuleSymbolIndex {
+  const imports = new Map<string, ModuleImportBinding>();
+  const exports = new Map<string, ModuleExportTarget>();
+  const starReexports: string[] = [];
+  const symbols = new Map<string, LocalSymbolInfo>();
+  const moduleEntry = makeLocalSymbolInfo();
+  symbols.set("<module>", moduleEntry);
+
+  let parsed = parseSync(relPath, code);
+  if (parsed.errors && parsed.errors.length > 0 && !/\.(?:[cm]?tsx?|jsx)$/i.test(relPath)) {
+    parsed = parseSync("module.tsx", code);
+  }
+  if (parsed.errors && parsed.errors.length > 0) {
+    return {
+      code,
+      parseError: true,
+      hasFunctions: true,
+      imports,
+      exports,
+      starReexports,
+      symbols,
+    };
+  }
+
+  let hasFunctions = false;
+  const program: unknown = parsed.program;
+  const body = isRecord(program) && Array.isArray(program["body"]) ? program["body"] : [];
+
+  const registerSymbol = (key: string, info: LocalSymbolInfo): void => {
+    const prev = symbols.get(key);
+    if (!prev) {
+      symbols.set(key, info);
+      return;
+    }
+    for (const sn of info.symbolNames) {
+      if (!prev.symbolNames.includes(sn)) prev.symbolNames.push(sn);
+    }
+    for (const r of info.refs) prev.refs.add(r);
+    for (const m of info.memberRefs) prev.memberRefs.push(m);
+    for (const d of info.directValueRefs) prev.directValueRefs.add(d);
+  };
+
+  const registerDeclaration = (
+    stmt: Record<string, unknown>,
+    exportKind: "none" | "named" | "default",
+  ): void => {
+    const t = stmt["type"];
+    if (t === "FunctionDeclaration" || (exportKind === "default" && isAstFunctionLike(stmt))) {
+      hasFunctions = true;
+      const explicitName = astIdentOrStringName(stmt["id"]);
+      const canonical = explicitName ?? "default";
+      const info = makeLocalSymbolInfo([canonical]);
+      collectAstIdentifierRefs(stmt, info);
+      registerSymbol(canonical, info);
+      if (exportKind === "default") {
+        exports.set("default", { kind: "local", localName: canonical });
+        if (canonical !== "default") {
+          registerSymbol("default", info);
+        }
+      } else if (exportKind === "named" && explicitName) {
+        exports.set(explicitName, { kind: "local", localName: explicitName });
+      }
+      return;
+    }
+
+    if (t === "VariableDeclaration" && Array.isArray(stmt["declarations"])) {
+      for (const d of stmt["declarations"]) {
+        if (!isRecord(d)) continue;
+        const idName = astIdentOrStringName(d["id"]);
+        const init = d["init"];
+        if (idName && isRecord(init) && isAstFunctionLike(init)) {
+          hasFunctions = true;
+          const info = makeLocalSymbolInfo([idName]);
+          collectAstIdentifierRefs(init, info);
+          registerSymbol(idName, info);
+          if (exportKind === "named") {
+            exports.set(idName, { kind: "local", localName: idName });
+          }
+          continue;
+        }
+        const nested = new Set<string>();
+        collectNestedFunctionNames(init, nested);
+        if (nested.size > 0) hasFunctions = true;
+        collectModuleInvokedRefs(d["id"], moduleEntry);
+        collectModuleInvokedRefs(init, moduleEntry);
+        if (idName) {
+          const info = makeLocalSymbolInfo([...nested]);
+          collectAstIdentifierRefs(init, info);
+          registerSymbol(idName, info);
+          if (exportKind === "named") {
+            exports.set(idName, { kind: "local", localName: idName });
+          }
+        }
+      }
+      return;
+    }
+
+    if (t === "ClassDeclaration" || (exportKind === "default" && t === "ClassExpression")) {
+      const explicitName = astIdentOrStringName(stmt["id"]);
+      const className = explicitName ?? "default";
+      const classBodyNode = stmt["body"];
+      const members =
+        isRecord(classBodyNode) && Array.isArray(classBodyNode["body"])
+          ? classBodyNode["body"]
+          : [];
+      const classInfo = makeLocalSymbolInfo();
+      collectAstIdentifierRefs(stmt["decorators"], moduleEntry);
+      collectAstIdentifierRefs(stmt["superClass"], moduleEntry);
+      collectAstIdentifierRefs(stmt["superClass"], classInfo);
+      for (const member of members) {
+        if (!isRecord(member)) continue;
+        if (member["type"] === "MethodDefinition") {
+          const mname = astPropertyKeyName(member["key"]);
+          if (mname && member["value"]) {
+            hasFunctions = true;
+            const fullName = `${className}.${mname}`;
+            const methodInfo = makeLocalSymbolInfo([fullName]);
+            collectAstIdentifierRefs(member, methodInfo);
+            registerSymbol(fullName, methodInfo);
+            if (!classInfo.symbolNames.includes(fullName)) classInfo.symbolNames.push(fullName);
+            for (const r of methodInfo.refs) classInfo.refs.add(r);
+            for (const m of methodInfo.memberRefs) classInfo.memberRefs.push(m);
+            for (const d of methodInfo.directValueRefs) classInfo.directValueRefs.add(d);
+            continue;
+          }
+        }
+        const nested = new Set<string>();
+        collectNestedFunctionNames(member, nested);
+        if (nested.size > 0) hasFunctions = true;
+        collectAstIdentifierRefs(member, classInfo);
+        if (member["static"] === true) {
+          collectModuleInvokedRefs(member, moduleEntry);
+        }
+      }
+      registerSymbol(className, classInfo);
+      if (exportKind === "default") {
+        exports.set("default", { kind: "local", localName: className });
+      } else if (exportKind === "named" && explicitName) {
+        exports.set(explicitName, { kind: "local", localName: explicitName });
+      }
+      return;
+    }
+
+    if (exportKind === "default") {
+      if (t === "Identifier" && typeof stmt["name"] === "string") {
+        exports.set("default", { kind: "local", localName: stmt["name"] });
+        return;
+      }
+      const nested = new Set<string>();
+      collectNestedFunctionNames(stmt, nested);
+      if (nested.size > 0) hasFunctions = true;
+      const info = makeLocalSymbolInfo([...nested]);
+      collectAstIdentifierRefs(stmt, info);
+      collectModuleInvokedRefs(stmt, moduleEntry);
+      registerSymbol("default", info);
+      exports.set("default", { kind: "local", localName: "default" });
+      return;
+    }
+
+    const nested = new Set<string>();
+    collectNestedFunctionNames(stmt, nested);
+    if (nested.size > 0) hasFunctions = true;
+    collectModuleInvokedRefs(stmt, moduleEntry);
+  };
+
+  for (const rawItem of body) {
+    if (!isRecord(rawItem)) continue;
+    const t = rawItem["type"];
+    if (t === "ImportDeclaration") {
+      if (rawItem["importKind"] === "type") continue;
+      const src = rawItem["source"];
+      const spec = isRecord(src) && typeof src["value"] === "string" ? src["value"] : undefined;
+      if (!spec) continue;
+      const specs = Array.isArray(rawItem["specifiers"]) ? rawItem["specifiers"] : [];
+      for (const sp of specs) {
+        if (!isRecord(sp) || sp["importKind"] === "type") continue;
+        const localName = astIdentOrStringName(sp["local"]);
+        if (!localName) continue;
+        if (sp["type"] === "ImportSpecifier") {
+          const importedName = astIdentOrStringName(sp["imported"]);
+          if (importedName) {
+            imports.set(localName, { kind: "named", specifier: spec, importedName });
+          }
+        } else if (sp["type"] === "ImportDefaultSpecifier") {
+          imports.set(localName, { kind: "default", specifier: spec });
+        } else if (sp["type"] === "ImportNamespaceSpecifier") {
+          imports.set(localName, { kind: "namespace", specifier: spec });
+        }
+      }
+      continue;
+    }
+
+    if (t === "ExportAllDeclaration") {
+      if (rawItem["exportKind"] === "type") continue;
+      const src = rawItem["source"];
+      const spec = isRecord(src) && typeof src["value"] === "string" ? src["value"] : undefined;
+      if (!spec) continue;
+      const exportedName = astIdentOrStringName(rawItem["exported"]);
+      if (exportedName) {
+        exports.set(exportedName, { kind: "namespaceReexport", specifier: spec });
+      } else if (!starReexports.includes(spec)) {
+        starReexports.push(spec);
+      }
+      continue;
+    }
+
+    if (t === "ExportNamedDeclaration") {
+      if (rawItem["exportKind"] === "type") continue;
+      const src = rawItem["source"];
+      const sourceSpec =
+        isRecord(src) && typeof src["value"] === "string" ? src["value"] : undefined;
+      if (sourceSpec) {
+        const specs = Array.isArray(rawItem["specifiers"]) ? rawItem["specifiers"] : [];
+        for (const sp of specs) {
+          if (!isRecord(sp) || sp["exportKind"] === "type") continue;
+          const localName = astIdentOrStringName(sp["local"]);
+          const exportedName = astIdentOrStringName(sp["exported"]);
+          if (localName && exportedName) {
+            exports.set(exportedName, {
+              kind: "reexport",
+              specifier: sourceSpec,
+              importedName: localName,
+            });
+          }
+        }
+        continue;
+      }
+      if (isRecord(rawItem["declaration"])) {
+        registerDeclaration(rawItem["declaration"], "named");
+        continue;
+      }
+      const specs = Array.isArray(rawItem["specifiers"]) ? rawItem["specifiers"] : [];
+      for (const sp of specs) {
+        if (!isRecord(sp) || sp["exportKind"] === "type") continue;
+        const localName = astIdentOrStringName(sp["local"]);
+        const exportedName = astIdentOrStringName(sp["exported"]);
+        if (localName && exportedName) {
+          exports.set(exportedName, { kind: "local", localName });
+        }
+      }
+      continue;
+    }
+
+    if (t === "ExportDefaultDeclaration") {
+      if (isRecord(rawItem["declaration"])) {
+        registerDeclaration(rawItem["declaration"], "default");
+      }
+      continue;
+    }
+
+    registerDeclaration(rawItem, "none");
+  }
+
+  return {
+    code,
+    parseError: false,
+    hasFunctions,
+    imports,
+    exports,
+    starReexports,
+    symbols,
+  };
 }
 
 export class VlqSourceMapResolver implements SourceMapResolverPort {
@@ -1007,6 +1583,7 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     string,
     { code: string; specs: string[]; unresolvable: boolean; diagnostics: string[] }
   >();
+  private readonly moduleSymbolIndexCache = new Map<string, ModuleSymbolIndex>();
 
   constructor(repoRoot: string, options: VlqSourceMapResolverOptions = {}) {
     this.repoAbs = NodePath.resolve(repoRoot);
@@ -1691,6 +2268,21 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     }
   }
 
+  private getModuleSymbolIndex(rel: string): ModuleSymbolIndex | undefined {
+    const code = this.readOriginal(rel);
+    if (code === undefined) return undefined;
+    const cached = this.moduleSymbolIndexCache.get(rel);
+    if (cached !== undefined && cached.code === code) {
+      return cached;
+    }
+    const built = buildModuleSymbolIndex(rel, code);
+    if (this.moduleSymbolIndexCache.size >= 2000) {
+      this.moduleSymbolIndexCache.clear();
+    }
+    this.moduleSymbolIndexCache.set(rel, built);
+    return built;
+  }
+
   private getPreparedMap(mapText: string, mapDirAbs: string): CachedPreparedMap {
     const key = `${mapDirAbs}\0${sha256Hex(mapText)}`;
     const cached = this.preparedMapCache.get(key);
@@ -1717,16 +2309,58 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       missingSourcemapBase = true;
       baseDiagnostics.push("source map lists a source that cannot be proven inside the repository");
     }
-    const mapHasSourceSegments = map.lines.some((line) =>
-      line.some((seg) => seg.sourceIdx !== undefined),
-    );
+    const segmentedSourceIndices = new Set<number>();
+    const coordsByIdx = new Map<number, Map<string, { line: number; col: number }>>();
+    for (const line of map.lines) {
+      for (const seg of line) {
+        if (seg.sourceIdx === undefined) continue;
+        segmentedSourceIndices.add(seg.sourceIdx);
+        if (sourceRels[seg.sourceIdx] === undefined) continue;
+        const origLine = seg.origLine ?? 0;
+        const origCol = seg.origCol ?? 0;
+        let seen = coordsByIdx.get(seg.sourceIdx);
+        if (seen === undefined) {
+          seen = new Map();
+          coordsByIdx.set(seg.sourceIdx, seen);
+        }
+        const ck = `${origLine}:${origCol}`;
+        if (!seen.has(ck)) seen.set(ck, { line: origLine, col: origCol });
+      }
+    }
+    const sourceRelSet = new Set<string>(seedModules);
+    const segmentedCoordsByRel = new Map<string, Array<{ line: number; col: number }>>();
+    for (const [idx, seen] of coordsByIdx.entries()) {
+      const rel = sourceRels[idx];
+      if (rel === undefined) continue;
+      let list = segmentedCoordsByRel.get(rel);
+      if (list === undefined) {
+        list = [];
+        segmentedCoordsByRel.set(rel, list);
+      }
+      for (const coord of seen.values()) list.push(coord);
+    }
+    const mapHasSourceSegments = segmentedSourceIndices.size > 0;
+    const unsegmentedFunctionSources: string[] = [];
+    for (let idx = 0; idx < sourceRels.length; idx++) {
+      if (segmentedSourceIndices.has(idx)) continue;
+      const rel = sourceRels[idx];
+      if (rel === undefined || !/\.[cm]?[jt]sx?$/i.test(rel)) continue;
+      const symIdx = this.getModuleSymbolIndex(rel);
+      if (symIdx === undefined || symIdx.parseError || symIdx.hasFunctions) {
+        if (!unsegmentedFunctionSources.includes(rel)) unsegmentedFunctionSources.push(rel);
+      }
+    }
     const prepared: CachedPreparedMap = {
       mapText,
       map,
       sourceRels,
+      sourceRelSet,
       modules,
       missingSourcemapBase,
       mapHasSourceSegments,
+      unsegmentedFunctionSources,
+      segmentedCoordsByRel,
+      segmentedSymbolsCache: new Map(),
       baseDiagnostics,
     };
     if (this.preparedMapCache.size >= 256) {
@@ -1855,6 +2489,7 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
 
     const ranges = req.executedRanges ?? [];
     let anyMappedSegment = false;
+    const touchedModules = new Set<string>();
     for (const range of ranges) {
       if (
         range.startOffset < 0 ||
@@ -1889,6 +2524,7 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
         anyMappedSegment = true;
         const rel = sourceRels[seg.sourceIdx];
         if (rel === undefined) continue;
+        touchedModules.add(rel);
         const origCode = this.readOriginal(rel);
         if (origCode === undefined) {
           functions.add(`${rel}::${UNMAPPED_SYMBOL}`);
@@ -1928,12 +2564,292 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       diagnostics.push("source map has no source segments; executed ranges unprovable");
     }
 
+    if (ranges.length > 0) {
+      // Bundlers such as Rolldown (Vite 8) and esbuild can inline a function completely
+      // into its caller so the callee file appears in sources[] with zero VLQ segments.
+      // Fail open per file for any unsegmented repo source that defines functions, AND
+      // compute the transitive static symbol-call closure from executed symbols so
+      // partially-inlined, re-exported, and same-file inlined callees are attributed
+      // without pulling in unreferenced sibling functions.
+      for (const unsegRel of prepared.unsegmentedFunctionSources) {
+        functions.add(`${unsegRel}::${UNMAPPED_SYMBOL}`);
+      }
+      const bundleHasExternalImports = /(?:^|[;}\n])\s*import(?:\s+|[{*"'])/.test(req.bundleCode);
+      this.expandStaticSymbolClosure(functions, touchedModules, prepared, bundleHasExternalImports);
+    }
+
     return {
       modules,
       functions: [...functions].sort(),
       missingSourcemap,
       diagnostics,
     };
+  }
+
+  private getSegmentedSymbols(prepared: CachedPreparedMap, rel: string): ReadonlySet<string> {
+    const cached = prepared.segmentedSymbolsCache.get(rel);
+    if (cached !== undefined) return cached;
+    const out = new Set<string>();
+    const coords = prepared.segmentedCoordsByRel.get(rel);
+    if (coords !== undefined && coords.length > 0) {
+      const origCode = this.readOriginal(rel);
+      if (origCode !== undefined) {
+        const starts = this.getOrigLineStarts(rel, origCode);
+        for (const { line, col } of coords) {
+          const offset = lineColToOffset(starts, origCode, line, col);
+          const clamped = Math.max(0, Math.min(offset, origCode.length));
+          const forwardEnd = Math.min(clamped + 1, origCode.length);
+          if (forwardEnd <= clamped) continue;
+          const sym = this.hasher.resolveSymbolAtRange(
+            origCode,
+            clamped,
+            forwardEnd,
+            rel,
+            undefined,
+          );
+          if (sym !== "<module>") {
+            out.add(sym);
+            continue;
+          }
+          const slice = origCode.slice(clamped, Math.min(clamped + 40, origCode.length));
+          if (
+            /^(?:export\s+(?:default\s+)?(?:async\s+)?(?:function|class)|default\s+(?:async\s+)?(?:function|class)|async\s+function|function|class)\b/.test(
+              slice,
+            )
+          ) {
+            const newlineIdx = origCode.indexOf("\n", clamped);
+            const lineEnd = newlineIdx === -1 ? origCode.length : newlineIdx;
+            let probes = 0;
+            for (let i = clamped + 1; i < lineEnd && probes < 6; i++) {
+              const ch = origCode[i] ?? "";
+              const isWordStart =
+                /[A-Za-z_$]/.test(ch) && !/[A-Za-z0-9_$]/.test(origCode[i - 1] ?? " ");
+              if (!isWordStart) continue;
+              probes += 1;
+              const probed = this.hasher.resolveSymbolAtRange(origCode, i, i + 1, rel, undefined);
+              if (probed !== "<module>") {
+                out.add(probed);
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    prepared.segmentedSymbolsCache.set(rel, out);
+    return out;
+  }
+
+  private expandStaticSymbolClosure(
+    functions: Set<string>,
+    touchedModules: ReadonlySet<string>,
+    prepared: CachedPreparedMap,
+    bundleHasExternalImports: boolean,
+  ): void {
+    const work: Array<{ rel: string; symKey: string }> = [];
+    const visited = new Set<string>();
+    const enqueue = (rel: string, symKey: string): void => {
+      const k = `${rel}\0${symKey}`;
+      if (visited.has(k)) return;
+      visited.add(k);
+      work.push({ rel, symKey });
+    };
+    const isTrackedInThisChunk = (rel: string): boolean =>
+      prepared.sourceRelSet.has(rel) || !bundleHasExternalImports;
+    const shouldAttributeSymbol = (rel: string, symName: string): boolean => {
+      if (!prepared.sourceRelSet.has(rel)) {
+        return !bundleHasExternalImports;
+      }
+      return !this.getSegmentedSymbols(prepared, rel).has(symName);
+    };
+
+    for (const edge of functions) {
+      const sep = edge.lastIndexOf("::");
+      if (sep <= 0) continue;
+      const rel = edge.slice(0, sep);
+      const sym = edge.slice(sep + 2);
+      if (sym === UNMAPPED_SYMBOL) continue;
+      enqueue(rel, sym);
+    }
+    for (const rel of touchedModules) {
+      enqueue(rel, "<module>");
+    }
+
+    const specCache = new Map<string, string[]>();
+    const resolveRepoTargets = (fromRel: string, spec: string): string[] => {
+      const ck = `${fromRel}\0${spec}`;
+      const hit = specCache.get(ck);
+      if (hit !== undefined) return hit;
+      const res = this.resolveStaticImport(fromRel, spec, false);
+      const out = res.kind === "repo" ? [res.rel] : res.kind === "repo_multi" ? res.rels : [];
+      specCache.set(ck, out);
+      return out;
+    };
+
+    const resolveExportedSymbol = (
+      targetRel: string,
+      exportName: string,
+      exportSeen: Set<string>,
+    ): boolean => {
+      const ek = `${targetRel}\0${exportName}`;
+      if (exportSeen.has(ek)) return true;
+      exportSeen.add(ek);
+
+      const tIdx = this.getModuleSymbolIndex(targetRel);
+      if (tIdx === undefined || tIdx.parseError) {
+        if (isTrackedInThisChunk(targetRel)) functions.add(`${targetRel}::${UNMAPPED_SYMBOL}`);
+        return true;
+      }
+
+      const exp = tIdx.exports.get(exportName);
+      if (exp !== undefined) {
+        if (exp.kind === "local") {
+          const sym = tIdx.symbols.get(exp.localName);
+          if (sym !== undefined) {
+            if (sym.symbolNames.length === 0) {
+              enqueue(targetRel, exp.localName);
+              enqueue(targetRel, "<module>");
+            } else {
+              let anyInlined = false;
+              for (const sn of sym.symbolNames) {
+                if (shouldAttributeSymbol(targetRel, sn)) {
+                  functions.add(`${targetRel}::${sn}`);
+                  anyInlined = true;
+                }
+              }
+              if (anyInlined) {
+                enqueue(targetRel, exp.localName);
+                enqueue(targetRel, "<module>");
+              }
+            }
+            return true;
+          }
+          const imported = tIdx.imports.get(exp.localName);
+          if (imported !== undefined) {
+            followImportBinding(targetRel, imported, undefined, true, exportSeen);
+            return true;
+          }
+          if (tIdx.hasFunctions && isTrackedInThisChunk(targetRel)) {
+            functions.add(`${targetRel}::${UNMAPPED_SYMBOL}`);
+          }
+          return true;
+        }
+        if (exp.kind === "reexport") {
+          let resolvedAny = false;
+          for (const nextRel of resolveRepoTargets(targetRel, exp.specifier)) {
+            if (resolveExportedSymbol(nextRel, exp.importedName, exportSeen)) {
+              resolvedAny = true;
+            }
+          }
+          return resolvedAny;
+        }
+        // namespaceReexport (`export * as ns from "./sub"`)
+        for (const nextRel of resolveRepoTargets(targetRel, exp.specifier)) {
+          if (isTrackedInThisChunk(nextRel)) functions.add(`${nextRel}::${UNMAPPED_SYMBOL}`);
+        }
+        return true;
+      }
+
+      for (const starSpec of tIdx.starReexports) {
+        for (const nextRel of resolveRepoTargets(targetRel, starSpec)) {
+          if (resolveExportedSymbol(nextRel, exportName, exportSeen)) {
+            return true;
+          }
+        }
+      }
+
+      // CommonJS / dynamic export fallback: fail open per file if the target defines functions
+      // inside this chunk.
+      if (tIdx.hasFunctions && isTrackedInThisChunk(targetRel)) {
+        functions.add(`${targetRel}::${UNMAPPED_SYMBOL}`);
+      }
+      return false;
+    };
+
+    const followImportBinding = (
+      fromRel: string,
+      binding: ModuleImportBinding,
+      memberProps: readonly string[] | undefined,
+      escapedNamespace: boolean,
+      exportSeen: Set<string>,
+    ): void => {
+      const targetRels = resolveRepoTargets(fromRel, binding.specifier);
+      if (targetRels.length === 0) return;
+      if (binding.kind === "named") {
+        for (const tr of targetRels) {
+          resolveExportedSymbol(tr, binding.importedName, exportSeen);
+        }
+        return;
+      }
+      if (binding.kind === "default") {
+        for (const tr of targetRels) {
+          resolveExportedSymbol(tr, "default", exportSeen);
+        }
+        return;
+      }
+      // Namespace import (`import * as ns from "..."`)
+      if (escapedNamespace || !memberProps || memberProps.length === 0) {
+        for (const tr of targetRels) {
+          if (!isTrackedInThisChunk(tr)) continue;
+          const tIdx = this.getModuleSymbolIndex(tr);
+          if (tIdx === undefined || tIdx.parseError || tIdx.hasFunctions) {
+            functions.add(`${tr}::${UNMAPPED_SYMBOL}`);
+          }
+        }
+        return;
+      }
+      for (const tr of targetRels) {
+        for (const prop of memberProps) {
+          resolveExportedSymbol(tr, prop, exportSeen);
+        }
+      }
+    };
+
+    while (work.length > 0) {
+      const item = work.pop();
+      if (!item) continue;
+      if (!/\.[cm]?[jt]sx?$/i.test(item.rel)) continue;
+      const idx = this.getModuleSymbolIndex(item.rel);
+      if (idx === undefined || idx.parseError) {
+        if (isTrackedInThisChunk(item.rel)) functions.add(`${item.rel}::${UNMAPPED_SYMBOL}`);
+        continue;
+      }
+      const entry = idx.symbols.get(item.symKey);
+      if (entry === undefined) continue;
+
+      for (const refName of entry.refs) {
+        const imported = idx.imports.get(refName);
+        if (imported !== undefined) {
+          const props =
+            imported.kind === "namespace"
+              ? entry.memberRefs.filter((m) => m.obj === refName).map((m) => m.prop)
+              : undefined;
+          followImportBinding(
+            item.rel,
+            imported,
+            props,
+            entry.directValueRefs.has(refName),
+            new Set<string>(),
+          );
+          continue;
+        }
+        const localSym = idx.symbols.get(refName);
+        if (localSym !== undefined) {
+          if (localSym.symbolNames.length === 0) {
+            enqueue(item.rel, refName);
+          } else {
+            let anyInlined = false;
+            for (const sn of localSym.symbolNames) {
+              if (shouldAttributeSymbol(item.rel, sn)) {
+                functions.add(`${item.rel}::${sn}`);
+                anyInlined = true;
+              }
+            }
+            if (anyInlined) enqueue(item.rel, refName);
+          }
+        }
+      }
+    }
   }
 
   private resolveWithMetafile(

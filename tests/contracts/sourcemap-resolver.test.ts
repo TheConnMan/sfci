@@ -1867,6 +1867,285 @@ export const total = [path.sep, EXT, RATE, C, B].join(":");
       repo.cleanup();
     }
   });
+
+  it("attributes bundler-inlined cross-file, workspace-barrel, partial, same-file, and JSX functions without losing sibling precision", () => {
+    const repo = makeRepo();
+    try {
+      // 1. Exact Vite 8 / Rolldown failing input: other() inlined into lazyText() with 0 VLQ segments into src/other.ts
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/other.ts"),
+        'export function other() { return "o1"; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/lazy.ts"),
+        'import { other } from "./other.ts";\nexport function lazyText() { return "lazy-" + other(); }\n',
+      );
+      const bundleCode = "export function lazyText(){return`lazy-o1`}";
+      const lazyPos = posOf(
+        'import { other } from "./other.ts";\nexport function lazyText() { return "lazy-" + other(); }\n',
+        'return "lazy-"',
+      );
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["../src/other.ts", "../src/lazy.ts"],
+        names: [],
+        mappings: buildMappings([
+          [
+            {
+              genCol: genColOf(bundleCode, "return`lazy-o1`"),
+              src: 1,
+              origLine: lazyPos.line,
+              origCol: lazyPos.col,
+            },
+          ],
+        ]),
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/lazy.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/lazy.js.map",
+        executedRanges: [
+          { startOffset: 0, endOffset: bundleCode.length, functionName: "lazyText" },
+        ],
+      });
+      assert.equal(res.missingSourcemap, false);
+      assert.ok(res.modules.includes("src/other.ts"));
+      assert.ok(res.functions.includes("src/lazy.ts::lazyText"));
+      assert.ok(
+        res.functions.includes("src/other.ts::other"),
+        `expected inlined src/other.ts::other in ${JSON.stringify(res.functions)}`,
+      );
+      assert.ok(
+        res.functions.includes(`src/other.ts::${UNMAPPED_SYMBOL}`),
+        `expected unsegmented source fail-open for src/other.ts in ${JSON.stringify(res.functions)}`,
+      );
+
+      // 2. Partial inlining through a symlinked workspace barrel + same-file helper inlining + JSX
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "packages/shared/esm"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "node_modules/@mono"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/package.json"),
+        JSON.stringify({
+          name: "@mono/shared",
+          type: "module",
+          exports: { ".": { default: "./esm/index.js" } },
+        }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/esm/other.js"),
+        'export function inlined() { return "ws1"; }\n' +
+          'export function kept() { return "k1"; }\n' +
+          'export function unrelated() { return "u1"; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/esm/index.js"),
+        'export { inlined, kept, unrelated } from "./other.js";\n',
+      );
+      NodeFS.symlinkSync(
+        NodePath.join(repo.dir, "packages/shared"),
+        NodePath.join(repo.dir, "node_modules/@mono/shared"),
+        "dir",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/badge.tsx"),
+        'export function Badge() { return "badge-v1"; }\nexport function unusedBadge() { return "ub"; }\n',
+      );
+      const appCode =
+        'import { inlined, kept } from "@mono/shared";\n' +
+        'import { Badge } from "./badge.tsx";\n' +
+        'function localHelper() { return "lh1"; }\n' +
+        'export function unusedSibling() { return "us"; }\n' +
+        "export function renderView() { return kept() + inlined() + localHelper() + String(<Badge />); }\n";
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/view.tsx"), appCode);
+
+      // Bundle keeps kept() (so other.js HAS a segment) and inlines inlined(), localHelper(), and Badge()
+      const viewBundle = 'function k(){return"k1"}export function r(){return k()+"ws1lh1badge-v1"}';
+      const keptPos = posOf(
+        'export function inlined() { return "ws1"; }\nexport function kept() { return "k1"; }\nexport function unrelated() { return "u1"; }\n',
+        'return "k1"',
+      );
+      const viewPos = posOf(appCode, "return kept()");
+      const viewMap = JSON.stringify({
+        version: 3,
+        sources: ["../packages/shared/esm/other.js", "../src/view.tsx"],
+        names: [],
+        mappings: buildMappings([
+          [
+            {
+              genCol: genColOf(viewBundle, 'return"k1"'),
+              src: 0,
+              origLine: keptPos.line,
+              origCol: keptPos.col,
+            },
+            {
+              genCol: genColOf(viewBundle, "return k()"),
+              src: 1,
+              origLine: viewPos.line,
+              origCol: viewPos.col,
+            },
+          ],
+        ]),
+      });
+      const rStart = viewBundle.indexOf("export function r");
+      const viewRes = resolver.resolve({
+        bundleCode: viewBundle,
+        bundlePath: "dist/view.js",
+        sourceMapText: viewMap,
+        sourceMapPath: "dist/view.js.map",
+        executedRanges: [
+          { startOffset: rStart, endOffset: viewBundle.length, functionName: "r" },
+          { startOffset: 0, endOffset: rStart, functionName: "k" },
+        ],
+      });
+      assert.equal(viewRes.missingSourcemap, false);
+      assert.ok(viewRes.functions.includes("src/view.tsx::renderView"));
+      assert.ok(viewRes.functions.includes("src/view.tsx::localHelper"));
+      assert.ok(viewRes.functions.includes("packages/shared/esm/other.js::inlined"));
+      assert.ok(viewRes.functions.includes("packages/shared/esm/other.js::kept"));
+      assert.ok(viewRes.functions.includes("src/badge.tsx::Badge"));
+      // Unreferenced sibling functions must remain skipped
+      assert.equal(viewRes.functions.includes("src/view.tsx::unusedSibling"), false);
+      assert.equal(viewRes.functions.includes("packages/shared/esm/other.js::unrelated"), false);
+      assert.equal(viewRes.functions.includes("src/badge.tsx::unusedBadge"), false);
+
+      // 3. Top-level bare function reference assignment (e.g. window.__keep = neverCalledFn)
+      //    must NOT pull in the uncalled function, while top-level calls MUST still pull in callees.
+      const keepCode =
+        'export function usedTop() { return "u1"; }\n' +
+        'export function neverCalledTop() { return "n1"; }\n' +
+        "(globalThis as Record<string, unknown>).__keep = neverCalledTop;\n" +
+        "const out = usedTop();\nexport const RES = out;\n";
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/keep.ts"), keepCode);
+      const keepBundle =
+        'function u(){return"u1"}function n(){return"n1"}globalThis.__keep=n;export const RES=u();';
+      const uPos = posOf(keepCode, 'return "u1"');
+      const gPos = posOf(keepCode, "(globalThis");
+      const keepMap = JSON.stringify({
+        version: 3,
+        sources: ["../src/keep.ts"],
+        names: [],
+        mappings: buildMappings([
+          [
+            {
+              genCol: genColOf(keepBundle, 'return"u1"'),
+              src: 0,
+              origLine: uPos.line,
+              origCol: uPos.col,
+            },
+            {
+              genCol: genColOf(keepBundle, "globalThis.__keep"),
+              src: 0,
+              origLine: gPos.line,
+              origCol: gPos.col,
+            },
+          ],
+        ]),
+      });
+      const keepRes = resolver.resolve({
+        bundleCode: keepBundle,
+        bundlePath: "dist/keep.js",
+        sourceMapText: keepMap,
+        sourceMapPath: "dist/keep.js.map",
+        executedRanges: [
+          { startOffset: 0, endOffset: keepBundle.indexOf("function n"), functionName: "u" },
+          {
+            startOffset: keepBundle.indexOf("globalThis.__keep"),
+            endOffset: keepBundle.length,
+            functionName: "",
+          },
+        ],
+      });
+      assert.equal(keepRes.missingSourcemap, false);
+      assert.ok(keepRes.functions.includes("src/keep.ts::usedTop"));
+      assert.equal(
+        keepRes.functions.includes("src/keep.ts::neverCalledTop"),
+        false,
+        `bare top-level ref must not attribute neverCalledTop: ${JSON.stringify(keepRes.functions)}`,
+      );
+
+      // 4. Conditional dispatch in a router/split chunk must NOT smear untaken segmented
+      //    or external-chunk callees while still attributing inlined callees in the chunk.
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/tiny-inlined.ts"),
+        'export function tinyInlined() { return "t1"; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/untaken-local.ts"),
+        'export function untakenLocal() { return "ul1"; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/split-shared.ts"),
+        'export function splitShared(x: number) { return "s-" + x; }\n',
+      );
+      const routerCode =
+        'import { tinyInlined } from "./tiny-inlined.ts";\n' +
+        'import { untakenLocal } from "./untaken-local.ts";\n' +
+        'import { splitShared } from "./split-shared.ts";\n' +
+        "export function dispatch(mode: number) {\n" +
+        '  if (mode === 0) return "ok-" + tinyInlined();\n' +
+        "  if (mode === 1) return untakenLocal();\n" +
+        "  return splitShared(mode);\n" +
+        "}\n";
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src/router.ts"), routerCode);
+      const routerBundle =
+        'import{s}from"./shared-chunk.js";' +
+        'function u(){return"ul1"}' +
+        'export function d(m){if(m===0)return"ok-t1";if(m===1)return u();return s(m)}';
+      const uLocPos = posOf('export function untakenLocal() { return "ul1"; }\n', 'return "ul1"');
+      const dPos = posOf(routerCode, "export function dispatch");
+      const routerMap = JSON.stringify({
+        version: 3,
+        sources: ["../src/tiny-inlined.ts", "../src/untaken-local.ts", "../src/router.ts"],
+        names: [],
+        mappings: buildMappings([
+          [
+            {
+              genCol: genColOf(routerBundle, 'return"ul1"'),
+              src: 1,
+              origLine: uLocPos.line,
+              origCol: uLocPos.col,
+            },
+            {
+              genCol: genColOf(routerBundle, "export function d"),
+              src: 2,
+              origLine: dPos.line,
+              origCol: dPos.col,
+            },
+          ],
+        ]),
+      });
+      const dStart = routerBundle.indexOf("export function d");
+      const routerRes = resolver.resolve({
+        bundleCode: routerBundle,
+        bundlePath: "dist/router.js",
+        sourceMapText: routerMap,
+        sourceMapPath: "dist/router.js.map",
+        executedRanges: [
+          { startOffset: dStart, endOffset: routerBundle.length, functionName: "d" },
+        ],
+      });
+      assert.equal(routerRes.missingSourcemap, false);
+      assert.ok(routerRes.functions.includes("src/router.ts::dispatch"));
+      assert.ok(
+        routerRes.functions.includes("src/tiny-inlined.ts::tinyInlined"),
+        `expected inlined tinyInlined in ${JSON.stringify(routerRes.functions)}`,
+      );
+      assert.equal(
+        routerRes.functions.includes("src/untaken-local.ts::untakenLocal"),
+        false,
+        `segmented untaken branch must not be attributed: ${JSON.stringify(routerRes.functions)}`,
+      );
+      assert.equal(
+        routerRes.functions.includes("src/split-shared.ts::splitShared"),
+        false,
+        `external split-chunk callee must not be attributed: ${JSON.stringify(routerRes.functions)}`,
+      );
+    } finally {
+      repo.cleanup();
+    }
+  });
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {

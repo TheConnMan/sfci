@@ -175,11 +175,41 @@ def _resolve_repo_rel(raw_path: str | os.PathLike[str], git_root: Path) -> str |
     return rel
 
 
+_SPAWNED_CLI_LOCK = threading.Lock()
+_SPAWNED_CLI_PIDS: set[str] = set()
+
+
+def get_spawned_cli_pids() -> list[str]:
+    """Return sorted PID strings of internal `node src/cli.ts` helpers spawned by sfci."""
+    with _SPAWNED_CLI_LOCK:
+        return sorted(_SPAWNED_CLI_PIDS)
+
+
 def _node_cli_env() -> dict[str, str]:
     """Build env for internal `node src/cli.ts` helpers without tripping strace io_uring."""
     env = dict(os.environ)
     env["UV_USE_IO_URING"] = "0"
     return env
+
+
+def _run_node_cli(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+    """Spawn an internal `node src/cli.ts` helper and record its exact PID for strace verification."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_node_cli_env(),
+    )
+    with _SPAWNED_CLI_LOCK:
+        _SPAWNED_CLI_PIDS.add(str(proc.pid))
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    return proc.returncode, stdout, stderr
 
 
 def hash_polyglot_files(git_root: Path, rel_paths: list[str] | set[str]) -> dict[str, Any]:
@@ -195,9 +225,9 @@ def hash_polyglot_files(git_root: Path, rel_paths: list[str] | set[str]) -> dict
         return {}
     cmd = ["node", str(CLI_SCRIPT), "hash", "--repo", str(git_root.resolve()), *candidates]
     try:
-        out = subprocess.check_output(
-            cmd, text=True, stderr=subprocess.PIPE, timeout=60, env=_node_cli_env()
-        )
+        rc, out, _ = _run_node_cli(cmd, timeout=60)
+        if rc != 0:
+            return {}
         parsed = json.loads(out)
         return parsed if isinstance(parsed, dict) else {}
     except Exception:
@@ -225,9 +255,9 @@ def resolve_sourcemap_via_cli(
             str(ranges_path),
         ]
         try:
-            out = subprocess.check_output(
-                cmd, text=True, stderr=subprocess.PIPE, timeout=60, env=_node_cli_env()
-            )
+            rc, out, _ = _run_node_cli(cmd, timeout=60)
+            if rc != 0:
+                return None
             parsed = json.loads(out)
             return parsed if isinstance(parsed, dict) else None
         except Exception:
@@ -266,11 +296,9 @@ def merge_e2e_via_cli(
             "--out",
             str(out_path),
         ]
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=120, env=_node_cli_env()
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"merge-e2e failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        rc, _, stderr = _run_node_cli(cmd, timeout=120)
+        if rc != 0:
+            raise RuntimeError(f"merge-e2e failed (exit {rc}): {stderr.strip()}")
         return json.loads(out_path.read_text(encoding="utf-8"))
 
 

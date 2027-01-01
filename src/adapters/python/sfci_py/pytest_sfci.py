@@ -32,6 +32,7 @@ import pytest
 from .browser_tracer import (
     POLYGLOT_JS_EXTS,
     BrowserTracer,
+    get_spawned_cli_pids,
     hash_polyglot_files,
     merge_e2e_via_cli,
 )
@@ -242,6 +243,7 @@ def merge_xdist_shards(
     merged_conftest_markers: list[str] = []
     merged_test_fixtures: dict[str, set[str]] = {}
     merged_exempt_addrs: set[tuple[str, int]] = set()
+    merged_cli_pids: set[str] = set()
 
     e2e_active = False
     all_client_requests: list[dict[str, Any]] = []
@@ -300,6 +302,10 @@ def merge_xdist_shards(
                     for pair in sm["exemptDriverAddrs"]:
                         if isinstance(pair, list) and len(pair) == 2:
                             merged_exempt_addrs.add((str(pair[0]), int(pair[1])))
+                if isinstance(sm.get("sfciCliPids"), list):
+                    for cpid in sm["sfciCliPids"]:
+                        if str(cpid).isdigit():
+                            merged_cli_pids.add(str(cpid))
 
     recorded_tests.sort(key=lambda t: str(t.get("id", "")))
 
@@ -405,6 +411,9 @@ def merge_xdist_shards(
         }
         if merged_exempt_addrs:
             marker_payload["exemptDriverAddrs"] = [[h, p] for h, p in sorted(merged_exempt_addrs)]
+        merged_cli_pids.update(get_spawned_cli_pids())
+        if merged_cli_pids:
+            marker_payload["sfciCliPids"] = sorted(merged_cli_pids)
         marker_map_path.write_text(json.dumps(marker_payload), encoding="utf-8")
     safe_write_graph_json(record_path, graph)
     shutil.rmtree(shard_dir, ignore_errors=True)
@@ -1342,6 +1351,9 @@ class SfciPytestPlugin:
                         shard_payload["tokenMeta"] = self._token_meta
                         shard_payload["promotedJsFiles"] = sorted(promoted_js_files)
                         shard_payload["jsFileHashes"] = js_file_hashes
+                        cli_pids = get_spawned_cli_pids()
+                        if cli_pids:
+                            strace_markers["sfciCliPids"] = cli_pids
 
                     _write_worker_shard(
                         shard_dir,
@@ -1455,6 +1467,9 @@ class SfciPytestPlugin:
                         exempt = sorted(self.browser_tracer.get_exempt_driver_addrs())
                         if exempt:
                             strace_markers["exemptDriverAddrs"] = [[h, p] for h, p in exempt]
+                    cli_pids = get_spawned_cli_pids()
+                    if cli_pids:
+                        strace_markers["sfciCliPids"] = cli_pids
                 marker_map_path = os.environ.get("SFCI_STRACE_MARKER_MAP")
                 if marker_map_path:
                     Path(marker_map_path).write_text(

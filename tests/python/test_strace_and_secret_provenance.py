@@ -801,3 +801,93 @@ class TestScrubTrackedParam:
         items_new = [{"id": raw_new}, {"id": "t.py::test_plain"}]
         plugin._keep_only(config, items_new, {_scrubbed_id_map([raw_new])[raw_new]})
         assert items_new == [{"id": raw_new}]
+
+
+class TestSfciCliIoUringExemption:
+    """Round 2 Finding 3: io_uring_setup exemption is bound to harness-spawned cli.ts PIDs outside test scopes."""
+
+    def test_spoofed_argv_and_in_scope_cli_stay_tainted(self, tmp_path: Path) -> None:
+        from sfci_py.runner import CLI_SCRIPT
+
+        cli_str = str(CLI_SCRIPT.resolve())
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "secret.txt").write_text("data", encoding="utf-8")
+
+        # 1) User binary ./uring_reader passing CLI_SCRIPT in argv inside test scope -> MUST taint & set io_uring_flag
+        log_spoof_bin = "\n".join(
+            [
+                '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                "100 clone3({flags=0}, 88) = 200",
+                f'200 execve("./uring_reader", ["./uring_reader", "{cli_str}", "hash"], 0x0) = 0',
+                "200 io_uring_setup(256, 0x0) = 4",
+                '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+            ]
+        )
+        obs1: set[str] = set()
+        uring1 = [False]
+        res1 = parse_strace_per_scope(
+            log_spoof_bin, repo, repo, observed_repo_paths=obs1, io_uring_flag=uring1, sfci_cli_pids={"200"}
+        )
+        assert res1["test:0"]["unskippable"] is True
+        assert uring1[0] is True
+
+        # 2) node -e '...' <CLI_SCRIPT> inside test scope -> MUST taint & set io_uring_flag
+        log_spoof_node = "\n".join(
+            [
+                '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                "100 clone3({flags=0}, 88) = 201",
+                f'201 execve("/usr/bin/node", ["node", "-e", "process.exit(0)", "{cli_str}"], 0x0) = 0',
+                "201 io_uring_setup(256, 0x0) = 4",
+                '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+            ]
+        )
+        obs2: set[str] = set()
+        uring2 = [False]
+        res2 = parse_strace_per_scope(
+            log_spoof_node, repo, repo, observed_repo_paths=obs2, io_uring_flag=uring2, sfci_cli_pids={"201"}
+        )
+        assert res2["test:0"]["unskippable"] is True
+        assert uring2[0] is True
+
+        # 3) Even exact `node <CLI_SCRIPT> hash` spawned INSIDE a test scope MUST taint!
+        log_in_scope = "\n".join(
+            [
+                '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                "100 clone3({flags=0}, 88) = 202",
+                f'202 execve("/usr/bin/node", ["node", "{cli_str}", "hash", "--repo", "{repo}"], 0x0) = 0',
+                "202 io_uring_setup(256, 0x0) = 4",
+                '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+            ]
+        )
+        obs3: set[str] = set()
+        uring3 = [False]
+        res3 = parse_strace_per_scope(
+            log_in_scope, repo, repo, observed_repo_paths=obs3, io_uring_flag=uring3, sfci_cli_pids={"202"}
+        )
+        assert res3["test:0"]["unskippable"] is True
+        assert uring3[0] is True
+
+        # 4) Unregistered PID running `node <CLI_SCRIPT> hash` outside test scopes MUST still set io_uring_flag!
+        log_unreg = "\n".join(
+            [
+                '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                "100 clone3({flags=0}, 88) = 203",
+                f'203 execve("/usr/bin/node", ["node", "{cli_str}", "hash", "--repo", "{repo}"], 0x0) = 0',
+                "203 io_uring_setup(256, 0x0) = 4",
+            ]
+        )
+        obs4: set[str] = set()
+        uring4 = [False]
+        parse_strace_per_scope(log_unreg, repo, repo, observed_repo_paths=obs4, io_uring_flag=uring4)
+        assert uring4[0] is True
+
+        # 5) Genuine harness-spawned `node <CLI_SCRIPT> hash` registered in sfci_cli_pids outside scopes stays clean!
+        obs5: set[str] = set()
+        uring5 = [False]
+        res5 = parse_strace_per_scope(
+            log_unreg, repo, repo, observed_repo_paths=obs5, io_uring_flag=uring5, sfci_cli_pids={"203"}
+        )
+        assert res5["test:0"]["unskippable"] is False
+        assert uring5[0] is False

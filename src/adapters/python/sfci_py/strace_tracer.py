@@ -745,10 +745,32 @@ def _is_exec_success(syscall: str, ret_str: str) -> bool:
     return syscall in _EXEC_SYSCALLS and ret_str.startswith("0")
 
 
+_SFCI_CLI_SUBCOMMANDS = frozenset({"hash", "merge-e2e", "resolve-sourcemap"})
+
+
+def _is_sfci_cli_exec(args_str: str, cli_script_str: str) -> bool:
+    """True only for exact `execve(<node>, [..., <CLI_SCRIPT>, <subcommand>, ...], ...)`."""
+    bracket_start = args_str.find("[")
+    if bracket_start < 0:
+        return False
+    exe_paths = _quoted_paths(args_str[:bracket_start])
+    if not exe_paths or os.path.basename(exe_paths[0]) != "node":
+        return False
+    bracket_end = args_str.find("]", bracket_start)
+    if bracket_end < 0:
+        return False
+    argv = _quoted_paths(args_str[bracket_start : bracket_end + 1])
+    return len(argv) >= 3 and argv[1] == cli_script_str and argv[2] in _SFCI_CLI_SUBCOMMANDS
+
+
 class _ProcessTree:
     """Process/thread relationships collected from the whole log before any IO is attributed."""
 
-    def __init__(self, lines: list[tuple[str, str, str, str]]):
+    def __init__(
+        self,
+        lines: list[tuple[str, str, str, str]],
+        expected_cli_pids: set[str] | None = None,
+    ):
         self.parent_of: dict[str, tuple[str, bool]] = {}
         self.reused_pids: set[str] = set()
         self._spawn_index: dict[str, int] = {}
@@ -763,6 +785,7 @@ class _ProcessTree:
         self._exec_index: dict[str, int] = {}
         self.pw_driver_pids: set[str] = set()
         cli_script_str = str(CLI_SCRIPT.resolve())
+        allowed_cli_pids = expected_cli_pids or set()
         cli_candidate_pids: set[str] = set()
         marker_tgids: set[str] = set()
         all_tgids: dict[str, None] = {}
@@ -777,7 +800,7 @@ class _ProcessTree:
                     and '"run-driver"' in args_str
                 ):
                     self.pw_driver_pids.add(tgid)
-                elif cli_script_str in _quoted_paths(args_str):
+                elif tgid in allowed_cli_pids and _is_sfci_cli_exec(args_str, cli_script_str):
                     cli_candidate_pids.add(tgid)
             elif syscall in _STAT_SYSCALLS and _PUSH_MARKER_PREFIX in args_str:
                 marker_tgids.add(tgid)
@@ -787,7 +810,9 @@ class _ProcessTree:
         self.harness = {t for t in marker_tgids if not marker_tgids.intersection(self._ancestors(t))}
         self.harness.update(list(all_tgids)[:1])
         self.sfci_cli_pids: set[str] = {
-            t for t in cli_candidate_pids if self.parent_tgid(t) in self.harness
+            t
+            for t in cli_candidate_pids
+            if t not in self.reused_pids and self.parent_tgid(t) in self.harness
         }
         self.orphans = {t for t in all_tgids if t not in self.parent_of and t not in self.harness}
         self._exec_traced: dict[str, bool] = {}
@@ -1229,6 +1254,7 @@ def parse_strace_per_scope(
     exempt_driver_addrs: set[tuple] | None = None,
     defer_loopback_sockets: bool = False,
     trace_collector_dir: Path | None = None,
+    sfci_cli_pids: set[str] | None = None,
 ) -> dict[str, dict]:
     """Parse a scope-marker-delimited strace log into per-scope IO summaries.
 
@@ -1247,7 +1273,7 @@ def parse_strace_per_scope(
     links: dict[str, set[str]] = {}
 
     lines = _reassemble_strace_lines(log_text)
-    tree = _ProcessTree(lines)
+    tree = _ProcessTree(lines, expected_cli_pids=sfci_cli_pids)
     verified_pids: set[str] = verified_server_pids or set()
     complete_pids: set[str] = complete_server_pids or set()
     children = _LongLivedChildren(tree, complete_server_pids=complete_pids)
@@ -1342,7 +1368,7 @@ def parse_strace_per_scope(
         if observed_repo_paths is not None:
             is_exempt_iouring = syscall == "io_uring_setup" and (
                 (bool(sock_state["exempt_driver_addrs"]) and tgid in tree.pw_driver_pids)
-                or tgid in tree.sfci_cli_pids
+                or (not scopes and tgid in tree.sfci_cli_pids)
             )
             if not is_exempt_iouring and files.record_observed_repo_paths(
                 syscall,
@@ -1364,11 +1390,12 @@ def parse_strace_per_scope(
             is_verified_complete = tgid in complete_pids
             # Before the cwd update, so a relative chdir resolves against the old directory
             if scopes:
-                is_exempt_iouring = syscall == "io_uring_setup" and (
-                    (bool(sock_state["exempt_driver_addrs"]) and tgid in tree.pw_driver_pids)
-                    or tgid in tree.sfci_cli_pids
+                is_exempt_pw_driver_iouring = (
+                    syscall == "io_uring_setup"
+                    and bool(sock_state["exempt_driver_addrs"])
+                    and tgid in tree.pw_driver_pids
                 )
-                if not is_exempt_iouring:
+                if not is_exempt_pw_driver_iouring:
                     files.record_child(
                         syscall,
                         args_str,
@@ -1626,6 +1653,9 @@ def merge_strace_into_graph(
         if eff_collector_dir is not None and eff_nonce
         else set()
     )
+    sfci_cli_pids = {
+        str(p) for p in (marker_meta.get("sfciCliPids") or ()) if str(p).isdigit()
+    }
     observed_repo_paths: set[str] = set()
     io_uring_flag = [False]
     per_scope = parse_strace_per_scope(
@@ -1640,6 +1670,7 @@ def merge_strace_into_graph(
         exempt_driver_addrs=eff_exempt_addrs or None,
         defer_loopback_sockets=defer_loopback_sockets,
         trace_collector_dir=eff_collector_dir,
+        sfci_cli_pids=sfci_cli_pids or None,
     )
     if defer_loopback_sockets:
         all_deferred: list[tuple[str, str, int]] = []

@@ -14,12 +14,14 @@ import {
   UNMAPPED_SYMBOL,
   VlqSourceMapResolver,
 } from "../e2e/sourcemap-resolver.ts";
+import { isRecord } from "../shared/node-io-hooks.ts";
 import { JsonGraphStore } from "../store/json-store.ts";
 import { OxcAstHasher } from "./oxc-hasher.ts";
 import {
   buildPreloadNodeOptions,
   type CdpOwner,
   canonicalPlaywrightTestId,
+  flattenV8ExecutedRanges,
   injectRemoteDebuggingArgs,
   isLoopbackHost,
   PlaywrightBrowserTracer,
@@ -1092,6 +1094,84 @@ describe("resolveBrowserScriptCoverage through SourceMapResolverPort", () => {
       });
       assert.equal(fake.calls.length, 1);
       assert.deepEqual(fakeRes.modules, ["src/App.tsx"]);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("subtracts count=0 V8 ranges from enclosing count>0 script/wrapper ranges so neverCalledFn is never attributed (Group 2.1)", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-zero-range-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist"), { recursive: true });
+      const origSrc = [
+        "export function usedFn(): string { return 'used'; }",
+        "export function neverCalledFn(): string { return 'never'; }",
+        "export const neverArrow = (): string => { return 'arrow'; };",
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/spa.ts"), origSrc);
+      const bundleCode =
+        "(() => { function usedFn(){return 'used'} function neverCalledFn(){return 'never'} const neverArrow = () => {return 'arrow'}; usedFn(); })();\n";
+      const usedStart = bundleCode.indexOf("function usedFn");
+      const usedEnd = bundleCode.indexOf(" function neverCalledFn");
+      const neverStart = bundleCode.indexOf("function neverCalledFn");
+      const neverEnd = bundleCode.indexOf(" const neverArrow");
+      const arrowStart = bundleCode.indexOf("() => {return 'arrow'}");
+      const arrowEnd = arrowStart + "() => {return 'arrow'}".length;
+
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["../src/spa.ts"],
+        names: ["usedFn", "neverCalledFn", "neverArrow"],
+        mappings: buildVlqMappings([
+          [
+            { genCol: usedStart, src: 0, origLine: 0, origCol: 0 },
+            { genCol: bundleCode.indexOf("return 'used'"), src: 0, origLine: 0, origCol: 35 },
+            { genCol: neverStart, src: 0, origLine: 1, origCol: 0 },
+            { genCol: bundleCode.indexOf("return 'never'"), src: 0, origLine: 1, origCol: 42 },
+            { genCol: bundleCode.indexOf("const neverArrow"), src: 0, origLine: 2, origCol: 0 },
+            { genCol: arrowStart, src: 0, origLine: 2, origCol: 26 },
+          ],
+        ]),
+      });
+
+      const rawV8 = [
+        { functionName: "", ranges: [{ startOffset: 0, endOffset: bundleCode.length, count: 1 }] },
+        {
+          functionName: "usedFn",
+          ranges: [{ startOffset: usedStart, endOffset: usedEnd, count: 1 }],
+        },
+        {
+          functionName: "neverCalledFn",
+          ranges: [{ startOffset: neverStart, endOffset: neverEnd, count: 0 }],
+        },
+        {
+          functionName: "neverArrow",
+          ranges: [{ startOffset: arrowStart, endOffset: arrowEnd, count: 0 }],
+        },
+      ];
+      const flattened = flattenV8ExecutedRanges(rawV8);
+      for (const fn of flattened) {
+        assert.notEqual(fn.functionName, "neverCalledFn");
+        assert.notEqual(fn.functionName, "neverArrow");
+      }
+
+      const hasher = new OxcAstHasher(dir);
+      const vlqResolver = new VlqSourceMapResolver(dir, { hasher });
+      const res = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: { "http://127.0.0.1:4173/dist/spa.js": rawV8 },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/dist/spa.js": { code: bundleCode, sourceMapText: mapText },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(res.missingSourcemap, false);
+      assert.deepEqual(res.modules, ["src/spa.ts"]);
+      assert.deepEqual(res.functions, ["src/spa.ts::usedFn"]);
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
@@ -2880,6 +2960,16 @@ test("plain sibling spec", async () => {
         "const keys = Object.keys(process.env);\nmodule.exports = { envCount: keys.length };\n",
       );
 
+      // Tracked source HTML templates corresponding to the built dist/*.html outputs
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "index.html"),
+        '<!doctype html><body><div id="out"></div><script type="module" src="/src/stock.ts"></script></body>\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "cart.html"),
+        '<!doctype html><body><div id="out"></div><script type="module" src="/src/cart.ts"></script></body>\n',
+      );
+
       // Two independent frontend modules + a Web Worker module
       const stockSrc = "export function renderStock(): string { return 'STOCK:42'; }\n";
       const cartSrc = "export function renderCart(): string { return 'CART:7'; }\n";
@@ -3209,6 +3299,877 @@ test("service worker", async ({ page }) => {
       assert.equal(stockSel.outputs["run-all"], "false");
       assert.equal(stockSel.outputs["selected-tests"], "2");
       assert.equal(stockSel.outputs["skipped-tests"], "6");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Group 1 Escapes 1 & 2 (masked with decoy.spec.ts): catches esbuild minified inlined constant under BOTH metafile and sourcemap+tsconfig-alias", async () => {
+    assert.ok(installedPwNodeModules);
+    const esbuildBin = NodePath.join(REPO_ROOT, "node_modules/.bin/esbuild");
+    const pwBin = NodePath.join(installedPwNodeModules, ".bin/playwright");
+    assert.ok(
+      NodeFS.existsSync(esbuildBin),
+      "expected esbuild binary in REPO_ROOT/node_modules/.bin",
+    );
+
+    for (const mode of ["metafile", "sourcemap"] as const) {
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), `sfci-g1-esb-${mode}-`));
+      try {
+        initGitRepo(dir);
+        NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+        NodeFS.mkdirSync(NodePath.join(dir, "web/src"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(dir, "dist"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(dir, "server"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+
+        NodeFS.writeFileSync(
+          NodePath.join(dir, ".gitignore"),
+          "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "package.json"),
+          JSON.stringify({ name: `esb-${mode}-app`, type: "module" }),
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "tsconfig.base.json"),
+          JSON.stringify({
+            compilerOptions: {
+              baseUrl: ".",
+              paths: { "@rates/*": ["./web/src/*"] },
+            },
+          }),
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "tsconfig.json"),
+          JSON.stringify({ extends: "./tsconfig.base.json" }),
+        );
+        NodeFS.writeFileSync(NodePath.join(dir, "web/src/rates.ts"), "export const RATE = 3;\n");
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "web/src/alpha.ts"),
+          `import { RATE } from ${mode === "sourcemap" ? '"@rates/rates"' : '"./rates"'};
+export function renderAlpha(): string { return "TOTAL:" + String(RATE * 10); }
+const el = document.getElementById("out");
+if (el) el.textContent = renderAlpha();
+`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "web/src/beta.ts"),
+          `export function renderBeta(): string { return "BETA:OK"; }
+const el = document.getElementById("out");
+if (el) el.textContent = renderBeta();
+`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "web/alpha.html"),
+          '<!doctype html><body><div id="out"></div><script src="/dist/alpha.js"></script></body>\n',
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "web/beta.html"),
+          '<!doctype html><body><div id="out"></div><script src="/dist/beta.js"></script></body>\n',
+        );
+
+        const buildBundles = (): void => {
+          const commonArgs = [
+            "web/src/alpha.ts",
+            "web/src/beta.ts",
+            "--bundle",
+            "--minify",
+            "--outdir=dist",
+          ];
+          if (mode === "metafile") {
+            execFileSync(esbuildBin, [...commonArgs, "--metafile=dist/metafile.json"], {
+              cwd: dir,
+            });
+          } else {
+            execFileSync(esbuildBin, [...commonArgs, "--sourcemap"], { cwd: dir });
+          }
+        };
+        buildBundles();
+
+        // Confirm the inlined constant really IS absent from outputs[chunk].inputs / .js.map sources[]!
+        if (mode === "metafile") {
+          const meta: unknown = JSON.parse(
+            NodeFS.readFileSync(NodePath.join(dir, "dist/metafile.json"), "utf-8"),
+          );
+          assert.ok(isRecord(meta) && isRecord(meta["outputs"]));
+          const outAlpha = meta["outputs"]["dist/alpha.js"];
+          assert.ok(isRecord(outAlpha) && isRecord(outAlpha["inputs"]));
+          assert.equal(
+            Object.hasOwn(outAlpha["inputs"], "web/src/rates.ts"),
+            false,
+            "fixture must omit 100%-inlined web/src/rates.ts from outputs['dist/alpha.js'].inputs",
+          );
+        } else {
+          const smap: unknown = JSON.parse(
+            NodeFS.readFileSync(NodePath.join(dir, "dist/alpha.js.map"), "utf-8"),
+          );
+          assert.ok(isRecord(smap) && Array.isArray(smap["sources"]));
+          assert.equal(
+            smap["sources"].some((s) => typeof s === "string" && s.includes("rates.ts")),
+            false,
+            "fixture must omit 100%-inlined web/src/rates.ts from dist/alpha.js.map sources[]",
+          );
+        }
+
+        const probeSrv = NodeHttp.createServer();
+        await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+        const addr = probeSrv.address();
+        assert.ok(addr && typeof addr === "object");
+        const port = addr.port;
+        await new Promise<void>((r) => probeSrv.close(() => r()));
+
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "server/app.mjs"),
+          `import http from "http";
+import fs from "fs";
+import path from "path";
+const ROOT = process.cwd();
+http.createServer((req, res) => {
+  const u = (req.url || "/").split("?")[0];
+  if (u === "/health") { res.writeHead(200); res.end("ok"); return; }
+  const target = u === "/alpha" ? "web/alpha.html" : u === "/beta" ? "web/beta.html" : u.slice(1);
+  fs.readFile(path.join(ROOT, target), (err, buf) => {
+    if (err) { res.writeHead(404); res.end("nf"); return; }
+    const ct = target.endsWith(".html") ? "text/html" : "application/javascript";
+    res.writeHead(200, { "Content-Type": ct });
+    res.end(buf);
+  });
+}).listen(${port}, "127.0.0.1");
+`,
+        );
+
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "playwright.config.mjs"),
+          `export default {
+  testDir: "./e2e",
+  workers: 2,
+  webServer: {
+    command: "node server/app.mjs",
+    url: "http://127.0.0.1:${port}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+        );
+
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "e2e/alpha.spec.ts"),
+          `import { test, expect } from "@playwright/test";
+test("alpha shows inlined rate total", async ({ page }) => {
+  await page.goto("/alpha");
+  await expect(page.locator("#out")).toHaveText("TOTAL:30");
+});
+`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "e2e/beta.spec.ts"),
+          `import { test, expect } from "@playwright/test";
+test("beta page stays unrelated", async ({ page }) => {
+  await page.goto("/beta");
+  await expect(page.locator("#out")).toHaveText("BETA:OK");
+});
+`,
+        );
+        // Decoy spec imports web/src/rates.ts so selector CANNOT mask a missing edge via unrecognized-file run-all!
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "e2e/decoy.spec.ts"),
+          `import { test, expect } from "@playwright/test";
+import { RATE } from "../web/src/rates";
+test("decoy reads rate directly without failing on change", async () => {
+  expect(typeof RATE).toBe("number");
+});
+`,
+        );
+
+        commitAll(dir, `init esbuild ${mode} masked fixture`);
+
+        const rec = runAction(dir, {
+          SFCI_INPUT_MODE: "record",
+          SFCI_INPUT_LANGUAGE: "playwright",
+          GITHUB_EVENT_NAME: "push",
+          GITHUB_REF: "refs/heads/main",
+        });
+        assert.equal(rec.status, 0, `${mode} record failed:\n${rec.stdout}\n${rec.stderr}`);
+
+        const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+        assert.ok(graph);
+        const byId = new Map(graph.tests.map((t) => [t.id, t]));
+        const alphaT = byId.get("e2e/alpha.spec.ts::alpha shows inlined rate total");
+        const betaT = byId.get("e2e/beta.spec.ts::beta page stays unrelated");
+        assert.ok(alphaT && betaT);
+        assert.equal(
+          alphaT.unskippable,
+          false,
+          `${mode} alpha unskippable: ${alphaT.unskippableReason}`,
+        );
+        assert.ok(
+          alphaT.modules.includes("web/src/rates.ts"),
+          `${mode}: expected web/src/rates.ts in alpha modules, got ${JSON.stringify(alphaT.modules)}`,
+        );
+
+        // Mutate inlined constant and rebuild
+        NodeFS.writeFileSync(NodePath.join(dir, "web/src/rates.ts"), "export const RATE = 4;\n");
+        buildBundles();
+
+        // Ground truth: plain Playwright MUST fail alpha.spec.ts
+        const plainPw = spawnSync(pwBin, ["test", "e2e/alpha.spec.ts"], {
+          cwd: dir,
+          encoding: "utf-8",
+        });
+        assert.notEqual(plainPw.status, 0, `${mode}: plain Playwright must fail alpha.spec.ts`);
+
+        // Shipping path: sfci select MUST select alpha.spec.ts (exit non-zero, run-all=false) and skip beta.spec.ts!
+        const sel = runAction(dir, {
+          SFCI_INPUT_MODE: "select",
+          SFCI_INPUT_LANGUAGE: "playwright",
+          GITHUB_EVENT_NAME: "pull_request",
+        });
+        assert.notEqual(
+          sel.status,
+          0,
+          `${mode}: sfci select escaped! Expected alpha.spec.ts failure!\nSTDOUT:\n${sel.stdout}\nSUMMARY:\n${sel.summary}`,
+        );
+        assert.equal(sel.outputs["run-all"], "false");
+        assert.equal(
+          sel.outputs["selected-tests"],
+          "2",
+          `${mode}: expected alpha + decoy selected`,
+        );
+        assert.equal(sel.outputs["skipped-tests"], "1", `${mode}: expected beta skipped`);
+      } finally {
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("Group 1 Escapes 3 & 4 + Group 2.4 (masked with decoy.spec.ts): catches Vite-built CSS & HTML under fs.readFile callback server (zero background-worker) and fails open on unmapped built HTML", async () => {
+    assert.ok(installedPwNodeModules);
+    const viteBin = NodePath.join(REPO_ROOT, "node_modules/.bin/vite");
+    const pwBin = NodePath.join(installedPwNodeModules, ".bin/playwright");
+    assert.ok(NodeFS.existsSync(viteBin), "expected vite binary in REPO_ROOT/node_modules/.bin");
+
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-g1-vite-css-html-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "web/src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "server"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "vite-css-html-app", type: "module" }),
+      );
+      // Note: build.manifest intentionally FALSE to prove manifest-less source mapping works too!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vite.config.mjs"),
+        `import { resolve } from "node:path";
+export default {
+  root: "web",
+  build: {
+    outDir: "../dist",
+    emptyOutDir: true,
+    sourcemap: true,
+    rollupOptions: {
+      input: {
+        alpha: resolve("web/alpha.html"),
+        beta: resolve("web/beta.html"),
+      },
+    },
+  },
+};
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/alpha.html"),
+        '<!doctype html><html><head><link rel="stylesheet" href="/src/linked.css"></head><body><h1 id="title">ALPHA-V1</h1><div id="out"></div><script type="module" src="/src/alpha.ts"></script></body></html>\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/linked.css"),
+        "#title { letter-spacing: 1px; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/beta.html"),
+        '<!doctype html><html><head></head><body><h1 id="title">BETA-V1</h1><div id="out"></div><script type="module" src="/src/beta.ts"></script></body></html>\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/tokens.css"),
+        ":root { --alpha-fg: rgb(255, 0, 0); }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/alpha.css"),
+        '@import "./tokens.css";\n#out { color: var(--alpha-fg); }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/alpha.ts"),
+        'import "./alpha.css";\nexport function initAlpha() { const el = document.getElementById("out"); if (el) el.textContent = "A-READY"; }\ninitAlpha();\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/beta.css"),
+        "#out { color: rgb(0, 128, 0); }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/beta.ts"),
+        'import "./beta.css";\nexport function initBeta() { const el = document.getElementById("out"); if (el) el.textContent = "B-READY"; }\ninitBeta();\n',
+      );
+
+      const runViteBuild = (): void => {
+        execFileSync(viteBin, ["build"], { cwd: dir, stdio: "pipe" });
+        // Also drop an unmapped built HTML with NO tracked source HTML to prove fail-open!
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "dist/orphan.html"),
+          '<!doctype html><body><div id="orphan">ORPHAN</div></body>\n',
+        );
+      };
+      runViteBuild();
+
+      const probeSrv = NodeHttp.createServer();
+      await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+      const addr = probeSrv.address();
+      assert.ok(addr && typeof addr === "object");
+      const port = addr.port;
+      await new Promise<void>((r) => probeSrv.close(() => r()));
+
+      // fs.readFile callback server (Group 2.4!) using plain "http", "fs", "path"
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/app.mjs"),
+        `import http from "http";
+import fs from "fs";
+import path from "path";
+const DIST_DIR = path.join(process.cwd(), "dist");
+const MIME = { ".html": "text/html", ".js": "application/javascript", ".css": "text/css", ".map": "application/json" };
+http.createServer((req, res) => {
+  const u = (req.url || "/").split("?")[0];
+  if (u === "/health") { res.writeHead(200); res.end("ok"); return; }
+  const full = path.join(DIST_DIR, u.replace(/^\\/+/, ""));
+  fs.readFile(full, (err, buf) => {
+    if (err) { res.writeHead(404); res.end("nf"); return; }
+    res.writeHead(200, { "Content-Type": MIME[path.extname(full)] || "application/octet-stream" });
+    res.end(buf);
+  });
+}).listen(${port}, "127.0.0.1");
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 2,
+  webServer: {
+    command: "node server/app.mjs",
+    url: "http://127.0.0.1:${port}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/alpha.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("alpha verifies built HTML and CSS color", async ({ page }) => {
+  await page.goto("/alpha.html");
+  await expect(page.locator("#title")).toHaveText("ALPHA-V1");
+  await expect(page.locator("#out")).toHaveText("A-READY");
+  const color = await page.locator("#out").evaluate((el) => getComputedStyle(el).color);
+  expect(color).toBe("rgb(255, 0, 0)");
+});
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/beta.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("beta page stays independent", async ({ page }) => {
+  await page.goto("/beta.html");
+  await expect(page.locator("#title")).toHaveText("BETA-V1");
+  await expect(page.locator("#out")).toHaveText("B-READY");
+});
+`,
+      );
+      // Decoy spec reads web/alpha.html, web/src/alpha.css, and web/src/tokens.css so selector
+      // cannot mask a missing edge on alpha.spec.ts via unrecognized-file run-all!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/decoy.spec.ts"),
+        `import fs from "node:fs";
+import path from "node:path";
+import { test, expect } from "@playwright/test";
+test("decoy touches alpha HTML and CSS without asserting values", async () => {
+  expect(fs.readFileSync(path.join(process.cwd(), "web/alpha.html"), "utf-8").length).toBeGreaterThan(0);
+  expect(fs.readFileSync(path.join(process.cwd(), "web/src/alpha.css"), "utf-8").length).toBeGreaterThan(0);
+  expect(fs.readFileSync(path.join(process.cwd(), "web/src/tokens.css"), "utf-8").length).toBeGreaterThan(0);
+});
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/orphan.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("orphan built HTML with no tracked source fails open", async ({ page }) => {
+  await page.goto("/orphan.html");
+  await expect(page.locator("#orphan")).toHaveText("ORPHAN");
+});
+`,
+      );
+
+      commitAll(dir, "init vite built css+html callback-server fixture");
+
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `vite record failed:\n${rec.stdout}\n${rec.stderr}`);
+
+      const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      assert.ok(graph);
+      const byId = new Map(graph.tests.map((t) => [t.id, t]));
+      const alphaT = byId.get("e2e/alpha.spec.ts::alpha verifies built HTML and CSS color");
+      const betaT = byId.get("e2e/beta.spec.ts::beta page stays independent");
+      const orphanT = byId.get(
+        "e2e/orphan.spec.ts::orphan built HTML with no tracked source fails open",
+      );
+      assert.ok(alphaT && betaT && orphanT);
+
+      // Group 2.4: fs.readFile callback server with Vite build must NOT mark alpha/beta background-worker!
+      assert.equal(alphaT.unskippable, false, `alpha unskippable: ${alphaT.unskippableReason}`);
+      assert.equal(betaT.unskippable, false, `beta unskippable: ${betaT.unskippableReason}`);
+      assert.ok(
+        alphaT.assets.includes("web/alpha.html"),
+        `expected web/alpha.html in ${JSON.stringify(alphaT.assets)}`,
+      );
+      assert.ok(
+        alphaT.assets.includes("web/src/alpha.css"),
+        `expected web/src/alpha.css in ${JSON.stringify(alphaT.assets)}`,
+      );
+      assert.ok(
+        alphaT.assets.includes("web/src/linked.css"),
+        `expected web/src/linked.css in ${JSON.stringify(alphaT.assets)}`,
+      );
+      assert.ok(
+        alphaT.assets.includes("web/src/tokens.css"),
+        `expected web/src/tokens.css in ${JSON.stringify(alphaT.assets)}`,
+      );
+      assert.ok(!betaT.assets.includes("web/alpha.html"));
+      assert.ok(!betaT.assets.includes("web/src/alpha.css"));
+      assert.ok(!betaT.assets.includes("web/src/linked.css"));
+
+      // Unmapped gitignored dist/orphan.html MUST fail open (missing-sourcemap)
+      assert.equal(orphanT.unskippable, true);
+      assert.equal(orphanT.unskippableReason, "missing-sourcemap");
+
+      // Escape 3: Edit web/src/alpha.css and rebuild -> plain Playwright fails, sfci select fails with run-all=false & beta skipped!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/alpha.css"),
+        '@import "./tokens.css";\n#out { color: rgb(0, 0, 255); }\n',
+      );
+      runViteBuild();
+      const plainCss = spawnSync(pwBin, ["test", "e2e/alpha.spec.ts"], {
+        cwd: dir,
+        encoding: "utf-8",
+      });
+      assert.notEqual(plainCss.status, 0, "plain Playwright must fail on alpha.css color change");
+      const cssSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.notEqual(
+        cssSel.status,
+        0,
+        `Vite CSS edit escaped!\nSTDOUT:\n${cssSel.stdout}\nSUMMARY:\n${cssSel.summary}`,
+      );
+      assert.equal(cssSel.outputs["run-all"], "false");
+      assert.equal(
+        cssSel.outputs["skipped-tests"],
+        "1",
+        "beta.spec.ts must stay skipped on alpha.css edit",
+      );
+
+      // Escape 4: Restore alpha.css, edit web/alpha.html and rebuild -> plain Playwright fails, sfci select fails with run-all=false & beta skipped!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/alpha.css"),
+        '@import "./tokens.css";\n#out { color: var(--alpha-fg); }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/alpha.html"),
+        '<!doctype html><html><head><link rel="stylesheet" href="/src/linked.css"></head><body><h1 id="title">ALPHA-BROKEN</h1><div id="out"></div><script type="module" src="/src/alpha.ts"></script></body></html>\n',
+      );
+      runViteBuild();
+      const plainHtml = spawnSync(pwBin, ["test", "e2e/alpha.spec.ts"], {
+        cwd: dir,
+        encoding: "utf-8",
+      });
+      assert.notEqual(plainHtml.status, 0, "plain Playwright must fail on alpha.html title change");
+      const htmlSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.notEqual(
+        htmlSel.status,
+        0,
+        `Vite HTML edit escaped!\nSTDOUT:\n${htmlSel.stdout}\nSUMMARY:\n${htmlSel.summary}`,
+      );
+      assert.equal(htmlSel.outputs["run-all"], "false");
+      assert.equal(
+        htmlSel.outputs["skipped-tests"],
+        "1",
+        "beta.spec.ts must stay skipped on alpha.html edit",
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Group 2.1, 2.2 & 2.3: skips unexecuted bundled functions, avoids static-server mutator smearing, and isolates webServer readiness URL (>= 60% skip)", async () => {
+    assert.ok(installedPwNodeModules);
+    const esbuildBin = NodePath.join(REPO_ROOT, "node_modules/.bin/esbuild");
+    assert.ok(NodeFS.existsSync(esbuildBin));
+
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-g2-precision-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "web/src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "public"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "server"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "g2-precision-app", type: "module" }),
+      );
+
+      // Bundled SPA with usedFn() and neverCalledFn()
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/spa.ts"),
+        `export function usedFn(): string { return "USED:1"; }
+export function neverCalledFn(): string { return "NEVER:1"; }
+(window as Record<string, unknown>).__keep = neverCalledFn;
+const el = document.getElementById("out");
+if (el) el.textContent = usedFn();
+`,
+      );
+      const buildSpa = (): void => {
+        execFileSync(
+          esbuildBin,
+          ["web/src/spa.ts", "--bundle", "--sourcemap", "--outfile=dist/spa.js"],
+          { cwd: dir },
+        );
+      };
+      buildSpa();
+
+      for (const n of [1, 2, 3, 4]) {
+        const extraScript = n === 1 ? '<script src="/dist/spa.js"></script>' : "";
+        NodeFS.writeFileSync(
+          NodePath.join(dir, `public/p${n}.html`),
+          `<!doctype html><body><div id="p">P${n}</div><div id="out"></div>${extraScript}</body>\n`,
+        );
+      }
+
+      const probeSrv = NodeHttp.createServer();
+      await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+      const addr = probeSrv.address();
+      assert.ok(addr && typeof addr === "object");
+      const port = addr.port;
+      await new Promise<void>((r) => probeSrv.close(() => r()));
+
+      // Plain node:http static server reading top-level const STATIC_DIR via non-"node:" imports
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/app.mjs"),
+        `import http from "http";
+import fs from "fs";
+import path from "path";
+const STATIC_DIR = path.join(process.cwd(), "public");
+const DIST_DIR = path.join(process.cwd(), "dist");
+http.createServer((req, res) => {
+  const u = (req.url || "/").split("?")[0];
+  const full = u.startsWith("/dist/")
+    ? path.join(DIST_DIR, u.slice("/dist/".length))
+    : path.join(STATIC_DIR, u.replace(/^\\/+/, "") || "p1.html");
+  fs.readFile(full, (err, buf) => {
+    if (err) { res.writeHead(404); res.end("nf"); return; }
+    res.writeHead(200, { "Content-Type": full.endsWith(".js") ? "application/javascript" : "text/html" });
+    res.end(buf);
+  });
+}).listen(${port}, "127.0.0.1");
+`,
+      );
+
+      // Point webServer.url DIRECTLY at /p1.html (Group 2.3 readiness probe test!)
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 2,
+  webServer: {
+    command: "node server/app.mjs",
+    url: "http://127.0.0.1:${port}/p1.html",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+
+      for (const n of [1, 2, 3, 4]) {
+        const extraAssert =
+          n === 1 ? '  await expect(page.locator("#out")).toHaveText("USED:1");\n' : "";
+        NodeFS.writeFileSync(
+          NodePath.join(dir, `e2e/p${n}.spec.ts`),
+          `import { test, expect } from "@playwright/test";
+test("page ${n}", async ({ page }) => {
+  await page.goto("/p${n}.html");
+  await expect(page.locator("#p")).toHaveText("P${n}");
+${extraAssert}});
+`,
+        );
+      }
+
+      commitAll(dir, "init precision suite");
+
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `precision record failed:\n${rec.stdout}\n${rec.stderr}`);
+
+      const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      assert.ok(graph);
+      const byId = new Map(graph.tests.map((t) => [t.id, t]));
+      const t1 = byId.get("e2e/p1.spec.ts::page 1");
+      const t2 = byId.get("e2e/p2.spec.ts::page 2");
+      const t3 = byId.get("e2e/p3.spec.ts::page 3");
+      const t4 = byId.get("e2e/p4.spec.ts::page 4");
+      assert.ok(t1 && t2 && t3 && t4);
+
+      for (const t of [t1, t2, t3, t4]) {
+        assert.equal(t.unskippable, false, `${t.id} unskippable: ${t.unskippableReason}`);
+      }
+      // Group 2.1: usedFn recorded, neverCalledFn NOT recorded!
+      assert.ok(
+        t1.functions.includes("web/src/spa.ts::usedFn"),
+        `got ${JSON.stringify(t1.functions)}`,
+      );
+      assert.ok(
+        !t1.functions.includes("web/src/spa.ts::neverCalledFn"),
+        `got ${JSON.stringify(t1.functions)}`,
+      );
+      // Group 2.2 & 2.3: readiness URL /p1.html must NOT smear onto p2, p3, p4!
+      for (const other of [t2, t3, t4]) {
+        assert.ok(
+          !other.assets.includes("public/p1.html"),
+          `${other.id} inherited readiness route public/p1.html: ${JSON.stringify(other.assets)}`,
+        );
+      }
+
+      // Edit ONLY neverCalledFn -> 0/4 selected (100% skip)!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/spa.ts"),
+        `export function usedFn(): string { return "USED:1"; }
+export function neverCalledFn(): string { return "NEVER:EDITED"; }
+(window as Record<string, unknown>).__keep = neverCalledFn;
+const el = document.getElementById("out");
+if (el) el.textContent = usedFn();
+`,
+      );
+      buildSpa();
+      const unusedSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.equal(unusedSel.status, 0, unusedSel.stderr);
+      assert.equal(unusedSel.outputs["run-all"], "false");
+      assert.equal(unusedSel.outputs["selected-tests"], "0");
+      assert.equal(unusedSel.outputs["skipped-tests"], "4");
+
+      // Restore spa.ts, edit ONLY public/p1.html -> 1/4 selected, 3/4 skipped (75% >= 60%)!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/spa.ts"),
+        `export function usedFn(): string { return "USED:1"; }
+export function neverCalledFn(): string { return "NEVER:1"; }
+(window as Record<string, unknown>).__keep = neverCalledFn;
+const el = document.getElementById("out");
+if (el) el.textContent = usedFn();
+`,
+      );
+      buildSpa();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "public/p1.html"),
+        '<!doctype html><body><div id="p">P1</div><div id="out"></div><!-- edit --><script src="/dist/spa.js"></script></body>\n',
+      );
+      const p1Sel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.equal(p1Sel.status, 0, p1Sel.stderr);
+      assert.equal(p1Sel.outputs["run-all"], "false");
+      assert.equal(p1Sel.outputs["selected-tests"], "1");
+      assert.equal(p1Sel.outputs["skipped-tests"], "3");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Group 2.5: achieves >= 60% skip with zero false unskippable on a real Vite dev server", async () => {
+    assert.ok(installedPwNodeModules);
+    const viteBin = NodePath.join(REPO_ROOT, "node_modules/.bin/vite");
+    assert.ok(NodeFS.existsSync(viteBin));
+
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-g2-vite-dev-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "vite-dev-precision-app", type: "module" }),
+      );
+
+      const routes = [
+        { name: "alpha", color: "rgb(255, 0, 0)" },
+        { name: "beta", color: "rgb(0, 128, 0)" },
+        { name: "gamma", color: "rgb(0, 0, 255)" },
+        { name: "delta", color: "rgb(128, 0, 128)" },
+      ];
+      for (const r of routes) {
+        NodeFS.writeFileSync(
+          NodePath.join(dir, `${r.name}.html`),
+          `<!doctype html><html><body><div id="out"></div><script type="module" src="/src/${r.name}.ts"></script></body></html>\n`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, `src/${r.name}.css`),
+          `#out { color: ${r.color}; }\n`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, `src/${r.name}.ts`),
+          `import "./${r.name}.css";
+export function render_${r.name}(): string { return "${r.name.toUpperCase()}:OK"; }
+const el = document.getElementById("out");
+if (el) el.textContent = render_${r.name}();
+`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, `e2e/${r.name}.spec.ts`),
+          `import { test, expect } from "@playwright/test";
+test("${r.name} vite dev route", async ({ page }) => {
+  await page.goto("/${r.name}.html");
+  await expect(page.locator("#out")).toHaveText("${r.name.toUpperCase()}:OK");
+  const color = await page.locator("#out").evaluate((el) => getComputedStyle(el).color);
+  expect(color).toBe("${r.color}");
+});
+`,
+        );
+      }
+
+      const probeSrv = NodeHttp.createServer();
+      await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+      const addr = probeSrv.address();
+      assert.ok(addr && typeof addr === "object");
+      const port = addr.port;
+      await new Promise<void>((r) => probeSrv.close(() => r()));
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 2,
+  webServer: {
+    command: "${viteBin} --host 127.0.0.1 --port ${port} --strictPort",
+    url: "http://127.0.0.1:${port}/alpha.html",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+
+      commitAll(dir, "init vite dev server precision app");
+
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `vite dev record failed:\n${rec.stdout}\n${rec.stderr}`);
+
+      const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      assert.ok(graph);
+      assert.equal(graph.tests.length, 4);
+      for (const t of graph.tests) {
+        assert.equal(
+          t.unskippable,
+          false,
+          `Vite dev test ${t.id} unexpectedly unskippable: ${t.unskippableReason}`,
+        );
+      }
+
+      // Edit src/alpha.css -> selects ONLY alpha.spec.ts (fails it!), skips 3/4 (75% >= 60%)!
+      NodeFS.writeFileSync(NodePath.join(dir, "src/alpha.css"), "#out { color: rgb(1, 2, 3); }\n");
+      const cssSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.notEqual(
+        cssSel.status,
+        0,
+        `Vite dev CSS edit must fail alpha.spec.ts!\nSTDOUT:\n${cssSel.stdout}\nSUMMARY:\n${cssSel.summary}`,
+      );
+      assert.equal(cssSel.outputs["run-all"], "false");
+      assert.equal(cssSel.outputs["selected-tests"], "1");
+      assert.equal(cssSel.outputs["skipped-tests"], "3");
+
+      // Restore CSS, edit src/beta.ts -> selects ONLY beta.spec.ts (skips 3/4 = 75%)!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/alpha.css"),
+        "#out { color: rgb(255, 0, 0); }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/beta.ts"),
+        `import "./beta.css";
+export function render_beta(): string { return "BETA:BROKEN"; }
+const el = document.getElementById("out");
+if (el) el.textContent = render_beta();
+`,
+      );
+      const tsSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.notEqual(
+        tsSel.status,
+        0,
+        `Vite dev TS edit must fail beta.spec.ts!\nSTDOUT:\n${tsSel.stdout}\nSUMMARY:\n${tsSel.summary}`,
+      );
+      assert.equal(tsSel.outputs["run-all"], "false");
+      assert.equal(tsSel.outputs["selected-tests"], "1");
+      assert.equal(tsSel.outputs["skipped-tests"], "3");
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }

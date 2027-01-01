@@ -10,6 +10,7 @@
  * - Resolves V8 coverage function ranges safely, detecting transpiled offset shifts
  *   (e.g. tsx/esbuild) instead of misattributing shifted offsets to the wrong function.
  */
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import { parseSync } from "oxc-parser";
 import { isRecord, type RawFsSnapshot, type RepoPathMapper } from "../shared/node-io-hooks.ts";
@@ -295,15 +296,99 @@ const PRIMITIVE_RETURNING_FUNCS = new Set([
   "decodeURIComponent",
 ]);
 
+const BUILTIN_PRIMITIVE_PATH_FUNCS = new Set([
+  "join",
+  "resolve",
+  "dirname",
+  "basename",
+  "extname",
+  "relative",
+  "normalize",
+  "format",
+  "fileURLToPath",
+  "pathToFileURL",
+  "tmpdir",
+  "homedir",
+  "hostname",
+  "platform",
+  "arch",
+]);
+
+const PRIMITIVE_STRING_METHODS = new Set([
+  "trim",
+  "trimStart",
+  "trimEnd",
+  "toLowerCase",
+  "toUpperCase",
+  "slice",
+  "substring",
+  "replace",
+  "replaceAll",
+  "toString",
+  "startsWith",
+  "endsWith",
+  "includes",
+  "indexOf",
+  "lastIndexOf",
+  "charAt",
+  "charCodeAt",
+  "padStart",
+  "padEnd",
+  "repeat",
+  "concat",
+]);
+
+const URL_PRIMITIVE_PROPS = new Set([
+  "pathname",
+  "href",
+  "origin",
+  "host",
+  "hostname",
+  "port",
+  "protocol",
+  "search",
+  "hash",
+]);
+
+const FS_ARG_MUTATING_METHODS = new Set(["read", "readSync", "readv", "readvSync"]);
+
+function isNodeBuiltinSpecifier(spec: string): boolean {
+  return spec.startsWith("node:") || NodeModule.isBuiltin(spec);
+}
+
+function getMemberChainRootAndProp(node: Record<string, unknown>): {
+  rootName: string | undefined;
+  lastProp: string | undefined;
+} {
+  const lastProp = getStaticMemberProp(node);
+  let cur: unknown = unwrapExpr(node["object"]);
+  while (isRecord(cur) && cur["type"] === "MemberExpression") {
+    cur = unwrapExpr(cur["object"]);
+  }
+  return { rootName: getIdentifierName(cur), lastProp };
+}
+
 function isImmutablePrimitiveExpr(
   node: unknown,
   nodeBuiltinImports?: ReadonlySet<string>,
+  immutableBindings?: ReadonlySet<string>,
 ): boolean {
   const unwrapped = unwrapExpr(node);
   if (!isRecord(unwrapped)) return false;
   const t = unwrapped["type"];
   if (t === "Literal" || t === "TemplateLiteral") return true;
-  if (t === "Identifier" && unwrapped["name"] === "undefined") return true;
+  if (t === "Identifier") {
+    const name = readString(unwrapped, "name");
+    if (
+      name === "undefined" ||
+      name === "__dirname" ||
+      name === "__filename" ||
+      (name !== undefined && immutableBindings?.has(name))
+    ) {
+      return true;
+    }
+    return false;
+  }
   if (t === "UnaryExpression") {
     const op = readString(unwrapped, "operator");
     return op === "-" || op === "+" || op === "!" || op === "~" || op === "typeof" || op === "void";
@@ -311,39 +396,85 @@ function isImmutablePrimitiveExpr(
   if (t === "BinaryExpression") return true;
   if (t === "ConditionalExpression") {
     return (
-      isImmutablePrimitiveExpr(unwrapped["consequent"], nodeBuiltinImports) &&
-      isImmutablePrimitiveExpr(unwrapped["alternate"], nodeBuiltinImports)
+      isImmutablePrimitiveExpr(unwrapped["consequent"], nodeBuiltinImports, immutableBindings) &&
+      isImmutablePrimitiveExpr(unwrapped["alternate"], nodeBuiltinImports, immutableBindings)
     );
   }
   if (t === "LogicalExpression") {
     return (
-      isImmutablePrimitiveExpr(unwrapped["left"], nodeBuiltinImports) &&
-      isImmutablePrimitiveExpr(unwrapped["right"], nodeBuiltinImports)
+      isImmutablePrimitiveExpr(unwrapped["left"], nodeBuiltinImports, immutableBindings) &&
+      isImmutablePrimitiveExpr(unwrapped["right"], nodeBuiltinImports, immutableBindings)
     );
+  }
+  if (t === "MemberExpression") {
+    const obj = unwrapExpr(unwrapped["object"]);
+    const propName = getStaticMemberProp(unwrapped);
+    // `import.meta.url` / `import.meta.dirname` / `import.meta.filename`
+    if (
+      isRecord(obj) &&
+      obj["type"] === "MetaProperty" &&
+      (propName === "url" || propName === "dirname" || propName === "filename")
+    ) {
+      return true;
+    }
+    // `process.platform` / `process.arch` / `process.version`
+    const objName = getIdentifierName(obj);
+    if (
+      objName === "process" &&
+      (propName === "platform" || propName === "arch" || propName === "version")
+    ) {
+      return true;
+    }
+    // `process.env.FOO` / `process.env["FOO"]` / `process.argv[2]`
+    if (isRecord(obj) && obj["type"] === "MemberExpression") {
+      const innerObj = getIdentifierName(unwrapExpr(obj["object"]));
+      const innerProp = getStaticMemberProp(obj);
+      if (innerObj === "process" && (innerProp === "env" || innerProp === "argv")) {
+        return true;
+      }
+    }
+    // `new URL(...).pathname` / `.href` / etc.
+    if (
+      isRecord(obj) &&
+      obj["type"] === "NewExpression" &&
+      getIdentifierName(unwrapExpr(obj["callee"])) === "URL" &&
+      propName !== undefined &&
+      URL_PRIMITIVE_PROPS.has(propName)
+    ) {
+      return true;
+    }
+    return false;
   }
   if (t === "CallExpression") {
     const callee = unwrapExpr(unwrapped["callee"]);
     if (isRecord(callee) && callee["type"] === "Identifier") {
       const name = readString(callee, "name");
       if (name && PRIMITIVE_RETURNING_FUNCS.has(name)) return true;
+      if (name && nodeBuiltinImports?.has(name) && BUILTIN_PRIMITIVE_PATH_FUNCS.has(name)) {
+        return true;
+      }
     }
     if (isRecord(callee) && callee["type"] === "MemberExpression") {
-      const objName = getIdentifierName(unwrapExpr(callee["object"]));
-      const propName = getStaticMemberProp(callee);
-      if (objName === "JSON" && propName === "stringify") return true;
-      if (objName === "Math" || objName === "Number") return true;
-      if (objName === "Date" && propName === "now") return true;
-      if (objName === "process" && propName === "cwd") return true;
-      if (objName && nodeBuiltinImports?.has(objName)) {
+      const { rootName, lastProp } = getMemberChainRootAndProp(callee);
+      if (rootName === "JSON" && lastProp === "stringify") return true;
+      if (rootName === "Math" || rootName === "Number") return true;
+      if (rootName === "Date" && lastProp === "now") return true;
+      if (rootName === "process" && lastProp === "cwd") return true;
+      if (
+        rootName &&
+        nodeBuiltinImports?.has(rootName) &&
+        lastProp !== undefined &&
+        BUILTIN_PRIMITIVE_PATH_FUNCS.has(lastProp)
+      ) {
+        return true;
+      }
+      if (lastProp !== undefined && PRIMITIVE_STRING_METHODS.has(lastProp)) {
+        const obj = unwrapExpr(callee["object"]);
         if (
-          propName === "join" ||
-          propName === "resolve" ||
-          propName === "dirname" ||
-          propName === "basename" ||
-          propName === "extname" ||
-          propName === "relative" ||
-          propName === "normalize" ||
-          propName === "tmpdir"
+          isImmutablePrimitiveExpr(obj, nodeBuiltinImports, immutableBindings) ||
+          (isRecord(obj) &&
+            obj["type"] === "NewExpression" &&
+            getIdentifierName(unwrapExpr(obj["callee"])) === "URL")
         ) {
           return true;
         }
@@ -635,7 +766,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
               importedName = getPropertyKeyName(spec["imported"]) ?? localName;
             }
             importBindings.set(localName, { source: src, importedName, isNamespace });
-            if (src.startsWith("node:")) nodeBuiltinImports.add(localName);
+            if (isNodeBuiltinSpecifier(src)) nodeBuiltinImports.add(localName);
           }
         }
       }
@@ -741,7 +872,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
           const spec = reqSpec;
           const bindRequire = (id: string, importedName: string, isNamespace: boolean): void => {
             importBindings.set(id, { source: spec, importedName, isNamespace });
-            if (spec.startsWith("node:")) nodeBuiltinImports.add(id);
+            if (isNodeBuiltinSpecifier(spec)) nodeBuiltinImports.add(id);
           };
           const pat = d["id"];
           if (isRecord(pat) && pat["type"] === "Identifier") {
@@ -776,16 +907,39 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
             for (const id of reqIds) bindRequire(id, "*", true);
           }
         } else {
-          collectPatternIdentifiers(d["id"], moduleBindings);
-          const idName = getIdentifierName(d["id"]);
-          if (idName) {
-            if (isRecord(d["init"]) && isFunctionLike(d["init"])) {
-              if (isConst) localFunctionBindings.add(idName);
-              registerLocalFunc(idName, d["init"], undefined);
-            } else if (isConst && isImmutablePrimitiveExpr(d["init"], nodeBuiltinImports)) {
-              immutablePrimitiveBindings.add(idName);
-            } else if (isRecord(d["init"]) && d["init"]["type"] === "ObjectExpression") {
-              registerObjectSingletonMethods(idName, d["init"]);
+          const initUnwrapped = unwrapExpr(d["init"]);
+          // Handle `const fsp = fs.promises` or `const { readFile } = fs.promises` / `const { join } = path`
+          const isBuiltinSubMember = (() => {
+            if (!isRecord(initUnwrapped)) return false;
+            if (initUnwrapped["type"] === "Identifier") {
+              const n = readString(initUnwrapped, "name");
+              return n !== undefined && nodeBuiltinImports.has(n);
+            }
+            if (initUnwrapped["type"] === "MemberExpression") {
+              const { rootName } = getMemberChainRootAndProp(initUnwrapped);
+              return rootName !== undefined && nodeBuiltinImports.has(rootName);
+            }
+            return false;
+          })();
+          if (isConst && isBuiltinSubMember) {
+            const subIds = new Set<string>();
+            collectPatternIdentifiers(d["id"], subIds);
+            for (const sid of subIds) nodeBuiltinImports.add(sid);
+          } else {
+            collectPatternIdentifiers(d["id"], moduleBindings);
+            const idName = getIdentifierName(d["id"]);
+            if (idName) {
+              if (isRecord(d["init"]) && isFunctionLike(d["init"])) {
+                if (isConst) localFunctionBindings.add(idName);
+                registerLocalFunc(idName, d["init"], undefined);
+              } else if (
+                isConst &&
+                isImmutablePrimitiveExpr(d["init"], nodeBuiltinImports, immutablePrimitiveBindings)
+              ) {
+                immutablePrimitiveBindings.add(idName);
+              } else if (isRecord(d["init"]) && d["init"]["type"] === "ObjectExpression") {
+                registerObjectSingletonMethods(idName, d["init"]);
+              }
             }
           }
         }
@@ -837,11 +991,14 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     if (!isRecord(c)) return false;
     if (c["type"] === "Identifier") {
       const name = readString(c, "name");
-      return name !== undefined && !locals.has(name) && nodeBuiltinImports.has(name);
+      if (!name || locals.has(name) || !nodeBuiltinImports.has(name)) return false;
+      return !FS_ARG_MUTATING_METHODS.has(name);
     }
     if (c["type"] === "MemberExpression") {
-      const objName = getIdentifierName(unwrapExpr(c["object"]));
-      return objName !== undefined && !locals.has(objName) && nodeBuiltinImports.has(objName);
+      const { rootName, lastProp } = getMemberChainRootAndProp(c);
+      if (!rootName || locals.has(rootName) || !nodeBuiltinImports.has(rootName)) return false;
+      if (lastProp !== undefined && FS_ARG_MUTATING_METHODS.has(lastProp)) return false;
+      return true;
     }
     return false;
   };
@@ -1042,6 +1199,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
         }
         const imp = importBindings.get(name);
         if (imp !== undefined) {
+          if (isNodeBuiltinSpecifier(imp.source)) return empty();
           if (imp.isNamespace) {
             return {
               targets: [],
@@ -1942,6 +2100,55 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
         }
       }
       if (isFunctionLike(node) && node !== fnNode) {
+        if (mutRangeCollector !== undefined) {
+          // Keep nested callbacks inside top-level inline handlers (for example
+          // `req.on("end", () => { seedData = ... })` inside `http.createServer((req, res) => ...)`)
+          // scoped to their own AST range so unrelated routes (like `/health`) in the same
+          // `http.createServer` callback are not falsely marked as mutating state.
+          const innerMutTargets: StateTarget[] = [];
+          const innerReadTargets: StateTarget[] = [];
+          const innerDefGetters: DeferredGetterRef[] = [];
+          const innerDefCallArgs: DeferredCallArgMutation[] = [];
+          inspectFnBody(
+            symbols,
+            node,
+            thisBinding,
+            locals,
+            innerMutTargets,
+            innerReadTargets,
+            localAliases,
+            localNsAliases,
+            localDeferredGetters,
+            undefined,
+            innerDefGetters,
+            innerDefCallArgs,
+          );
+          const innerStart = readNumber(node, "start");
+          const innerEnd = readNumber(node, "end");
+          if (innerStart !== undefined && innerEnd !== undefined) {
+            if (
+              innerMutTargets.length > 0 ||
+              innerDefGetters.length > 0 ||
+              innerDefCallArgs.length > 0
+            ) {
+              anonymousMutatorRanges.push({
+                start: innerStart,
+                end: innerEnd,
+                targets: innerMutTargets,
+                ...(innerDefGetters.length > 0 ? { deferredGetters: innerDefGetters } : {}),
+                ...(innerDefCallArgs.length > 0 ? { deferredCallArgs: innerDefCallArgs } : {}),
+              });
+            }
+            if (innerReadTargets.length > 0) {
+              anonymousReaderRanges.push({
+                start: innerStart,
+                end: innerEnd,
+                targets: innerReadTargets,
+              });
+            }
+          }
+          return;
+        }
         inspectFnBody(
           symbols,
           node,
@@ -2627,8 +2834,8 @@ export function createModuleAnalysisCache(
           const chased = chaseReExport(resolvedMod, t.binding, new Set<string>());
           return { stateKey: `${chased.modRel}::${chased.binding}`, modTarget: chased.modRel };
         }
-        // Node builtins (`import * as net from "node:net"`) are not repo module state.
-        if (t.moduleSpec.startsWith("node:")) return undefined;
+        // Node builtins (`import * as net from "node:net"` or `import path from "path"`) are not repo module state.
+        if (isNodeBuiltinSpecifier(t.moduleSpec)) return undefined;
         return { stateKey: `pkg:${t.moduleSpec}::${t.binding}`, modTarget: rel };
       };
 

@@ -62,7 +62,9 @@ import {
   buildPreloadNodeOptions,
   type CapturedScriptSource,
   canonicalPlaywrightTestId,
+  flattenV8ExecutedRanges,
   isLoopbackHost,
+  isViteDevInternalPath,
   type PlaywrightWorkerShard,
   parseNetworkUrl,
   type SerializedBrowserBucket,
@@ -562,20 +564,228 @@ function isBuildOutputRel(rel: string): boolean {
   return parts.some((seg) => BUILD_OUTPUT_SEGMENTS.has(seg));
 }
 
-function findGitignoredPaths(gitRoot: string, relPaths: readonly string[]): Set<string> {
-  const out = new Set<string>();
-  if (relPaths.length === 0) return out;
-  const proc = spawnSync("git", ["check-ignore", "-z", "--stdin"], {
+function findBuildRootRel(rel: string): string | undefined {
+  const parts = rel.replaceAll("\\", "/").split("/");
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (seg !== undefined && BUILD_OUTPUT_SEGMENTS.has(seg)) {
+      return parts.slice(0, i + 1).join("/");
+    }
+  }
+  return undefined;
+}
+
+function getGitTrackedFiles(gitRoot: string): Set<string> | undefined {
+  const proc = spawnSync("git", ["ls-files", "-z"], {
     cwd: gitRoot,
-    input: `${relPaths.join("\0")}\0`,
     encoding: "utf-8",
+    maxBuffer: 64 * 1024 * 1024,
   });
-  if (proc.status !== 0 || !proc.stdout) return out;
+  if (proc.status !== 0 || typeof proc.stdout !== "string") return undefined;
+  const out = new Set<string>();
   for (const entry of proc.stdout.split("\0")) {
     const norm = entry.replaceAll("\\", "/");
     if (norm) out.add(norm);
   }
   return out;
+}
+
+function parseHtmlTagAttributes(tagBody: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe = /([A-Za-z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  for (const m of tagBody.matchAll(attrRe)) {
+    const name = m[1]?.toLowerCase();
+    if (!name) continue;
+    const val = m[2] ?? m[3] ?? m[4] ?? "";
+    attrs[name] = val;
+  }
+  return attrs;
+}
+
+function extractHtmlReferences(htmlText: string): {
+  scriptSrcs: string[];
+  stylesheetHrefs: string[];
+} {
+  const stripped = htmlText.replace(/<!--[\s\S]*?-->/g, "");
+  const scriptSrcs: string[] = [];
+  const stylesheetHrefs: string[] = [];
+  const isLocalRef = (ref: string): boolean => {
+    const t = ref.trim();
+    if (!t || t.startsWith("//") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(t)) return false;
+    return true;
+  };
+  for (const m of stripped.matchAll(/<script\b([^>]*)>/gi)) {
+    const attrs = parseHtmlTagAttributes(m[1] ?? "");
+    const src = attrs["src"]?.trim();
+    if (src && isLocalRef(src) && !scriptSrcs.includes(src)) {
+      scriptSrcs.push(src);
+    }
+  }
+  for (const m of stripped.matchAll(/<link\b([^>]*)>/gi)) {
+    const attrs = parseHtmlTagAttributes(m[1] ?? "");
+    const href = attrs["href"]?.trim();
+    const rel = (attrs["rel"] ?? "").toLowerCase();
+    const asAttr = (attrs["as"] ?? "").toLowerCase();
+    const relTokens = rel.split(/\s+/).filter(Boolean);
+    const isStylesheet =
+      relTokens.includes("stylesheet") ||
+      (relTokens.includes("preload") && asAttr === "style") ||
+      (href !== undefined && /\.css(?:[?#]|$)/i.test(href) && relTokens.includes("modulepreload"));
+    if (href && isStylesheet && isLocalRef(href) && !stylesheetHrefs.includes(href)) {
+      stylesheetHrefs.push(href);
+    }
+  }
+  return { scriptSrcs, stylesheetHrefs };
+}
+
+function resolveRefFromHtmlFile(
+  gitRoot: string,
+  htmlRel: string,
+  rawRef: string,
+  trackedFiles: ReadonlySet<string> | undefined,
+): string | undefined {
+  const clean = rawRef.trim().split(/[?#]/)[0] ?? "";
+  if (!clean) return undefined;
+  const absGit = NodePath.resolve(gitRoot);
+  const htmlAbs = NodePath.join(absGit, htmlRel);
+  const htmlDirAbs = NodePath.dirname(htmlAbs);
+
+  const candidates: string[] = [];
+  const push = (abs: string): void => {
+    const rel = NodePath.relative(absGit, abs).replaceAll("\\", "/");
+    if (
+      rel &&
+      !rel.startsWith("..") &&
+      !NodePath.isAbsolute(rel) &&
+      !rel.split("/").includes("node_modules") &&
+      !candidates.includes(rel)
+    ) {
+      candidates.push(rel);
+    }
+  };
+
+  if (clean.startsWith("/")) {
+    const stripped = clean.replace(/^\/+/, "");
+    // Walk up from htmlDirAbs to gitRoot so Vite `root: "web"` (`/src/alpha.ts` inside `web/alpha.html`)
+    // resolves cleanly to `web/src/alpha.ts` before falling back to `<gitRoot>/src/alpha.ts`.
+    let cur = htmlDirAbs;
+    while (true) {
+      push(NodePath.resolve(cur, stripped));
+      if (cur === absGit) break;
+      const parent = NodePath.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    push(NodePath.resolve(absGit, stripped));
+  } else {
+    push(NodePath.resolve(htmlDirAbs, clean));
+  }
+
+  for (const rel of candidates) {
+    const abs = NodePath.join(absGit, rel);
+    if (NodeFS.existsSync(abs) && NodeFS.statSync(abs).isFile()) {
+      if (trackedFiles === undefined || trackedFiles.has(rel)) return rel;
+    }
+  }
+  return undefined;
+}
+
+function resolveRefInsideBuildDir(
+  gitRoot: string,
+  htmlRel: string,
+  buildRootRel: string,
+  rawRef: string,
+): string | undefined {
+  const clean = rawRef.trim().split(/[?#]/)[0] ?? "";
+  if (!clean) return undefined;
+  const absGit = NodePath.resolve(gitRoot);
+  const buildRootAbs = NodePath.join(absGit, buildRootRel);
+  const htmlDirAbs = NodePath.dirname(NodePath.join(absGit, htmlRel));
+  const cands = clean.startsWith("/")
+    ? [
+        NodePath.resolve(buildRootAbs, clean.replace(/^\/+/, "")),
+        NodePath.resolve(absGit, clean.replace(/^\/+/, "")),
+      ]
+    : [NodePath.resolve(htmlDirAbs, clean), NodePath.resolve(buildRootAbs, clean)];
+  for (const abs of cands) {
+    if (NodeFS.existsSync(abs) && NodeFS.statSync(abs).isFile()) {
+      const rel = NodePath.relative(absGit, abs).replaceAll("\\", "/");
+      if (rel && !rel.startsWith("..") && !NodePath.isAbsolute(rel)) return rel;
+    }
+  }
+  return undefined;
+}
+
+interface ViteManifestEntry {
+  key: string;
+  file: string;
+  src?: string | undefined;
+  css: string[];
+  isEntry: boolean;
+}
+
+function loadViteManifestEntries(
+  gitRoot: string,
+  buildRootRel: string,
+): ViteManifestEntry[] | undefined {
+  const buildAbs = NodePath.join(NodePath.resolve(gitRoot), buildRootRel);
+  for (const relCand of [".vite/manifest.json", "manifest.json"]) {
+    const full = NodePath.join(buildAbs, relCand);
+    if (!NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) continue;
+    try {
+      const parsed: unknown = JSON.parse(NodeFS.readFileSync(full, "utf-8"));
+      if (!isRecord(parsed)) continue;
+      const entries: ViteManifestEntry[] = [];
+      for (const [key, val] of Object.entries(parsed)) {
+        if (!isRecord(val) || typeof val["file"] !== "string") continue;
+        const cssRaw = val["css"];
+        const css = Array.isArray(cssRaw)
+          ? cssRaw.filter((c): c is string => typeof c === "string")
+          : [];
+        entries.push({
+          key,
+          file: val["file"].replaceAll("\\", "/").replace(/^\/+/, ""),
+          src: typeof val["src"] === "string" ? val["src"].replaceAll("\\", "/") : undefined,
+          css: css.map((c) => c.replaceAll("\\", "/").replace(/^\/+/, "")),
+          isEntry: val["isEntry"] === true,
+        });
+      }
+      if (entries.length > 0) return entries;
+    } catch {
+      // ignore invalid manifest JSON
+    }
+  }
+  return undefined;
+}
+
+function resolveManifestSourceToTracked(
+  gitRoot: string,
+  buildRootRel: string,
+  rawSrc: string,
+  trackedFiles: ReadonlySet<string> | undefined,
+): string | undefined {
+  const clean = rawSrc.replaceAll("\\", "/").replace(/^\/+/, "");
+  if (!clean) return undefined;
+  const absGit = NodePath.resolve(gitRoot);
+  const buildParentRel = NodePath.posix.dirname(buildRootRel);
+  const cands: string[] = [clean];
+  if (buildParentRel && buildParentRel !== ".") {
+    cands.push(NodePath.posix.normalize(`${buildParentRel}/${clean}`));
+  }
+  for (const prefix of ["web", "client", "frontend", "app", "src"]) {
+    cands.push(NodePath.posix.normalize(`${prefix}/${clean}`));
+  }
+  const matched: string[] = [];
+  for (const rel of cands) {
+    if (rel.startsWith("..") || isBuildOutputRel(rel)) continue;
+    const abs = NodePath.join(absGit, rel);
+    if (NodeFS.existsSync(abs) && NodeFS.statSync(abs).isFile()) {
+      if (trackedFiles === undefined || trackedFiles.has(rel)) {
+        if (!matched.includes(rel)) matched.push(rel);
+      }
+    }
+  }
+  return matched.length === 1 ? matched[0] : undefined;
 }
 
 function resolveDiskCandidateForUrl(
@@ -598,7 +808,29 @@ function resolveDiskCandidateForUrl(
   }
   const parsed = parseNetworkUrl(url);
   if (!parsed || !isLoopbackHost(parsed.host)) return undefined;
-  const cleanPath = decodeURIComponent(parsed.pathname).replace(/^\/+/, "");
+  const decodedPath = (() => {
+    try {
+      return decodeURIComponent(parsed.pathname);
+    } catch {
+      return parsed.pathname;
+    }
+  })();
+  if (decodedPath.startsWith("/@fs/")) {
+    const fsAbs = NodePath.resolve(decodedPath.slice("/@fs".length));
+    const rel = NodePath.relative(absGit, fsAbs).replaceAll("\\", "/");
+    if (
+      rel &&
+      !rel.startsWith("..") &&
+      !NodePath.isAbsolute(rel) &&
+      !rel.split("/").includes("node_modules") &&
+      NodeFS.existsSync(fsAbs) &&
+      NodeFS.statSync(fsAbs).isFile()
+    ) {
+      return rel;
+    }
+    return undefined;
+  }
+  const cleanPath = decodedPath.replace(/^\/+/, "");
   if (!cleanPath) return undefined;
   const direct = NodePath.join(absGit, cleanPath);
   if (NodeFS.existsSync(direct) && NodeFS.statSync(direct).isFile()) {
@@ -705,9 +937,17 @@ export interface BrowserScriptResolutionResult {
   functions: string[];
   assets: string[];
   promotedAssets: string[];
+  builtScriptModules: Record<string, string[]>;
   missingSourcemap: boolean;
   missingSourcemapUrls: string[];
   diagnostics: string[];
+}
+
+function isViteDevCssAsJsModule(bundleCode: string): boolean {
+  return (
+    bundleCode.includes("__vite__updateStyle") ||
+    (bundleCode.includes("__vite__css") && bundleCode.includes("import.meta.hot"))
+  );
 }
 
 export function resolveBrowserScriptCoverage(options: {
@@ -726,9 +966,14 @@ export function resolveBrowserScriptCoverage(options: {
   const functions = new Set<string>();
   const assets = new Set<string>();
   const promotedAssets = new Set<string>();
+  const builtScriptModules: Record<string, string[]> = {};
   const missingSourcemapUrls = new Set<string>();
   const diagnostics: string[] = [];
   let missingSourcemap = false;
+  const cssClosureResolver =
+    options.resolver instanceof VlqSourceMapResolver
+      ? options.resolver
+      : new VlqSourceMapResolver(absGit, { hasher: options.hasher });
   const recordPromotedDiskAsset = (relOrAbs: string | undefined): void => {
     if (!relOrAbs) return;
     const rel = NodePath.isAbsolute(relOrAbs)
@@ -739,23 +984,18 @@ export function resolveBrowserScriptCoverage(options: {
     }
   };
 
-  for (const [url, fnEntries] of Object.entries(options.bucketScripts)) {
+  for (const [url, rawFnEntries] of Object.entries(options.bucketScripts)) {
     const parsedNet = parseNetworkUrl(url);
     const isLocalFile = url.startsWith("file://");
     if (!isLocalFile && (!parsedNet || !isLoopbackHost(parsedNet.host))) {
       continue;
     }
     // Skip Vite / dev-server internal client runtime endpoints outside repo source
-    if (
-      parsedNet &&
-      (parsedNet.pathname.startsWith("/@vite/") ||
-        parsedNet.pathname.startsWith("/@react-refresh") ||
-        parsedNet.pathname.startsWith("/node_modules/") ||
-        parsedNet.pathname.includes("/.vite/deps/"))
-    ) {
+    if (parsedNet && isViteDevInternalPath(parsedNet.pathname)) {
       continue;
     }
 
+    const fnEntries = flattenV8ExecutedRanges(rawFnEntries);
     const executedRanges: ExecutedRange[] = [];
     for (const fn of fnEntries) {
       for (const r of fn.ranges) {
@@ -763,7 +1003,8 @@ export function resolveBrowserScriptCoverage(options: {
           executedRanges.push({
             startOffset: r.startOffset,
             endOffset: r.endOffset,
-            ...(fn.functionName ? { functionName: fn.functionName } : {}),
+            functionName: fn.functionName,
+            ...(r.afterHole ? { skipGoverningSegment: true } : {}),
           });
         }
       }
@@ -782,6 +1023,24 @@ export function resolveBrowserScriptCoverage(options: {
       missingSourcemap = true;
       missingSourcemapUrls.add(url);
       diagnostics.push(`${url}: script source unavailable for attribution`);
+      continue;
+    }
+
+    // 0. Vite dev server CSS-as-JS modules (`import "./alpha.css"` compiled to `__vite__updateStyle`):
+    //    map directly to the tracked repo CSS file and its transitive `@import` closure.
+    if (
+      diskRel !== undefined &&
+      diskText !== undefined &&
+      !isBuildOutputRel(diskRel) &&
+      /\.(?:css|scss|sass|less)$/i.test(diskRel) &&
+      isViteDevCssAsJsModule(bundleCode)
+    ) {
+      const cssClosure = cssClosureResolver.collectStaticImportClosure([diskRel], diagnostics);
+      for (const rel of cssClosure.modules) assets.add(rel);
+      if (cssClosure.unresolvable) {
+        missingSourcemap = true;
+        missingSourcemapUrls.add(url);
+      }
       continue;
     }
 
@@ -889,6 +1148,10 @@ export function resolveBrowserScriptCoverage(options: {
       missingSourcemap = true;
       missingSourcemapUrls.add(url);
     } else {
+      if (diskRel !== undefined && res.modules.length > 0) {
+        const existing = builtScriptModules[diskRel] ?? [];
+        builtScriptModules[diskRel] = [...new Set([...existing, ...res.modules])].sort();
+      }
       recordPromotedDiskAsset(diskRel);
       recordPromotedDiskAsset(adjacentMapPath);
       recordPromotedDiskAsset(derivedMapPath);
@@ -900,13 +1163,18 @@ export function resolveBrowserScriptCoverage(options: {
     functions: [...functions].sort(),
     assets: [...assets].sort(),
     promotedAssets: [...promotedAssets].sort(),
+    builtScriptModules,
     missingSourcemap,
     missingSourcemapUrls: [...missingSourcemapUrls].sort(),
     diagnostics,
   };
 }
 
-function findOptionalMetafileText(absScope: string, absGit: string): string | undefined {
+function findOptionalMetafileText(
+  absScope: string,
+  absGit: string,
+  serverAssetPaths?: ReadonlySet<string>,
+): string | undefined {
   const explicit = process.env["SFCI_METAFILE_PATH"];
   const candidates = [
     ...(explicit ? [NodePath.resolve(absScope, explicit)] : []),
@@ -915,6 +1183,15 @@ function findOptionalMetafileText(absScope: string, absGit: string): string | un
     NodePath.join(absGit, "metafile.json"),
     NodePath.join(absGit, "dist/metafile.json"),
   ];
+  if (serverAssetPaths) {
+    for (const rel of serverAssetPaths) {
+      const buildRoot = findBuildRootRel(rel);
+      if (buildRoot) {
+        const cand = NodePath.join(absGit, buildRoot, "metafile.json");
+        if (!candidates.includes(cand)) candidates.push(cand);
+      }
+    }
+  }
   for (const c of candidates) {
     if (NodeFS.existsSync(c) && NodeFS.statSync(c).isFile()) {
       try {
@@ -1021,6 +1298,7 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
                   startOffset: r["startOffset"],
                   endOffset: r["endOffset"],
                   count: r["count"],
+                  ...(r["afterHole"] === true ? { afterHole: true } : {}),
                 });
               }
             }
@@ -1042,10 +1320,12 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
         Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
       const reason = parseUnskippableReason(bRaw["unskippableReason"]);
       const nodeMods = strArr(bRaw["nodeModules"]);
+      const webUrls = strArr(bRaw["webUrls"]);
       buckets[tok] = {
         scripts,
         scriptSourcemaps,
         ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
+        ...(webUrls.length > 0 ? { webUrls } : {}),
         assets: strArr(bRaw["assets"]),
         dirReads: strArr(bRaw["dirReads"]),
         envKeys: strArr(bRaw["envKeys"]),
@@ -1361,15 +1641,19 @@ export async function recordPlaywrightGraph(
     }
 
     const oxcHasher = new OxcAstHasher(gitRoot);
-    const resolver =
-      options.sourceMapResolver ?? new VlqSourceMapResolver(gitRoot, { hasher: oxcHasher });
-    const metafileText = findOptionalMetafileText(absScope, gitRoot);
+    const vlqResolver =
+      options.sourceMapResolver instanceof VlqSourceMapResolver
+        ? options.sourceMapResolver
+        : new VlqSourceMapResolver(gitRoot, { hasher: oxcHasher });
+    const resolver = options.sourceMapResolver ?? vlqResolver;
+    const metafileText = findOptionalMetafileText(absScope, gitRoot, serverAssetPaths);
     const moduleGraphText = findOptionalModuleGraphText(absScope, gitRoot);
 
     const browserSpans: TraceSpan[] = [];
     const missingSourcemapUrls = new Set<string>();
     const promotedAssetsByTestId = new Map<string, Set<string>>();
     const allPromotedBundleAssets = new Set<string>();
+    const builtScriptToSourceMods = new Map<string, Set<string>>();
 
     const allTestIds = [...initialTestsById.keys()].sort();
     const testsByFileProject = new Map<string, string[]>();
@@ -1431,6 +1715,27 @@ export async function recordPlaywrightGraph(
         });
         for (const u of resolved.missingSourcemapUrls) missingSourcemapUrls.add(u);
         for (const pa of resolved.promotedAssets) allPromotedBundleAssets.add(pa);
+        for (const [bRel, sMods] of Object.entries(resolved.builtScriptModules)) {
+          let mSet = builtScriptToSourceMods.get(bRel);
+          if (!mSet) {
+            mSet = new Set();
+            builtScriptToSourceMods.set(bRel, mSet);
+          }
+          for (const sm of sMods) mSet.add(sm);
+        }
+
+        // Resolve browser-observed loopback HTML/CSS URLs (covers Vite dev server serving
+        // tracked HTML/CSS from RAM cache without hitting fs.readFile during the request).
+        const webUrlAssets: string[] = [];
+        for (const webUrl of bucket.webUrls ?? []) {
+          const webRel = resolveDiskCandidateForUrl(webUrl, gitRoot, serverAssetPaths);
+          if (!webRel) continue;
+          webUrlAssets.push(webRel);
+          if (!isBuildOutputRel(webRel) && /\.css$/i.test(webRel)) {
+            const cssClosure = vlqResolver.collectStaticImportClosure([webRel], []);
+            for (const dep of cssClosure.modules) webUrlAssets.push(dep);
+          }
+        }
 
         const bucketNodeMods = bucket.nodeModules ?? [];
         const mods = [...new Set([...resolved.modules, ...bucketNodeMods])].sort();
@@ -1440,7 +1745,7 @@ export async function recordPlaywrightGraph(
             ...bucketNodeMods.map((m) => `${m}::${UNMAPPED_SYMBOL}`),
           ]),
         ].sort();
-        const assets = [...new Set([...bucket.assets, ...resolved.assets])].sort();
+        const assets = [...new Set([...bucket.assets, ...resolved.assets, ...webUrlAssets])].sort();
         const dirReads = [...new Set(bucket.dirReads)].sort();
         const envKeys = [...new Set(bucket.envKeys)].sort();
         const unskippable = bucket.unskippable || resolved.missingSourcemap;
@@ -1665,32 +1970,394 @@ export async function recordPlaywrightGraph(
       mergedTests = mergeDistributedTraces(mergedTests, setupProjectSpans, [], {});
     }
 
-    // Strip promoted bundle/sourcemap assets and gitignored build-output web artifacts
-    // (such as Vite dist/index.html, dist/assets/*.js, dist/assets/*.css, dist/assets/*.map)
-    // whose underlying source modules are already tracked via SourceMapResolverPort or git diff.
-    // Non-build-dir gitignored fixtures (e.g. fixtures/seed.json) and tracked assets stay intact.
-    const buildWebAssetCandidates = new Set<string>();
-    for (const t of mergedTests) {
-      const testPromoted = promotedAssetsByTestId.get(t.id);
-      if (testPromoted && testPromoted.size > 0) {
-        t.assets = t.assets.filter((a) => !testPromoted.has(a));
-      }
-      for (const a of t.assets) {
-        if (allPromotedBundleAssets.has(a) && isBuildOutputRel(a)) continue;
-        if (isBuildOutputRel(a) && /\.(?:html?|css|map|[cm]?js)$/i.test(a)) {
-          buildWebAssetCandidates.add(a);
+    // Resolve gitignored/untracked build-output web artifacts (dist/*.html, dist/assets/*.css,
+    // dist/assets/*.js, dist/assets/*.map) back to verified tracked source files BEFORE stripping.
+    // Never silently drop an unmapped built HTML or CSS artifact: fail open (`missing-sourcemap`).
+    const trackedFiles = getGitTrackedFiles(gitRoot);
+    const trackedHtmlMeta = new Map<string, { scriptRels: Set<string>; cssRels: Set<string> }>();
+    const trackedHtmlList: string[] = [];
+    if (trackedFiles) {
+      for (const rel of trackedFiles) {
+        if (/\.html?$/i.test(rel) && !isBuildOutputRel(rel) && !rel.includes("node_modules/")) {
+          trackedHtmlList.push(rel);
         }
       }
     }
-    const gitignoredBuildWebAssets = findGitignoredPaths(gitRoot, [...buildWebAssetCandidates]);
-    for (const t of mergedTests) {
-      if (allPromotedBundleAssets.size > 0 || gitignoredBuildWebAssets.size > 0) {
-        t.assets = t.assets.filter(
-          (a) =>
-            !(allPromotedBundleAssets.has(a) && isBuildOutputRel(a)) &&
-            !gitignoredBuildWebAssets.has(a),
-        );
+    const getTrackedHtmlInfo = (
+      htmlRel: string,
+    ): { scriptRels: Set<string>; cssRels: Set<string> } => {
+      const cached = trackedHtmlMeta.get(htmlRel);
+      if (cached) return cached;
+      const scriptRels = new Set<string>();
+      const cssRels = new Set<string>();
+      try {
+        const full = NodePath.join(gitRoot, htmlRel);
+        if (NodeFS.existsSync(full) && NodeFS.statSync(full).isFile()) {
+          const refs = extractHtmlReferences(NodeFS.readFileSync(full, "utf-8"));
+          for (const s of refs.scriptSrcs) {
+            const resolved = resolveRefFromHtmlFile(gitRoot, htmlRel, s, trackedFiles);
+            if (resolved) scriptRels.add(resolved);
+          }
+          for (const c of refs.stylesheetHrefs) {
+            const resolved = resolveRefFromHtmlFile(gitRoot, htmlRel, c, trackedFiles);
+            if (resolved) {
+              cssRels.add(resolved);
+              if (/\.css$/i.test(resolved)) {
+                const closure = vlqResolver.collectStaticImportClosure([resolved], []);
+                for (const dep of closure.modules) cssRels.add(dep);
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore unreadable HTML
       }
+      const info = { scriptRels, cssRels };
+      trackedHtmlMeta.set(htmlRel, info);
+      return info;
+    };
+
+    const manifestCache = new Map<string, ViteManifestEntry[] | null>();
+    const getManifestForBuildRoot = (buildRootRel: string): ViteManifestEntry[] | undefined => {
+      const cached = manifestCache.get(buildRootRel);
+      if (cached !== undefined) return cached ?? undefined;
+      const loaded = loadViteManifestEntries(gitRoot, buildRootRel);
+      manifestCache.set(buildRootRel, loaded ?? null);
+      return loaded;
+    };
+
+    const resolveBuiltScriptSourceModules = (scriptRel: string): ReadonlySet<string> => {
+      const known = builtScriptToSourceMods.get(scriptRel);
+      if (known && known.size > 0) return known;
+      const set = new Set<string>();
+      const full = NodePath.join(gitRoot, scriptRel);
+      if (NodeFS.existsSync(full) && NodeFS.statSync(full).isFile()) {
+        try {
+          const code = NodeFS.readFileSync(full, "utf-8");
+          const res = resolver.resolve({
+            bundleCode: code,
+            bundlePath: scriptRel,
+            outputPath: scriptRel,
+            ...(metafileText !== undefined ? { metafileText } : {}),
+            servedSha256: sha256Hex(code),
+          });
+          if (!res.missingSourcemap) {
+            for (const m of res.modules) set.add(m);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      builtScriptToSourceMods.set(scriptRel, set);
+      return set;
+    };
+
+    const resolveBuiltHtmlSources = (
+      htmlRel: string,
+    ): {
+      trackedHtmls: string[];
+      trackedCss: string[];
+      linkedBuiltCss: string[];
+      mapped: boolean;
+    } => {
+      const buildRootRel = findBuildRootRel(htmlRel);
+      if (!buildRootRel) {
+        return { trackedHtmls: [], trackedCss: [], linkedBuiltCss: [], mapped: false };
+      }
+      const relInBuild = htmlRel.slice(buildRootRel.length + 1);
+      const htmlFull = NodePath.join(gitRoot, htmlRel);
+      const htmlText =
+        NodeFS.existsSync(htmlFull) && NodeFS.statSync(htmlFull).isFile()
+          ? NodeFS.readFileSync(htmlFull, "utf-8")
+          : "";
+      const refs = htmlText
+        ? extractHtmlReferences(htmlText)
+        : { scriptSrcs: [], stylesheetHrefs: [] };
+      const linkedBuiltCss: string[] = [];
+      for (const href of refs.stylesheetHrefs) {
+        const cssRel = resolveRefInsideBuildDir(gitRoot, htmlRel, buildRootRel, href);
+        if (cssRel && !linkedBuiltCss.includes(cssRel)) linkedBuiltCss.push(cssRel);
+      }
+      const linkedBuiltScripts: string[] = [];
+      for (const src of refs.scriptSrcs) {
+        const jsRel = resolveRefInsideBuildDir(gitRoot, htmlRel, buildRootRel, src);
+        if (jsRel && !linkedBuiltScripts.includes(jsRel)) linkedBuiltScripts.push(jsRel);
+      }
+
+      const trackedHtmls = new Set<string>();
+      const trackedCss = new Set<string>();
+
+      // 1. Try .vite/manifest.json / manifest.json in the served build dir
+      const manifest = getManifestForBuildRoot(buildRootRel);
+      if (manifest) {
+        for (const entry of manifest) {
+          const entrySrc = entry.src ?? entry.key;
+          const matchesHtmlPath =
+            entry.file === relInBuild ||
+            entrySrc === relInBuild ||
+            entrySrc.endsWith(`/${relInBuild}`);
+          const matchesLinkedScript = linkedBuiltScripts.some(
+            (s) => s.slice(buildRootRel.length + 1) === entry.file,
+          );
+          if ((matchesHtmlPath || matchesLinkedScript) && /\.html?$/i.test(entrySrc)) {
+            const resolvedHtml = resolveManifestSourceToTracked(
+              gitRoot,
+              buildRootRel,
+              entrySrc,
+              trackedFiles,
+            );
+            if (resolvedHtml) trackedHtmls.add(resolvedHtml);
+          }
+        }
+      }
+
+      // 2. Even without manifest.json, match served built HTML's <script> resolved source modules
+      //    uniquely back to a tracked source HTML in the repo referencing that exact entry script.
+      if (trackedHtmls.size === 0 && linkedBuiltScripts.length > 0 && trackedHtmlList.length > 0) {
+        const scriptSourceModules = new Set<string>();
+        for (const sRel of linkedBuiltScripts) {
+          for (const mod of resolveBuiltScriptSourceModules(sRel)) {
+            scriptSourceModules.add(mod);
+          }
+        }
+        if (scriptSourceModules.size > 0) {
+          const matchingTracked: string[] = [];
+          for (const candHtml of trackedHtmlList) {
+            const info = getTrackedHtmlInfo(candHtml);
+            if (info.scriptRels.size === 0) continue;
+            let hits = 0;
+            for (const sRel of info.scriptRels) {
+              if (scriptSourceModules.has(sRel)) hits += 1;
+            }
+            if (hits > 0 && hits === info.scriptRels.size) {
+              matchingTracked.push(candHtml);
+            }
+          }
+          if (matchingTracked.length === 1 && matchingTracked[0]) {
+            trackedHtmls.add(matchingTracked[0]);
+          }
+        }
+      }
+
+      // Collect linked tracked CSS (and recursive @import closure) + JS-imported CSS for mapped HTML
+      for (const srcHtml of trackedHtmls) {
+        const info = getTrackedHtmlInfo(srcHtml);
+        for (const c of info.cssRels) trackedCss.add(c);
+        if (info.scriptRels.size > 0) {
+          const closure = vlqResolver.collectStaticImportClosure(info.scriptRels, []);
+          for (const dep of closure.modules) {
+            if (/\.css$/i.test(dep)) trackedCss.add(dep);
+          }
+        }
+      }
+
+      return {
+        trackedHtmls: [...trackedHtmls].sort(),
+        trackedCss: [...trackedCss].sort(),
+        linkedBuiltCss,
+        mapped: trackedHtmls.size > 0,
+      };
+    };
+
+    const resolveBuiltCssSources = (
+      cssRel: string,
+      mappedHtmlCssByBuiltCss: ReadonlyMap<string, ReadonlySet<string>>,
+      testKnownTrackedCss: ReadonlySet<string>,
+    ): { trackedCss: string[]; mapped: boolean } => {
+      const buildRootRel = findBuildRootRel(cssRel);
+      if (!buildRootRel) return { trackedCss: [], mapped: false };
+      const relInBuild = cssRel.slice(buildRootRel.length + 1);
+      const cssFull = NodePath.join(gitRoot, cssRel);
+      const foundCss = new Set<string>();
+
+      const addTrackedCssWithImports = (rel: string): void => {
+        if (trackedFiles !== undefined && !trackedFiles.has(rel)) return;
+        foundCss.add(rel);
+        if (/\.css$/i.test(rel)) {
+          const closure = vlqResolver.collectStaticImportClosure([rel], []);
+          for (const dep of closure.modules) {
+            if (trackedFiles === undefined || trackedFiles.has(dep)) foundCss.add(dep);
+          }
+        }
+      };
+
+      // 1. CSS sourcemap (inline or adjacent .css.map)
+      if (NodeFS.existsSync(cssFull) && NodeFS.statSync(cssFull).isFile()) {
+        try {
+          const cssText = NodeFS.readFileSync(cssFull, "utf-8");
+          const hasMap =
+            extractSourceMappingUrl(cssText) !== undefined || NodeFS.existsSync(`${cssFull}.map`);
+          if (hasMap) {
+            const res = vlqResolver.resolve({
+              bundleCode: cssText,
+              bundlePath: cssRel,
+              ...(NodeFS.existsSync(`${cssFull}.map`) ? { sourceMapPath: `${cssFull}.map` } : {}),
+            });
+            if (!res.missingSourcemap && res.modules.length > 0) {
+              for (const m of res.modules) addTrackedCssWithImports(m);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // 2. .vite/manifest.json / manifest.json mapping built CSS back to tracked CSS/HTML/JS entry
+      if (foundCss.size === 0) {
+        const manifest = getManifestForBuildRoot(buildRootRel);
+        if (manifest) {
+          for (const entry of manifest) {
+            const entrySrc = entry.src ?? entry.key;
+            if (entry.file === relInBuild) {
+              const tracked = resolveManifestSourceToTracked(
+                gitRoot,
+                buildRootRel,
+                entrySrc,
+                trackedFiles,
+              );
+              if (tracked) addTrackedCssWithImports(tracked);
+            } else if (entry.css.includes(relInBuild)) {
+              const tracked = resolveManifestSourceToTracked(
+                gitRoot,
+                buildRootRel,
+                entrySrc,
+                trackedFiles,
+              );
+              if (!tracked) continue;
+              if (/\.html?$/i.test(tracked)) {
+                const info = getTrackedHtmlInfo(tracked);
+                for (const c of info.cssRels) addTrackedCssWithImports(c);
+                if (info.scriptRels.size > 0) {
+                  const closure = vlqResolver.collectStaticImportClosure(info.scriptRels, []);
+                  for (const dep of closure.modules) {
+                    if (/\.css$/i.test(dep)) addTrackedCssWithImports(dep);
+                  }
+                }
+              } else if (/\.[cm]?[jt]sx?$/i.test(tracked)) {
+                const closure = vlqResolver.collectStaticImportClosure([tracked], []);
+                for (const dep of closure.modules) {
+                  if (/\.css$/i.test(dep)) addTrackedCssWithImports(dep);
+                }
+              } else if (/\.css$/i.test(tracked)) {
+                addTrackedCssWithImports(tracked);
+              }
+            }
+          }
+        }
+      }
+
+      // 3. esbuild metafile CSS output mapping
+      if (foundCss.size === 0 && metafileText !== undefined && NodeFS.existsSync(cssFull)) {
+        try {
+          const cssText = NodeFS.readFileSync(cssFull, "utf-8");
+          const res = vlqResolver.resolve({
+            bundleCode: cssText,
+            bundlePath: cssRel,
+            outputPath: cssRel,
+            metafileText,
+            servedSha256: sha256Hex(cssText),
+          });
+          if (!res.missingSourcemap && res.modules.length > 0) {
+            for (const m of res.modules) addTrackedCssWithImports(m);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // 4. Linked by a mapped built HTML file whose source HTML/JS import closure yielded tracked CSS
+      if (foundCss.size === 0) {
+        const fromMappedHtml = mappedHtmlCssByBuiltCss.get(cssRel);
+        if (fromMappedHtml && fromMappedHtml.size > 0) {
+          for (const c of fromMappedHtml) addTrackedCssWithImports(c);
+        } else if (fromMappedHtml !== undefined && testKnownTrackedCss.size > 0) {
+          for (const c of testKnownTrackedCss) addTrackedCssWithImports(c);
+        }
+      }
+
+      return { trackedCss: [...foundCss].sort(), mapped: foundCss.size > 0 };
+    };
+
+    for (const t of mergedTests) {
+      const testPromoted = promotedAssetsByTestId.get(t.id) ?? new Set<string>();
+      const keptAssets = new Set<string>();
+      const untrackedBuildHtmls: string[] = [];
+      const untrackedBuildCss: string[] = [];
+      const untrackedBuildJsMaps: string[] = [];
+      const testKnownTrackedCss = new Set<string>();
+
+      for (const m of t.modules) {
+        if (/\.css$/i.test(m) && (trackedFiles === undefined || trackedFiles.has(m))) {
+          testKnownTrackedCss.add(m);
+        }
+      }
+
+      for (const a of t.assets) {
+        if (testPromoted.has(a)) continue;
+        if (isBuildOutputRel(a) && (trackedFiles === undefined || !trackedFiles.has(a))) {
+          if (/\.html?$/i.test(a)) {
+            untrackedBuildHtmls.push(a);
+          } else if (/\.css$/i.test(a)) {
+            untrackedBuildCss.push(a);
+          } else if (/\.(?:map|[cm]?js)$/i.test(a)) {
+            untrackedBuildJsMaps.push(a);
+          } else {
+            keptAssets.add(a);
+          }
+        } else {
+          keptAssets.add(a);
+          if (/\.css$/i.test(a) && (trackedFiles === undefined || trackedFiles.has(a))) {
+            testKnownTrackedCss.add(a);
+          }
+        }
+      }
+
+      for (const jsOrMap of untrackedBuildJsMaps) {
+        const isPromoted =
+          allPromotedBundleAssets.has(jsOrMap) ||
+          (jsOrMap.endsWith(".map") && allPromotedBundleAssets.has(jsOrMap.slice(0, -4)));
+        if (!isPromoted) {
+          t.unskippable = true;
+          if (t.unskippableReason === undefined) t.unskippableReason = "missing-sourcemap";
+        }
+      }
+
+      const mappedHtmlCssByBuiltCss = new Map<string, Set<string>>();
+      for (const builtHtml of untrackedBuildHtmls) {
+        const res = resolveBuiltHtmlSources(builtHtml);
+        if (res.mapped) {
+          for (const h of res.trackedHtmls) keptAssets.add(h);
+          for (const c of res.trackedCss) {
+            keptAssets.add(c);
+            testKnownTrackedCss.add(c);
+          }
+          for (const builtCss of res.linkedBuiltCss) {
+            let set = mappedHtmlCssByBuiltCss.get(builtCss);
+            if (!set) {
+              set = new Set<string>();
+              mappedHtmlCssByBuiltCss.set(builtCss, set);
+            }
+            for (const c of res.trackedCss) set.add(c);
+          }
+        } else {
+          // Unmapped built HTML inside gitignored/untracked build dir -> fail open!
+          t.unskippable = true;
+          if (t.unskippableReason === undefined) t.unskippableReason = "missing-sourcemap";
+        }
+      }
+
+      for (const builtCss of untrackedBuildCss) {
+        const res = resolveBuiltCssSources(builtCss, mappedHtmlCssByBuiltCss, testKnownTrackedCss);
+        if (res.mapped) {
+          for (const c of res.trackedCss) keptAssets.add(c);
+        } else {
+          // Unmapped built CSS inside gitignored/untracked build dir -> fail open!
+          t.unskippable = true;
+          if (t.unskippableReason === undefined) t.unskippableReason = "missing-sourcemap";
+        }
+      }
+
+      t.assets = [...keptAssets].sort();
     }
 
     // Hash all referenced source files, assets, dirs, test files, env keys, and global files

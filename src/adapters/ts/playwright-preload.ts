@@ -784,7 +784,12 @@ async function discoverCdpWsUrl(options: {
 
 export interface V8ExecutedFunctionEntry {
   functionName: string;
-  ranges: Array<{ startOffset: number; endOffset: number; count: number }>;
+  ranges: Array<{
+    startOffset: number;
+    endOffset: number;
+    count: number;
+    afterHole?: boolean | undefined;
+  }>;
 }
 
 export interface CapturedScriptSource {
@@ -797,6 +802,7 @@ export interface SerializedBrowserBucket {
   scripts: Record<string, V8ExecutedFunctionEntry[]>;
   scriptSourcemaps: Record<string, string>;
   nodeModules?: string[] | undefined;
+  webUrls?: string[] | undefined;
   assets: string[];
   dirReads: string[];
   envKeys: string[];
@@ -847,6 +853,7 @@ export interface CdpOwner {
   isInternalPort(port: number): boolean;
   markActiveUnskippable(reason: UnskippableReason, token?: string): void;
   recordFileAsset(rawPath: string, token?: string): void;
+  recordNetworkWebUrl?(url: string, token?: string): void;
   recordContactedServer(host: string, port: number): void;
   recordClientRequest(
     testToken: string,
@@ -890,20 +897,193 @@ function isValidSourceMapJson(text: string): boolean {
   }
 }
 
+export function isViteDevInternalPath(pathname: string): boolean {
+  if (
+    pathname.startsWith("/@vite/") ||
+    pathname.startsWith("/@react-refresh") ||
+    pathname.startsWith("/@id/") ||
+    pathname.startsWith("/node_modules/") ||
+    pathname.includes("/.vite/deps/")
+  ) {
+    return true;
+  }
+  if (pathname.startsWith("/@fs/")) {
+    const fsPath = pathname.slice("/@fs".length).replaceAll("\\", "/");
+    if (fsPath.split("/").includes("node_modules")) return true;
+  }
+  return false;
+}
+
 function isLocalUserScriptUrl(url: string): boolean {
   if (!url || url === "about:blank") return false;
   if (url.startsWith("file://")) return true;
   const p = parseNetworkUrl(url);
   if (!p || !isLoopbackHost(p.host)) return false;
-  if (
-    p.pathname.startsWith("/@vite/") ||
-    p.pathname.startsWith("/@react-refresh") ||
-    p.pathname.startsWith("/node_modules/") ||
-    p.pathname.includes("/.vite/deps/")
-  ) {
+  if (isViteDevInternalPath(p.pathname)) {
     return false;
   }
   return true;
+}
+
+/**
+ * Flatten raw V8 precise coverage ranges for a single script snapshot using
+ * V8's nested-interval semantics (the narrowest enclosing range governs each
+ * offset). Zero-count child blocks and zero-count nested functions are
+ * subtracted from enclosing positive-count script/wrapper ranges so unexecuted
+ * functions are never attributed as executed.
+ */
+export function flattenV8ExecutedRanges(
+  fnEntries: readonly V8ExecutedFunctionEntry[],
+): V8ExecutedFunctionEntry[] {
+  interface RawInterval {
+    start: number;
+    end: number;
+    len: number;
+    count: number;
+    functionName: string;
+    afterHole: boolean;
+  }
+
+  const dedup = new Map<string, RawInterval>();
+  let anyPositive = false;
+  for (const fn of fnEntries) {
+    const name = fn.functionName;
+    for (const r of fn.ranges) {
+      if (r.startOffset < 0 || r.endOffset <= r.startOffset) continue;
+      if (r.count > 0) anyPositive = true;
+      const key = `${r.startOffset}:${r.endOffset}`;
+      const prev = dedup.get(key);
+      if (!prev) {
+        dedup.set(key, {
+          start: r.startOffset,
+          end: r.endOffset,
+          len: r.endOffset - r.startOffset,
+          count: r.count,
+          functionName: name,
+          afterHole: r.afterHole === true,
+        });
+      } else {
+        if (r.count > prev.count) prev.count = r.count;
+        if (prev.functionName === "" && name !== "") prev.functionName = name;
+        if (r.afterHole !== true) prev.afterHole = false;
+      }
+    }
+  }
+  if (!anyPositive) return [];
+
+  const intervals = [...dedup.values()];
+  // Fast path: if no zero-count range exists and only 1 interval exists, return directly.
+  const hasZero = intervals.some((iv) => iv.count <= 0);
+  if (!hasZero && intervals.length === 1) {
+    const only = intervals[0];
+    if (!only) return [];
+    return [
+      {
+        functionName: only.functionName,
+        ranges: [
+          {
+            startOffset: only.start,
+            endOffset: only.end,
+            count: only.count,
+            ...(only.afterHole ? { afterHole: true } : {}),
+          },
+        ],
+      },
+    ];
+  }
+
+  const coordSet = new Set<number>();
+  const startsByPos = new Map<number, RawInterval[]>();
+  const endsByPos = new Map<number, RawInterval[]>();
+  for (const iv of intervals) {
+    coordSet.add(iv.start);
+    coordSet.add(iv.end);
+    let sList = startsByPos.get(iv.start);
+    if (!sList) {
+      sList = [];
+      startsByPos.set(iv.start, sList);
+    }
+    sList.push(iv);
+    let eList = endsByPos.get(iv.end);
+    if (!eList) {
+      eList = [];
+      endsByPos.set(iv.end, eList);
+    }
+    eList.push(iv);
+  }
+  const coords = [...coordSet].sort((a, b) => a - b);
+
+  const active: RawInterval[] = [];
+  const emittedByName = new Map<
+    string,
+    Array<{
+      startOffset: number;
+      endOffset: number;
+      count: number;
+      afterHole?: boolean | undefined;
+    }>
+  >();
+
+  for (let i = 0; i + 1 < coords.length; i++) {
+    const pos = coords[i] ?? 0;
+    const nextPos = coords[i + 1] ?? pos;
+
+    const ending = endsByPos.get(pos);
+    if (ending) {
+      for (const iv of ending) {
+        const idx = active.indexOf(iv);
+        if (idx >= 0) active.splice(idx, 1);
+      }
+    }
+    const starting = startsByPos.get(pos);
+    if (starting) {
+      for (const iv of starting) active.push(iv);
+    }
+
+    if (active.length === 0 || nextPos <= pos) continue;
+
+    // Narrowest enclosing interval governs [pos, nextPos).
+    let best = active[0];
+    for (let j = 1; j < active.length; j++) {
+      const cand = active[j];
+      if (!cand || !best) continue;
+      if (
+        cand.len < best.len ||
+        (cand.len === best.len && cand.count > best.count) ||
+        (cand.len === best.len &&
+          cand.count === best.count &&
+          cand.functionName !== "" &&
+          best.functionName === "")
+      ) {
+        best = cand;
+      }
+    }
+    if (!best || best.count <= 0) continue;
+
+    const afterHole = best.afterHole || pos > best.start;
+    let ranges = emittedByName.get(best.functionName);
+    if (!ranges) {
+      ranges = [];
+      emittedByName.set(best.functionName, ranges);
+    }
+    const last = ranges[ranges.length - 1];
+    if (last && last.endOffset === pos && last.count === best.count) {
+      last.endOffset = nextPos;
+    } else {
+      ranges.push({
+        startOffset: pos,
+        endOffset: nextPos,
+        count: best.count,
+        ...(afterHole ? { afterHole: true } : {}),
+      });
+    }
+  }
+
+  const out: V8ExecutedFunctionEntry[] = [];
+  for (const [functionName, ranges] of emittedByName.entries()) {
+    if (ranges.length > 0) out.push({ functionName, ranges });
+  }
+  return out;
 }
 
 export class RawCdpClient {
@@ -1288,9 +1468,23 @@ export class RawCdpClient {
     const resType = typeof params["type"] === "string" ? params["type"] : "";
     const resp = isRecord(params["response"]) ? params["response"] : {};
     const url = typeof resp["url"] === "string" ? resp["url"] : "";
+    const status = typeof resp["status"] === "number" ? resp["status"] : 200;
     const mime = (typeof resp["mimeType"] === "string" ? resp["mimeType"] : "").toLowerCase();
-    if (url && (resType === "Document" || mime.startsWith("text/html"))) {
+    const isDoc = resType === "Document" || mime.startsWith("text/html");
+    const isCss = resType === "Stylesheet" || mime.startsWith("text/css");
+    if (url && isDoc) {
       this.documentUrls.add(url);
+    }
+    if (url && status >= 200 && status < 400 && (isDoc || isCss)) {
+      const parsed = parseNetworkUrl(url);
+      if (
+        parsed &&
+        isLoopbackHost(parsed.host) &&
+        !this.owner.isInternalPort(parsed.port) &&
+        !isViteDevInternalPath(parsed.pathname)
+      ) {
+        this.owner.recordNetworkWebUrl?.(url);
+      }
     }
   }
 
@@ -1439,26 +1633,27 @@ export class RawCdpClient {
         if (smap) sourcemaps.set(url, smap);
 
         const funcs = Array.isArray(script["functions"]) ? script["functions"] : [];
-        const executedFuncs: V8ExecutedFunctionEntry[] = [];
+        const rawEntries: V8ExecutedFunctionEntry[] = [];
         for (const fn of funcs) {
           if (!isRecord(fn) || !Array.isArray(fn["ranges"])) continue;
-          const hitRanges: Array<{ startOffset: number; endOffset: number; count: number }> = [];
+          const allRanges: Array<{ startOffset: number; endOffset: number; count: number }> = [];
           for (const r of fn["ranges"]) {
             if (!isRecord(r)) continue;
             const count = typeof r["count"] === "number" ? r["count"] : 0;
             const startOffset = typeof r["startOffset"] === "number" ? r["startOffset"] : -1;
             const endOffset = typeof r["endOffset"] === "number" ? r["endOffset"] : -1;
-            if (count > 0 && startOffset >= 0 && endOffset >= startOffset) {
-              hitRanges.push({ startOffset, endOffset, count });
+            if (startOffset >= 0 && endOffset > startOffset) {
+              allRanges.push({ startOffset, endOffset, count });
             }
           }
-          if (hitRanges.length > 0) {
-            executedFuncs.push({
+          if (allRanges.length > 0) {
+            rawEntries.push({
               functionName: typeof fn["functionName"] === "string" ? fn["functionName"] : "",
-              ranges: hitRanges,
+              ranges: allRanges,
             });
           }
         }
+        const executedFuncs = flattenV8ExecutedRanges(rawEntries);
         if (executedFuncs.length > 0) {
           const list = mergedScripts.get(url);
           if (list) list.push(...executedFuncs);
@@ -1512,6 +1707,7 @@ interface InternalBucket {
   scripts: Map<string, V8ExecutedFunctionEntry[]>;
   scriptSourcemaps: Map<string, string>;
   nodeModules: Set<string>;
+  webUrls: Set<string>;
   assets: Set<string>;
   dirReads: Set<string>;
   envKeys: Set<string>;
@@ -1528,6 +1724,7 @@ function createInternalBucket(): InternalBucket {
     scripts: new Map(),
     scriptSourcemaps: new Map(),
     nodeModules: new Set(),
+    webUrls: new Set(),
     assets: new Set(),
     dirReads: new Set(),
     envKeys: new Set(),
@@ -1784,6 +1981,11 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     const rel = this.mapper.toRepoRel(rawPath);
     if (!rel || rel === ".") return;
     this.bucket(token).assets.add(rel);
+  }
+
+  recordNetworkWebUrl(url: string, token?: string): void {
+    if (!url) return;
+    this.bucket(token).webUrls.add(url);
   }
 
   recordDirRead(rel: string, token?: string): void {
@@ -2907,7 +3109,12 @@ export class PlaywrightBrowserTracer implements CdpOwner {
           return origFetch(input, init);
         }
         const token = tracer.getActiveToken();
-        if (tracer.isInternalPort(parsed.port) || parsed.pathname === SFCI_FLUSH_PATH || !token) {
+        if (
+          tracer.isInternalPort(parsed.port) ||
+          parsed.pathname === SFCI_FLUSH_PATH ||
+          !token ||
+          (token === "__suite_setup__:globalSetup" && !tracer.mapper.callerIsRepoCode())
+        ) {
           return origFetch(input, init);
         }
         const rid = tracer.nextReqId();
@@ -2982,7 +3189,12 @@ export class PlaywrightBrowserTracer implements CdpOwner {
             return orig(...args);
           }
           const token = tracer.getActiveToken();
-          if (tracer.isInternalPort(port) || pathname === SFCI_FLUSH_PATH || !token) {
+          if (
+            tracer.isInternalPort(port) ||
+            pathname === SFCI_FLUSH_PATH ||
+            !token ||
+            (token === "__suite_setup__:globalSetup" && !tracer.mapper.callerIsRepoCode())
+          ) {
             return orig(...args);
           }
           const optsIdx = typeof first === "string" || first instanceof URL ? 1 : 0;
@@ -3055,10 +3267,12 @@ export class PlaywrightBrowserTracer implements CdpOwner {
         scriptSourcemaps[url] = sm;
       }
       const nodeMods = [...b.nodeModules].sort();
+      const webUrls = [...b.webUrls].sort();
       serializedBuckets[token] = {
         scripts,
         scriptSourcemaps,
         ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
+        ...(webUrls.length > 0 ? { webUrls } : {}),
         assets: [...b.assets].sort(),
         dirReads: [...b.dirReads].sort(),
         envKeys: [...b.envKeys].sort(),

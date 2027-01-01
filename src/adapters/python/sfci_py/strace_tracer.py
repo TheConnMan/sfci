@@ -767,7 +767,7 @@ def _is_exec_success(syscall: str, ret_str: str) -> bool:
     return syscall in _EXEC_SYSCALLS and ret_str.startswith("0")
 
 
-_SFCI_CLI_SUBCOMMANDS = frozenset({"hash", "merge-e2e", "resolve-sourcemap"})
+_SFCI_CLI_SUBCOMMANDS = frozenset({"hash", "merge-e2e", "resolve-sourcemap", "finalize-e2e"})
 
 
 def _is_sfci_cli_exec(args_str: str, cli_script_str: str) -> bool:

@@ -2,7 +2,14 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import type { ExecutedRange } from "./adapters/e2e/sourcemap-resolver.ts";
-import type { ClientRequestRecord, TestTokenMeta, TokenMap } from "./domain/e2e-merge.ts";
+import type {
+  BrowserContextSpan,
+  ClientRequestRecord,
+  SuiteSetupSpan,
+  TestTokenMeta,
+  TokenMap,
+  TraceSpan,
+} from "./domain/e2e-merge.ts";
 import {
   type DiscoveredTest,
   type FileHashes,
@@ -532,6 +539,330 @@ async function cmdResolveSourcemap(args: string[]): Promise<number> {
   return 0;
 }
 
+async function cmdFinalizeE2e(args: string[]): Promise<number> {
+  const inputPath = parseFlag(args, "--input");
+  const outPath = parseFlag(args, "--out");
+  if (!inputPath) {
+    process.stderr.write("Usage: sfci finalize-e2e --input <json> [--out <json>]\n");
+    return 2;
+  }
+
+  const raw = readJsonFile(inputPath);
+  if (!isRecord(raw) || typeof raw["repoRoot"] !== "string") {
+    throw new Error("Invalid finalize-e2e input: expected object with string repoRoot");
+  }
+  const repoRoot = NodePath.resolve(raw["repoRoot"]);
+  const tokenMap = parseTokenMap(raw["tokenMap"]);
+  const clientRequests = parseClientRequests(raw["clientRequests"]);
+  const extraHashFiles = checkedStringList(raw["extraHashFiles"], "extraHashFiles");
+
+  const [
+    { OxcAstHasher },
+    { VlqSourceMapResolver, UNMAPPED_SYMBOL },
+    { applyTraceCollectionTaints, NdjsonTraceCollector },
+    { mergeDistributedTraces },
+  ] = await Promise.all([
+    import("./adapters/ts/oxc-hasher.ts"),
+    import("./adapters/e2e/sourcemap-resolver.ts"),
+    import("./adapters/e2e/trace-collector.ts"),
+    import("./domain/e2e-merge.ts"),
+  ]);
+
+  const hasher = new OxcAstHasher(repoRoot);
+  const resolver = new VlqSourceMapResolver(repoRoot, { hasher });
+  const jsFileHashes: Record<string, FileHashes> = {};
+  const promotedJsFiles = new Set<string>();
+
+  const ensureJsHashed = async (rel: string): Promise<FileHashes | undefined> => {
+    if (!JS_TS_HASH_EXTS.has(NodePath.extname(rel).toLowerCase())) return undefined;
+    if (Object.hasOwn(jsFileHashes, rel)) return jsFileHashes[rel];
+    const full = NodePath.resolve(repoRoot, rel);
+    if (!NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) return undefined;
+    try {
+      const hashed = await hasher.hashSource(rel, NodeFS.readFileSync(full, "utf-8"));
+      jsFileHashes[rel] = hashed;
+      return hashed;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const urlToRel: Record<string, string> = {};
+  if (isRecord(raw["urlToRel"])) {
+    for (const [u, r] of Object.entries(raw["urlToRel"])) {
+      if (typeof r === "string") urlToRel[u] = r;
+    }
+  }
+
+  const setupSpansMap: Record<string, Record<string, unknown>> = {};
+  if (isRecord(raw["setupSpans"])) {
+    for (const [sid, val] of Object.entries(raw["setupSpans"])) {
+      if (isRecord(val)) setupSpansMap[sid] = { ...val };
+    }
+  }
+
+  const setupDependents: Record<string, string[]> = {};
+  if (isRecord(raw["setupDependents"])) {
+    for (const [sid, deps] of Object.entries(raw["setupDependents"])) {
+      if (Array.isArray(deps)) {
+        setupDependents[sid] = deps.filter((d): d is string => typeof d === "string");
+      }
+    }
+  }
+
+  const generatedBrowserSpans: TraceSpan[] = [];
+  if (isRecord(raw["browserBuckets"])) {
+    const strArr = (v: unknown): string[] =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+
+    for (const [token, bRaw] of Object.entries(raw["browserBuckets"])) {
+      if (!isRecord(bRaw)) continue;
+      const scriptsRaw = isRecord(bRaw["scripts"]) ? bRaw["scripts"] : {};
+      const smapsRaw = isRecord(bRaw["scriptSourcemaps"]) ? bRaw["scriptSourcemaps"] : {};
+      const mods = new Set<string>();
+      const funcs = new Set<string>();
+      const assets = new Set<string>(strArr(bRaw["assets"]));
+      let unskippable = bRaw["unskippable"] === true;
+      let unskippableReason = parseUnskippableReason(bRaw["unskippableReason"]);
+
+      for (const [url, fnEntriesRaw] of Object.entries(scriptsRaw)) {
+        const rel = urlToRel[url];
+        if (!rel) continue;
+        if (!JS_TS_HASH_EXTS.has(NodePath.extname(rel).toLowerCase())) {
+          assets.add(rel);
+          continue;
+        }
+        const absPath = NodePath.resolve(repoRoot, rel);
+        const hasSmap = Boolean(smapsRaw[url]) || NodeFS.existsSync(`${absPath}.map`);
+        if (hasSmap && NodeFS.existsSync(absPath) && NodeFS.statSync(absPath).isFile()) {
+          const bundleCode = NodeFS.readFileSync(absPath, "utf-8");
+          const executedRanges = Array.isArray(fnEntriesRaw)
+            ? parseExecutedRanges(fnEntriesRaw)
+            : [];
+          const res = resolver.resolve({
+            bundleCode,
+            bundlePath: absPath,
+            executedRanges,
+          });
+          if (!res.missingSourcemap) {
+            for (const m of res.modules) {
+              mods.add(m);
+              if (JS_TS_HASH_EXTS.has(NodePath.extname(m).toLowerCase())) {
+                await ensureJsHashed(m);
+                promotedJsFiles.add(m);
+              }
+            }
+            for (const f of res.functions) funcs.add(f);
+            promotedJsFiles.add(rel);
+            continue;
+          }
+          unskippable = true;
+          if (unskippableReason === undefined) unskippableReason = "missing-sourcemap";
+          continue;
+        }
+
+        const fhash = await ensureJsHashed(rel);
+        if (fhash !== undefined) {
+          mods.add(rel);
+          promotedJsFiles.add(rel);
+          const knownFns = fhash.functions;
+          if (Array.isArray(fnEntriesRaw)) {
+            for (const fnEntry of fnEntriesRaw) {
+              if (!isRecord(fnEntry)) continue;
+              const fnName =
+                typeof fnEntry["functionName"] === "string" ? fnEntry["functionName"] : "";
+              if (!fnName) continue;
+              if (Object.hasOwn(knownFns, fnName)) {
+                funcs.add(`${rel}::${fnName}`);
+              } else if (fnName.includes(".")) {
+                const suffix = fnName.slice(fnName.lastIndexOf(".") + 1);
+                if (Object.hasOwn(knownFns, suffix)) {
+                  funcs.add(`${rel}::${suffix}`);
+                } else if (
+                  !fnName.startsWith("window.") &&
+                  !fnName.startsWith("globalThis.") &&
+                  !fnName.startsWith("self.")
+                ) {
+                  funcs.add(`${rel}::${UNMAPPED_SYMBOL}`);
+                }
+              } else {
+                funcs.add(`${rel}::${UNMAPPED_SYMBOL}`);
+              }
+            }
+          }
+        } else {
+          assets.add(rel);
+        }
+      }
+
+      const storageStates = strArr(bRaw["storageStateAssets"]);
+      if (token.startsWith("__suite_setup__")) {
+        const existing = setupSpansMap[token];
+        if (existing !== undefined) {
+          existing["modules"] = [...new Set([...strArr(existing["modules"]), ...mods])].sort();
+          existing["functions"] = [...new Set([...strArr(existing["functions"]), ...funcs])].sort();
+          existing["assets"] = [...new Set([...strArr(existing["assets"]), ...assets])].sort();
+          if (storageStates.length > 0) {
+            existing["storageStateAssets"] = [
+              ...new Set([...strArr(existing["storageStateAssets"]), ...storageStates]),
+            ].sort();
+          }
+          if (unskippable) {
+            existing["unskippable"] = true;
+            if (unskippableReason !== undefined && existing["unskippableReason"] === undefined) {
+              existing["unskippableReason"] = unskippableReason;
+            }
+          }
+        } else if (
+          mods.size > 0 ||
+          funcs.size > 0 ||
+          assets.size > 0 ||
+          storageStates.length > 0 ||
+          unskippable
+        ) {
+          const setupSpan: SuiteSetupSpan = {
+            kind: "suite_setup",
+            setupId: token,
+            ...(mods.size > 0 ? { modules: [...mods].sort() } : {}),
+            ...(funcs.size > 0 ? { functions: [...funcs].sort() } : {}),
+            ...(assets.size > 0 ? { assets: [...assets].sort() } : {}),
+            ...(storageStates.length > 0
+              ? { storageStateAssets: [...new Set(storageStates)].sort() }
+              : {}),
+            ...(unskippable ? { unskippable: true } : {}),
+            ...(unskippable && unskippableReason !== undefined ? { unskippableReason } : {}),
+          };
+          generatedBrowserSpans.push(setupSpan);
+        }
+        continue;
+      }
+
+      const metaEntry = tokenMap[token];
+      if (metaEntry === undefined) continue;
+      const meta: TestTokenMeta = typeof metaEntry === "string" ? { testId: metaEntry } : metaEntry;
+      const contextsUsed = strArr(bRaw["contextsUsed"]).sort();
+      const contextMutated = new Set(strArr(bRaw["contextMutated"]));
+      const contextClosed = new Set(strArr(bRaw["contextClosed"]));
+      const ctxIds = contextsUsed.length > 0 ? contextsUsed : [`browser-${token}`];
+
+      for (let i = 0; i < ctxIds.length; i++) {
+        const cid = ctxIds[i] ?? `browser-${token}`;
+        const span: BrowserContextSpan = {
+          kind: "browser_context",
+          contextId: cid,
+          testToken: token,
+          closedAfter: contextClosed.has(cid) || cid.startsWith("browser-"),
+          ...(meta.workerId !== undefined ? { workerId: meta.workerId } : {}),
+          ...(meta.order !== undefined ? { order: meta.order } : {}),
+          ...(contextMutated.has(cid) ? { mutatesState: true } : {}),
+          ...(i === 0 && mods.size > 0 ? { modules: [...mods].sort() } : {}),
+          ...(i === 0 && funcs.size > 0 ? { functions: [...funcs].sort() } : {}),
+          ...(i === 0 && assets.size > 0 ? { assets: [...assets].sort() } : {}),
+          ...(i === 0 && storageStates.length > 0
+            ? { storageStateAssets: [...new Set(storageStates)].sort() }
+            : {}),
+          ...(i === 0 && unskippable ? { unskippable: true } : {}),
+          ...(i === 0 && unskippable && unskippableReason !== undefined
+            ? { unskippableReason }
+            : {}),
+        };
+        generatedBrowserSpans.push(span);
+      }
+    }
+  }
+
+  for (const rel of extraHashFiles) {
+    await ensureJsHashed(rel);
+  }
+
+  const spansDirRaw = typeof raw["spansDir"] === "string" ? raw["spansDir"] : undefined;
+  let mergedTests: TestRecord[] | undefined;
+  let collectionSummary: Record<string, unknown> = {};
+
+  if (spansDirRaw !== undefined && raw["tests"] !== undefined) {
+    const spansDirAbs = NodePath.resolve(spansDirRaw);
+    if (!NodeFS.existsSync(spansDirAbs) || !NodeFS.statSync(spansDirAbs).isDirectory()) {
+      process.stderr.write(`Span collector directory not found: ${spansDirRaw}\n`);
+      return 2;
+    }
+    const tests = parseTestRecords(raw["tests"]);
+    const collection = new NdjsonTraceCollector().load(spansDirAbs);
+    applyTraceCollectionTaints(tests, collection, clientRequests, tokenMap);
+
+    const setupSpansForMerge: TraceSpan[] = [];
+    const strArr = (v: unknown): string[] =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+    for (const [sid, sObj] of Object.entries(setupSpansMap)) {
+      const deps = setupDependents[sid];
+      const reason = parseUnskippableReason(sObj["unskippableReason"]);
+      const ss: SuiteSetupSpan = {
+        kind: "suite_setup",
+        setupId: sid,
+        ...(deps && deps.length > 0 ? { dependentTestIds: [...deps].sort() } : {}),
+        ...(strArr(sObj["modules"]).length > 0 ? { modules: strArr(sObj["modules"]) } : {}),
+        ...(strArr(sObj["functions"]).length > 0 ? { functions: strArr(sObj["functions"]) } : {}),
+        ...(strArr(sObj["assets"]).length > 0 ? { assets: strArr(sObj["assets"]) } : {}),
+        ...(strArr(sObj["envKeys"]).length > 0 ? { envKeys: strArr(sObj["envKeys"]) } : {}),
+        ...(strArr(sObj["dirReads"]).length > 0 ? { dirReads: strArr(sObj["dirReads"]) } : {}),
+        ...(strArr(sObj["dbReads"]).length > 0 ? { dbReads: strArr(sObj["dbReads"]) } : {}),
+        ...(strArr(sObj["dbWrites"]).length > 0 ? { dbWrites: strArr(sObj["dbWrites"]) } : {}),
+        ...(strArr(sObj["mutates"]).length > 0 ? { mutates: strArr(sObj["mutates"]) } : {}),
+        ...(strArr(sObj["storageStateAssets"]).length > 0
+          ? { storageStateAssets: strArr(sObj["storageStateAssets"]) }
+          : {}),
+        ...(sObj["unskippable"] === true ? { unskippable: true } : {}),
+        ...(sObj["unskippable"] === true && reason !== undefined
+          ? { unskippableReason: reason }
+          : {}),
+      };
+      setupSpansForMerge.push(ss);
+    }
+
+    const allSpans: TraceSpan[] = [
+      ...collection.spans,
+      ...generatedBrowserSpans,
+      ...setupSpansForMerge,
+    ];
+    mergedTests = mergeDistributedTraces(tests, allSpans, clientRequests, tokenMap);
+
+    // Hash every polyglot JS/TS module referenced by merged tests in the same Node process
+    for (const t of mergedTests) {
+      for (const m of t.modules) await ensureJsHashed(m);
+      for (const fn of t.functions) {
+        const sep = fn.lastIndexOf("::");
+        if (sep > 0) await ensureJsHashed(fn.slice(0, sep));
+      }
+    }
+
+    collectionSummary = {
+      incompleteServerIds: collection.incompleteServerIds,
+      truncatedFiles: collection.truncatedFiles,
+      unknownIncomplete: collection.unknownIncomplete,
+      scrubbed: collection.scrubbed,
+      scrubbedUnattributed: collection.scrubbedUnattributed,
+      diagnostics: collection.diagnostics,
+    };
+  }
+
+  const payload = {
+    ...(mergedTests !== undefined ? { tests: mergedTests } : {}),
+    jsFileHashes,
+    promotedJsFiles: [...promotedJsFiles].sort(),
+    browserSpans: generatedBrowserSpans,
+    setupSpans: setupSpansMap,
+    ...collectionSummary,
+  };
+  const text = `${JSON.stringify(payload, null, 2)}\n`;
+  if (outPath !== undefined) {
+    const outAbs = NodePath.resolve(outPath);
+    NodeFS.mkdirSync(NodePath.dirname(outAbs), { recursive: true });
+    NodeFS.writeFileSync(outAbs, text, "utf-8");
+  } else {
+    process.stdout.write(text);
+  }
+  return 0;
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
   let code = 0;
@@ -554,9 +885,11 @@ async function main(): Promise<void> {
     code = await cmdMergeE2e(rest);
   } else if (cmd === "resolve-sourcemap") {
     code = await cmdResolveSourcemap(rest);
+  } else if (cmd === "finalize-e2e") {
+    code = await cmdFinalizeE2e(rest);
   } else {
     process.stderr.write(
-      "Usage: sfci <select|lint|hash|record-vitest|discover-vitest|record-rust|discover-rust|merge-e2e|resolve-sourcemap> [options]\n",
+      "Usage: sfci <select|lint|hash|record-vitest|discover-vitest|record-rust|discover-rust|merge-e2e|resolve-sourcemap|finalize-e2e> [options]\n",
     );
     code = 2;
   }

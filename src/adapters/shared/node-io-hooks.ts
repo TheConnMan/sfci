@@ -32,6 +32,11 @@ export const UNHOOKED_DB_PATH_RE =
 
 const IGNORED_NODE_ENV_KEYS = new Set([
   "NODE_TEST_CONTEXT",
+  "NODE_OPTIONS",
+  "NODE_CLUSTER_SCHED_POLICY",
+  "NODE_COMPILE_CACHE",
+  "NODE_COMPILE_CACHE_PORTABLE",
+  "UV_USE_IO_URING",
   "FORCE_COLOR",
   "NO_COLOR",
   "COLORTERM",
@@ -689,9 +694,18 @@ export function installNodeFsHooks(
   const recordStat = (p: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
+    const abs = mapper.toAbsolutePath(s);
+    let isDir = false;
+    if (abs) {
+      try {
+        isDir = rawFs.statSync(abs).isDirectory();
+      } catch {
+        // non-existent path; treat as file stat probe
+      }
+    }
     for (const rel of mapper.toRecordedRels(s)) {
       if (rel === "." || /\.[cm]?[jt]sx?$/i.test(rel)) continue;
-      sink.onAssetRead(rel);
+      if (!isDir) sink.onAssetRead(rel);
       const parent = NodePath.dirname(rel).replaceAll("\\", "/");
       if (parent !== ".") sink.onDirRead(parent);
     }
@@ -821,6 +835,33 @@ export function installNodeFsHooks(
   }
 }
 
+const ESBUILD_BINARY_RE =
+  /(?:^|\/)node_modules\/(?:@esbuild\/[^/]+\/|esbuild\/).*\/esbuild(?:\.exe)?$/;
+const ESBUILD_CALLER_RE = /(?:^|\/)node_modules\/esbuild\//;
+
+function isDirectEsbuildDaemonSpawn(fnName: string, args: readonly unknown[]): boolean {
+  if (fnName !== "spawn" && fnName !== "execFile" && fnName !== "execFileSync") return false;
+  const cmd = typeof args[0] === "string" ? args[0].replaceAll("\\", "/") : "";
+  if (!ESBUILD_BINARY_RE.test(cmd)) return false;
+  const stack = new Error().stack ?? "";
+  for (const line of stack.split("\n").slice(2, 20)) {
+    if (
+      line.includes("node-io-hooks.ts") ||
+      line.includes("node-server-preload.ts") ||
+      line.includes("node-test-preload.ts") ||
+      line.includes("playwright-preload.ts") ||
+      line.includes("node:internal") ||
+      line.includes("node:child_process")
+    ) {
+      continue;
+    }
+    const framePath = extractFramePath(line);
+    if (!framePath) return false;
+    return ESBUILD_CALLER_RE.test(framePath.replaceAll("\\", "/"));
+  }
+  return false;
+}
+
 export function installProcessAndWorkerHooks(
   sink: NodeIoHookSink,
   mapper: RepoPathMapper,
@@ -844,12 +885,16 @@ export function installProcessAndWorkerHooks(
         fnName,
         (orig) =>
           (...args) => {
-            sink.onSubprocess();
+            if (!isDirectEsbuildDaemonSpawn(fnName, args)) {
+              sink.onSubprocess();
+            }
             return orig(...args);
           },
         (patched, origTarget) => {
           wrapCustomPromisify(patched, origTarget, (origCustom, args) => {
-            sink.onSubprocess();
+            if (!isDirectEsbuildDaemonSpawn(fnName, args)) {
+              sink.onSubprocess();
+            }
             return origCustom(...args);
           });
         },

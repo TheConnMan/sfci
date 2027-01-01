@@ -1118,6 +1118,260 @@ describe("cli.ts resolve-sourcemap bridge", () => {
       repo.cleanup();
     }
   });
+
+  it("walks esbuild metafile.inputs[file].imports transitively to capture 100%-inlined constants and CSS", () => {
+    const repo = makeRepo();
+    try {
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "web/src"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/alpha.ts"),
+        'import { RATE } from "./rates";\nimport "./alpha.css";\nexport const out = RATE * 10;\n',
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "web/src/rates.ts"), "export const RATE = 3;\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/alpha.css"),
+        '@import "./tokens.css";\n.a { color: red; }\n',
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "web/src/tokens.css"), ":root { --c: red; }\n");
+      const bundleCode = "console.log(30);\n";
+      // Simulates esbuild --minify --metafile: rates.ts is 100% inlined so absent from
+      // outputs["dist/alpha.js"].inputs, while still present in metafile.inputs["web/src/alpha.ts"].imports!
+      const metafileText = JSON.stringify({
+        inputs: {
+          "web/src/alpha.ts": {
+            bytes: 80,
+            imports: [
+              { path: "web/src/rates.ts", kind: "import-statement", original: "./rates" },
+              { path: "web/src/alpha.css", kind: "import-statement", original: "./alpha.css" },
+              { path: "react", kind: "import-statement", external: true },
+            ],
+          },
+          "web/src/rates.ts": { bytes: 24, imports: [] },
+          "web/src/alpha.css": { bytes: 42, imports: [] },
+        },
+        outputs: {
+          "dist/alpha.js": {
+            bytes: Buffer.byteLength(bundleCode, "utf-8"),
+            inputs: { "web/src/alpha.ts": { bytesInOutput: 17 } },
+            entryPoint: "web/src/alpha.ts",
+          },
+        },
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/alpha.js",
+        metafileText,
+      });
+      assert.equal(res.missingSourcemap, false);
+      assert.deepEqual(res.modules, [
+        "web/src/alpha.css",
+        "web/src/alpha.ts",
+        "web/src/rates.ts",
+        "web/src/tokens.css",
+      ]);
+      assert.ok(res.functions.includes(`web/src/rates.ts::${UNMAPPED_SYMBOL}`));
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("computes Oxc transitive static import closure (ESM, export-from, import(), require(), tsconfig paths/extends, CSS @import) and fails open on unresolved non-bare/alias imports", () => {
+    const repo = makeRepo();
+    try {
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "web/src/shared"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "tsconfig.base.json"),
+        `{
+          // JSONC comment allowed
+          "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+              "@rates/*": ["./web/src/shared/*"],
+            }
+          }
+        }`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "tsconfig.json"),
+        JSON.stringify({ extends: "./tsconfig.base.json" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/alpha.ts"),
+        `import React from "react";
+import { RATE } from "@rates/rates";
+import "./alpha.css";
+export { EXTRA } from "./reexport";
+export async function loadDyn() { return import("./dyn"); }
+export function loadCjs() { return require("./cjs-helper"); }
+export function run(): number { return RATE * 10; }
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/shared/rates.ts"),
+        "export const RATE = 3;\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/reexport.ts"),
+        "export const EXTRA = 1;\n",
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "web/src/dyn.ts"), "export const DYN = 2;\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/cjs-helper.js"),
+        "module.exports = { ok: true };\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/alpha.css"),
+        '/* comment */ @import "./tokens.css";\nbody { color: var(--fg); }\n',
+      );
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "web/src/tokens.css"), ":root { --fg: red; }\n");
+
+      // Sourcemap lists ONLY web/src/alpha.ts (all constants/CSS omitted from sources[])
+      const bundleCode = "function run(){return 30}\n";
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["../web/src/alpha.ts"],
+        names: [],
+        mappings: buildMappings([[{ genCol: 0, src: 0, origLine: 6, origCol: 0 }]]),
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/alpha.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/alpha.js.map",
+        executedRanges: [{ startOffset: 0, endOffset: 25, functionName: "run" }],
+      });
+      assert.equal(
+        res.missingSourcemap,
+        false,
+        `unexpected diagnostics: ${res.diagnostics.join("; ")}`,
+      );
+      assert.deepEqual(res.modules, [
+        "web/src/alpha.css",
+        "web/src/alpha.ts",
+        "web/src/cjs-helper.js",
+        "web/src/dyn.ts",
+        "web/src/reexport.ts",
+        "web/src/shared/rates.ts",
+        "web/src/tokens.css",
+      ]);
+
+      // Unresolvable tsconfig alias must fail open (`missingSourcemap: true`)
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "web/src/broken-alias.ts"),
+        'import { NOPE } from "@rates/does-not-exist";\nexport const x = NOPE;\n',
+      );
+      const brokenRes = resolver.resolve({
+        bundleCode: "console.log(1);\n",
+        bundlePath: "dist/broken.js",
+        sourceMapText: JSON.stringify({
+          version: 3,
+          sources: ["../web/src/broken-alias.ts"],
+          names: [],
+          mappings: buildMappings([[{ genCol: 0, src: 0, origLine: 0, origCol: 0 }]]),
+        }),
+        sourceMapPath: "dist/broken.js.map",
+      });
+      assert.equal(brokenRes.missingSourcemap, true);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("batches hash, resolve-sourcemap, and merge-e2e in a single cli.ts finalize-e2e process", () => {
+    const repo = makeRepo();
+    try {
+      const fixture = unminifiedFixture();
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "dist/app.js.map"), fixture.mapText);
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "dist/app.js"),
+        `${fixture.bundleCode}//# sourceMappingURL=app.js.map\n`,
+      );
+      const spansDir = NodePath.join(repo.dir, "spans");
+      NodeFS.mkdirSync(spansDir, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(spansDir, "server.ndjson"),
+        `${JSON.stringify({
+          kind: "server_request",
+          serverId: "srv-1",
+          host: "127.0.0.1",
+          port: 4000,
+          reqId: "r-1",
+          testToken: "t-1",
+          completed: true,
+          modules: ["src/config.ts"],
+        })}\n`,
+      );
+      const inPath = NodePath.join(repo.dir, "finalize-in.json");
+      const outPath = NodePath.join(repo.dir, "finalize-out.json");
+      NodeFS.writeFileSync(
+        inPath,
+        JSON.stringify({
+          repoRoot: repo.dir,
+          spansDir,
+          tests: [
+            {
+              id: "test_app.py::test_calc",
+              file: "test_app.py",
+              name: "test_calc",
+              durationMs: 10,
+              modules: [],
+              functions: [],
+              assets: [],
+              envKeys: [],
+              dirReads: [],
+              unskippable: false,
+            },
+          ],
+          clientRequests: [
+            { testToken: "t-1", reqId: "r-1", host: "127.0.0.1", port: 4000, finished: true },
+          ],
+          tokenMap: { "t-1": { testId: "test_app.py::test_calc", workerId: "w0", order: 0 } },
+          urlToRel: { "http://127.0.0.1:4000/dist/app.js": "dist/app.js" },
+          browserBuckets: {
+            "t-1": {
+              scripts: {
+                "http://127.0.0.1:4000/dist/app.js": fixture.ranges.map((r) => ({
+                  functionName: r.functionName ?? "",
+                  ranges: [{ startOffset: r.startOffset, endOffset: r.endOffset, count: 1 }],
+                })),
+              },
+              scriptSourcemaps: { "http://127.0.0.1:4000/dist/app.js": "app.js.map" },
+              assets: [],
+              contextsUsed: ["ctx-1"],
+              contextMutated: [],
+              contextClosed: ["ctx-1"],
+              storageStateAssets: [],
+              unskippable: false,
+            },
+          },
+        }),
+      );
+      const cliPath = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [cliPath, "finalize-e2e", "--input", inPath, "--out", outPath],
+        { encoding: "utf-8" },
+      );
+      assert.equal(run.status, 0, run.stderr);
+      const payload: unknown = JSON.parse(NodeFS.readFileSync(outPath, "utf-8"));
+      assert.ok(isRecord(payload));
+      const tests = payload["tests"];
+      assert.ok(Array.isArray(tests) && tests.length === 1);
+      const t0 = tests[0];
+      assert.ok(isRecord(t0));
+      assert.deepEqual(t0["modules"], [...EXPECTED_MODULES].sort());
+      assert.deepEqual(t0["functions"], [...EXPECTED_FUNCTIONS].sort());
+      const jsHashes = payload["jsFileHashes"];
+      assert.ok(isRecord(jsHashes));
+      for (const mod of EXPECTED_MODULES) {
+        assert.ok(Object.hasOwn(jsHashes, mod), `missing jsFileHashes[${mod}]`);
+      }
+    } finally {
+      repo.cleanup();
+    }
+  });
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {

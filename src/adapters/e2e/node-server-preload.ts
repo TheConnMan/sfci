@@ -400,6 +400,15 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
   };
 
   let inCoverageDrain = false;
+  let activeInternalRequests = 0;
+
+  const VITE_DEV_TOOLING_STACK_RE =
+    /[\\/]node_modules[\\/](?:vite|chokidar|esbuild|postcss|rollup|tinyglobby|fast-glob|readdirp|lightningcss|fdir)[\\/]/;
+  const isViteDevToolingNonRepoStack = (): boolean => {
+    if (mapper.callerIsRepoCode()) return false;
+    const stack = new Error().stack ?? "";
+    return VITE_DEV_TOOLING_STACK_RE.test(stack);
+  };
 
   const writeSpan = (span: TraceSpan): void => {
     try {
@@ -638,7 +647,11 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
 
       if (deltaModules.size === 0 && deltaFuncs.length === 0) return;
 
-      if (inInternalReqAls.getStore() === true && activeRequests.size === 0) {
+      if (
+        !forceBgAttribution &&
+        (inInternalReqAls.getStore() === true || activeInternalRequests > 0) &&
+        activeRequests.size === 0
+      ) {
         return;
       }
 
@@ -903,7 +916,8 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
   const ioSink: NodeIoHookSink = {
     onAssetRead(rel) {
       if (inInternalReqAls.getStore() === true) return;
-      const { bucket, req } = currentTargetBucket();
+      const { bucket, mode, req } = currentTargetBucket();
+      if (mode !== "request" && isViteDevToolingNonRepoStack()) return;
       bucket.assets.add(rel);
       if (req && (req.method === "GET" || req.method === "HEAD") && req.urlPath) {
         let prov = staticProvenance.get(req.urlPath);
@@ -922,7 +936,9 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     },
     onDirRead(rel) {
       if (inInternalReqAls.getStore() === true) return;
-      currentTargetBucket().bucket.dirReads.add(rel);
+      const { bucket, mode } = currentTargetBucket();
+      if (mode !== "request" && isViteDevToolingNonRepoStack()) return;
+      bucket.dirReads.add(rel);
     },
     onSubprocess() {
       if (inInternalReqAls.getStore() === true) return;
@@ -950,6 +966,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
         if (decision === "hmac_tracked") bucket.envKeys.add(prop);
         else if (decision === "unskippable") markBucketUnskippable(bucket, "secret-env");
       } else {
+        if (isViteDevToolingNonRepoStack()) return;
         currentTargetBucket().bucket.envKeys.add(prop);
       }
     },
@@ -1365,11 +1382,16 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
             delete headers[SFCI_INTERNAL_HEADER];
             if (hdrInternal === "1") {
               drainCoverageSync();
+              activeInternalRequests += 1;
+              let internalCleaned = false;
+              const cleanup = (): void => {
+                if (internalCleaned) return;
+                internalCleaned = true;
+                inInternalReqAls.run(true, () => drainCoverageSync());
+                activeInternalRequests = Math.max(0, activeInternalRequests - 1);
+              };
               const onceFn = Reflect.get(stream, "once");
               if (typeof onceFn === "function") {
-                const cleanup = (): void => {
-                  inInternalReqAls.run(true, () => drainCoverageSync());
-                };
                 Reflect.apply(onceFn, stream, ["finish", cleanup]);
                 Reflect.apply(onceFn, stream, ["close", cleanup]);
               }
@@ -1423,11 +1445,16 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
             const hdrInternal = stripRequestHeader(req, SFCI_INTERNAL_HEADER);
             if (hdrInternal === "1") {
               drainCoverageSync();
+              activeInternalRequests += 1;
+              let internalCleaned = false;
+              const cleanup = (): void => {
+                if (internalCleaned) return;
+                internalCleaned = true;
+                inInternalReqAls.run(true, () => drainCoverageSync());
+                activeInternalRequests = Math.max(0, activeInternalRequests - 1);
+              };
               const onceFn = Reflect.get(res, "once");
               if (typeof onceFn === "function") {
-                const cleanup = (): void => {
-                  inInternalReqAls.run(true, () => drainCoverageSync());
-                };
                 Reflect.apply(onceFn, res, ["finish", cleanup]);
                 Reflect.apply(onceFn, res, ["close", cleanup]);
               }

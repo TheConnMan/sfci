@@ -4745,4 +4745,175 @@ server.listen(0, "127.0.0.1", () => {
       NodeFS.rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("Group 2.2 & 2.4: does not falsely report module mutations on static http.createServer handlers or background-worker on fs.readFile callbacks under X-SFCI-Internal", async () => {
+    const staticServerCode = `
+import http from "http";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const STATIC_DIR = path.join(ROOT, "dist");
+const FALLBACK = process.env.FALLBACK_FILE || "index.html";
+
+http.createServer((req, res) => {
+  const rel = req.url === "/" ? FALLBACK : req.url.slice(1);
+  const full = path.join(STATIC_DIR, rel);
+  fs.readFile(full, (err, buf) => {
+    if (err) { res.writeHead(404); res.end("nf"); return; }
+    res.writeHead(200);
+    res.end(buf);
+  });
+}).listen(0);
+`;
+    const muts = findModuleMutators("server.mjs", staticServerCode);
+    assert.equal(
+      muts.size,
+      0,
+      `static http.createServer must have zero module mutators, got ${JSON.stringify([...muts.entries()].map(([k, v]) => [k, [...v]]))}`,
+    );
+
+    const repoDir = makeTempDir("sfci-g2-static-cb-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    try {
+      NodeFS.mkdirSync(NodePath.join(repoDir, "dist"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(repoDir, "dist/a.html"), "<h1>A</h1>");
+      NodeFS.writeFileSync(NodePath.join(repoDir, "dist/b.html"), "<h1>B</h1>");
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "dist/app.js.map"),
+        JSON.stringify({ version: 3, sources: [], mappings: "A".repeat(150_000) }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `import http from "http";
+import fs from "fs";
+import path from "path";
+const DIST_DIR = path.join(process.cwd(), "dist");
+const srv = http.createServer((req, res) => {
+  const u = (req.url || "/").split("?")[0];
+  const target = u === "/b" ? "b.html" : u === "/app.js.map" ? "app.js.map" : "a.html";
+  fs.readFile(path.join(DIST_DIR, target), (err, buf) => {
+    if (err) { res.writeHead(404); res.end("nf"); return; }
+    res.writeHead(200);
+    res.end(buf);
+  });
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        assert.equal(
+          (
+            await httpRequest(srv.port, {
+              path: "/a",
+              headers: { "X-SFCI-Test-Id": "t-a", "X-SFCI-Req-Id": "r-a" },
+            })
+          ).status,
+          200,
+        );
+        await Promise.all([
+          httpRequest(srv.port, { path: "/app.js.map", headers: { "X-SFCI-Internal": "1" } }),
+          new Promise((r) => setTimeout(r, 1)).then(() =>
+            httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" }),
+          ),
+        ]);
+        assert.equal(
+          (
+            await httpRequest(srv.port, {
+              path: "/b",
+              headers: { "X-SFCI-Test-Id": "t-b", "X-SFCI-Req-Id": "r-b" },
+            })
+          ).status,
+          200,
+        );
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const merged = mergeDistributedTraces(
+        [makeBaseTestRecord("t-a", "a"), makeBaseTestRecord("t-b", "b")],
+        col.spans,
+        [
+          { testToken: "t-a", reqId: "r-a", host: "127.0.0.1", port: srv.port, finished: true },
+          { testToken: "t-b", reqId: "r-b", host: "127.0.0.1", port: srv.port, finished: true },
+        ],
+        {
+          "t-a": { testId: "t-a", workerId: "w0", order: 0 },
+          "t-b": { testId: "t-b", workerId: "w0", order: 1 },
+        },
+      );
+      const ta = merged.find((t) => t.id === "t-a");
+      const tb = merged.find((t) => t.id === "t-b");
+      assert.ok(ta && tb);
+      assert.equal(ta.unskippable, false, `ta unskippable: ${ta.unskippableReason}`);
+      assert.equal(tb.unskippable, false, `tb unskippable: ${tb.unskippableReason}`);
+      assert.deepEqual(ta.assets, ["dist/a.html"]);
+      assert.deepEqual(tb.assets, ["dist/b.html"]);
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Group 2.5: still taints subprocess when repo code directly spawns a child process (even esbuild)", async () => {
+    const repoDir = makeTempDir("sfci-g2-subproc-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `import http from "node:http";
+import { spawnSync } from "node:child_process";
+const srv = http.createServer((req, res) => {
+  if (req.url === "/spawn") {
+    spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    res.writeHead(200);
+    res.end("spawned");
+    return;
+  }
+  res.writeHead(200);
+  res.end("clean");
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        assert.equal(
+          (
+            await httpRequest(srv.port, {
+              path: "/clean",
+              headers: { "X-SFCI-Test-Id": "t-clean", "X-SFCI-Req-Id": "r-clean" },
+            })
+          ).status,
+          200,
+        );
+        assert.equal(
+          (
+            await httpRequest(srv.port, {
+              path: "/spawn",
+              headers: { "X-SFCI-Test-Id": "t-spawn", "X-SFCI-Req-Id": "r-spawn" },
+            })
+          ).status,
+          200,
+        );
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const cleanSpan = reqs.find((s) => s.testToken === "t-clean");
+      const spawnSpan = reqs.find((s) => s.testToken === "t-spawn");
+      assert.ok(cleanSpan && spawnSpan);
+      assert.equal(cleanSpan.unskippable ?? false, false);
+      assert.equal(spawnSpan.unskippable, true);
+      assert.equal(spawnSpan.unskippableReason, "subprocess");
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

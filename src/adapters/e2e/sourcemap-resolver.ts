@@ -1,6 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import { parseSync } from "oxc-parser";
 import { OxcAstHasher } from "../ts/oxc-hasher.ts";
 
 /** Sentinel function symbol for a file whose chunk membership is proven but whose executed ranges cannot be mapped. The selector fails open on unmapped symbols, so any full-AST change to such a file schedules the test. */
@@ -13,6 +14,8 @@ export interface ExecutedRange {
   endOffset: number;
   /** V8 function name when known (for example `<instance_members_initializer>`). */
   functionName?: string | undefined;
+  /** True when this sub-range starts right after a subtracted narrower/count=0 range; never walk backwards across the boundary into that excluded range. */
+  skipGoverningSegment?: boolean | undefined;
 }
 
 export interface SourceMapResolution {
@@ -231,15 +234,23 @@ function comparePos(a: LineCol, b: LineCol): number {
  * offset is exclusive, so a segment starting exactly at `end` belongs to the
  * next function and is not attributed to this range.
  */
-function segmentsInRange(map: ParsedSourceMap, start: LineCol, end: LineCol): MapSegment[] {
+function segmentsInRange(
+  map: ParsedSourceMap,
+  start: LineCol,
+  end: LineCol,
+  skipGoverning = false,
+): MapSegment[] {
   const out: MapSegment[] = [];
-  const governing = findSegment(map, start.line, start.col);
-  if (governing !== undefined) out.push(governing);
+  if (!skipGoverning) {
+    const governing = findSegment(map, start.line, start.col);
+    if (governing !== undefined) out.push(governing);
+  }
   const lastLine = Math.min(end.line, map.lines.length - 1);
   for (let line = start.line; line <= lastLine; line++) {
     for (const seg of map.lines[line] ?? []) {
       const pos: LineCol = { line, col: seg.genCol };
-      if (comparePos(pos, start) > 0 && comparePos(pos, end) < 0 && !out.includes(seg)) {
+      const afterStart = skipGoverning ? comparePos(pos, start) >= 0 : comparePos(pos, start) > 0;
+      if (afterStart && comparePos(pos, end) < 0 && !out.includes(seg)) {
         out.push(seg);
       }
     }
@@ -313,6 +324,366 @@ function sha256Hex(text: string): string {
   return NodeCrypto.createHash("sha256").update(text, "utf-8").digest("hex");
 }
 
+const SKIP_AST_KEYS = new Set([
+  "start",
+  "end",
+  "span",
+  "loc",
+  "range",
+  "trailingComments",
+  "leadingComments",
+  "comments",
+]);
+
+const STATIC_EXT_PROBES = [
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".json",
+  ".css",
+];
+
+const INDEX_EXT_PROBES = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+
+const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const WIN_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+
+function isExternalScheme(spec: string): boolean {
+  return SCHEME_RE.test(spec) && !WIN_DRIVE_RE.test(spec);
+}
+
+function readStaticStringNode(node: unknown): string | undefined {
+  if (!isRecord(node)) return undefined;
+  if (node["type"] === "Literal" && typeof node["value"] === "string") {
+    return node["value"];
+  }
+  if (
+    node["type"] === "TemplateLiteral" &&
+    Array.isArray(node["expressions"]) &&
+    node["expressions"].length === 0 &&
+    Array.isArray(node["quasis"]) &&
+    node["quasis"].length === 1
+  ) {
+    const q0 = node["quasis"][0];
+    if (isRecord(q0) && isRecord(q0["value"])) {
+      const cooked = q0["value"]["cooked"];
+      if (typeof cooked === "string") return cooked;
+      const raw = q0["value"]["raw"];
+      if (typeof raw === "string") return raw;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extract all static runtime import specifiers from a JS/TS file using Oxc AST parsing:
+ * ESM `import ... from`, `export ... from`, dynamic `import("...")`, and CJS `require("...")`.
+ * Skips pure TypeScript type-only imports/exports (`import type`, `export type`).
+ */
+export function extractJsTsStaticImports(
+  relPath: string,
+  code: string,
+): { imports: string[]; parseError: boolean } {
+  let parsed = parseSync(relPath, code);
+  if (parsed.errors && parsed.errors.length > 0 && !/\.[cm]?tsx?$/i.test(relPath)) {
+    parsed = parseSync("module.tsx", code);
+  }
+  if (parsed.errors && parsed.errors.length > 0) {
+    return { imports: [], parseError: true };
+  }
+  const imports: string[] = [];
+  const seen = new Set<string>();
+  const add = (spec: string | undefined): void => {
+    if (spec !== undefined && spec.length > 0 && !seen.has(spec)) {
+      seen.add(spec);
+      imports.push(spec);
+    }
+  };
+
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (!isRecord(node)) return;
+    const t = node["type"];
+    if (t === "ImportDeclaration") {
+      if (node["importKind"] !== "type") {
+        add(readStaticStringNode(node["source"]));
+      }
+      return;
+    }
+    if (t === "ExportNamedDeclaration" || t === "ExportAllDeclaration") {
+      if (
+        node["exportKind"] !== "type" &&
+        node["source"] !== null &&
+        node["source"] !== undefined
+      ) {
+        add(readStaticStringNode(node["source"]));
+      }
+      if (t === "ExportAllDeclaration") return;
+    } else if (t === "ImportExpression") {
+      add(readStaticStringNode(node["source"]));
+    } else if (t === "CallExpression") {
+      const callee = node["callee"];
+      if (
+        isRecord(callee) &&
+        callee["type"] === "Identifier" &&
+        callee["name"] === "require" &&
+        Array.isArray(node["arguments"]) &&
+        node["arguments"].length > 0
+      ) {
+        add(readStaticStringNode(node["arguments"][0]));
+      }
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (SKIP_AST_KEYS.has(k)) continue;
+      if (v && typeof v === "object") walk(v);
+    }
+  };
+
+  walk(parsed.program);
+  return { imports, parseError: false };
+}
+
+function stripCssComments(css: string): string {
+  let out = "";
+  let inStr: string | undefined;
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i] ?? "";
+    const next = css[i + 1];
+    if (inStr !== undefined) {
+      out += ch;
+      if (ch === "\\" && next !== undefined) {
+        out += next;
+        i += 1;
+      } else if (ch === inStr) {
+        inStr = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < css.length && !(css[i] === "*" && css[i + 1] === "/")) i += 1;
+      i += 1;
+      out += " ";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** Extract `@import` targets from a CSS file (both string and `url(...)` forms). */
+export function extractCssImports(cssText: string): string[] {
+  const cleaned = stripCssComments(cssText);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const re = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s'"]+))\s*\)|"([^"]+)"|'([^']+)')/gi;
+  for (const m of cleaned.matchAll(re)) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? "").trim();
+    if (!raw || raw.startsWith("//") || isExternalScheme(raw)) continue;
+    if (!seen.has(raw)) {
+      seen.add(raw);
+      out.push(raw);
+    }
+  }
+  return out;
+}
+
+function stripJsonComments(text: string): string {
+  let out = "";
+  let inStr = false;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    const next = text[i + 1];
+    if (inStr) {
+      out += ch;
+      if (ch === "\\" && next !== undefined) {
+        out += next;
+        i += 1;
+      } else if (ch === quote) {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = true;
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+      out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+interface TsConfigPathRule {
+  pattern: string;
+  targets: string[];
+  baseDirAbs: string;
+}
+
+interface ResolvedTsConfigPaths {
+  configDirAbs: string;
+  baseUrlAbs: string | undefined;
+  rules: TsConfigPathRule[];
+}
+
+function resolveTsConfigExtendsFile(fromFileAbs: string, ext: string): string | undefined {
+  const dir = NodePath.dirname(fromFileAbs);
+  if (ext.startsWith(".") || NodePath.isAbsolute(ext)) {
+    const base = NodePath.resolve(dir, ext);
+    if (NodeFS.existsSync(base) && NodeFS.statSync(base).isFile()) return base;
+    if (NodeFS.existsSync(`${base}.json`) && NodeFS.statSync(`${base}.json`).isFile()) {
+      return `${base}.json`;
+    }
+    const nested = NodePath.join(base, "tsconfig.json");
+    if (NodeFS.existsSync(nested) && NodeFS.statSync(nested).isFile()) return nested;
+    return undefined;
+  }
+  let cur = dir;
+  while (true) {
+    const nm = NodePath.join(cur, "node_modules", ext);
+    if (NodeFS.existsSync(nm) && NodeFS.statSync(nm).isFile()) return nm;
+    if (NodeFS.existsSync(`${nm}.json`) && NodeFS.statSync(`${nm}.json`).isFile()) {
+      return `${nm}.json`;
+    }
+    const pkgCfg = NodePath.join(nm, "tsconfig.json");
+    if (NodeFS.existsSync(pkgCfg) && NodeFS.statSync(pkgCfg).isFile()) return pkgCfg;
+    const parent = NodePath.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return undefined;
+}
+
+function loadTsConfigPathsChain(
+  fileAbs: string,
+  seen: Set<string>,
+): { baseUrlAbs: string | undefined; rulesByPattern: Map<string, TsConfigPathRule> } {
+  const abs = NodePath.resolve(fileAbs);
+  const rulesByPattern = new Map<string, TsConfigPathRule>();
+  if (seen.has(abs) || !NodeFS.existsSync(abs)) {
+    return { baseUrlAbs: undefined, rulesByPattern };
+  }
+  seen.add(abs);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripJsonComments(NodeFS.readFileSync(abs, "utf-8")));
+  } catch {
+    return { baseUrlAbs: undefined, rulesByPattern };
+  }
+  if (!isRecord(parsed)) return { baseUrlAbs: undefined, rulesByPattern };
+
+  const dirAbs = NodePath.dirname(abs);
+  let inheritedBaseUrl: string | undefined;
+  const rawExt = parsed["extends"];
+  const extList =
+    typeof rawExt === "string"
+      ? [rawExt]
+      : Array.isArray(rawExt)
+        ? rawExt.filter((e): e is string => typeof e === "string")
+        : [];
+  for (const ext of extList) {
+    const parentFile = resolveTsConfigExtendsFile(abs, ext);
+    if (!parentFile) continue;
+    const parent = loadTsConfigPathsChain(parentFile, seen);
+    if (parent.baseUrlAbs !== undefined) inheritedBaseUrl = parent.baseUrlAbs;
+    for (const [pat, rule] of parent.rulesByPattern.entries()) {
+      rulesByPattern.set(pat, rule);
+    }
+  }
+
+  const configDirPlaceholder = `${"$"}{configDir}`;
+  const co = isRecord(parsed["compilerOptions"]) ? parsed["compilerOptions"] : undefined;
+  let baseUrlAbs = inheritedBaseUrl;
+  if (co && typeof co["baseUrl"] === "string" && co["baseUrl"].length > 0) {
+    const expanded = co["baseUrl"].replaceAll(configDirPlaceholder, dirAbs);
+    baseUrlAbs = NodePath.resolve(dirAbs, expanded);
+  }
+  if (co && isRecord(co["paths"])) {
+    const ruleBase = baseUrlAbs ?? dirAbs;
+    for (const [pattern, rawTargets] of Object.entries(co["paths"])) {
+      if (!Array.isArray(rawTargets)) continue;
+      const targets = rawTargets
+        .filter((t): t is string => typeof t === "string" && t.length > 0)
+        .map((t) => t.replaceAll(configDirPlaceholder, dirAbs));
+      if (targets.length > 0) {
+        rulesByPattern.set(pattern, { pattern, targets, baseDirAbs: ruleBase });
+      }
+    }
+  }
+  return { baseUrlAbs, rulesByPattern };
+}
+
+function matchTsConfigPathRules(
+  spec: string,
+  rules: readonly TsConfigPathRule[],
+): { matched: boolean; candidateAbsBases: string[] } {
+  let bestRule: TsConfigPathRule | undefined;
+  let bestStar = "";
+  let bestPrefixLen = -1;
+  let exactMatch = false;
+
+  for (const rule of rules) {
+    const starIdx = rule.pattern.indexOf("*");
+    if (starIdx === -1) {
+      if (rule.pattern === spec) {
+        bestRule = rule;
+        bestStar = "";
+        exactMatch = true;
+        break;
+      }
+      continue;
+    }
+    const prefix = rule.pattern.slice(0, starIdx);
+    const suffix = rule.pattern.slice(starIdx + 1);
+    if (
+      spec.length >= prefix.length + suffix.length &&
+      spec.startsWith(prefix) &&
+      spec.endsWith(suffix)
+    ) {
+      if (!exactMatch && prefix.length > bestPrefixLen) {
+        bestRule = rule;
+        bestStar = spec.slice(prefix.length, spec.length - suffix.length);
+        bestPrefixLen = prefix.length;
+      }
+    }
+  }
+
+  if (!bestRule) return { matched: false, candidateAbsBases: [] };
+  const bases: string[] = [];
+  for (const t of bestRule.targets) {
+    const replaced = t.includes("*") ? t.replace("*", bestStar) : t;
+    bases.push(NodePath.resolve(bestRule.baseDirAbs, replaced));
+  }
+  return { matched: true, candidateAbsBases: bases };
+}
+
 export interface VlqSourceMapResolverOptions {
   hasher?: OxcAstHasher | undefined;
   readText?: ((relPath: string) => string | undefined) | undefined;
@@ -340,11 +711,249 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
   private readonly hasher: OxcAstHasher;
   private readonly injectedReadText: ((relPath: string) => string | undefined) | undefined;
   private readonly originalCache = new Map<string, string | undefined>();
+  private readonly tsConfigCache = new Map<string, ResolvedTsConfigPaths | null>();
 
   constructor(repoRoot: string, options: VlqSourceMapResolverOptions = {}) {
     this.repoAbs = NodePath.resolve(repoRoot);
     this.hasher = options.hasher ?? new OxcAstHasher(this.repoAbs);
     this.injectedReadText = options.readText;
+  }
+
+  private getTsConfigForDir(dirAbs: string): ResolvedTsConfigPaths | null {
+    let cur = NodePath.resolve(dirAbs);
+    const visited: string[] = [];
+    while (true) {
+      const cached = this.tsConfigCache.get(cur);
+      if (cached !== undefined) {
+        for (const v of visited) this.tsConfigCache.set(v, cached);
+        return cached;
+      }
+      visited.push(cur);
+      for (const name of ["tsconfig.json", "jsconfig.json"]) {
+        const cand = NodePath.join(cur, name);
+        if (NodeFS.existsSync(cand) && NodeFS.statSync(cand).isFile()) {
+          const loaded = loadTsConfigPathsChain(cand, new Set());
+          const result: ResolvedTsConfigPaths = {
+            configDirAbs: cur,
+            baseUrlAbs: loaded.baseUrlAbs,
+            rules: [...loaded.rulesByPattern.values()],
+          };
+          for (const v of visited) this.tsConfigCache.set(v, result);
+          return result;
+        }
+      }
+      if (cur === this.repoAbs) break;
+      const parent = NodePath.dirname(cur);
+      if (parent === cur) break;
+      const relParent = toPosixRelative(this.repoAbs, parent);
+      if (relParent.startsWith("..") || NodePath.isAbsolute(relParent)) break;
+      cur = parent;
+    }
+    for (const v of visited) this.tsConfigCache.set(v, null);
+    return null;
+  }
+
+  private fileExistsInRepo(rel: string): boolean {
+    if (!isUsableRepoRel(rel)) return false;
+    if (this.readOriginal(rel) !== undefined) return true;
+    if (this.injectedReadText !== undefined) return false;
+    try {
+      const abs = NodePath.join(this.repoAbs, rel);
+      return NodeFS.existsSync(abs) && NodeFS.statSync(abs).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  private tryResolveCandidateBase(
+    baseAbs: string,
+  ): { kind: "repo"; rel: string } | { kind: "external" } | undefined {
+    const probes: string[] = [];
+    const push = (p: string): void => {
+      if (!probes.includes(p)) probes.push(p);
+    };
+    if (/\.[cm]?jsx?$/i.test(baseAbs)) {
+      if (/\.js$/i.test(baseAbs)) {
+        push(baseAbs.replace(/\.js$/i, ".ts"));
+        push(baseAbs.replace(/\.js$/i, ".tsx"));
+      } else if (/\.jsx$/i.test(baseAbs)) {
+        push(baseAbs.replace(/\.jsx$/i, ".tsx"));
+      } else if (/\.mjs$/i.test(baseAbs)) {
+        push(baseAbs.replace(/\.mjs$/i, ".mts"));
+      } else if (/\.cjs$/i.test(baseAbs)) {
+        push(baseAbs.replace(/\.cjs$/i, ".cts"));
+      }
+    }
+    push(baseAbs);
+    for (const ext of STATIC_EXT_PROBES) push(`${baseAbs}${ext}`);
+    for (const ext of INDEX_EXT_PROBES) push(NodePath.join(baseAbs, `index${ext}`));
+
+    let sawExternal = false;
+    for (const candAbs of probes) {
+      if (hasNodeModulesSegment(candAbs)) {
+        try {
+          if (NodeFS.existsSync(candAbs) && NodeFS.statSync(candAbs).isFile()) {
+            sawExternal = true;
+          }
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      const rel = toPosixRelative(this.repoAbs, candAbs);
+      if (this.fileExistsInRepo(rel)) {
+        return { kind: "repo", rel };
+      }
+    }
+    return sawExternal ? { kind: "external" } : undefined;
+  }
+
+  private resolveStaticImport(
+    fromRel: string,
+    rawSpec: string,
+    isCss: boolean,
+  ): { kind: "repo"; rel: string } | { kind: "external" } | { kind: "unresolvable" } {
+    const trimmed = rawSpec.trim();
+    if (!trimmed || trimmed.startsWith("//") || isExternalScheme(trimmed)) {
+      return { kind: "external" };
+    }
+    const clean = trimmed.split(/[?#]/)[0] ?? "";
+    if (!clean) return { kind: "external" };
+
+    const fromAbs = NodePath.join(this.repoAbs, fromRel);
+    const fromDirAbs = NodePath.dirname(fromAbs);
+
+    // 1. Relative specifier (`./...`, `../...`)
+    if (clean.startsWith("./") || clean.startsWith("../") || clean === "." || clean === "..") {
+      const hit = this.tryResolveCandidateBase(NodePath.resolve(fromDirAbs, clean));
+      return hit ?? { kind: "unresolvable" };
+    }
+
+    // 2. Root-relative specifier (`/src/...`, `/@fs/...`, `/@vite/...`)
+    if (clean.startsWith("/")) {
+      if (
+        clean.startsWith("/@vite/") ||
+        clean.startsWith("/@react-refresh") ||
+        clean.startsWith("/@id/") ||
+        clean.startsWith("/node_modules/") ||
+        clean.includes("/.vite/deps/")
+      ) {
+        return { kind: "external" };
+      }
+      if (clean.startsWith("/@fs/")) {
+        const fsPath = clean.slice("/@fs".length);
+        if (hasNodeModulesSegment(fsPath)) return { kind: "external" };
+        const hit = this.tryResolveCandidateBase(NodePath.resolve(fsPath));
+        return hit ?? { kind: "unresolvable" };
+      }
+      const relPart = clean.replace(/^\/+/, "");
+      const rootCandidates: string[] = [this.repoAbs];
+      let cur = fromDirAbs;
+      while (cur !== this.repoAbs) {
+        rootCandidates.push(cur);
+        const parent = NodePath.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+      const tsCfg = this.getTsConfigForDir(fromDirAbs);
+      if (tsCfg) {
+        if (!rootCandidates.includes(tsCfg.configDirAbs)) rootCandidates.push(tsCfg.configDirAbs);
+        if (tsCfg.baseUrlAbs && !rootCandidates.includes(tsCfg.baseUrlAbs)) {
+          rootCandidates.push(tsCfg.baseUrlAbs);
+        }
+      }
+      for (const rootDir of rootCandidates) {
+        const hit = this.tryResolveCandidateBase(NodePath.resolve(rootDir, relPart));
+        if (hit) return hit;
+      }
+      return { kind: "unresolvable" };
+    }
+
+    // 3. CSS bare `@import "tokens.css"` resolves relative to the importing CSS file first
+    if (isCss) {
+      const relHit = this.tryResolveCandidateBase(NodePath.resolve(fromDirAbs, clean));
+      if (relHit) return relHit;
+    }
+
+    // 4. tsconfig.json `paths` aliases (must resolve or fail open!)
+    const tsCfg = this.getTsConfigForDir(fromDirAbs);
+    if (tsCfg && tsCfg.rules.length > 0) {
+      const matched = matchTsConfigPathRules(clean, tsCfg.rules);
+      if (matched.matched) {
+        for (const baseAbs of matched.candidateAbsBases) {
+          const hit = this.tryResolveCandidateBase(baseAbs);
+          if (hit) return hit;
+        }
+        return { kind: "unresolvable" };
+      }
+    }
+
+    // 5. tsconfig.json `baseUrl` resolution (only claim if file exists inside repo; else bare pkg)
+    if (tsCfg?.baseUrlAbs) {
+      const hit = this.tryResolveCandidateBase(NodePath.resolve(tsCfg.baseUrlAbs, clean));
+      if (hit) return hit;
+    }
+
+    // 6. Bare third-party `node_modules` specifier -> safely skip
+    return { kind: "external" };
+  }
+
+  /**
+   * Compute the transitive static import closure (ESM import/export-from/import(),
+   * CJS require(), and CSS @import) from seed repo files.
+   */
+  collectStaticImportClosure(
+    seedRels: Iterable<string>,
+    diagnostics: string[],
+  ): { modules: string[]; unresolvable: boolean } {
+    const visited = new Set<string>();
+    const queue: string[] = [];
+    for (const rel of seedRels) {
+      if (!visited.has(rel)) {
+        visited.add(rel);
+        queue.push(rel);
+      }
+    }
+    let unresolvable = false;
+
+    while (queue.length > 0) {
+      const curRel = queue.pop();
+      if (!curRel) continue;
+      const code = this.readOriginal(curRel);
+      if (code === undefined) continue;
+
+      const isCss = /\.css$/i.test(curRel);
+      const isJsTs = /\.[cm]?[jt]sx?$/i.test(curRel);
+      if (!isJsTs && !isCss) continue;
+
+      let specs: string[];
+      if (isJsTs) {
+        const extracted = extractJsTsStaticImports(curRel, code);
+        if (extracted.parseError) {
+          unresolvable = true;
+          diagnostics.push(`${curRel}: failed to parse imports; failing open`);
+          continue;
+        }
+        specs = extracted.imports;
+      } else {
+        specs = extractCssImports(code);
+      }
+
+      for (const spec of specs) {
+        const resolved = this.resolveStaticImport(curRel, spec, isCss);
+        if (resolved.kind === "repo") {
+          if (!visited.has(resolved.rel)) {
+            visited.add(resolved.rel);
+            queue.push(resolved.rel);
+          }
+        } else if (resolved.kind === "unresolvable") {
+          unresolvable = true;
+          diagnostics.push(`${curRel}: static import "${spec}" could not be resolved`);
+        }
+      }
+    }
+
+    return { modules: [...visited].sort(), unresolvable };
   }
 
   private readOriginal(relPath: string): string | undefined {
@@ -422,7 +1031,20 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     }
     pushCandidate(toPosixRelative(this.repoAbs, resolvedAbs));
     if (s.startsWith("/")) {
-      pushCandidate(NodePath.posix.normalize(s.replace(/^\/+/, "")));
+      const strippedLeading = NodePath.posix.normalize(s.replace(/^\/+/, ""));
+      pushCandidate(strippedLeading);
+      // Vite dev/build with a subdirectory root (e.g. `root: "web"`) can emit leading-slash
+      // source paths like `/src/alpha.ts` while `mapDirAbs` is `<repo>/web/src`. Probe ancestor
+      // directories of `mapDirAbs` inside the repo before falling back to an unverified path.
+      let anc = NodePath.resolve(mapDirAbs);
+      while (anc !== this.repoAbs) {
+        const relAnc = toPosixRelative(this.repoAbs, anc);
+        if (!isInsideRepoRel(relAnc)) break;
+        pushCandidate(NodePath.posix.normalize(`${relAnc}/${strippedLeading}`));
+        const parent = NodePath.dirname(anc);
+        if (parent === anc) break;
+        anc = parent;
+      }
     }
     if (!NodePath.isAbsolute(s)) {
       pushCandidate(NodePath.posix.normalize(s));
@@ -543,9 +1165,11 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     const sourceRels: Array<string | undefined> = classified.map((c) =>
       c.kind === "repo" ? c.rel : undefined,
     );
-    const modules = sortUnique(sourceRels.filter((r): r is string => r !== undefined));
+    const seedModules = sortUnique(sourceRels.filter((r): r is string => r !== undefined));
+    const closure = this.collectStaticImportClosure(seedModules, diagnostics);
+    const modules = closure.modules;
     const functions = new Set<string>();
-    let missingSourcemap = false;
+    let missingSourcemap = closure.unresolvable;
     if (map.sources.length === 0) {
       missingSourcemap = true;
       diagnostics.push("source map lists no sources; inputs unproven");
@@ -595,7 +1219,10 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       }
       // Governing segments often point at the `export` keyword (col 0) before
       // the declaration span begins. Probe word starts later on the same line
-      // (for example `function` in `export function add`) before giving up.
+      // (for example `function` in `export function add`) only for named/non-top-level
+      // executed ranges so top-level `const unused = () => {}` bindings never probe
+      // into an unexecuted function body whose count=0 range was subtracted out.
+      if (v8FunctionName === "") return "<module>";
       const newlineIdx = origCode.indexOf("\n", clamped);
       const lineEnd = newlineIdx === -1 ? origCode.length : newlineIdx;
       let probes = 0;
@@ -622,12 +1249,25 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
         diagnostics.push("executed range lies outside the bundle; inputs unproven");
         continue;
       }
-      const startPos = offsetToLineCol(bundleStarts, req.bundleCode.length, range.startOffset);
-      const endPos = offsetToLineCol(bundleStarts, req.bundleCode.length, range.endOffset);
+      let effStart = range.startOffset;
+      let effEnd = Math.min(range.endOffset, req.bundleCode.length);
+      // Trim leading/trailing whitespace so indentation-only gaps between functions
+      // (where bundlers like esbuild emit a col-0 segment for the next function's line)
+      // never falsely attribute an adjacent count=0 function.
+      while (effStart < effEnd && /\s/.test(req.bundleCode[effStart] ?? "")) effStart += 1;
+      while (effEnd > effStart && /\s/.test(req.bundleCode[effEnd - 1] ?? "")) effEnd -= 1;
+      if (effStart >= effEnd) continue;
+      const startPos = offsetToLineCol(bundleStarts, req.bundleCode.length, effStart);
+      const endPos = offsetToLineCol(bundleStarts, req.bundleCode.length, effEnd);
       // Unmapped wrapper ranges and ranges into external (node_modules)
       // sources prove nothing about repository code and never force fail-open
       // on their own; repository segments inside real ranges still resolve.
-      for (const seg of segmentsInRange(map, startPos, endPos)) {
+      for (const seg of segmentsInRange(
+        map,
+        startPos,
+        endPos,
+        range.skipGoverningSegment === true,
+      )) {
         if (seg.sourceIdx === undefined) continue;
         anyMappedSegment = true;
         const rel = sourceRels[seg.sourceIdx];
@@ -709,19 +1349,28 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       !wantedKey.startsWith("/") &&
       wantedKey.includes("/");
 
-    type OutputEntry = { key: string; bytes: number; inputs: string[]; sha256: string | undefined };
+    type OutputEntry = {
+      key: string;
+      bytes: number;
+      inputs: string[];
+      entryPoint: string | undefined;
+      sha256: string | undefined;
+    };
     const entries: OutputEntry[] = [];
     for (const [key, value] of Object.entries(outputs)) {
       if (!isRecord(value)) continue;
       const bytes = value["bytes"];
       const inputsRaw = value["inputs"];
       const inputs = isRecord(inputsRaw) ? Object.keys(inputsRaw) : [];
+      const entryPointRaw = value["entryPoint"];
+      const entryPoint = typeof entryPointRaw === "string" ? entryPointRaw : undefined;
       const shaRaw = value["sha256"];
       const sha256 = typeof shaRaw === "string" ? shaRaw : shaRaw === undefined ? undefined : "";
       entries.push({
         key: toRepoKey(key),
         bytes: typeof bytes === "number" ? bytes : -1,
         inputs,
+        entryPoint,
         sha256,
       });
     }
@@ -761,18 +1410,73 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
       return { modules: [], functions: [], missingSourcemap: true, diagnostics };
     }
 
-    const modules: string[] = [];
+    // Build lookup over metafile.inputs so we transitively walk `inputs[file].imports`
+    // and capture 100%-inlined constants/modules omitted from `outputs[chunk].inputs`.
+    const metaInputImports = new Map<string, Array<{ path: string; external: boolean }>>();
+    const metaInputsRaw = parsed["inputs"];
+    if (isRecord(metaInputsRaw)) {
+      for (const [inKey, inVal] of Object.entries(metaInputsRaw)) {
+        if (!isRecord(inVal) || !Array.isArray(inVal["imports"])) continue;
+        const list: Array<{ path: string; external: boolean }> = [];
+        for (const imp of inVal["imports"]) {
+          if (isRecord(imp) && typeof imp["path"] === "string" && imp["path"].length > 0) {
+            list.push({ path: imp["path"], external: imp["external"] === true });
+          }
+        }
+        if (list.length > 0) {
+          metaInputImports.set(inKey, list);
+          const normKey = toRepoKey(inKey);
+          if (!metaInputImports.has(normKey)) metaInputImports.set(normKey, list);
+        }
+      }
+    }
+
+    const moduleSet = new Set<string>();
+    const visitedInputs = new Set<string>();
+    const queue: string[] = [...bound.inputs];
+    if (bound.entryPoint !== undefined && !queue.includes(bound.entryPoint)) {
+      queue.push(bound.entryPoint);
+    }
     let missingSourcemap = false;
-    for (const input of bound.inputs) {
+
+    while (queue.length > 0) {
+      const input = queue.pop();
+      if (input === undefined) continue;
+      const normInput = toRepoKey(input);
+      if (visitedInputs.has(normInput)) continue;
+      visitedInputs.add(normInput);
+
       const classified = this.classifySource(input, undefined, this.repoAbs);
       if (classified.kind === "repo") {
-        if (!modules.includes(classified.rel)) modules.push(classified.rel);
+        moduleSet.add(classified.rel);
+        const nextImports =
+          metaInputImports.get(input) ??
+          metaInputImports.get(normInput) ??
+          metaInputImports.get(classified.rel);
+        if (nextImports) {
+          for (const imp of nextImports) {
+            if (imp.external) {
+              const impClass = this.classifySource(imp.path, undefined, this.repoAbs);
+              if (impClass.kind !== "repo" || !this.fileExistsInRepo(impClass.rel)) continue;
+            }
+            const nextNorm = toRepoKey(imp.path);
+            if (!visitedInputs.has(nextNorm)) queue.push(imp.path);
+          }
+        }
       } else if (classified.kind === "unprovable") {
         missingSourcemap = true;
         diagnostics.push("esbuild metafile lists an input outside the repository");
       }
     }
-    modules.sort();
+
+    const cssClosure = this.collectStaticImportClosure(
+      [...moduleSet].filter((m) => /\.css$/i.test(m)),
+      diagnostics,
+    );
+    for (const m of cssClosure.modules) moduleSet.add(m);
+    if (cssClosure.unresolvable) missingSourcemap = true;
+
+    const modules = [...moduleSet].sort();
     return {
       modules,
       functions: modules.map((rel) => `${rel}::${UNMAPPED_SYMBOL}`),

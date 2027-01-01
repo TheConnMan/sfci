@@ -16,6 +16,7 @@ import {
 } from "../e2e/sourcemap-resolver.ts";
 import { ambientEnvMaterial, hashDirListing, isEphemeralOutputDir } from "../shared/crypto.ts";
 import { isAmbientNoiseKey, isRecord } from "../shared/node-io-hooks.ts";
+import { CURRENT_ADAPTER_VERSION } from "../shared/runtime.ts";
 import { JsonGraphStore } from "../store/json-store.ts";
 import { OxcAstHasher } from "./oxc-hasher.ts";
 import {
@@ -1526,11 +1527,20 @@ describe("Step Summary unskippableReason diagnostics and action.yml wiring", () 
     const text = lines.join("\n");
     assert.match(text, /Unskippable Test Breakdown \(3 of 4\)/);
     assert.match(text, /`missing-sourcemap` \| 2 \|/);
-    assert.match(text, /build: \{ sourcemap: true \}/);
+    assert.match(text, /build: \{ sourcemap: true, manifest: true \}/);
     assert.match(text, /`non-chromium` \| 1 \|/);
     assert.match(text, /http:\/\/127\.0\.0\.1:4173\/assets\/index\.js/);
 
     assert.deepEqual(formatUnskippableSummaryLines([tests[0] as TestRecord]), []);
+
+    const ymlText = NodeFS.readFileSync(ACTION_YML, "utf-8");
+    const verMatch = /ADAPTER_VER="v([^"]+)"/.exec(ymlText);
+    assert.ok(verMatch?.[1], "expected ADAPTER_VER in action.yml");
+    assert.equal(
+      verMatch[1],
+      CURRENT_ADAPTER_VERSION,
+      `action.yml ADAPTER_VER (v${verMatch[1]}) must match CURRENT_ADAPTER_VERSION (${CURRENT_ADAPTER_VERSION})`,
+    );
   });
 
   it("forwards Playwright flags and positional spec filters verbatim to --list while stripping only list-conflicting flags", () => {
@@ -2603,7 +2613,7 @@ test("loads bundle without sourcemap", async ({ page }) => {
       assert.equal(noMap.unskippable, true);
       assert.equal(noMap.unskippableReason, "missing-sourcemap");
       assert.match(rec.summary, /`missing-sourcemap` \| 1 \|/);
-      assert.match(rec.summary, /build: \{ sourcemap: true \}/);
+      assert.match(rec.summary, /build: \{ sourcemap: true, manifest: true \}/);
 
       // 2. Edit server/beta.mjs -> PR select skips ui-alpha.spec.mjs and runs api-beta + nomap!
       NodeFS.writeFileSync(
@@ -5151,8 +5161,10 @@ test("opens noopener popup without stalling", async ({ context, page }) => {
       NodeFS.writeFileSync(NodePath.join(dir, "dist/assets/app.js.map"), mapText);
       NodeFS.writeFileSync(
         NodePath.join(dir, "dist/index.html"),
-        '<!doctype html><html><body><div id="out"></div><script src="/assets/app.js"></script>' +
-          '<script>document.getElementById("out").textContent="used:"+window.__val;' +
+        '<!doctype html><html><body><div id="out"></div><input id="note" /><button id="inc">Inc</button>' +
+          '<div id="count">0</div><script src="/assets/app.js"></script>' +
+          '<script>let c=0;document.getElementById("out").textContent="used:"+window.__val;' +
+          'document.getElementById("inc").addEventListener("click",()=>{c+=1;document.getElementById("count").textContent=String(c);});' +
           'fetch("/api/ping").then(r=>r.json()).then(()=>{document.body.dataset.ping="pong";});</script></body></html>\n',
       );
       NodeFS.writeFileSync(
@@ -5162,7 +5174,7 @@ test("opens noopener popup without stalling", async ({ context, page }) => {
         }),
       );
 
-      // External static server (outside repo, mimicking `vite preview`) with realistic ~150ms API delay
+      // External static server (outside repo, mimicking `vite preview`) with ZERO artificial delays
       const extServerPath = NodePath.join(extSrvDir, "preview-server.mjs");
       NodeFS.writeFileSync(
         extServerPath,
@@ -5175,11 +5187,8 @@ http.createServer((req, res) => {
   const p = (req.url || "/").split("?")[0];
   if (p === "/health") { res.writeHead(200); return res.end("ok"); }
   if (p === "/api/ping") {
-    setTimeout(() => {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end('{"ok":true}');
-    }, 150);
-    return;
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end('{"ok":true}');
   }
   const rel = p.replace(/^\\/+/, "") || "index.html";
   const fp = path.join(DIST, rel);
@@ -5207,13 +5216,20 @@ http.createServer((req, res) => {
 };
 `,
       );
+      // Realistic interactive E2E work (input fill, button clicks, DOM assertions) with ZERO artificial delays
       const specLines = [
         'import { test, expect } from "@playwright/test";',
         "async function runCase(page, n) {",
-        "  for (let s = 0; s < 2; s++) {",
-        '    await page.goto("/index.html?n=" + n + "&s=" + s);',
-        '    await page.waitForFunction(() => document.body.dataset.ping === "pong");',
-        '    await expect(page.locator("#out")).toHaveText("used:42");',
+        '  await page.goto("/index.html?n=" + n);',
+        '  await page.waitForFunction(() => document.body.dataset.ping === "pong");',
+        '  await expect(page.locator("#out")).toHaveText("used:42");',
+        '  const input = page.locator("#note");',
+        '  const btn = page.locator("#inc");',
+        '  const count = page.locator("#count");',
+        "  for (let s = 1; s <= 4; s++) {",
+        '    await input.fill("step-" + n + "-" + s);',
+        "    await btn.click();",
+        "    await expect(count).toHaveText(String(s));",
         "  }",
         "}",
       ];

@@ -355,7 +355,7 @@ runs:
         SCOPE_HASH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).scopeHash)')"
         CONFIG_HASH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).configHash)')"
         CACHE_PATH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).cachePath)')"
-        ADAPTER_VER="v0.4"
+        ADAPTER_VER="v0.6.0"
         echo "runtime=${NODE_VER}-py${PY_VER}-${ADAPTER_VER}" >> "$GITHUB_OUTPUT"
         echo "scope_hash=${SCOPE_HASH}-${CONFIG_HASH}" >> "$GITHUB_OUTPUT"
         echo "cache_path=${CACHE_PATH}" >> "$GITHUB_OUTPUT"

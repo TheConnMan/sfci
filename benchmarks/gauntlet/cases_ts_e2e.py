@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-24-case adversarial TypeScript/Node @playwright/test E2E battle-test gauntlet.
+25-case adversarial TypeScript/Node @playwright/test E2E battle-test gauntlet.
 
 Every case drives the REAL shipping path:
   `node src/action-entry.ts` -> `playwright-runner.ts` -> `playwright-preload.ts` /
@@ -48,7 +48,7 @@ PW_BIN = SFCI_ROOT / "node_modules" / ".bin" / "playwright"
 ESBUILD_BIN = SFCI_ROOT / "node_modules" / ".bin" / "esbuild"
 VITE_BIN = SFCI_ROOT / "node_modules" / ".bin" / "vite"
 
-EXPECTED_TS_E2E_CASES = 24
+EXPECTED_TS_E2E_CASES = 25
 GAUNTLET_HMAC_KEY = "sfci-ts-e2e-gauntlet-hmac-key-never-leak-32b"
 
 
@@ -3111,6 +3111,164 @@ def run_ts_e2e_cases() -> int:
                 ""
                 if ok24
                 else f"unskip={unskip_24} rel=({ok_rel}) {d1[:250]} ws=({ok_ws}) {d2[:250]} same=({ok_same}) {d3[:250]}",
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-25: MASKED real minified esbuild partial inlining where fmt() is
+    #            inlined at a direct call site in a.ts AND kept as a value ref
+    #            (["1","2"].map(fmt)) in b.ts (segments exist elsewhere in chunk)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-25-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "src").mkdir(parents=True)
+        (r / "tests").mkdir(parents=True)
+        (r / "package.json").write_text('{"name":"esbuild-inline-mixed","type":"module"}\n', encoding="utf-8")
+        (r / "src" / "fmt.ts").write_text(
+            "export function fmt(x: string): string { return x; }\n",
+            encoding="utf-8",
+        )
+        (r / "src" / "a.ts").write_text(
+            'import { fmt } from "./fmt.ts";\n'
+            'export function runA(): string { return fmt("val"); }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "b.ts").write_text(
+            'import { fmt } from "./fmt.ts";\n'
+            'export function runB(): string { return ["1", "2"].map(fmt).join(","); }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "c.ts").write_text(
+            'export function runC(): string { return "decoy"; }\n',
+            encoding="utf-8",
+        )
+        (r / "src" / "entry.ts").write_text(
+            'import { runA } from "./a.ts";\n'
+            'import { runB } from "./b.ts";\n'
+            'import { runC } from "./c.ts";\n'
+            'const ROUTES: Record<string, () => string> = { "/a": runA, "/b": runB, "/c": runC };\n'
+            'const el = document.getElementById("out");\n'
+            "const handler = ROUTES[window.location.pathname] ?? runC;\n"
+            "if (el) el.textContent = handler();\n",
+            encoding="utf-8",
+        )
+        (r / "index.html").write_text(
+            "<!doctype html><html><body><div id='out'></div>"
+            "<script type='module' src='/src/entry.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (r / "server.mjs").write_text(
+            "import fs from 'node:fs';\n"
+            "import http from 'node:http';\n"
+            "import path from 'node:path';\n"
+            "const DIST = path.resolve('dist');\n"
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            "  const p = (req.url || '/').split('?')[0];\n"
+            "  if (p === '/health') { res.writeHead(200); return res.end('ok'); }\n"
+            "  let rel = p.replace(/^\\/+/, '');\n"
+            "  let fp = path.join(DIST, rel || 'index.html');\n"
+            "  if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) fp = path.join(DIST, 'index.html');\n"
+            "  const ct = fp.endsWith('.js') ? 'application/javascript' : fp.endsWith('.map') ? 'application/json' : 'text/html';\n"
+            "  res.writeHead(200, { 'content-type': ct });\n"
+            "  res.end(fs.readFileSync(fp));\n"
+            "}).listen(PORT, '127.0.0.1');\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "a.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('direct inlined call to fmt', async ({ page }) => {\n"
+            "  await page.goto('/a');\n"
+            "  await expect(page.locator('#out')).toHaveText('val');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "b.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('value-ref call to fmt', async ({ page }) => {\n"
+            "  await page.goto('/b');\n"
+            "  await expect(page.locator('#out')).toHaveText('1,2');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "c.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('unrelated decoy route', async ({ page }) => {\n"
+            "  await page.goto('/c');\n"
+            "  await expect(page.locator('#out')).toHaveText('decoy');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+
+        def build_25() -> None:
+            (r / "dist" / "assets").mkdir(parents=True, exist_ok=True)
+            (r / "dist" / ".vite").mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                [
+                    str(ESBUILD_BIN),
+                    "src/entry.ts",
+                    "--bundle",
+                    "--minify",
+                    "--sourcemap",
+                    "--format=esm",
+                    "--outfile=dist/assets/app.js",
+                ],
+                cwd=str(r),
+                env=_clean_base_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert res.returncode == 0, f"esbuild build_25 failed: {res.stderr}"
+            (r / "dist" / "index.html").write_text(
+                "<!doctype html><html><body><div id='out'></div>"
+                "<script type='module' src='/assets/app.js'></script></body></html>\n",
+                encoding="utf-8",
+            )
+            (r / "dist" / ".vite" / "manifest.json").write_text(
+                json.dumps({"index.html": {"file": "assets/app.js", "src": "index.html", "isEntry": True}}) + "\n",
+                encoding="utf-8",
+            )
+
+        _init_git(r)
+        build_25()
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-25 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            unskip_25 = sum(1 for v in dec.values() if v["unskippable"])
+            base_reset = _make_resetter(r, gpath, raw_g)
+
+            def reset_25() -> None:
+                base_reset()
+                build_25()
+
+            verify_select_case(
+                label="TS-E2E-25. MASKED minified esbuild callee inlined at direct call + retained as value ref",
+                root=r,
+                reset=reset_25,
+                mutate=lambda: (
+                    _edit(r, "src/fmt.ts", "return x;", 'return x === "val" ? "BAD" : x;'),
+                    build_25(),
+                ),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=30.0,
+                must_catch_substr={"a.spec.ts"},
+                must_not_catch_substr={"c.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    unskip_25 == 0,
+                    f"expected 0 unskippable tests, got {unskip_25}",
+                ),
             )
 
     return failures

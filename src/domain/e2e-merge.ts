@@ -43,6 +43,7 @@ export interface ServerRequestSpan extends SpanEdges {
   reqId?: string | undefined;
   testToken?: string | undefined;
   completed: boolean;
+  isRedirect?: boolean | undefined;
   startedAtMs?: number | undefined;
   endedAtMs?: number | undefined;
   mutatesState?: boolean | undefined;
@@ -640,7 +641,8 @@ export function mergeDistributedTraces(
         }
         continue;
       }
-      let allCompleted = cr.finished !== false;
+      let allCompleted =
+        cr.finished !== false || matches.every((sr) => sr.completed && sr.isRedirect !== true);
       for (const sr of matches) {
         attributedServerSpans.add(sr);
         if (!sr.completed) allCompleted = false;
@@ -708,7 +710,8 @@ export function mergeDistributedTraces(
       continue;
     }
 
-    let allCompleted = cr.finished !== false;
+    let allCompleted =
+      cr.finished !== false || matches.every((sr) => sr.completed && sr.isRedirect !== true);
     for (const sr of matches) {
       linkTestToServer(testId, sr.serverId);
       mergeSpanEdges(mt, sr);

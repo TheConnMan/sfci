@@ -7,7 +7,7 @@ Drives the Python, TypeScript, and Rust gauntlets through the REAL shipping path
   - TypeScript: `node src/action-entry.ts` -> Vitest V8 setupFile -> whole-file execution (no `-t`)
   - Rust: `node src/action-entry.ts` -> Cargo workspace execution (`benchmarks/gauntlet/run-rust-gauntlet.ts`)
 
-Run everything (228 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
+Run everything (229 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
 Pass `--skip-rust` only for local Python/TypeScript-only iteration; CI never skips Rust.
 
 Every bug case:

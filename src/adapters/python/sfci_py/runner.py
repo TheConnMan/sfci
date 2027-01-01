@@ -2422,7 +2422,7 @@ class PythonTracer:
                 "os": sys.platform,
                 "arch": arch,
                 "runtimeVersion": f"python-{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-                "adapterVersion": "0.5.0",
+                "adapterVersion": "0.6.0",
             },
             "globalHashes": global_hashes,
             "envSnapshot": env_snapshot,

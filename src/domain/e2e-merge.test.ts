@@ -1205,4 +1205,53 @@ describe("mergeDistributedTraces", () => {
     assert.deepEqual(a.modules, ["srv/a.ts"]);
     assert.deepEqual(b.modules, ["srv/b.ts"]);
   });
+
+  it("completes non-redirect server_requests when browser closes on navigation commit while failing open on unfinished redirects", () => {
+    const merged = mergeDistributedTraces(
+      [makeTest("t-ok"), makeTest("t-redir")],
+      [
+        {
+          kind: "server_request",
+          serverId: "srv",
+          host: "127.0.0.1",
+          port: 4600,
+          reqId: "r-ok",
+          testToken: "tok-ok",
+          completed: true,
+          modules: ["srv/page.ts"],
+        },
+        {
+          kind: "server_request",
+          serverId: "srv",
+          host: "127.0.0.1",
+          port: 4600,
+          reqId: "r-redir",
+          testToken: "tok-redir",
+          completed: true,
+          isRedirect: true,
+          modules: ["srv/redir.ts"],
+        },
+      ],
+      [
+        { testToken: "tok-ok", reqId: "r-ok", host: "127.0.0.1", port: 4600, finished: false },
+        {
+          testToken: "tok-redir",
+          reqId: "r-redir",
+          host: "127.0.0.1",
+          port: 4600,
+          finished: false,
+        },
+      ],
+      {
+        "tok-ok": { testId: "t-ok", workerId: "w0", order: 1 },
+        "tok-redir": { testId: "t-redir", workerId: "w0", order: 2 },
+      },
+    );
+    const okTest = merged.find((t) => t.id === "t-ok");
+    const redirTest = merged.find((t) => t.id === "t-redir");
+    assert.ok(okTest && redirTest);
+    assert.equal(okTest.unskippable, false);
+    assert.equal(redirTest.unskippable, true);
+    assert.equal(redirTest.unskippableReason, "incomplete-server-trace");
+  });
 });

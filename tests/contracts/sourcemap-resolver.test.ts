@@ -2065,8 +2065,9 @@ export const total = [path.sep, EXT, RATE, C, B].join(":");
         `bare top-level ref must not attribute neverCalledTop: ${JSON.stringify(keepRes.functions)}`,
       );
 
-      // 4. Conditional dispatch in a router/split chunk must NOT smear untaken segmented
-      //    or external-chunk callees while still attributing inlined callees in the chunk.
+      // 4. Conditional dispatch in a router/split chunk must attribute same-chunk static
+      //    callees (sound even when a callee also has segments elsewhere in the chunk) while
+      //    still NOT smearing external split-chunk callees profiled in their own chunks.
       NodeFS.writeFileSync(
         NodePath.join(repo.dir, "src/tiny-inlined.ts"),
         'export function tinyInlined() { return "t1"; }\n',
@@ -2132,15 +2133,98 @@ export const total = [path.sep, EXT, RATE, C, B].join(":");
         routerRes.functions.includes("src/tiny-inlined.ts::tinyInlined"),
         `expected inlined tinyInlined in ${JSON.stringify(routerRes.functions)}`,
       );
-      assert.equal(
+      assert.ok(
         routerRes.functions.includes("src/untaken-local.ts::untakenLocal"),
-        false,
-        `segmented untaken branch must not be attributed: ${JSON.stringify(routerRes.functions)}`,
+        `same-chunk static callee must be attributed even when segmented elsewhere: ${JSON.stringify(routerRes.functions)}`,
       );
       assert.equal(
         routerRes.functions.includes("src/split-shared.ts::splitShared"),
         false,
         `external split-chunk callee must not be attributed: ${JSON.stringify(routerRes.functions)}`,
+      );
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("attributes a minified esbuild callee inlined at a direct call site even when also referenced as a value elsewhere in the chunk", () => {
+    const repo = makeRepo();
+    try {
+      const esbuildBin = NodePath.resolve(
+        NodePath.dirname(fileURLToPath(import.meta.url)),
+        "../../node_modules/.bin/esbuild",
+      );
+      assert.ok(NodeFS.existsSync(esbuildBin), `expected esbuild binary at ${esbuildBin}`);
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/fmt.ts"),
+        "export function fmt(x: string): string { return x; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/a.ts"),
+        'import { fmt } from "./fmt.ts";\nexport function runA(): string { return fmt("val"); }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/b.ts"),
+        'import { fmt } from "./fmt.ts";\nexport function runB(): string { return ["1", "2"].map(fmt).join(","); }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "src/entry.ts"),
+        'import { runA } from "./a.ts";\nimport { runB } from "./b.ts";\n' +
+          "(globalThis as Record<string, unknown>).__runA = runA;\n" +
+          "(globalThis as Record<string, unknown>).__runB = runB;\n",
+      );
+
+      const build = spawnSync(
+        esbuildBin,
+        [
+          "src/entry.ts",
+          "--bundle",
+          "--minify",
+          "--sourcemap",
+          "--format=esm",
+          "--outfile=dist/app.js",
+        ],
+        { cwd: repo.dir, encoding: "utf-8" },
+      );
+      assert.equal(build.status, 0, `esbuild failed: ${build.stderr}`);
+
+      const bundleCode = NodeFS.readFileSync(NodePath.join(repo.dir, "dist/app.js"), "utf-8");
+      const mapText = NodeFS.readFileSync(NodePath.join(repo.dir, "dist/app.js.map"), "utf-8");
+      // Locate only runA's minified function body (`function X(){return"val"}`), simulating
+      // test A executing runA() without executing runB() or the uninlined fmt() copy.
+      const runAMatch = /function [A-Za-z_$][A-Za-z0-9_$]*\(\)\{return"val"\}/.exec(bundleCode);
+      assert.ok(
+        runAMatch && runAMatch.index !== undefined,
+        `expected inlined runA in: ${bundleCode}`,
+      );
+
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/app.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/app.js.map",
+        executedRanges: [
+          {
+            startOffset: runAMatch.index,
+            endOffset: runAMatch.index + runAMatch[0].length,
+            functionName: "runA",
+          },
+        ],
+      });
+      assert.equal(res.missingSourcemap, false);
+      assert.ok(
+        res.functions.includes("src/a.ts::runA"),
+        `missing runA: ${JSON.stringify(res.functions)}`,
+      );
+      assert.ok(
+        res.functions.includes("src/fmt.ts::fmt"),
+        `expected inlined src/fmt.ts::fmt to be attributed even when fmt has segments elsewhere in the chunk: ${JSON.stringify(res.functions)}`,
+      );
+      assert.equal(
+        res.functions.includes("src/b.ts::runB"),
+        false,
+        `unrelated runB must not be attributed: ${JSON.stringify(res.functions)}`,
       );
     } finally {
       repo.cleanup();

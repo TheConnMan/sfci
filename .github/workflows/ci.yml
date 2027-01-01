@@ -51,6 +51,7 @@ jobs:
       - run: npm test
       - run: pytest tests/python/
       - run: python3 src/adapters/python/sfci_py/hasher.py --self-test
+      - run: python3 benchmarks/gauntlet/gauntlet_common.py --self-test
       - run: python3 benchmarks/oss-miner/mine.py --self-test
 
   gauntlet:

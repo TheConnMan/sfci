@@ -16,74 +16,43 @@ Every bug case:
 from __future__ import annotations
 
 import json
-import os
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
-SFCI_ROOT = Path(__file__).resolve().parents[2]
-ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
-CLI_ENTRY = SFCI_ROOT / "src" / "cli.ts"
+GAUNTLET_DIR = Path(__file__).resolve().parent
+if str(GAUNTLET_DIR) not in sys.path:
+    sys.path.insert(0, str(GAUNTLET_DIR))
+
+from gauntlet_common import (  # noqa: E402
+    ACTION_ENTRY,
+    CLI_ENTRY,
+    NODE_BIN as _NODE_BIN,
+    SFCI_ROOT,
+    check_config_fail_open_reason,
+    clean_base_env as _base_clean_env,
+    decode_graph_tests as _decode_graph_tests,
+    edit_file as _edit,
+    evaluate_select_case,
+    find_test as _find_test,
+    init_git as _shared_init_git,
+    make_resetter as _shared_make_resetter,
+)
+
 PW_BIN = SFCI_ROOT / "node_modules" / ".bin" / "playwright"
 ESBUILD_BIN = SFCI_ROOT / "node_modules" / ".bin" / "esbuild"
 VITE_BIN = SFCI_ROOT / "node_modules" / ".bin" / "vite"
-
-PY_ADAPTER_DIR = SFCI_ROOT / "src" / "adapters" / "python"
-if str(PY_ADAPTER_DIR) not in sys.path:
-    sys.path.insert(0, str(PY_ADAPTER_DIR))
-
-from sfci_py.runner import is_secret_env_key  # noqa: E402
 
 EXPECTED_TS_E2E_CASES = 20
 GAUNTLET_HMAC_KEY = "sfci-ts-e2e-gauntlet-hmac-key-never-leak-32b"
 
 
-def _real_node_bin() -> str:
-    try:
-        out = subprocess.check_output(
-            ["node", "-e", "process.stdout.write(process.execPath)"],
-            text=True,
-            timeout=5,
-        )
-        if out and Path(out).is_file():
-            return out
-    except Exception:
-        pass
-    return "node"
-
-
-_NODE_BIN = _real_node_bin()
-
-
 def _clean_base_env() -> dict[str, str]:
-    keep_keys = (
-        "PATH",
-        "HOME",
-        "USER",
-        "LANG",
-        "LC_ALL",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "XDG_CACHE_HOME",
-        "PLAYWRIGHT_BROWSERS_PATH",
-        "LD_LIBRARY_PATH",
-    )
-    env = {k: os.environ[k] for k in keep_keys if k in os.environ}
-    node_dir = str(Path(_NODE_BIN).parent)
-    bin_dir = str(SFCI_ROOT / "node_modules" / ".bin")
-    parts = [bin_dir, node_dir]
-    if env.get("PATH"):
-        parts.append(env["PATH"])
-    env["PATH"] = os.pathsep.join(parts)
-    for k in list(env):
-        if is_secret_env_key(k):
-            env.pop(k, None)
-    return env
+    return _base_clean_env(extra_bins=(str(SFCI_ROOT / "node_modules" / ".bin"),))
 
 
 def _free_port() -> int:
@@ -142,12 +111,7 @@ def _link_playwright_node_modules(root: Path, full_link: bool = True) -> None:
 
 
 def _init_git(root: Path) -> None:
-    (root / ".gitignore").write_text("node_modules/\ndist/\n.sfci/\ntest-results/\n", encoding="utf-8")
-    subprocess.check_call(["git", "init", "-q", "-b", "main"], cwd=str(root))
-    subprocess.check_call(["git", "config", "user.email", "sfci@example.com"], cwd=str(root))
-    subprocess.check_call(["git", "config", "user.name", "sfci"], cwd=str(root))
-    subprocess.check_call(["git", "add", "."], cwd=str(root))
-    subprocess.check_call(["git", "commit", "-q", "-m", "baseline"], cwd=str(root))
+    _shared_init_git(root, gitignore="node_modules/\ndist/\n.sfci/\ntest-results/\n", branch="main")
 
 
 def _canonical_pw_id(rel_file: str, project_name: str | None, titles: list[str]) -> str:
@@ -294,76 +258,22 @@ def _run_action_entry(
                     k, v = line.split("=", 1)
                     outputs[k.strip()] = v.strip()
         summary = gh_sum.read_text(encoding="utf-8") if gh_sum.exists() else ""
-        pw_failed, _, _ = _parse_pw_report(pw_json, root) if capture_pw_json else (set(), set(), 0)
-        return proc.returncode, outputs, summary, (proc.stdout or "") + "\n" + (proc.stderr or ""), pw_failed
+        pw_failed, pw_exec, _ = _parse_pw_report(pw_json, root) if capture_pw_json else (set(), set(), 0)
+        return proc.returncode, outputs, summary, (proc.stdout or "") + "\n" + (proc.stderr or ""), pw_failed | set(), pw_exec
     finally:
         gh_out.unlink(missing_ok=True)
         gh_sum.unlink(missing_ok=True)
         pw_json.unlink(missing_ok=True)
 
 
-def _decode_graph_tests(graph: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    st = graph.get("stringTable", [])
-
-    def dec(vals: Any) -> set[str]:
-        if not vals:
-            return set()
-        out: set[str] = set()
-        for item in vals:
-            if isinstance(item, int) and 0 <= item < len(st):
-                out.add(str(st[item]))
-            elif isinstance(item, str):
-                out.add(item)
-        return out
-
-    result: dict[str, dict[str, Any]] = {}
-    for t in graph.get("tests", []):
-        result[t["id"]] = {
-            "id": t["id"],
-            "file": t.get("file", ""),
-            "name": t.get("name", ""),
-            "modules": dec(t.get("modules")),
-            "functions": dec(t.get("functions")),
-            "assets": dec(t.get("assets")),
-            "envKeys": dec(t.get("envKeys")),
-            "dirReads": dec(t.get("dirReads")),
-            "dbReads": dec(t.get("dbReads")),
-            "dbWrites": dec(t.get("dbWrites")),
-            "mutates": dec(t.get("mutates")),
-            "unskippable": bool(t.get("unskippable", False)),
-            "unskippableReason": t.get("unskippableReason"),
-        }
-    return result
-
-
-def _edit(root: Path, rel: str, old: str, new: str) -> None:
-    p = root / rel
-    txt = p.read_text(encoding="utf-8")
-    assert old in txt, f"Pattern {old!r} not found in {rel}"
-    p.write_text(txt.replace(old, new, 1), encoding="utf-8")
-
-
 def _make_resetter(root: Path, graph_path: Path, raw_graph_text: str) -> Callable[[], None]:
-    orig_files: dict[Path, bytes] = {}
-    for p in root.rglob("*"):
-        if any(part in (".git", ".sfci", "node_modules", "test-results") for part in p.parts):
-            continue
-        if p.is_file():
-            orig_files[p.relative_to(root)] = p.read_bytes()
-
-    def reset() -> None:
-        for p in list(root.rglob("*")):
-            if any(part in (".git", ".sfci", "node_modules", "test-results") for part in p.parts):
-                continue
-            if p.is_file() and p.relative_to(root) not in orig_files:
-                p.unlink()
-        for rel, data in orig_files.items():
-            target = root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        graph_path.write_text(raw_graph_text, encoding="utf-8")
-
-    return reset
+    return _shared_make_resetter(
+        root,
+        graph_path,
+        raw_graph_text,
+        ignore_parts=(".git", ".sfci", "node_modules", "test-results"),
+        clear_py=False,
+    )
 
 
 def _pw_config_ts(port: int, server_cmd: str, extra: str = "") -> str:
@@ -430,13 +340,6 @@ def _run_esbuild(root: Path, args: list[str]) -> None:
     subprocess.check_call([str(ESBUILD_BIN), *args], cwd=str(root), env=_clean_base_env())
 
 
-def _find_test(decoded: dict[str, dict[str, Any]], substr: str) -> dict[str, Any] | None:
-    for tid, rec in decoded.items():
-        if substr in tid:
-            return rec
-    return None
-
-
 def _start_tcp_mock_server(state: dict[str, bytes]) -> tuple[int, Callable[[], None]]:
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -490,6 +393,72 @@ def run_ts_e2e_cases() -> int:
         if not ok and detail:
             print(detail[:900])
 
+    def sub_check_select(
+        *,
+        root: Path,
+        reset: Callable[[], None],
+        mutate: Callable[[], None],
+        expect_fail: bool,
+        min_skip_pct: float | None = None,
+        expect_run_all: bool = False,
+        must_catch_substr: set[str] | None = None,
+        must_not_catch_substr: set[str] | None = None,
+        must_execute_substr: set[str] | None = None,
+        must_skip_substr: set[str] | None = None,
+        env_overrides: dict[str, str] | None = None,
+        extra_check: Callable[[dict[str, str], str, str, set[str]], tuple[bool, str]] | None = None,
+    ) -> tuple[bool, float, str]:
+        reset()
+        mutate()
+        gt_rc, gt_failed, _gt_exec, gt_out = _run_pw_gt(root, env_overrides=env_overrides)
+        if expect_fail and (gt_rc == 0 or not gt_failed):
+            ok, skip_pct, detail = evaluate_select_case(
+                expect_fail=True,
+                gt_rc=gt_rc,
+                gt_failed=gt_failed,
+                sel_rc=0,
+                sel_failed=set(),
+                outputs={},
+            )
+            return ok, skip_pct, f"{detail}\n{gt_out}"
+        if not expect_fail and gt_rc != 0:
+            ok, skip_pct, detail = evaluate_select_case(
+                expect_fail=False,
+                gt_rc=gt_rc,
+                gt_failed=gt_failed,
+                sel_rc=0,
+                sel_failed=set(),
+                outputs={},
+            )
+            return ok, skip_pct, f"{detail}\n{gt_out}"
+
+        sel_rc, outputs, summary, sel_out, sel_failed, sel_exec = _run_action_entry(
+            root, "select", env_overrides=env_overrides, capture_pw_json=True
+        )
+        extra_ok, extra_detail = (
+            (True, "") if extra_check is None else extra_check(outputs, summary, sel_out, gt_failed)
+        )
+        exec_missing = [sub for sub in (must_execute_substr or ()) if not any(sub in tid for tid in sel_exec)]
+        skip_leaked = [sub for sub in (must_skip_substr or ()) if any(sub in tid for tid in sel_exec)]
+        if exec_missing or skip_leaked:
+            extra_ok = False
+            extra_detail = f"{extra_detail} exec_missing={exec_missing} skip_leaked={skip_leaked} sel_exec={sorted(sel_exec)}".strip()
+
+        ok, skip_pct, detail = evaluate_select_case(
+            expect_fail=expect_fail,
+            gt_rc=gt_rc,
+            gt_failed=gt_failed,
+            sel_rc=sel_rc,
+            sel_failed=sel_failed,
+            outputs=outputs,
+            expect_run_all=expect_run_all,
+            min_skip_pct=min_skip_pct,
+            must_catch_substr=must_catch_substr,
+            must_not_catch_substr=must_not_catch_substr,
+            extra_result=(extra_ok, extra_detail),
+        )
+        return ok, skip_pct, "" if ok else f"{detail}\n{sel_out}"
+
     def verify_select_case(
         *,
         label: str,
@@ -501,48 +470,27 @@ def run_ts_e2e_cases() -> int:
         expect_run_all: bool = False,
         must_catch_substr: set[str] | None = None,
         must_not_catch_substr: set[str] | None = None,
+        must_execute_substr: set[str] | None = None,
+        must_skip_substr: set[str] | None = None,
         env_overrides: dict[str, str] | None = None,
         extra_check: Callable[[dict[str, str], str, str, set[str]], tuple[bool, str]] | None = None,
-    ) -> None:
-        reset()
-        mutate()
-        gt_rc, gt_failed, _gt_exec, gt_out = _run_pw_gt(root, env_overrides=env_overrides)
-        if expect_fail and (gt_rc == 0 or not gt_failed):
-            report(False, label, f"VACUOUS: expected GT failure but got rc={gt_rc}\n{gt_out}")
-            return
-        if not expect_fail and gt_rc != 0:
-            report(False, label, f"UNEXPECTED GT FAILURE: rc={gt_rc} failed={sorted(gt_failed)}\n{gt_out}")
-            return
-
-        sel_rc, outputs, summary, sel_out, sel_failed = _run_action_entry(
-            root, "select", env_overrides=env_overrides, capture_pw_json=True
+    ) -> bool:
+        ok, skip_pct, detail = sub_check_select(
+            root=root,
+            reset=reset,
+            mutate=mutate,
+            expect_fail=expect_fail,
+            min_skip_pct=min_skip_pct,
+            expect_run_all=expect_run_all,
+            must_catch_substr=must_catch_substr,
+            must_not_catch_substr=must_not_catch_substr,
+            must_execute_substr=must_execute_substr,
+            must_skip_substr=must_skip_substr,
+            env_overrides=env_overrides,
+            extra_check=extra_check,
         )
-        skip_pct = float(outputs.get("skip-pct") or 0.0)
-        run_all_out = outputs.get("run-all") == "true"
-
-        missed = sorted(gt_failed - sel_failed) if expect_fail else []
-        repro_ok = (sel_rc != 0 and not missed) if expect_fail else (sel_rc == 0)
-        run_all_ok = run_all_out == expect_run_all
-        prec_ok = min_skip_pct is None or skip_pct >= min_skip_pct
-        catch_ok = True
-        if must_catch_substr:
-            for sub in must_catch_substr:
-                if not any(sub in tid for tid in sel_failed):
-                    catch_ok = False
-        not_catch_ok = True
-        if must_not_catch_substr:
-            for sub in must_not_catch_substr:
-                if any(sub in tid for tid in sel_failed):
-                    not_catch_ok = False
-        extra_ok, extra_detail = (
-            (True, "") if extra_check is None else extra_check(outputs, summary, sel_out, gt_failed)
-        )
-        ok = repro_ok and run_all_ok and prec_ok and catch_ok and not_catch_ok and extra_ok
-        detail = (
-            f"gt_rc={gt_rc} gt_failed={sorted(gt_failed)} sel_rc={sel_rc} sel_failed={sorted(sel_failed)} "
-            f"missed={missed} out={outputs} extra={extra_detail}\n{sel_out}"
-        )
-        report(ok, f"{label} (skip {skip_pct:.1f}%)", "" if ok else detail)
+        report(ok, f"{label} (skip {skip_pct:.1f}%)", detail)
+        return ok
 
     ok_tc, msg_tc = _ensure_ts_e2e_toolchain()
     if not ok_tc:
@@ -605,7 +553,7 @@ def run_ts_e2e_cases() -> int:
         _init_git(r)
         build_01()
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-01 record failed", rec_out)
@@ -707,7 +655,7 @@ def run_ts_e2e_cases() -> int:
         _init_git(r)
         build_02()
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-02 record failed", rec_out)
@@ -812,7 +760,7 @@ def run_ts_e2e_cases() -> int:
         _init_git(r)
         build_03()
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-03 record failed", rec_out)
@@ -880,7 +828,7 @@ def run_ts_e2e_cases() -> int:
         _init_git(r)
         build_04()
 
-        rec_rc, _, rec_sum, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, rec_sum, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-04 record failed", rec_out)
@@ -1008,7 +956,7 @@ def run_ts_e2e_cases() -> int:
         _link_playwright_node_modules(r)
         _init_git(r)
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "Group B record failed", rec_out)
@@ -1059,31 +1007,35 @@ def run_ts_e2e_cases() -> int:
             # Case 20: merge_group mode audit escape detection
             reset()
             _edit(r, "server/routes/r1.mjs", "route-val-1", "route-val-1-ESCAPE")
-            hashed_raw = subprocess.check_output(
-                [_NODE_BIN, str(CLI_ENTRY), "hash", "--repo", str(r), "server/routes/r1.mjs"],
-                cwd=str(SFCI_ROOT),
-                env=_clean_base_env(),
-                text=True,
-            )
-            hashed_obj = json.loads(hashed_raw)
-            stale_g = json.loads(gpath.read_text(encoding="utf-8"))
-            stale_g["fileHashes"]["server/routes/r1.mjs"] = hashed_obj["server/routes/r1.mjs"]
-            gpath.write_text(json.dumps(stale_g), encoding="utf-8")
-            aud_rc, aud_out, _aud_sum, aud_log, _ = _run_action_entry(
-                r,
-                "auto",
-                env_overrides={"GITHUB_EVENT_NAME": "merge_group"},
-            )
-            ok20 = (
-                aud_rc != 0
-                and aud_out.get("audit-escapes") == "1"
-                and aud_out.get("audit-passed") == "false"
-            )
-            report(
-                ok20,
-                "TS-E2E-20. merge_group audit escape detection (escapes=1, passed=false)",
-                "" if ok20 else f"rc={aud_rc} out={aud_out}\n{aud_log}",
-            )
+            gt20_rc, gt20_failed, _, gt20_out = _run_pw_gt(r)
+            if gt20_rc == 0 or not gt20_failed:
+                report(False, "TS-E2E-20. merge_group audit escape detection", f"VACUOUS GT: rc={gt20_rc} failed={sorted(gt20_failed)}\n{gt20_out}")
+            else:
+                hashed_raw = subprocess.check_output(
+                    [_NODE_BIN, str(CLI_ENTRY), "hash", "--repo", str(r), "server/routes/r1.mjs"],
+                    cwd=str(SFCI_ROOT),
+                    env=_clean_base_env(),
+                    text=True,
+                )
+                hashed_obj = json.loads(hashed_raw)
+                stale_g = json.loads(gpath.read_text(encoding="utf-8"))
+                stale_g["fileHashes"]["server/routes/r1.mjs"] = hashed_obj["server/routes/r1.mjs"]
+                gpath.write_text(json.dumps(stale_g), encoding="utf-8")
+                aud_rc, aud_out, _aud_sum, aud_log, _, _ = _run_action_entry(
+                    r,
+                    "auto",
+                    env_overrides={"GITHUB_EVENT_NAME": "merge_group"},
+                )
+                ok20 = (
+                    aud_rc != 0
+                    and aud_out.get("audit-escapes") == "1"
+                    and aud_out.get("audit-passed") == "false"
+                )
+                report(
+                    ok20,
+                    "TS-E2E-20. merge_group audit escape detection (escapes=1, passed=false)",
+                    "" if ok20 else f"gt_failed={sorted(gt20_failed)} rc={aud_rc} out={aud_out}\n{aud_log}",
+                )
 
     # ------------------------------------------------------------------
     # TS-E2E-07: Redis/external TCP socket fail-open (external-socket)
@@ -1148,7 +1100,7 @@ def run_ts_e2e_cases() -> int:
             _link_playwright_node_modules(r)
             _init_git(r)
 
-            rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+            rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
             gpath = r / ".sfci" / "graph.json"
             if rec_rc != 0 or not gpath.exists():
                 report(False, "TS-E2E-07 record failed", rec_out)
@@ -1277,7 +1229,7 @@ def run_ts_e2e_cases() -> int:
         _link_playwright_node_modules(r)
         _init_git(r)
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-08 record failed", rec_out)
@@ -1397,7 +1349,7 @@ def run_ts_e2e_cases() -> int:
         _link_playwright_node_modules(r)
         _init_git(r)
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-09 record failed", rec_out)
@@ -1477,7 +1429,7 @@ def run_ts_e2e_cases() -> int:
         _link_playwright_node_modules(r)
         _init_git(r)
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record", record_workers="4")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record", record_workers="4")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-10 record failed", rec_out)
@@ -1508,21 +1460,22 @@ def run_ts_e2e_cases() -> int:
         (r / "server.mjs").write_text(
             'import http from "node:http";\n'
             "const PORT = Number(process.env.PORT);\n"
-            'http.createServer((req, res) => { res.writeHead(200); res.end("ok"); }).listen(PORT, "127.0.0.1");\n',
+            'const TAG = process.env.CFG_TAG || "missing";\n'
+            "http.createServer((req, res) => { res.writeHead(200); res.end(TAG); }).listen(PORT, '127.0.0.1');\n",
             encoding="utf-8",
         )
         (r / "tests" / "a.spec.ts").write_text(
             'import { test, expect } from "@playwright/test";\n'
-            "test('cfg check', async ({ page }) => { await page.goto('/'); expect(await page.textContent('body')).toBe('ok'); });\n",
+            "test('cfg check', async ({ page }) => { await page.goto('/'); expect(await page.textContent('body')).toBe('cfg-v1'); });\n",
             encoding="utf-8",
         )
         (r / "playwright.config.ts").write_text(
-            _pw_config_ts(port, f"PORT={port} node server.mjs"), encoding="utf-8"
+            _pw_config_ts(port, f"PORT={port} CFG_TAG=cfg-v1 node server.mjs"), encoding="utf-8"
         )
         _link_playwright_node_modules(r)
         _init_git(r)
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-12 record failed", rec_out)
@@ -1530,19 +1483,25 @@ def run_ts_e2e_cases() -> int:
             raw_g = gpath.read_text(encoding="utf-8")
             reset = _make_resetter(r, gpath, raw_g)
             results_12: list[str] = []
-            for cfg_file, old, new in (
-                ("playwright.config.ts", "timeout: 15000", "timeout: 16000"),
-                ("vite.config.ts", "base: '/'", "base: './'"),
-                ("tailwind.config.js", "['./tests/**/*.ts']", "['./tests/**/*.ts', './src/**/*.ts']"),
+            for cfg_file, old, new, expect_fail, expected_reason in (
+                ("playwright.config.ts", "CFG_TAG=cfg-v1", "CFG_TAG=cfg-BROKEN", True, "global input changed: playwright.config.ts"),
+                ("vite.config.ts", "base: '/'", "base: './'", False, "global input changed: vite.config.ts"),
+                ("tailwind.config.js", "['./tests/**/*.ts']", "['./tests/**/*.ts', './src/**/*.ts']", False, "config or env file changed: tailwind.config.js"),
             ):
-                reset()
-                _edit(r, cfg_file, old, new)
-                rc, out, _, log, _ = _run_action_entry(r, "select")
-                if rc != 0 or out.get("run-all") != "true":
-                    results_12.append(f"{cfg_file}: rc={rc} out={out}\n{log[:200]}")
+                ok_sub, _skip_sub, detail_sub = sub_check_select(
+                    root=r,
+                    reset=reset,
+                    mutate=lambda cf=cfg_file, o=old, n=new: _edit(r, cf, o, n),
+                    expect_fail=expect_fail,
+                    expect_run_all=True,
+                    must_catch_substr={"a.spec.ts"} if expect_fail else None,
+                    extra_check=lambda _o, s, _l, _gt, er=expected_reason: check_config_fail_open_reason(s, er),
+                )
+                if not ok_sub:
+                    results_12.append(f"{cfg_file}: {detail_sub}")
             report(
                 len(results_12) == 0,
-                "TS-E2E-12. Playwright/Vite/Tailwind config edits fail open (run-all=true)",
+                "TS-E2E-12. Playwright/Vite/Tailwind config edits fail open (exact config reason)",
                 "; ".join(results_12),
             )
 
@@ -1632,7 +1591,7 @@ def run_ts_e2e_cases() -> int:
         _init_git(r)
         build_13()
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-13 record failed", rec_out)
@@ -1643,62 +1602,139 @@ def run_ts_e2e_cases() -> int:
             t_alpha = _find_test(dec, "alpha.spec.ts")
             reset = _make_resetter(r, gpath, raw_g)
 
-            # Check CSS mutation
-            reset()
-            _edit(r, "src/alpha.css", "display: block;", "display: none;")
-            build_13()
-            gt_css_rc, gt_css_f, _, _ = _run_pw_gt(r)
-            sel_css_rc, out_css, _, log_css, sel_css_f = _run_action_entry(r, "select", capture_pw_json=True)
+            # Check CSS mutation through shared sub_check_select (non-vacuous GT guard)
+            def mutate_css_13() -> None:
+                _edit(r, "src/alpha.css", "display: block;", "display: none;")
+                build_13()
 
-            # Check HTML mutation
-            reset()
-            _edit(r, "alpha.html", "alpha-box", "alpha-BROKEN")
-            build_13()
-            gt_html_rc, gt_html_f, _, _ = _run_pw_gt(r)
-            sel_html_rc, out_html, _, log_html, sel_html_f = _run_action_entry(r, "select", capture_pw_json=True)
+            ok_css, _skip_css, detail_css = sub_check_select(
+                root=r,
+                reset=reset,
+                mutate=mutate_css_13,
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=30.0,
+                must_catch_substr={"alpha.spec.ts"},
+                must_skip_substr={"beta.spec.ts"},
+            )
 
-            ok13 = (
+            # Check HTML mutation through shared sub_check_select (non-vacuous GT guard)
+            def mutate_html_13() -> None:
+                _edit(r, "alpha.html", "alpha-box", "alpha-BROKEN")
+                build_13()
+
+            ok_html, _skip_html, detail_html = sub_check_select(
+                root=r,
+                reset=reset,
+                mutate=mutate_html_13,
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=30.0,
+                must_catch_substr={"alpha.spec.ts"},
+                must_skip_substr={"beta.spec.ts"},
+            )
+
+            assets_ok_13 = (
                 "src/alpha.css" in graph.get("assetHashes", {})
                 and "alpha.html" in graph.get("assetHashes", {})
                 and t_alpha is not None
                 and "src/alpha.css" in t_alpha["assets"]
                 and "alpha.html" in t_alpha["assets"]
-                and gt_css_rc != 0
-                and sel_css_rc != 0
-                and gt_css_f <= sel_css_f
-                and out_css.get("run-all") == "false"
-                and float(out_css.get("skip-pct") or 0.0) >= 30.0
-                and gt_html_rc != 0
-                and sel_html_rc != 0
-                and gt_html_f <= sel_html_f
-                and out_html.get("run-all") == "false"
-                and float(out_html.get("skip-pct") or 0.0) >= 30.0
             )
+            ok13 = assets_ok_13 and ok_css and ok_html
             report(
                 ok13,
                 "TS-E2E-13. MASKED Vite-built CSS & HTML regression (with decoy spec)",
                 ""
                 if ok13
                 else (
-                    f"t_alpha_assets={t_alpha['assets'] if t_alpha else None} "
-                    f"css_out={out_css} css_gt={sorted(gt_css_f)} css_sel={sorted(sel_css_f)} "
-                    f"html_out={out_html} html_gt={sorted(gt_html_f)} html_sel={sorted(sel_html_f)}\n"
-                    f"{log_css[:300]}\n{log_html[:300]}"
+                    f"assets_ok={assets_ok_13} t_alpha_assets={t_alpha['assets'] if t_alpha else None} "
+                    f"css=({ok_css}) {detail_css[:300]} html=({ok_html}) {detail_html[:300]}"
                 ),
             )
 
     # ------------------------------------------------------------------
-    # TS-E2E-14: Shared-DB (node:sqlite + pg reset barrier) table R/W causal
-    #            closure + DROP SCHEMA/TRUNCATE barrier (positive control)
+    # TS-E2E-14: Shared-DB (pure node:sqlite R/W causal closure + pg
+    #            TRUNCATE and DROP SCHEMA reset barriers)
     # ------------------------------------------------------------------
-    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-14-") as td:
-        r = Path(td)
-        port = _free_port()
-        (r / "server").mkdir()
-        (r / "tests").mkdir()
-        (r / "package.json").write_text('{"name":"ts-e2e-14","type":"module"}\n', encoding="utf-8")
-        # Minimal mock pg driver wrapped by node-db-hooks.ts to prove TRUNCATE/DROP SCHEMA barriers
-        pg_dir = r / "node_modules" / "pg"
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-14a-") as td_a, tempfile.TemporaryDirectory(
+        prefix="sfci-ts-e2e-14b-"
+    ) as td_b:
+        # Part A: pure node:sqlite with NO pg driver so node:sqlite edge cannot be masked
+        ra = Path(td_a)
+        port_a = _free_port()
+        (ra / "server").mkdir()
+        (ra / "tests").mkdir()
+        (ra / "package.json").write_text('{"name":"ts-e2e-14a","type":"module"}\n', encoding="utf-8")
+        (ra / "server" / "db_writer.mjs").write_text(
+            "export function itemValue() { return 'seed-v1'; }\n", encoding="utf-8"
+        )
+        (ra / "server" / "app.mjs").write_text(
+            'import http from "node:http";\n'
+            'import { DatabaseSync } from "node:sqlite";\n'
+            'import { itemValue } from "./db_writer.mjs";\n'
+            'const db = new DatabaseSync(":memory:");\n'
+            'db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");\n'
+            'db.exec("CREATE TABLE other_tbl (id INTEGER PRIMARY KEY, val TEXT)");\n'
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (p === "/api/write") {\n'
+            "    const v = itemValue();\n"
+            '    db.prepare("INSERT OR REPLACE INTO items (id, val) VALUES (1, ?)").run(v);\n'
+            '    res.writeHead(200); return res.end(v);\n'
+            "  }\n"
+            '  if (p === "/api/read") {\n'
+            '    const row = db.prepare("SELECT val FROM items WHERE id = 1").get();\n'
+            '    res.writeHead(200); return res.end(row ? row.val : "empty");\n'
+            "  }\n"
+            '  if (p === "/api/read-other") {\n'
+            '    const row = db.prepare("SELECT val FROM other_tbl WHERE id = 1").get();\n'
+            '    res.writeHead(200); return res.end(row ? row.val : "other-empty");\n'
+            "  }\n"
+            '  res.writeHead(404); res.end("not found");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (ra / "tests" / "01_write.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('sqlite write', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/write')).text()).toBe('seed-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (ra / "tests" / "02_read.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('sqlite read items', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/read')).text()).toBe('seed-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (ra / "tests" / "03_other.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('sqlite read unrelated', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/read-other')).text()).toBe('other-empty');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (ra / "playwright.config.ts").write_text(
+            _pw_config_ts(port_a, f"PORT={port_a} node server/app.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(ra, full_link=False)
+        _init_git(ra)
+
+        rec_a_rc, _, _, rec_a_out, _, _ = _run_action_entry(ra, "record")
+        gpath_a = ra / ".sfci" / "graph.json"
+
+        # Part B: mock pg driver proving both TRUNCATE and DROP SCHEMA CASCADE barriers
+        rb = Path(td_b)
+        port_b = _free_port()
+        (rb / "server").mkdir()
+        (rb / "tests").mkdir()
+        (rb / "package.json").write_text('{"name":"ts-e2e-14b","type":"module"}\n', encoding="utf-8")
+        pg_dir = rb / "node_modules" / "pg"
         pg_dir.mkdir(parents=True)
         (pg_dir / "package.json").write_text('{"name":"pg","main":"index.js"}\n', encoding="utf-8")
         (pg_dir / "index.js").write_text(
@@ -1715,153 +1751,123 @@ def run_ts_e2e_cases() -> int:
             "module.exports = { Client, Pool };\n",
             encoding="utf-8",
         )
-        (r / "server" / "db_writer.mjs").write_text(
-            "export function itemValue() { return 'seed-v1'; }\n", encoding="utf-8"
+        (rb / "server" / "pg_writer.mjs").write_text(
+            "export function pgWriteVal() { return 'pg-v1'; }\n", encoding="utf-8"
         )
-        (r / "server" / "app.mjs").write_text(
+        (rb / "server" / "app.mjs").write_text(
             'import http from "node:http";\n'
-            'import { DatabaseSync } from "node:sqlite";\n'
             'import { createRequire } from "node:module";\n'
-            'import { itemValue } from "./db_writer.mjs";\n'
+            'import { pgWriteVal } from "./pg_writer.mjs";\n'
             "const require = createRequire(import.meta.url);\n"
             'const { Client } = require("pg");\n'
-            'const db = new DatabaseSync(":memory:");\n'
-            'db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");\n'
-            'db.exec("CREATE TABLE other_tbl (id INTEGER PRIMARY KEY, val TEXT)");\n'
             'const pg = new Client({ host: "127.0.0.1", port: 5432, database: "testdb" });\n'
             "await pg.connect();\n"
-            'const USE_RESET = process.env.USE_RESET === "1";\n'
+            'const RESET_KIND = process.env.RESET_KIND || "none";\n'
             "const PORT = Number(process.env.PORT);\n"
             "http.createServer(async (req, res) => {\n"
             '  const p = (req.url || "/").split("?")[0];\n'
             '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
-            '  if (p === "/api/write") {\n'
-            "    const v = itemValue();\n"
-            '    db.prepare("INSERT OR REPLACE INTO items (id, val) VALUES (1, ?)").run(v);\n'
-            '    await pg.query("INSERT INTO pg_items (id, val) VALUES (1, $1)", [v]);\n'
-            '    res.writeHead(200); return res.end(v);\n'
-            "  }\n"
+            '  if (p === "/api/write") { await pg.query("INSERT INTO pg_items (id, val) VALUES (1, $1)", [pgWriteVal()]); res.writeHead(200); return res.end("pg-v1"); }\n'
             '  if (p === "/api/reset") {\n'
-            '    if (USE_RESET) await pg.query("TRUNCATE TABLE pg_items");\n'
+            '    if (RESET_KIND === "truncate") await pg.query("TRUNCATE TABLE pg_items");\n'
+            '    if (RESET_KIND === "drop_schema") await pg.query("DROP SCHEMA public CASCADE");\n'
             '    res.writeHead(200); return res.end("reset");\n'
             "  }\n"
-            '  if (p === "/api/read") {\n'
-            '    const row = db.prepare("SELECT val FROM items WHERE id = 1").get();\n'
-            '    await pg.query("SELECT val FROM pg_items WHERE id = 1");\n'
-            '    res.writeHead(200); return res.end(row ? row.val : "empty");\n'
-            "  }\n"
-            '  if (p === "/api/read-other") {\n'
-            '    const row = db.prepare("SELECT val FROM other_tbl WHERE id = 1").get();\n'
-            '    res.writeHead(200); return res.end(row ? row.val : "other-empty");\n'
-            "  }\n"
+            '  if (p === "/api/pg-read") { await pg.query("SELECT val FROM pg_items WHERE id = 1"); res.writeHead(200); return res.end("pg-ok"); }\n'
             '  res.writeHead(404); res.end("not found");\n'
             '}).listen(PORT, "127.0.0.1");\n',
             encoding="utf-8",
         )
-        # Single worker so write -> (optional reset) -> read order is deterministic
-        (r / "tests" / "01_write.spec.ts").write_text(
+        (rb / "tests" / "01_write.spec.ts").write_text(
             'import { test, expect } from "@playwright/test";\n'
-            "test('db write', async ({ page }) => {\n"
-            "  expect(await (await page.request.get('/api/write')).text()).toBe('seed-v1');\n"
+            "test('pg write', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/write')).text()).toBe('pg-v1');\n"
             "});\n",
             encoding="utf-8",
         )
-        (r / "tests" / "02_reset.spec.ts").write_text(
+        (rb / "tests" / "02_reset.spec.ts").write_text(
             'import { test, expect } from "@playwright/test";\n'
-            "test('db reset barrier', async ({ page }) => {\n"
+            "test('pg reset barrier', async ({ page }) => {\n"
             "  expect(await (await page.request.get('/api/reset')).text()).toBe('reset');\n"
             "});\n",
             encoding="utf-8",
         )
-        (r / "tests" / "03_read.spec.ts").write_text(
+        (rb / "tests" / "03_read_pg.spec.ts").write_text(
             'import { test, expect } from "@playwright/test";\n'
-            "test('db read items', async ({ page }) => {\n"
-            "  expect(await (await page.request.get('/api/read')).text()).toBe('seed-v1');\n"
+            "test('pg read items', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/pg-read')).text()).toBe('pg-ok');\n"
             "});\n",
             encoding="utf-8",
         )
-        (r / "tests" / "04_other.spec.ts").write_text(
-            'import { test, expect } from "@playwright/test";\n'
-            "test('db read unrelated', async ({ page }) => {\n"
-            "  expect(await (await page.request.get('/api/read-other')).text()).toBe('other-empty');\n"
-            "});\n",
+        (rb / "playwright.config.ts").write_text(
+            _pw_config_ts(port_b, f"PORT={port_b} node server/app.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
             encoding="utf-8",
         )
-        (r / "playwright.config.ts").write_text(
-            _pw_config_ts(port, f"PORT={port} node server/app.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
-            encoding="utf-8",
-        )
-        _link_playwright_node_modules(r, full_link=False)
-        _init_git(r)
+        _link_playwright_node_modules(rb, full_link=False)
+        _init_git(rb)
 
-        # Positive control: NO reset -> read inherits db_writer.mjs via node:sqlite + pg R/W
-        rec_pos_rc, _, _, rec_pos_out, _ = _run_action_entry(r, "record", env_overrides={"USE_RESET": "0"})
-        gpath = r / ".sfci" / "graph.json"
-        if rec_pos_rc != 0 or not gpath.exists():
-            report(False, "TS-E2E-14 positive control record failed", rec_pos_out)
+        if rec_a_rc != 0 or not gpath_a.exists():
+            report(False, "TS-E2E-14 node:sqlite record failed", rec_a_out)
         else:
-            raw_pos = gpath.read_text(encoding="utf-8")
-            dec_pos = _decode_graph_tests(json.loads(raw_pos))
-            t_read_pos = _find_test(dec_pos, "03_read.spec.ts")
-            t_other_pos = _find_test(dec_pos, "04_other.spec.ts")
-            pos_edge_ok = (
-                t_read_pos is not None
-                and "server/db_writer.mjs::itemValue" in t_read_pos["functions"]
-                and t_other_pos is not None
-                and "server/db_writer.mjs::itemValue" not in t_other_pos["functions"]
+            raw_a = gpath_a.read_text(encoding="utf-8")
+            dec_a = _decode_graph_tests(json.loads(raw_a))
+            t_read_a = _find_test(dec_a, "02_read.spec.ts")
+            t_other_a = _find_test(dec_a, "03_other.spec.ts")
+            sqlite_edge_ok = (
+                t_read_a is not None
+                and "server/db_writer.mjs::itemValue" in t_read_a["functions"]
+                and t_other_a is not None
+                and "server/db_writer.mjs::itemValue" not in t_other_a["functions"]
             )
-            # Barrier control: pg-only writer/reader separated by TRUNCATE TABLE pg_items
-            (r / "tests" / "03_read_pg.spec.ts").write_text(
-                'import { test, expect } from "@playwright/test";\n'
-                "test('pg only read', async ({ page }) => {\n"
-                "  expect(await (await page.request.get('/api/pg-read')).text()).toBe('pg-ok');\n"
-                "});\n",
-                encoding="utf-8",
+            reset_a = _make_resetter(ra, gpath_a, raw_a)
+            sel_a_ok, _skip_a, sel_a_detail = sub_check_select(
+                root=ra,
+                reset=reset_a,
+                mutate=lambda: _edit(ra, "server/db_writer.mjs", "seed-v1", "seed-BROKEN"),
+                expect_fail=True,
+                expect_run_all=False,
+                must_catch_substr={"01_write.spec.ts", "02_read.spec.ts"},
+                must_execute_substr={"01_write.spec.ts", "02_read.spec.ts"},
+                must_skip_substr={"03_other.spec.ts"},
             )
-            (r / "server" / "pg_writer.mjs").write_text(
-                "export function pgWriteVal() { return 'pg-v1'; }\n", encoding="utf-8"
+
+            gpath_b = rb / ".sfci" / "graph.json"
+            rn_rc, _, _, rn_out, _, _ = _run_action_entry(rb, "record", env_overrides={"RESET_KIND": "none"})
+            dec_none = _decode_graph_tests(json.loads(gpath_b.read_text(encoding="utf-8"))) if gpath_b.exists() else {}
+            rt_rc, _, _, rt_out, _, _ = _run_action_entry(rb, "record", env_overrides={"RESET_KIND": "truncate"})
+            dec_trunc = _decode_graph_tests(json.loads(gpath_b.read_text(encoding="utf-8"))) if gpath_b.exists() else {}
+            rd_rc, _, _, rd_out, _, _ = _run_action_entry(rb, "record", env_overrides={"RESET_KIND": "drop_schema"})
+            dec_drop = _decode_graph_tests(json.loads(gpath_b.read_text(encoding="utf-8"))) if gpath_b.exists() else {}
+
+            tw_none = _find_test(dec_none, "01_write.spec.ts")
+            tr_none = _find_test(dec_none, "03_read_pg.spec.ts")
+            tr_trunc = _find_test(dec_trunc, "03_read_pg.spec.ts")
+            tr_drop = _find_test(dec_drop, "03_read_pg.spec.ts")
+            pg_edges_ok = (
+                rn_rc == 0
+                and rt_rc == 0
+                and rd_rc == 0
+                and tw_none is not None
+                and any("pg_items" in w for w in tw_none["dbWrites"])
+                and tr_none is not None
+                and any("pg_items" in x for x in tr_none["dbReads"])
+                and "server/pg_writer.mjs::pgWriteVal" in tr_none["functions"]
             )
-            (r / "server" / "app.mjs").write_text(
-                'import http from "node:http";\n'
-                'import { createRequire } from "node:module";\n'
-                'import { pgWriteVal } from "./pg_writer.mjs";\n'
-                "const require = createRequire(import.meta.url);\n"
-                'const { Client } = require("pg");\n'
-                'const pg = new Client({ host: "127.0.0.1", port: 5432, database: "testdb" });\n'
-                "await pg.connect();\n"
-                'const USE_RESET = process.env.USE_RESET === "1";\n'
-                "const PORT = Number(process.env.PORT);\n"
-                "http.createServer(async (req, res) => {\n"
-                '  const p = (req.url || "/").split("?")[0];\n'
-                '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
-                '  if (p === "/api/write") { await pg.query("INSERT INTO pg_items (id, val) VALUES (1, $1)", [pgWriteVal()]); res.writeHead(200); return res.end("seed-v1"); }\n'
-                '  if (p === "/api/reset") { if (USE_RESET) await pg.query("DROP SCHEMA public CASCADE"); res.writeHead(200); return res.end("reset"); }\n'
-                '  if (p === "/api/read") { await pg.query("SELECT val FROM pg_items WHERE id = 1"); res.writeHead(200); return res.end("seed-v1"); }\n'
-                '  if (p === "/api/read-other") { await pg.query("SELECT val FROM pg_other WHERE id = 1"); res.writeHead(200); return res.end("other-empty"); }\n'
-                '  if (p === "/api/pg-read") { await pg.query("SELECT val FROM pg_items WHERE id = 1"); res.writeHead(200); return res.end("pg-ok"); }\n'
-                '  res.writeHead(404); res.end("not found");\n'
-                '}).listen(PORT, "127.0.0.1");\n',
-                encoding="utf-8",
-            )
-            _run_action_entry(r, "record", env_overrides={"USE_RESET": "0"})
-            dec_no_reset = _decode_graph_tests(json.loads(gpath.read_text(encoding="utf-8")))
-            _run_action_entry(r, "record", env_overrides={"USE_RESET": "1"})
-            dec_with_reset = _decode_graph_tests(json.loads(gpath.read_text(encoding="utf-8")))
-            tr_no = _find_test(dec_no_reset, "03_read_pg.spec.ts")
-            tr_yes = _find_test(dec_with_reset, "03_read_pg.spec.ts")
-            barrier_ok = (
-                tr_no is not None
-                and "server/pg_writer.mjs::pgWriteVal" in tr_no["functions"]
-                and tr_yes is not None
-                and "server/pg_writer.mjs::pgWriteVal" not in tr_yes["functions"]
-            )
-            ok14 = pos_edge_ok and barrier_ok
+            trunc_barrier_ok = tr_trunc is not None and "server/pg_writer.mjs::pgWriteVal" not in tr_trunc["functions"]
+            drop_barrier_ok = tr_drop is not None and "server/pg_writer.mjs::pgWriteVal" not in tr_drop["functions"]
+
+            ok14 = sqlite_edge_ok and sel_a_ok and pg_edges_ok and trunc_barrier_ok and drop_barrier_ok
             report(
                 ok14,
-                "TS-E2E-14. Shared-DB table R/W causal closure + DROP SCHEMA reset barrier",
+                "TS-E2E-14. Pure node:sqlite R/W closure + TRUNCATE & DROP SCHEMA barriers",
                 ""
                 if ok14
-                else f"pos={pos_edge_ok} t_read_pos={t_read_pos} t_other_pos={t_other_pos} barrier={barrier_ok} tr_no={tr_no} tr_yes={tr_yes}",
+                else (
+                    f"sqlite_edge={sqlite_edge_ok} sel_a=({sel_a_ok}) {sel_a_detail[:250]} "
+                    f"pg_edges={pg_edges_ok} trunc_barrier={trunc_barrier_ok} drop_barrier={drop_barrier_ok} "
+                    f"tr_none={tr_none} tr_trunc={tr_trunc} tr_drop={tr_drop} rn_rc={rn_rc} rt_rc={rt_rc} rd_rc={rd_rc} "
+                    f"{rn_out[:120]} {rt_out[:120]} {rd_out[:120]}"
+                ),
             )
 
     # ------------------------------------------------------------------
@@ -1939,28 +1945,36 @@ def run_ts_e2e_cases() -> int:
         _link_playwright_node_modules(r, full_link=False)
         _init_git(r)
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-15 record failed", rec_out)
         else:
-            dec = _decode_graph_tests(json.loads(gpath.read_text(encoding="utf-8")))
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
             t_call = _find_test(dec, "01_call.spec.ts")
             t_read = _find_test(dec, "02_reader.spec.ts")
             t_mongo = _find_test(dec, "03_mongo.spec.ts")
-            ok15 = (
-                t_call is not None
-                and any(w.endswith("::*") for w in t_call["dbWrites"])
-                and t_read is not None
-                and "server/call_writer.mjs" in t_read["modules"]
-                and t_mongo is not None
-                and t_mongo["unskippable"] is True
-                and t_mongo["unskippableReason"] == "unhooked-db"
-            )
-            report(
-                ok15,
-                "TS-E2E-15. Dynamic SQL (CALL) wildcard '*' taint + unhooked DB fail-open",
-                "" if ok15 else f"t_call={t_call} t_read={t_read} t_mongo={t_mongo}",
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-15. Dynamic SQL (CALL) wildcard '*' taint + unhooked DB fail-open",
+                root=r,
+                reset=reset,
+                mutate=lambda: _edit(r, "server/call_writer.mjs", "call-v1", "call-BROKEN"),
+                expect_fail=True,
+                expect_run_all=False,
+                must_catch_substr={"01_call.spec.ts"},
+                must_execute_substr={"02_reader.spec.ts", "03_mongo.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    t_call is not None
+                    and any(w.endswith("::*") for w in t_call["dbWrites"])
+                    and t_read is not None
+                    and "server/call_writer.mjs::callTag" in t_read["functions"]
+                    and t_mongo is not None
+                    and t_mongo["unskippable"] is True
+                    and t_mongo["unskippableReason"] == "unhooked-db",
+                    f"t_call={t_call} t_read={t_read} t_mongo={t_mongo}",
+                ),
             )
 
     # ------------------------------------------------------------------
@@ -2034,7 +2048,7 @@ def run_ts_e2e_cases() -> int:
         _link_playwright_node_modules(r)
         _init_git(r)
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-16 record failed", rec_out)
@@ -2073,12 +2087,16 @@ def run_ts_e2e_cases() -> int:
     with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-17-") as td:
         r = Path(td)
         port = _free_port()
+        (r / "server").mkdir()
         (r / "tests").mkdir()
         (r / "package.json").write_text('{"name":"ts-e2e-17","type":"module"}\n', encoding="utf-8")
+        (r / "server" / "sw_page.mjs").write_text(
+            "export function swLabel() { return 'sw-ready'; }\n", encoding="utf-8"
+        )
         (r / "server.mjs").write_text(
             'import http from "node:http";\n'
             "const PORT = Number(process.env.PORT);\n"
-            "http.createServer((req, res) => {\n"
+            "http.createServer(async (req, res) => {\n"
             '  const p = (req.url || "/").split("?")[0];\n'
             '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
             '  if (p === "/sw.js") {\n'
@@ -2086,8 +2104,9 @@ def run_ts_e2e_cases() -> int:
             '    return res.end("self.addEventListener(\'install\', () => self.skipWaiting());");\n'
             "  }\n"
             '  if (p === "/sw-page") {\n'
+            '    const { swLabel } = await import("./server/sw_page.mjs");\n'
             '    res.writeHead(200, { "Content-Type": "text/html" });\n'
-            "    return res.end(\"<!doctype html><body><div id='out'></div><script>navigator.serviceWorker.register('/sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{document.getElementById('out').textContent='sw-ready';});</script></body>\");\n"
+            "    return res.end(`<!doctype html><body><div id='out'></div><script>navigator.serviceWorker.register('/sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{document.getElementById('out').textContent='${swLabel()}';});</script></body>`);\n"
             "  }\n"
             '  res.writeHead(200, { "Content-Type": "text/html" });\n'
             "  res.end(\"<!doctype html><body><div id='out'>clean-ok</div></body>\");\n"
@@ -2110,14 +2129,22 @@ def run_ts_e2e_cases() -> int:
             "});\n",
             encoding="utf-8",
         )
+        (r / "tests" / "ff_clean.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('firefox clean page', async ({ page }) => {\n"
+            "  await page.goto('/clean');\n"
+            "  await expect(page.locator('#out')).toHaveText('clean-ok');\n"
+            "});\n",
+            encoding="utf-8",
+        )
         (r / "playwright.config.ts").write_text(
             'import { defineConfig, devices } from "@playwright/test";\n'
             "export default defineConfig({\n"
             '  testDir: "./tests",\n'
             "  retries: 0,\n"
             "  projects: [\n"
-            "    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },\n"
-            "    { name: 'firefox', testMatch: /clean\\.spec\\.ts/, use: { ...devices['Desktop Firefox'] } },\n"
+            "    { name: 'chromium', testIgnore: /ff_clean\\.spec\\.ts/, use: { ...devices['Desktop Chrome'] } },\n"
+            "    { name: 'firefox', testMatch: /ff_clean\\.spec\\.ts/, use: { ...devices['Desktop Firefox'] } },\n"
             "  ],\n"
             "  webServer: {\n"
             f"    command: 'PORT={port} node server.mjs',\n"
@@ -2131,29 +2158,39 @@ def run_ts_e2e_cases() -> int:
         _link_playwright_node_modules(r)
         _init_git(r)
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-17 record failed", rec_out)
         else:
-            dec = _decode_graph_tests(json.loads(gpath.read_text(encoding="utf-8")))
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
             t_sw = _find_test(dec, "sw.spec.ts::[chromium]")
-            t_ff = _find_test(dec, "clean.spec.ts::[firefox]")
+            t_ff = _find_test(dec, "ff_clean.spec.ts::[firefox]")
             t_clean = _find_test(dec, "clean.spec.ts::[chromium]")
-            ok17 = (
-                t_sw is not None
-                and t_sw["unskippable"] is True
-                and t_sw["unskippableReason"] == "unprofiled-target"
-                and t_ff is not None
-                and t_ff["unskippable"] is True
-                and t_ff["unskippableReason"] == "non-chromium"
-                and t_clean is not None
-                and t_clean["unskippable"] is False
-            )
-            report(
-                ok17,
-                "TS-E2E-17. Service Worker (unprofiled-target) + Firefox (non-chromium) fail-open",
-                "" if ok17 else f"t_sw={t_sw} t_ff={t_ff} t_clean={t_clean}",
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-17. Service Worker (unprofiled-target) + Firefox (non-chromium) fail-open",
+                root=r,
+                reset=reset,
+                mutate=lambda: _edit(r, "server/sw_page.mjs", "sw-ready", "sw-BROKEN"),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=30.0,
+                must_catch_substr={"sw.spec.ts::[chromium]"},
+                must_execute_substr={"sw.spec.ts::[chromium]", "ff_clean.spec.ts::[firefox]"},
+                must_skip_substr={"clean.spec.ts::[chromium]"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    t_sw is not None
+                    and t_sw["unskippable"] is True
+                    and t_sw["unskippableReason"] == "unprofiled-target"
+                    and t_ff is not None
+                    and t_ff["unskippable"] is True
+                    and t_ff["unskippableReason"] == "non-chromium"
+                    and t_clean is not None
+                    and t_clean["unskippable"] is False,
+                    f"t_sw={t_sw} t_ff={t_ff} t_clean={t_clean}",
+                ),
             )
 
     # ------------------------------------------------------------------
@@ -2247,7 +2284,7 @@ def run_ts_e2e_cases() -> int:
         subprocess.check_call(["git", "add", ".gitignore"], cwd=str(r))
         subprocess.check_call(["git", "commit", "-q", "-m", "ignore storageState"], cwd=str(r))
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-18 record failed", rec_out)
@@ -2257,39 +2294,38 @@ def run_ts_e2e_cases() -> int:
             t_read = _find_test(dec, "02_reader.spec.ts")
             reset = _make_resetter(r, gpath, raw_g)
 
-            # Sub-check A: Node Oxc module-mutator singleton propagation
-            reset()
-            _edit(r, "server/seed_val.mjs", "warm-v1", "warm-BROKEN")
-            gt_a_rc, gt_a_f, _, _ = _run_pw_gt(r)
-            sel_a_rc, out_a, _, log_a, sel_a_f = _run_action_entry(r, "select", capture_pw_json=True)
-
-            # Sub-check B: globalSetup helper edit
-            reset()
-            _edit(r, "setup_helper.ts", "tok-v1", "tok-BROKEN")
-            gt_b_rc, gt_b_f, _, _ = _run_pw_gt(r)
-            sel_b_rc, out_b, _, log_b, sel_b_f = _run_action_entry(r, "select", capture_pw_json=True)
-
-            ok18 = (
-                t_read is not None
-                and "server/seed_val.mjs" in t_read["modules"]
-                and gt_a_rc != 0
-                and sel_a_rc != 0
-                and gt_a_f <= sel_a_f
-                and out_a.get("run-all") == "false"
-                and gt_b_rc != 0
-                and sel_b_rc != 0
-                and gt_b_f <= sel_b_f
-                and out_b.get("run-all") == "true"
+            # Sub-check A: Node Oxc module-mutator singleton propagation via shared sub_check_select
+            ok_a, _skip_a, detail_a = sub_check_select(
+                root=r,
+                reset=reset,
+                mutate=lambda: _edit(r, "server/seed_val.mjs", "warm-v1", "warm-BROKEN"),
+                expect_fail=True,
+                expect_run_all=False,
+                must_catch_substr={"02_reader.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    t_read is not None and "server/seed_val.mjs::warmVal" in t_read["functions"],
+                    f"t_read_functions={sorted(t_read['functions']) if t_read else None}",
+                ),
             )
+
+            # Sub-check B: globalSetup helper edit via shared sub_check_select
+            ok_b, _skip_b, detail_b = sub_check_select(
+                root=r,
+                reset=reset,
+                mutate=lambda: _edit(r, "setup_helper.ts", "tok-v1", "tok-BROKEN"),
+                expect_fail=True,
+                expect_run_all=True,
+                must_catch_substr={"02_reader.spec.ts"},
+                extra_check=lambda _o, s, _l, _gt: check_config_fail_open_reason(
+                    s, "global input changed: setup_helper.ts"
+                ),
+            )
+
+            ok18 = ok_a and ok_b
             report(
                 ok18,
                 "TS-E2E-18. globalSetup/storageState + Oxc module-mutator singleton propagation",
-                ""
-                if ok18
-                else (
-                    f"t_read={t_read} a_out={out_a} a_gt={sorted(gt_a_f)} a_sel={sorted(sel_a_f)} "
-                    f"b_out={out_b} b_gt={sorted(gt_b_f)} b_sel={sorted(sel_b_f)}\n{log_a[:250]}\n{log_b[:250]}"
-                ),
+                "" if ok18 else f"a=({ok_a}) {detail_a[:300]} b=({ok_b}) {detail_b[:300]}",
             )
 
     # ------------------------------------------------------------------
@@ -2345,7 +2381,7 @@ def run_ts_e2e_cases() -> int:
         _link_playwright_node_modules(r)
         _init_git(r)
 
-        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
         gpath = r / ".sfci" / "graph.json"
         if rec_rc != 0 or not gpath.exists():
             report(False, "TS-E2E-19 record failed", rec_out)
@@ -2354,46 +2390,51 @@ def run_ts_e2e_cases() -> int:
             reset = _make_resetter(r, gpath, raw_g)
 
             # Sub-check A: brand-new failing spec discovered via --list with [chromium] project ID
-            reset()
-            (r / "tests" / "brand_new.spec.ts").write_text(
-                'import { test, expect } from "@playwright/test";\n'
-                "test('brand new failing', async () => { expect(1).toBe(2); });\n",
-                encoding="utf-8",
+            def add_new_spec_19() -> None:
+                (r / "tests" / "brand_new.spec.ts").write_text(
+                    'import { test, expect } from "@playwright/test";\n'
+                    "test('brand new failing', async () => { expect(1).toBe(2); });\n",
+                    encoding="utf-8",
+                )
+
+            ok_a19, _skip_a19, detail_a19 = sub_check_select(
+                root=r,
+                reset=reset,
+                mutate=add_new_spec_19,
+                expect_fail=True,
+                expect_run_all=False,
+                must_catch_substr={"brand_new.spec.ts", "[chromium]"},
+                extra_check=lambda _o, _s, _l, gt_f: (
+                    any("[chromium]" in tid and "brand_new.spec.ts" in tid for tid in gt_f),
+                    f"gt_failed={sorted(gt_f)}",
+                ),
             )
-            gt_rc, gt_f, _, _ = _run_pw_gt(r)
-            sel_rc, sel_out_d, sel_sum, sel_log, sel_f = _run_action_entry(
-                r, "select", capture_pw_json=True
-            )
-            proj_ok = any("[chromium]" in tid and "brand_new.spec.ts" in tid for tid in sel_f)
 
             # Sub-check B: executed-count invariant (selected spec silently skips -> full suite fallback)
-            reset()
-            (r / "tests" / "existing.spec.ts").write_text(
-                'import { test, expect } from "@playwright/test";\n'
-                "test.skip('existing passes', async () => { expect(true).toBe(true); });\n",
-                encoding="utf-8",
-            )
-            inv_rc, inv_out, _inv_sum, inv_log, _ = _run_action_entry(r, "select")
-            inv_ok = (
-                inv_rc == 0
-                and inv_out.get("run-all") == "true"
-                and "executed-count invariant violated" in inv_log
+            def skip_existing_19() -> None:
+                (r / "tests" / "existing.spec.ts").write_text(
+                    'import { test, expect } from "@playwright/test";\n'
+                    "test.skip('existing passes', async () => { expect(true).toBe(true); });\n",
+                    encoding="utf-8",
+                )
+
+            ok_b19, _skip_b19, detail_b19 = sub_check_select(
+                root=r,
+                reset=reset,
+                mutate=skip_existing_19,
+                expect_fail=False,
+                expect_run_all=True,
+                extra_check=lambda _o, _s, sel_log, _gt: (
+                    "executed-count invariant violated" in sel_log,
+                    f"missing executed-count invariant in log: {sel_log[:250]}",
+                ),
             )
 
-            ok19 = (
-                gt_rc != 0
-                and sel_rc != 0
-                and gt_f <= sel_f
-                and proj_ok
-                and sel_out_d.get("run-all") == "false"
-                and inv_ok
-            )
+            ok19 = ok_a19 and ok_b19
             report(
                 ok19,
                 "TS-E2E-19. Newly added spec via --list (project ID) + executed-count invariant",
-                ""
-                if ok19
-                else f"proj_ok={proj_ok} sel_out={sel_out_d} sel_f={sorted(sel_f)} inv_ok={inv_ok} inv_out={inv_out}\n{sel_log[:250]}\n{inv_log[:250]}",
+                "" if ok19 else f"a=({ok_a19}) {detail_a19[:300]} b=({ok_b19}) {detail_b19[:300]}",
             )
 
     return failures

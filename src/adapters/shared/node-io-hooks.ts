@@ -449,13 +449,18 @@ export function createRepoPathMapper(options: RepoPathMapperOptions): RepoPathMa
     for (const line of stack.split("\n").slice(2, 25)) {
       if (isSfciPreloadFrame(line, extraSkipFragments)) continue;
       if (
-        /^\s*at\s+(?:Object|Reflect|JSON|Function)\.[A-Za-z0-9_$]+\s+\(<anonymous>\)$/.test(line)
+        /^\s*at\s+(?:(?:Object|Reflect|JSON|Function)\.[A-Za-z0-9_$]+|new\s+Promise)\s+\(<anonymous>\)$/.test(
+          line,
+        )
       ) {
         continue;
       }
       if (line.includes("node_modules")) return false;
       const framePath = extractFramePath(line);
       if (!framePath) return false;
+      if (framePath === "node:internal/util" || framePath === "internal/util") {
+        continue;
+      }
       if (framePath.startsWith("node:") || framePath.startsWith("internal/")) {
         return false;
       }
@@ -702,18 +707,21 @@ export function installNodeFsHooks(
     if (!s) return;
     const abs = mapper.toAbsolutePath(s);
     let isDir = false;
+    let exists = false;
     if (abs) {
       try {
         isDir = rawFs.statSync(abs).isDirectory();
+        exists = true;
       } catch {
         // non-existent path; treat as file stat probe
       }
     }
     for (const rel of mapper.toRecordedRels(s)) {
-      if (rel === "." || /\.[cm]?[jt]sx?$/i.test(rel)) continue;
+      if (rel === ".") continue;
+      if (/\.[cm]?[jt]sx?$/i.test(rel) && !mapper.isDirectRepoCodeCaller()) continue;
       if (!isDir) sink.onAssetRead(rel);
       const parent = NodePath.dirname(rel).replaceAll("\\", "/");
-      if (parent !== ".") sink.onDirRead(parent);
+      if ((!exists || isDir) && parent !== ".") sink.onDirRead(parent);
     }
   };
 

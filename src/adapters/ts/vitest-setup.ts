@@ -803,6 +803,43 @@ function installVitestRuntime(shardDir: string): VitestRuntime {
     return false;
   };
 
+  const extractFramePath = (line: string): string | undefined => {
+    const trimmed = line.trim();
+    const evalMatch = /\(eval at [^(]*\((.+?):\d+:\d+\)/.exec(trimmed);
+    if (evalMatch?.[1]) return evalMatch[1];
+    const parenMatch = /\((.+?):\d+:\d+\)$/.exec(trimmed);
+    if (parenMatch?.[1]) return parenMatch[1];
+    const bareMatch = /^at\s+(.+?):\d+:\d+$/.exec(trimmed);
+    if (bareMatch?.[1]) return bareMatch[1];
+    return undefined;
+  };
+
+  const isDirectRepoCodeCaller = (): boolean => {
+    const stack = new Error().stack ?? "";
+    for (const line of stack.split("\n").slice(2, 25)) {
+      if (line.includes("vitest-setup.ts")) continue;
+      if (
+        /^\s*at\s+(?:(?:Object|Reflect|JSON|Function)\.[A-Za-z0-9_$]+|new\s+Promise)\s+\(<anonymous>\)$/.test(
+          line,
+        )
+      ) {
+        continue;
+      }
+      if (line.includes("node_modules")) return false;
+      const framePath = extractFramePath(line);
+      if (!framePath) return false;
+      if (framePath === "node:internal/util" || framePath === "internal/util") {
+        continue;
+      }
+      if (framePath.startsWith("node:") || framePath.startsWith("internal/")) {
+        return false;
+      }
+      const rel = toRepoRel(framePath);
+      return rel !== undefined && rel !== ".";
+    }
+    return false;
+  };
+
   const recordAsset = (p: unknown): void => {
     const s = pathToString(p);
     if (!s) return;
@@ -865,7 +902,8 @@ function installVitestRuntime(shardDir: string): VitestRuntime {
     const s = pathToString(p);
     if (!s) return;
     for (const rel of toRecordedRels(s)) {
-      if (rel === "." || /\.[cm]?[jt]sx?$/i.test(rel)) continue;
+      if (rel === ".") continue;
+      if (/\.[cm]?[jt]sx?$/i.test(rel) && !isDirectRepoCodeCaller()) continue;
       addAsset(rel);
       const parent = NodePath.dirname(rel).replaceAll("\\", "/");
       if (parent !== ".") addDir(parent);

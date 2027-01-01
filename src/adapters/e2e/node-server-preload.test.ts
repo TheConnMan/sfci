@@ -5224,4 +5224,188 @@ srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
       NodeFS.rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("recordStat omits parent dirReads for existing regular files while preserving missing-file and directory probes", async () => {
+    const repoDir = makeTempDir("sfci-stat-dir-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(NodePath.join(repoDir, "dist/assets"), { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(repoDir, "dist/assets/beta.css"), "body{}", "utf-8");
+    NodeFS.mkdirSync(NodePath.join(repoDir, "data/sub"), { recursive: true });
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+const srv = http.createServer((req, res) => {
+  if (req.url === "/existing") {
+    res.writeHead(200);
+    res.end(String(fs.existsSync(path.resolve("dist/assets/beta.css")) && fs.statSync(path.resolve("dist/assets/beta.css")).isFile()));
+    return;
+  }
+  if (req.url === "/missing") {
+    res.writeHead(200);
+    res.end(String(fs.existsSync(path.resolve("data/absent.flag"))));
+    return;
+  }
+  if (req.url === "/dir") {
+    res.writeHead(200);
+    res.end(String(fs.statSync(path.resolve("data/sub")).isDirectory()));
+    return;
+  }
+  res.writeHead(200);
+  res.end("ok");
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        await httpRequest(srv.port, {
+          path: "/existing",
+          headers: { "X-SFCI-Test-Id": "t-existing", "X-SFCI-Req-Id": "r-existing" },
+        });
+        await httpRequest(srv.port, {
+          path: "/missing",
+          headers: { "X-SFCI-Test-Id": "t-missing", "X-SFCI-Req-Id": "r-missing" },
+        });
+        await httpRequest(srv.port, {
+          path: "/dir",
+          headers: { "X-SFCI-Test-Id": "t-dir", "X-SFCI-Req-Id": "r-dir" },
+        });
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const existingSpan = reqs.find((s) => s.testToken === "t-existing");
+      const missingSpan = reqs.find((s) => s.testToken === "t-missing");
+      const dirSpan = reqs.find((s) => s.testToken === "t-dir");
+      assert.ok(existingSpan);
+      assert.ok(existingSpan.assets?.includes("dist/assets/beta.css"));
+      assert.equal(
+        existingSpan.dirReads?.includes("dist/assets") ?? false,
+        false,
+        `existing regular file stat should not add parent dirReads, got ${JSON.stringify(existingSpan.dirReads)}`,
+      );
+      assert.ok(missingSpan);
+      assert.ok(missingSpan.dirReads?.includes("data"));
+      assert.ok(dirSpan);
+      assert.ok(dirSpan.dirReads?.includes("data"));
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recordStat records direct repo statSync/existsSync/accessSync on .mjs/.ts while ignoring module imports", async () => {
+    const repoDir = makeTempDir("sfci-stat-js-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(NodePath.join(repoDir, "plugins"), { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "plugins/sz.mjs"),
+      "export const pluginTag = 'v1';\n",
+      "utf-8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "plugins/helper.ts"),
+      "export const helperTag = 'h1';\n",
+      "utf-8",
+    );
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import util from "node:util";
+const statAsync = util.promisify(fs.stat);
+const srv = http.createServer(async (req, res) => {
+  if (req.url === "/stat-mjs") {
+    const st = fs.statSync(path.resolve("plugins/sz.mjs"));
+    res.writeHead(200);
+    res.end(String(st.size));
+    return;
+  }
+  if (req.url === "/stat-promisify") {
+    const st = await statAsync(path.resolve("plugins/sz.mjs"));
+    res.writeHead(200);
+    res.end(String(st.size));
+    return;
+  }
+  if (req.url === "/exists-ts") {
+    res.writeHead(200);
+    res.end(String(fs.existsSync(path.resolve("plugins/helper.ts"))));
+    return;
+  }
+  if (req.url === "/access-mjs") {
+    fs.accessSync(path.resolve("plugins/sz.mjs"));
+    res.writeHead(200);
+    res.end("ok");
+    return;
+  }
+  if (req.url === "/import-only") {
+    const mod = await import("./plugins/sz.mjs");
+    res.writeHead(200);
+    res.end(mod.pluginTag);
+    return;
+  }
+  res.writeHead(200);
+  res.end("ok");
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        for (const [ep, tid] of [
+          ["/stat-mjs", "t-stat-mjs"],
+          ["/stat-promisify", "t-stat-promisify"],
+          ["/exists-ts", "t-exists-ts"],
+          ["/access-mjs", "t-access-mjs"],
+          ["/import-only", "t-import-only"],
+        ] as const) {
+          await httpRequest(srv.port, {
+            path: ep,
+            headers: { "X-SFCI-Test-Id": tid, "X-SFCI-Req-Id": `r-${tid}` },
+          });
+        }
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const statMjs = reqs.find((s) => s.testToken === "t-stat-mjs");
+      const statPromisify = reqs.find((s) => s.testToken === "t-stat-promisify");
+      const existsTs = reqs.find((s) => s.testToken === "t-exists-ts");
+      const accessMjs = reqs.find((s) => s.testToken === "t-access-mjs");
+      const importOnly = reqs.find((s) => s.testToken === "t-import-only");
+      assert.ok(
+        statMjs?.assets?.includes("plugins/sz.mjs"),
+        `statMjs=${JSON.stringify(statMjs?.assets)}`,
+      );
+      assert.ok(
+        statPromisify?.assets?.includes("plugins/sz.mjs"),
+        `statPromisify=${JSON.stringify(statPromisify?.assets)}`,
+      );
+      assert.ok(
+        existsTs?.assets?.includes("plugins/helper.ts"),
+        `existsTs=${JSON.stringify(existsTs?.assets)}`,
+      );
+      assert.ok(
+        accessMjs?.assets?.includes("plugins/sz.mjs"),
+        `accessMjs=${JSON.stringify(accessMjs?.assets)}`,
+      );
+      assert.equal(
+        importOnly?.assets?.includes("plugins/sz.mjs") ?? false,
+        false,
+        `dynamic import should not record JS/TS asset edge via stat, got ${JSON.stringify(importOnly?.assets)}`,
+      );
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

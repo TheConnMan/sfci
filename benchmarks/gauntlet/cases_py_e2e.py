@@ -16,9 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import shutil
 import socket
 import sqlite3
 import subprocess
@@ -26,11 +24,24 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
-SFCI_ROOT = Path(__file__).resolve().parents[2]
-ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
-PY_ADAPTER_DIR = SFCI_ROOT / "src" / "adapters" / "python"
+GAUNTLET_DIR = Path(__file__).resolve().parent
+if str(GAUNTLET_DIR) not in sys.path:
+    sys.path.insert(0, str(GAUNTLET_DIR))
+
+from gauntlet_common import (  # noqa: E402
+    ACTION_ENTRY,
+    NODE_BIN as _NODE_BIN,
+    PY_ADAPTER_DIR,
+    SFCI_ROOT,
+    clean_base_env as _base_clean_env,
+    clear_pycache as _clear_pycache,
+    decode_graph_tests as _decode_graph_tests,
+    edit_file as _shared_edit,
+    init_git as _init_git,
+    make_resetter as _shared_make_resetter,
+)
 
 EXPECTED_PY_E2E_CASES = 22
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-e2e-hmac-key-never-leak-32b"
@@ -38,53 +49,11 @@ GAUNTLET_HMAC_KEY = "sfci-gauntlet-e2e-hmac-key-never-leak-32b"
 if str(PY_ADAPTER_DIR) not in sys.path:
     sys.path.insert(0, str(PY_ADAPTER_DIR))
 
-from sfci_py.runner import is_secret_env_key  # noqa: E402
-
-
-def _real_node_bin() -> str:
-    """Resolve the real node binary path so shim wrappers do not shift PATH between record and select."""
-    try:
-        out = subprocess.check_output(
-            ["node", "-e", "process.stdout.write(process.execPath)"],
-            text=True,
-            timeout=5,
-        )
-        if out and Path(out).is_file():
-            return out
-    except Exception:
-        pass
-    return "node"
-
-
-_NODE_BIN = _real_node_bin()
+from sfci_py.runner import is_secret_env_key  # noqa: E402, F401
 
 
 def _clean_base_env() -> dict[str, str]:
-    """Build a deterministic CI-like environment without unrelated host secrets."""
-    keep_keys = (
-        "PATH",
-        "HOME",
-        "USER",
-        "LANG",
-        "LC_ALL",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "XDG_CACHE_HOME",
-        "PLAYWRIGHT_BROWSERS_PATH",
-        "LD_LIBRARY_PATH",
-        "SFCI_DEBUG_TAINT",
-    )
-    env = {k: os.environ[k] for k in keep_keys if k in os.environ}
-    node_dir = str(Path(_NODE_BIN).parent)
-    cur_path = env.get("PATH", "")
-    if not cur_path.startswith(node_dir + os.pathsep):
-        env["PATH"] = f"{node_dir}{os.pathsep}{cur_path}" if cur_path else node_dir
-    for k in list(env):
-        if is_secret_env_key(k):
-            env.pop(k, None)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    return env
+    return _base_clean_env(extra_env={"PYTHONDONTWRITEBYTECODE": "1"})
 
 
 def _ensure_playwright_and_chromium(py_bin: str) -> tuple[bool, str]:
@@ -126,21 +95,6 @@ def _parse_failed(output: str) -> list[str]:
         if m:
             failed.append(m.group(1))
     return sorted(set(failed))
-
-
-def _init_git(root: Path) -> None:
-    subprocess.check_call(["git", "init", "-q"], cwd=str(root))
-    subprocess.check_call(["git", "config", "user.email", "sfci@example.com"], cwd=str(root))
-    subprocess.check_call(["git", "config", "user.name", "sfci"], cwd=str(root))
-    subprocess.check_call(["git", "add", "."], cwd=str(root))
-    subprocess.check_call(["git", "commit", "-q", "-m", "baseline"], cwd=str(root))
-
-
-def _clear_pycache(root: Path) -> None:
-    for pc in list(root.rglob("__pycache__")):
-        if ".git" in pc.parts:
-            continue
-        shutil.rmtree(pc, ignore_errors=True)
 
 
 def _run_pytest_gt(
@@ -209,70 +163,18 @@ def _run_action_entry(
         gh_out.unlink(missing_ok=True)
 
 
-def _decode_graph_tests(graph: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    st = graph.get("stringTable", [])
-
-    def dec(vals: Any) -> set[str]:
-        if not vals:
-            return set()
-        out: set[str] = set()
-        for item in vals:
-            if isinstance(item, int) and 0 <= item < len(st):
-                out.add(str(st[item]))
-            elif isinstance(item, str):
-                out.add(item)
-        return out
-
-    result: dict[str, dict[str, Any]] = {}
-    for t in graph.get("tests", []):
-        result[t["id"]] = {
-            "id": t["id"],
-            "file": t.get("file", ""),
-            "name": t.get("name", ""),
-            "modules": dec(t.get("modules")),
-            "functions": dec(t.get("functions")),
-            "assets": dec(t.get("assets")),
-            "envKeys": dec(t.get("envKeys")),
-            "dirReads": dec(t.get("dirReads")),
-            "dbReads": dec(t.get("dbReads")),
-            "dbWrites": dec(t.get("dbWrites")),
-            "mutates": dec(t.get("mutates")),
-            "unskippable": bool(t.get("unskippable", False)),
-            "unskippableReason": t.get("unskippableReason"),
-        }
-    return result
-
-
 def _edit(root: Path, rel: str, old: str, new: str) -> None:
-    p = root / rel
-    txt = p.read_text(encoding="utf-8")
-    assert old in txt, f"Pattern {old!r} not found in {rel}"
-    p.write_text(txt.replace(old, new, 1), encoding="utf-8")
-    _clear_pycache(root)
+    _shared_edit(root, rel, old, new, clear_py=True)
 
 
 def _make_resetter(root: Path, graph_path: Path, raw_graph_text: str) -> Callable[[], None]:
-    orig_files: dict[Path, bytes] = {}
-    for p in root.rglob("*"):
-        if any(part in (".git", ".sfci", ".pytest_cache", "__pycache__") for part in p.parts):
-            continue
-        if p.is_file():
-            orig_files[p.relative_to(root)] = p.read_bytes()
-
-    def reset() -> None:
-        for p in list(root.rglob("*")):
-            if ".git" in p.parts or ".sfci" in p.parts:
-                continue
-            if p.is_file() and p.relative_to(root) not in orig_files:
-                p.unlink()
-        for rel, data in orig_files.items():
-            target = root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        _clear_pycache(root)
-        graph_path.write_text(raw_graph_text, encoding="utf-8")
-
-    return reset
+    return _shared_make_resetter(
+        root,
+        graph_path,
+        raw_graph_text,
+        ignore_parts=(".git", ".sfci", ".pytest_cache", "__pycache__"),
+        clear_py=True,
+    )
 
 
 def _conftest_server_snippet(server_script: str, extra_args: str = "") -> str:

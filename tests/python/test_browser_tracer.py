@@ -752,7 +752,9 @@ def test_pytest_e2e_polyglot_js_precision_and_incremental(tmp_path: Path) -> Non
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
 
     graph_path = repo / ".sfci" / "graph.json"
+    taint_log = tmp_path / "taint_polyglot.log"
     env = _clean_e2e_env(repo)
+    env["SFCI_DEBUG_TAINT"] = str(taint_log)
     # Run pytest through the REAL strace + PlaywrightRunServerManager + pytest_sfci + strace_tracer --merge path!
     proc = run_pytest_with_strace(
         repo,
@@ -775,10 +777,11 @@ def test_pytest_e2e_polyglot_js_precision_and_incremental(tmp_path: Path) -> Non
     assert "static/style.css" in graph["assetHashes"]
     assert "static/index.html" in graph["assetHashes"]
 
+    taint_msg = taint_log.read_text(encoding="utf-8") if taint_log.is_file() else ""
     by_name = {t["name"]: t for t in graph["tests"]}
     # Both tests must be genuinely skippable end-to-end with ZERO clearing hacks!
-    assert by_name["test_feature_a"]["unskippable"] is False, f"test_feature_a tainted: {by_name['test_feature_a']}"
-    assert by_name["test_feature_b"]["unskippable"] is False, f"test_feature_b tainted: {by_name['test_feature_b']}"
+    assert by_name["test_feature_a"]["unskippable"] is False, f"test_feature_a tainted ({taint_msg}): {by_name['test_feature_a']}"
+    assert by_name["test_feature_b"]["unskippable"] is False, f"test_feature_b tainted ({taint_msg}): {by_name['test_feature_b']}"
     assert "static/app.js::featureA" in by_name["test_feature_a"]["functions"]
     assert "static/app.js::featureB" not in by_name["test_feature_a"]["functions"]
     assert "app_server.py::handle_a" in by_name["test_feature_a"]["functions"]

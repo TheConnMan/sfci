@@ -67,6 +67,7 @@ _OS_ROOTS = (
     "/run/systemd",
     "/var/run/nscd",
     "/var/cache/fontconfig",
+    "/var/lib/crypto-config",
 )
 _HOME_CACHE_ROOTS = (
     ".cache/ms-playwright",

@@ -8,9 +8,11 @@ import http.server
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -1083,3 +1085,106 @@ class TestServerTracerCore:
             assert sp.get("unskippable") is True, f"{label} was not marked unskippable"
             assert sp.get("unskippableReason") == "full-env", f"{label} got reason {sp.get('unskippableReason')}"
         assert not by_tok["tok-stdlib"].get("unskippable")
+
+
+class TestSigtermFlush:
+    def _dirty_background(self, tracer: ServerTracer) -> None:
+        tracer._bg_state.add_asset("templates/card.html")
+        tracer._bg_has_repo_code = True
+        tracer._bg_dirty = True
+
+    def test_sigterm_flush_chains_after_flushing(self, tmp_path: Path) -> None:
+        if not hasattr(signal, "SIGTERM"):
+            pytest.skip("SIGTERM unavailable")
+        tracer = ServerTracer(
+            repo_root=tmp_path, collector_dir=tmp_path / "col", nonce="sigterm-chain"
+        )
+        original = signal.getsignal(signal.SIGTERM)
+        calls: list[tuple[int, bool]] = []
+
+        def prev_handler(signum: int, frame: Any) -> None:
+            flushed = any(s["kind"] == "background_frame" for s in tracer.emitted_spans)
+            calls.append((signum, flushed))
+
+        signal.signal(signal.SIGTERM, prev_handler)
+        try:
+            tracer._install_sigterm_flush()
+            assert signal.getsignal(signal.SIGTERM) is tracer._sigterm_handler
+            self._dirty_background(tracer)
+            os.kill(os.getpid(), signal.SIGTERM)
+            deadline = time.time() + 5
+            while time.time() < deadline and not calls:
+                time.sleep(0.02)
+            assert calls == [(signal.SIGTERM, True)]
+            tracer._restore_sigterm_flush()
+            assert signal.getsignal(signal.SIGTERM) is prev_handler
+        finally:
+            signal.signal(signal.SIGTERM, original)
+
+    def test_sigterm_handler_not_installed_off_main_thread(self, tmp_path: Path) -> None:
+        if not hasattr(signal, "SIGTERM"):
+            pytest.skip("SIGTERM unavailable")
+        tracer = ServerTracer(
+            repo_root=tmp_path, collector_dir=tmp_path / "col", nonce="sigterm-thread"
+        )
+        before = signal.getsignal(signal.SIGTERM)
+        thread = threading.Thread(target=tracer._install_sigterm_flush)
+        thread.start()
+        thread.join(timeout=5)
+        assert tracer._sigterm_handler is None
+        assert signal.getsignal(signal.SIGTERM) == before
+
+    def test_sigterm_flush_subprocess_default_termination(self, tmp_path: Path) -> None:
+        if not hasattr(signal, "SIGTERM"):
+            pytest.skip("SIGTERM unavailable")
+        collector = tmp_path / "col"
+        collector.mkdir()
+        ready = tmp_path / "ready.txt"
+        script = tmp_path / "srv.py"
+        python_root = str(REPO_ROOT / "src" / "adapters" / "python")
+        script.write_text(
+            "import sys, time\n"
+            f"sys.path.insert(0, {python_root!r})\n"
+            "from pathlib import Path\n"
+            "from sfci_py.server_tracer import ServerTracer\n"
+            "tracer = ServerTracer(repo_root=Path(sys.argv[1]), collector_dir=Path(sys.argv[2]), nonce='sub-nonce')\n"
+            "tracer.install()\n"
+            "tracer._bg_state.add_asset('templates/card.html')\n"
+            "tracer._bg_has_repo_code = True\n"
+            "tracer._bg_dirty = True\n"
+            "tracer._is_server = True\n"
+            "Path(sys.argv[3]).write_text('ready')\n"
+            "while True:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(script), str(tmp_path), str(collector), str(ready)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 15
+            while time.time() < deadline and not ready.exists():
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            assert ready.exists(), f"server never became ready, rc={proc.poll()}"
+            proc.terminate()
+            returncode = proc.wait(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        assert returncode == -signal.SIGTERM
+        kinds: list[str] = []
+        bg_assets: list[str] = []
+        for ndjson in collector.glob("*.ndjson"):
+            for line in ndjson.read_text(encoding="utf-8").splitlines():
+                span = json.loads(line)
+                kinds.append(str(span.get("kind")))
+                if span.get("kind") == "background_frame":
+                    bg_assets.extend(span.get("assets") or ())
+        assert "background_frame" in kinds
+        assert "templates/card.html" in bg_assets

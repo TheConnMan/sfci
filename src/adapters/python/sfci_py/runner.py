@@ -61,6 +61,7 @@ CLI_SCRIPT = SFCI_SRC_DIR / "cli.ts"
 SECRET_PATTERNS_PATH = SFCI_SRC_DIR / "domain" / "secret-patterns.json"
 
 AMBIENT_NOISE_PATH = SFCI_SRC_DIR / "adapters" / "shared" / "ambient-env-noise.json"
+_AMBIENT_NOISE = json.loads(AMBIENT_NOISE_PATH.read_text(encoding="utf-8"))
 
 SECRET_ENV_PATTERNS = [
     re.compile(p, re.IGNORECASE)
@@ -146,6 +147,18 @@ RUNTIME_ENV_PREFIXES = (
 
 def is_secret_env_key(name: str) -> bool:
     return any(p.search(name) for p in SECRET_ENV_PATTERNS)
+
+
+# Align with the shared ambient noise list: CI runner bookkeeping keys (for
+# example GITHUB_OUTPUT, read by Playwright on launch with a fresh path per
+# job) must never become per-test env dependencies. Runtime keys keep their
+# globalHashes fail-open recording, and secret-like keys stay on the strict
+# provenance path, so neither is ignored here.
+IGNORED_ENV_KEYS.update(
+    key
+    for key in _AMBIENT_NOISE["exact"]
+    if key not in RUNTIME_ENV_KEYS and not is_secret_env_key(key)
+)
 
 
 _MIN_HMAC_KEY_BYTES = 32
@@ -264,7 +277,6 @@ class SecretEnvProvenance:
 # Synthetic envKeys entry carried by every test that ran an exec'd child process. Its digest
 # covers the whole inherited environment. Must match AMBIENT_ENV_SENTINEL in shared/crypto.ts.
 AMBIENT_ENV_SENTINEL = "__SFCI_AMBIENT_ENV__"
-_AMBIENT_NOISE = json.loads(AMBIENT_NOISE_PATH.read_text(encoding="utf-8"))
 
 
 def ambient_env_material(env: dict[str, str] | None = None) -> tuple[str, list[str]]:
@@ -460,32 +472,45 @@ def _collect_secret_needles() -> list[tuple[str, str]]:
 def scrub_secret_values_in_graph(graph: dict) -> dict:
     """Redact secret-matching env values and URL credentials from persisted graph metadata/test IDs."""
     needles = _collect_secret_needles()
+    tracked = (
+        parse_hmac_tracked_env_keys()
+        if len(os.environ.get("SFCI_HMAC_KEY", "").encode("utf-8")) >= _MIN_HMAC_KEY_BYTES
+        else set()
+    )
 
-    def redact_str(text: str) -> tuple[str, bool]:
+    def redact_str(text: str) -> tuple[str, bool, set[str]]:
         changed = False
+        keys: set[str] = set()
         out = text
-        for sv, _ in needles:
+        for sv, key_name in needles:
             if sv in out:
                 out = out.replace(sv, f"<redacted:{sha16(sv)[:8]}>")
                 changed = True
+                keys.add(key_name)
         if _URL_CRED_RE.search(out):
             out = _URL_CRED_RE.sub("://<redacted>@", out)
             changed = True
-        return out, changed
+        return out, changed, keys
 
     for t in graph.get("tests", []):
-        new_id, c1 = redact_str(t.get("id", ""))
-        new_name, c2 = redact_str(t.get("name", ""))
+        new_id, c1, k1 = redact_str(t.get("id", ""))
+        new_name, c2, k2 = redact_str(t.get("name", ""))
         if c1 or c2:
             t["id"] = new_id
             t["name"] = new_name
-            t["unskippable"] = True
+            # A redacted parameter of an opt-in hmac-tracked key stays skippable:
+            # the placeholder is deterministic and the env digest guards changes.
+            redacted_keys = k1 | k2
+            if not (redacted_keys and redacted_keys <= tracked):
+                t["unskippable"] = True
+                if not t.get("unskippableReason"):
+                    t["unskippableReason"] = "redacted-secret"
 
     global_hashes = graph.get("globalHashes")
     if isinstance(global_hashes, dict):
         for gk, gv in list(global_hashes.items()):
             if isinstance(gv, str):
-                new_gv, c = redact_str(gv)
+                new_gv, c, _ = redact_str(gv)
                 if c:
                     global_hashes[gk] = new_gv
 
@@ -493,7 +518,7 @@ def scrub_secret_values_in_graph(graph: dict) -> dict:
     if isinstance(meta, dict):
         for mk, mv in list(meta.items()):
             if isinstance(mv, str):
-                new_mv, c = redact_str(mv)
+                new_mv, c, _ = redact_str(mv)
                 if c:
                     meta[mk] = new_mv
 
@@ -856,6 +881,7 @@ def _new_dep_frame() -> dict[str, Any]:
         # strace scopes holding the IO of child processes started under this frame
         "scopes": set(),
         "unskippable": False,
+        "unskippable_reason": None,
     }
 
 
@@ -865,6 +891,8 @@ def merge_frame_into(dst: dict[str, Any], src: dict[str, Any]) -> None:
         dst[field].update(src[field])
     if src["unskippable"]:
         dst["unskippable"] = True
+        if dst["unskippable_reason"] is None and src.get("unskippable_reason") is not None:
+            dst["unskippable_reason"] = src["unskippable_reason"]
 
 
 # Strace scope keys currently open in this process, innermost last.
@@ -921,6 +949,7 @@ class PythonTracer:
         self._current_env: set[str] = set()
         self._current_scopes: set[str] = set()
         self._current_unskippable = False
+        self._current_unskippable_reason: str | None = None
         # Non-secret runtime env keys observed during recording (names only).
         # build_graph turns them into fail-open globalHashes; they never affect
         # per-test envKeys or the HMAC env check.
@@ -1018,6 +1047,7 @@ class PythonTracer:
             "env": set(self._current_env),
             "scopes": set(self._current_scopes),
             "unskippable": self._current_unskippable,
+            "unskippable_reason": self._current_unskippable_reason,
         }
 
     def capture_conftest_import(self, mod: Any, before: dict[str, Any]) -> None:
@@ -1039,6 +1069,8 @@ class PythonTracer:
             frame[field].update(after[field] - before[field])
         if after["unskippable"] and not before["unskippable"]:
             frame["unskippable"] = True
+            if frame["unskippable_reason"] is None:
+                frame["unskippable_reason"] = after.get("unskippable_reason")
 
     def _get_class_qualnames(self, rel: str) -> set[str]:
         cached = self._class_qualnames_cache.get(rel)
@@ -1190,7 +1222,7 @@ class PythonTracer:
                 return
         self._mark_unskippable()
 
-    def _mark_unskippable(self) -> None:
+    def _mark_unskippable(self, reason: str | None = None) -> None:
         if not self._current_unskippable and _DEBUG_TAINT_PATH:
             import traceback
 
@@ -1200,8 +1232,12 @@ class PythonTracer:
             except OSError:
                 pass
         self._current_unskippable = True
+        if reason is not None and self._current_unskippable_reason is None:
+            self._current_unskippable_reason = reason
         for frame in self._dep_frame_stack:
             frame["unskippable"] = True
+            if reason is not None and frame["unskippable_reason"] is None:
+                frame["unskippable_reason"] = reason
 
     def merge_dep_frame(self, frame: dict[str, Any]) -> None:
         self._current_funcs.update(frame["funcs"])
@@ -1211,6 +1247,8 @@ class PythonTracer:
         self._current_scopes.update(frame["scopes"])
         if frame["unskippable"]:
             self._current_unskippable = True
+            if self._current_unskippable_reason is None and frame.get("unskippable_reason") is not None:
+                self._current_unskippable_reason = frame["unskippable_reason"]
         for parent in self._dep_frame_stack:
             merge_frame_into(parent, frame)
 
@@ -1406,7 +1444,7 @@ class PythonTracer:
                 if decision == "hmac_tracked":
                     self._add_env(key)
                     return
-                self._mark_unskippable()
+                self._mark_unskippable("secret-env")
             return
         if key in RUNTIME_ENV_KEYS or key.startswith(RUNTIME_ENV_PREFIXES):
             self._runtime_env_keys.add(key)
@@ -1595,7 +1633,7 @@ class PythonTracer:
             merge_frame_into(bucket, edges)
         if not mutated_mods:
             return None
-        return {
+        result = {
             "modules": sorted(mutated_mods),
             "functions": sorted(f"{f}::{q}" for f, q in edges["funcs"]),
             "assets": sorted(edges["assets"]),
@@ -1605,6 +1643,9 @@ class PythonTracer:
             # Replaced by the IO of those strace scopes when the trace is merged
             "scopes": sorted(edges["scopes"]),
         }
+        if edges.get("unskippable_reason") is not None:
+            result["unskippableReason"] = edges["unskippable_reason"]
+        return result
 
     def _record_imported_module(self, mod: Any) -> None:
         if not self._active or mod is None:
@@ -2181,6 +2222,7 @@ class PythonTracer:
         self._current_env = set()
         self._current_scopes = set()
         self._current_unskippable = False
+        self._current_unskippable_reason = None
 
     def start_capture(self) -> None:
         sys.monitoring.restart_events()

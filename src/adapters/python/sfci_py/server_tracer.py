@@ -21,6 +21,7 @@ import importlib
 import json
 import os
 import secrets
+import signal
 import socket
 import sys
 import sysconfig
@@ -410,6 +411,9 @@ class ServerTracer:
 
         self._orig_hooks: dict[str, Any] = {}
         self._hooked_frameworks: set[str] = set()
+        self._prev_sigterm_handler: Any = None
+        self._sigterm_handler: Any = None
+        self._sigterm_flush_active = False
 
     # ------------------------------------------------------------------
     # Path & Code Resolution
@@ -729,6 +733,58 @@ class ServerTracer:
         if self._is_server or force_boot:
             self.ensure_boot_emitted()
         self.flush_background()
+
+    def _install_sigterm_flush(self) -> None:
+        if self._sigterm_handler is not None:
+            return
+        if threading.current_thread() is not threading.main_thread():
+            return
+        sigterm = getattr(signal, "SIGTERM", None)
+        if sigterm is None:
+            return
+        prev = signal.getsignal(sigterm)
+
+        def _handler(signum: int, frame: Any) -> None:
+            self._on_sigterm(signum, frame, prev)
+
+        self._prev_sigterm_handler = signal.SIG_DFL if prev is None else prev
+        self._sigterm_handler = _handler
+        signal.signal(sigterm, _handler)
+
+    def _on_sigterm(self, signum: int, frame: Any, prev: Any) -> None:
+        if not self._sigterm_flush_active:
+            self._sigterm_flush_active = True
+            try:
+                self.flush()
+            except Exception:
+                pass
+            finally:
+                self._sigterm_flush_active = False
+        if callable(prev):
+            prev(signum, frame)
+        elif prev == signal.SIG_IGN:
+            return
+        else:
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+
+    def _restore_sigterm_flush(self) -> None:
+        if self._sigterm_handler is None:
+            return
+        handler = self._sigterm_handler
+        prev = self._prev_sigterm_handler
+        self._sigterm_handler = None
+        self._prev_sigterm_handler = None
+        if threading.current_thread() is not threading.main_thread():
+            return
+        sigterm = getattr(signal, "SIGTERM", None)
+        if sigterm is None:
+            return
+        try:
+            if signal.getsignal(sigterm) is handler:
+                signal.signal(sigterm, signal.SIG_DFL if prev is None else prev)
+        except (OSError, RuntimeError, ValueError):
+            pass
 
     def _is_loopback_host(self, host: str) -> bool:
         h = host.strip().lower().strip("[]")
@@ -2225,6 +2281,7 @@ class ServerTracer:
         self._active = True
         self._installed = True
         atexit.register(self.flush)
+        self._install_sigterm_flush()
 
     def uninstall(self) -> None:
         global _ACTIVE_SERVER_TRACER
@@ -2271,6 +2328,7 @@ class ServerTracer:
                         fh.close()
                     except Exception:
                         pass
+        self._restore_sigterm_flush()
         self._installed = False
 
 

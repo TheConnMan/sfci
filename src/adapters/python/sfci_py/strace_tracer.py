@@ -1169,20 +1169,16 @@ class _LongLivedChildren:
         bucket = self.buckets.get(self.key(root))
         if bucket is None:
             return
-        # Release .py smearing ONLY for the exact PID that emitted a verified complete trace
-        # (never inherited by uninstrumented descendants via root).
-        is_complete = tgid in self._complete_server_pids
+        # Release smearing ONLY for the exact PID that emitted a verified complete trace
+        # (never inherited by uninstrumented descendants via root). Its per-request
+        # and boot reads are attributed by server spans, and strace direct scope
+        # attribution already credits the live test, so recording served files
+        # here would only smear them into every later linked scope.
+        if tgid in self._complete_server_pids:
+            return
         if set(self._origin[root]).intersection(open_scopes):
-            if is_complete:
-                # Keep non-.py repo reads as a backstop; suppress whole-server .py smearing
-                bucket["assets"].update(a for a in io["assets"] if not a.endswith(".py"))
-                bucket["dirReads"] |= io["dirReads"]
-                bucket["unskippable"] |= io["unskippable"]
-                bucket["execs"] |= io["execs"]
-                bucket["deferredLoopbackConnects"].extend(io["deferredLoopbackConnects"])
-            else:
-                _merge_bucket(bucket, io)
-        elif not is_complete:
+            _merge_bucket(bucket, io)
+        else:
             bucket["assets"].update(a for a in io["assets"] if a.endswith(".py"))
 
 
@@ -1516,10 +1512,9 @@ def _merge_io_into_test(
 ) -> None:
     if io_data["assets"]:
         if e2e_ast_files:
-            mod_set = set(test_entry.get("modules") or ())
-            filtered = [
-                a for a in io_data["assets"] if not (a in e2e_ast_files and a in mod_set)
-            ]
+            # AST-tracked JS/TS files keep their module/function edges; a raw
+            # asset edge from serving must never re-enter any test.
+            filtered = [a for a in io_data["assets"] if a not in e2e_ast_files]
         else:
             filtered = list(io_data["assets"])
         if filtered:

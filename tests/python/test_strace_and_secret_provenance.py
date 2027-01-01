@@ -1,8 +1,10 @@
 """Tests for strace_tracer signal-ownership reconciliation and strict secret-env provenance."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -10,8 +12,20 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "src" / "adapters" / "python"))
 
-from sfci_py.runner import SecretEnvProvenance, parse_hmac_tracked_env_keys
+from sfci_py.pytest_sfci import SfciPytestPlugin, _scrubbed_id_map
+from sfci_py.runner import (
+    IGNORED_ENV_KEYS,
+    RUNTIME_ENV_KEYS,
+    PythonTracer,
+    SecretEnvProvenance,
+    _new_dep_frame,
+    is_secret_env_key,
+    merge_frame_into,
+    parse_hmac_tracked_env_keys,
+    scrub_secret_values_in_graph,
+)
 from sfci_py.strace_tracer import (
+    _merge_io_into_test,
     load_complete_server_pids,
     load_verified_server_pids,
     parse_strace_per_scope,
@@ -409,3 +423,226 @@ class TestStrictSecretEnvProvenance:
         assert secret_val not in serialized
         assert hmac_key not in serialized
         assert find_leaked_secret_in_json(serialized) is None
+
+
+class TestAmbientNoiseAlignment:
+    def test_github_runner_keys_ignored_runtime_and_secret_keys_not(self, tmp_path: Path) -> None:
+        noise = json.loads(
+            (REPO_ROOT / "src" / "adapters" / "shared" / "ambient-env-noise.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for key in noise["exact"]:
+            if key in RUNTIME_ENV_KEYS or is_secret_env_key(key):
+                assert key not in IGNORED_ENV_KEYS, key
+            else:
+                assert key in IGNORED_ENV_KEYS, key
+        assert "GITHUB_OUTPUT" in IGNORED_ENV_KEYS
+        assert "GITHUB_TOKEN" not in IGNORED_ENV_KEYS
+        assert "HOME" not in IGNORED_ENV_KEYS
+
+        tracer = PythonTracer(tmp_path, git_root=tmp_path)
+        tracer._active = True
+        tracer.reset_current()
+        tracer._record_env_key("GITHUB_OUTPUT", "/tmp/ghout-run-1")
+        assert tracer._current_env == set()
+        assert tracer._current_unskippable is False
+        assert "GITHUB_OUTPUT" not in tracer._runtime_env_keys
+
+
+class TestSecretEnvReasonPropagation:
+    def test_first_specific_reason_wins_and_merges(self, tmp_path: Path) -> None:
+        tracer = PythonTracer(tmp_path, git_root=tmp_path)
+        tracer.reset_current()
+        frame = tracer.push_dep_frame()
+        tracer._mark_unskippable("secret-env")
+        snap = tracer.snapshot_current()
+        assert snap["unskippable"] is True
+        assert snap["unskippable_reason"] == "secret-env"
+        assert frame["unskippable_reason"] == "secret-env"
+        tracer._mark_unskippable("external-socket")
+        assert tracer.snapshot_current()["unskippable_reason"] == "secret-env"
+
+        dst = _new_dep_frame()
+        dst["unskippable"] = True
+        dst["unskippable_reason"] = "full-env"
+        merge_frame_into(dst, frame)
+        assert dst["unskippable_reason"] == "full-env"
+        fresh = _new_dep_frame()
+        merge_frame_into(fresh, frame)
+        assert fresh["unskippable_reason"] == "secret-env"
+
+    def _load_helper(self, tmp_path: Path):
+        helper = tmp_path / "secret_helper.py"
+        helper.write_text(
+            "def read_it(tracer):\n    tracer._record_env_key('MY_API_TOKEN', 'ambient-live-value')\n",
+            encoding="utf-8",
+        )
+        spec = importlib.util.spec_from_file_location("sfci_test_secret_helper", helper)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_repo_secret_read_marks_secret_env_reason(self, tmp_path: Path) -> None:
+        helper = self._load_helper(tmp_path)
+        tracer = PythonTracer(tmp_path, git_root=tmp_path)
+        tracer._active = True
+        tracer.reset_current()
+        tracer.push_dep_frame()
+        helper.read_it(tracer)
+        snap = tracer.snapshot_current()
+        assert snap["unskippable"] is True
+        assert snap["unskippable_reason"] == "secret-env"
+        assert "MY_API_TOKEN" not in snap["env"]
+
+    def test_hmac_tracked_secret_read_records_env_without_taint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SFCI_HMAC_KEY", "k" * 32)
+        monkeypatch.setenv("SFCI_HMAC_TRACKED_ENV_KEYS", "MY_API_TOKEN")
+        monkeypatch.delenv("SFCI_INPUT_HMAC_TRACKED_ENV_KEYS", raising=False)
+        helper = self._load_helper(tmp_path)
+        tracer = PythonTracer(tmp_path, git_root=tmp_path)
+        tracer._active = True
+        tracer.reset_current()
+        helper.read_it(tracer)
+        snap = tracer.snapshot_current()
+        assert snap["unskippable"] is False
+        assert "MY_API_TOKEN" in snap["env"]
+
+
+class TestVerifiedCompleteNoSmear:
+    def _served_log(self, repo_root: Path) -> str:
+        def p(rel: str) -> str:
+            return str(repo_root / rel)
+
+        return "\n".join(
+            [
+                '[pid 100] lstat("/__sfci_scope_push__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] clone(child_stack=NULL, flags=SIGCHLD) = 200',
+                '[pid 200] execve("/usr/bin/python3", ["python3", "app.py"], 0x1) = 0',
+                f'[pid 200] openat(AT_FDCWD, "{p("app.py")}", O_RDONLY) = 3',
+                f'[pid 200] openat(AT_FDCWD, "{p("static/features.js")}", O_RDONLY) = 4',
+                f'[pid 200] openat(AT_FDCWD, "{p("templates/card.html")}", O_RDONLY) = 5',
+                f'[pid 200] openat(AT_FDCWD, "{p("data.json")}", O_RDONLY) = 6',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:1", 0x1) = -1 ENOENT',
+                '[pid 100] lstat("/__sfci_scope_push__/test:2", 0x1) = -1 ENOENT',
+                f'[pid 200] openat(AT_FDCWD, "{p("static/other.txt")}", O_RDONLY) = 7',
+                '[pid 100] lstat("/__sfci_scope_pop__/test:2", 0x1) = -1 ENOENT',
+            ]
+        )
+
+    def test_complete_server_served_assets_stay_with_serving_test(self, tmp_path: Path) -> None:
+        (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (tmp_path / "static").mkdir()
+        (tmp_path / "static" / "features.js").write_text("export const v = 1;\n", encoding="utf-8")
+        (tmp_path / "static" / "other.txt").write_text("other\n", encoding="utf-8")
+        (tmp_path / "templates").mkdir()
+        (tmp_path / "templates" / "card.html").write_text("<p>card</p>", encoding="utf-8")
+        (tmp_path / "data.json").write_text("{}\n", encoding="utf-8")
+        log_text = self._served_log(tmp_path)
+
+        complete = parse_strace_per_scope(
+            log_text,
+            tmp_path,
+            verified_server_pids={"200"},
+            complete_server_pids={"200"},
+        )
+        for served in ("static/features.js", "templates/card.html", "data.json"):
+            assert served in complete["test:1"]["assets"], served
+            assert served not in complete["test:2"]["assets"], served
+        assert "static/other.txt" in complete["test:2"]["assets"]
+        assert "app.py" not in complete["test:1"]["assets"]
+
+        unverified = parse_strace_per_scope(log_text, tmp_path)
+        assert "static/features.js" in unverified["test:2"]["assets"]
+        assert "app.py" in unverified["test:2"]["assets"]
+
+    def test_promoted_js_never_merged_as_raw_asset(self) -> None:
+        entry = {"assets": [], "envKeys": [], "dirReads": [], "modules": [], "unskippable": False}
+        io_data = {
+            "assets": ["static/features.js", "data.json"],
+            "dirReads": [],
+            "unskippable": False,
+            "execs": False,
+        }
+        new_assets: set[str] = set()
+        _merge_io_into_test(entry, io_data, new_assets, set(), {"static/features.js"})
+        assert entry["assets"] == ["data.json"]
+        assert new_assets == {"data.json"}
+
+
+class TestScrubTrackedParam:
+    def test_hmac_tracked_redacted_param_stays_skippable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        val = "sk_live_tracked_value_445566"
+        monkeypatch.setenv("MY_API_TOKEN", val)
+        monkeypatch.setenv("SFCI_HMAC_TRACKED_ENV_KEYS", "MY_API_TOKEN")
+        monkeypatch.delenv("SFCI_INPUT_HMAC_TRACKED_ENV_KEYS", raising=False)
+        monkeypatch.setenv("SFCI_HMAC_KEY", "k" * 32)
+        graph = {
+            "tests": [
+                {"id": f"t.py::test_p[{val}]", "name": "test_p", "unskippable": False}
+            ]
+        }
+        scrub_secret_values_in_graph(graph)
+        t = graph["tests"][0]
+        assert val not in t["id"]
+        assert "<redacted:" in t["id"]
+        assert t["unskippable"] is False
+        assert "unskippableReason" not in t
+
+    def test_untracked_redacted_param_taints_preserving_earlier_reason(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        val = "sk_live_tracked_value_445566"
+        monkeypatch.setenv("MY_API_TOKEN", val)
+        monkeypatch.delenv("SFCI_HMAC_TRACKED_ENV_KEYS", raising=False)
+        monkeypatch.delenv("SFCI_INPUT_HMAC_TRACKED_ENV_KEYS", raising=False)
+        graph = {
+            "tests": [
+                {"id": f"t.py::test_p[{val}]", "name": "test_p", "unskippable": False},
+                {
+                    "id": f"t.py::test_q[{val}]",
+                    "name": "test_q",
+                    "unskippable": True,
+                    "unskippableReason": "secret-env",
+                },
+            ]
+        }
+        scrub_secret_values_in_graph(graph)
+        first, second = graph["tests"]
+        assert first["unskippable"] is True
+        assert first["unskippableReason"] == "redacted-secret"
+        assert second["unskippableReason"] == "secret-env"
+
+    def test_scrubbed_id_map_and_keep_only_match_graph_form(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        val = "sk_live_tracked_value_445566"
+        monkeypatch.setenv("MY_API_TOKEN", val)
+        raw = f"t.py::test_p[{val}]"
+        scrubbed = _scrubbed_id_map([raw])[raw]
+        assert val not in scrubbed
+        assert scrubbed.startswith("t.py::test_p[<redacted:")
+
+        plugin = SfciPytestPlugin.__new__(SfciPytestPlugin)
+        plugin._stats = {"selectedTests": 0, "skippedTests": 0, "runAll": False}
+        plugin._canonical_id = lambda item: item["id"]  # type: ignore[method-assign]
+        config = types.SimpleNamespace(
+            option=types.SimpleNamespace(),
+            hook=types.SimpleNamespace(pytest_deselected=lambda items: None),
+        )
+        items = [{"id": raw}, {"id": "t.py::test_plain"}]
+        plugin._keep_only(config, items, {scrubbed})
+        assert items == [{"id": raw}]
+
+        new_val = "sk_live_rotated_value_778899"
+        monkeypatch.setenv("MY_API_TOKEN", new_val)
+        raw_new = f"t.py::test_p[{new_val}]"
+        items_new = [{"id": raw_new}, {"id": "t.py::test_plain"}]
+        plugin._keep_only(config, items_new, {_scrubbed_id_map([raw_new])[raw_new]})
+        assert items_new == [{"id": raw_new}]

@@ -157,6 +157,14 @@ def _xdist_shard_dir(base_path: Path) -> Path:
     return Path(f"{base_path}.shards")
 
 
+def _scrubbed_id_map(ids: list[str]) -> dict[str, str]:
+    """Map raw test IDs to the scrubbed form stored in the graph."""
+    uniq = sorted(set(ids))
+    probes = [{"id": i, "name": "", "unskippable": False} for i in uniq]
+    scrub_secret_values_in_graph({"tests": probes})
+    return {raw: str(probe["id"]) for raw, probe in zip(uniq, probes)}
+
+
 def _scrub_marker_test_ids(markers: dict[str, Any]) -> dict[str, Any]:
     """Redact secrets from test IDs in a strace marker map, matching the IDs scrubbed in the graph."""
     nids = sorted(set(markers["tests"].values()) | set(markers["testFixtures"]))
@@ -337,9 +345,8 @@ def merge_xdist_shards(
                     if mt["id"] in mutator_by_id:
                         mt["mutatorEdges"] = mutator_by_id[mt["id"]]
                     if all_promoted_js_files:
-                        mod_set = set(mt.get("modules", ()))
                         mt["assets"] = [
-                            a for a in mt.get("assets", ()) if not (a in all_promoted_js_files and a in mod_set)
+                            a for a in mt.get("assets", ()) if a not in all_promoted_js_files
                         ]
                     mt["envKeys"] = [
                         k for k in mt.get("envKeys", ()) if not str(k).startswith("SFCI_TRACE_")
@@ -808,16 +815,29 @@ class SfciPytestPlugin:
             self.collect_out.write_text(json.dumps(self._describe_items(session.items)), encoding="utf-8")
 
     def _describe_items(self, items: list[Any]) -> list[dict[str, str]]:
+        # Discovered IDs must use the graph form, where secret-bearing
+        # parameters are redacted, so selection can match recorded tests.
+        probes = [
+            {"id": self._canonical_id(it), "name": it.name, "unskippable": False} for it in items
+        ]
+        scrub_secret_values_in_graph({"tests": probes})
         return [
-            {"id": self._canonical_id(it), "file": self._rel_item_file(it), "name": it.name} for it in items
+            {
+                "id": str(probe["id"]),
+                "file": self._rel_item_file(it),
+                "name": str(probe["name"]),
+            }
+            for it, probe in zip(items, probes)
         ]
 
     def _keep_only(self, config: Any, items: list[Any], selected_ids: set[str]) -> None:
         """Deselect every collected item whose canonical ID is not selected."""
+        scrubbed = _scrubbed_id_map([self._canonical_id(it) for it in items]) if items else {}
         kept = []
         deselected = []
         for it in items:
-            (kept if self._canonical_id(it) in selected_ids else deselected).append(it)
+            cid = self._canonical_id(it)
+            (kept if cid in selected_ids or scrubbed.get(cid, cid) in selected_ids else deselected).append(it)
 
         self._stats["selectedTests"] = len(kept)
         self._stats["skippedTests"] = len(deselected)
@@ -872,8 +892,12 @@ class SfciPytestPlugin:
 
         # Apply optional canary audit (seeded deterministically so xdist workers agree)
         if self.canary_rate > 0:
+            scrubbed_ids = _scrubbed_id_map([self._canonical_id(it) for it in items]) if items else {}
             skipped_ids = sorted(
-                self._canonical_id(it) for it in items if self._canonical_id(it) not in selected_ids
+                cid
+                for it in items
+                if (cid := self._canonical_id(it)) not in selected_ids
+                and scrubbed_ids.get(cid, cid) not in selected_ids
             )
             if skipped_ids:
                 canary_n = min(len(skipped_ids), max(1, math.ceil(len(skipped_ids) * self.canary_rate)))
@@ -943,8 +967,11 @@ class SfciPytestPlugin:
                             {
                                 "unskippable": True,
                                 **(
-                                    {"unskippableReason": bucket.unskippable_reason}
-                                    if bucket.unskippable_reason
+                                    {
+                                        "unskippableReason": bucket.unskippable_reason
+                                        or frame.get("unskippable_reason")
+                                    }
+                                    if (bucket.unskippable_reason or frame.get("unskippable_reason"))
                                     else {}
                                 ),
                             }
@@ -1160,6 +1187,11 @@ class SfciPytestPlugin:
                         "envKeys": sorted(edges["env"]),
                         "dirReads": sorted(edges["dirs"]),
                         "unskippable": edges["unskippable"],
+                        **(
+                            {"unskippableReason": edges["unskippable_reason"]}
+                            if edges.get("unskippable_reason")
+                            else {}
+                        ),
                         **({"mutatorEdges": mutator_edges} if mutator_edges else {}),
                     }
                 )
@@ -1365,9 +1397,8 @@ class SfciPytestPlugin:
                             if mt["id"] in mutator_by_id:
                                 mt["mutatorEdges"] = mutator_by_id[mt["id"]]
                             if promoted_js_files:
-                                mod_set = set(mt.get("modules", ()))
                                 mt["assets"] = [
-                                    a for a in mt.get("assets", ()) if not (a in promoted_js_files and a in mod_set)
+                                    a for a in mt.get("assets", ()) if a not in promoted_js_files
                                 ]
                             mt["envKeys"] = [
                                 k for k in mt.get("envKeys", ()) if not str(k).startswith("SFCI_TRACE_")

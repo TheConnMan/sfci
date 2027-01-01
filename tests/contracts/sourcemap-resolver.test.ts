@@ -1716,6 +1716,157 @@ export const total = [path.sep, EXT, RATE, C, B].join(":");
       repo.cleanup();
     }
   });
+
+  it("resolves symlinked monorepo workspace package.json exports and fails open on missing subpaths", () => {
+    const repo = makeRepo();
+    try {
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "apps/web/src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "packages/shared/dist/esm"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "node_modules/@mono"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/package.json"),
+        JSON.stringify({
+          name: "@mono/shared",
+          type: "module",
+          exports: {
+            ".": { import: { types: "./dist/esm/index.d.ts", default: "./dist/esm/index.js" } },
+            "./fmt": { default: "./dist/esm/fmt.js" },
+            "./sub/*": { default: "./dist/esm/*.js" },
+          },
+        }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/dist/esm/index.js"),
+        'export { fmt } from "./fmt.js";\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/dist/esm/fmt.js"),
+        'export function fmt(x) { return "v1:" + x; }\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "packages/shared/dist/esm/wild.js"),
+        'export const wild = "ok";\n',
+      );
+      NodeFS.symlinkSync(
+        NodePath.join(repo.dir, "packages/shared"),
+        NodePath.join(repo.dir, "node_modules/@mono/shared"),
+        "dir",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "apps/web/src/ok.ts"),
+        'import { fmt } from "@mono/shared";\nimport { fmt as fmt2 } from "@mono/shared/fmt";\nimport { wild } from "@mono/shared/sub/wild";\nexport const out = fmt("a") + fmt2("b") + wild;\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(repo.dir, "apps/web/src/broken.ts"),
+        'import { x } from "@mono/shared/missing";\nexport const out = x;\n',
+      );
+
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const okDiag: string[] = [];
+      const okRes = resolver.collectStaticImportClosure(["apps/web/src/ok.ts"], okDiag);
+      assert.equal(okRes.unresolvable, false, `unexpected diag: ${okDiag.join("; ")}`);
+      assert.deepEqual(okRes.modules, [
+        "apps/web/src/ok.ts",
+        "packages/shared/dist/esm/fmt.js",
+        "packages/shared/dist/esm/index.js",
+        "packages/shared/dist/esm/wild.js",
+      ]);
+
+      const brokenDiag: string[] = [];
+      const brokenRes = resolver.collectStaticImportClosure(["apps/web/src/broken.ts"], brokenDiag);
+      assert.equal(brokenRes.unresolvable, true);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("handles large single-line minified source maps with O(log S) VLQ lookup and exact afterHole semantics", () => {
+    const repo = makeRepo();
+    try {
+      const fnCount = 2000;
+      const origLines: string[] = [];
+      for (let i = 0; i < fnCount; i++) {
+        origLines.push(`function f${i}(){return ${i};}`);
+      }
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "src.js"), `${origLines.join("\n")}\n`);
+
+      const encVlq = (val: number): string => {
+        const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let v = val < 0 ? (-val << 1) | 1 : val << 1;
+        let s = "";
+        do {
+          let d = v & 31;
+          v >>>= 5;
+          if (v > 0) d |= 32;
+          s += b64[d] ?? "";
+        } while (v > 0);
+        return s;
+      };
+      const segs: string[] = ["AAAA"];
+      const chunks: string[] = ["function f0(){return 0;}"];
+      const offsets: number[] = [0];
+      let prevCol = 0;
+      for (let i = 1; i < fnCount; i++) {
+        const chunk = `function f${i}(){return ${i};}`;
+        const curCol = prevCol + (chunks[i - 1]?.length ?? 0);
+        offsets.push(curCol);
+        segs.push(encVlq(curCol - prevCol) + encVlq(0) + encVlq(1) + encVlq(0));
+        chunks.push(chunk);
+        prevCol = curCol;
+      }
+      const bundleCode = chunks.join("");
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["src.js"],
+        names: [],
+        mappings: segs.join(","),
+      });
+      const resolver = new VlqSourceMapResolver(repo.dir);
+      const t0 = performance.now();
+      const res = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/bundle.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/bundle.js.map",
+        executedRanges: [
+          { startOffset: 0, endOffset: bundleCode.length, functionName: "" },
+          { startOffset: 0, endOffset: chunks[0]?.length ?? 0, functionName: "f0" },
+        ],
+      });
+      const elapsedMs = performance.now() - t0;
+      assert.equal(res.missingSourcemap, false);
+      assert.ok(res.functions.includes("src.js::f0"));
+      assert.ok(res.functions.includes(`src.js::f${fnCount - 1}`));
+      assert.ok(
+        elapsedMs < 2000,
+        `expected <2000ms for 2000-segment minified map, took ${elapsedMs}ms`,
+      );
+
+      // Verify skipGoverningSegment (afterHole) starts at f1000 without pulling in f999
+      const holeStart = offsets[1000] ?? 0;
+      const holeEnd = offsets[1001] ?? bundleCode.length;
+      const holeRes = resolver.resolve({
+        bundleCode,
+        bundlePath: "dist/bundle.js",
+        sourceMapText: mapText,
+        sourceMapPath: "dist/bundle.js.map",
+        executedRanges: [
+          {
+            startOffset: holeStart,
+            endOffset: holeEnd,
+            functionName: "",
+            skipGoverningSegment: true,
+          },
+        ],
+      });
+      assert.equal(holeRes.missingSourcemap, false);
+      assert.ok(holeRes.functions.includes("src.js::f1000"));
+      assert.equal(holeRes.functions.includes("src.js::f999"), false);
+      assert.equal(holeRes.functions.includes("src.js::f1001"), false);
+    } finally {
+      repo.cleanup();
+    }
+  });
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {

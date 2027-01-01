@@ -524,11 +524,29 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
 
   let inspectorSession: NodeInspector.Session | undefined;
   let profilerBroken = false;
+  let repoScriptCompiled = false;
+  let watchingScripts = false;
   try {
     const sess = new NodeInspector.Session();
     sess.connect();
     sess.post("Profiler.enable");
     sess.post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+    // Each drain walks every function V8 ever ran. A static server such as `vite preview`
+    // holds thousands of framework functions but zero repository code, so drain only once
+    // a repository script is compiled; fail safe to always draining if Debugger is unavailable.
+    try {
+      sess.on("Debugger.scriptParsed", ({ params }) => {
+        if (repoScriptCompiled) return;
+        const rel = mapper.toRepoRelFromScriptUrl(params.url);
+        if (rel !== undefined && rel !== ".") repoScriptCompiled = true;
+      });
+      sess.post("Debugger.enable");
+      sess.post("Debugger.setSkipAllPauses", { skip: true });
+      watchingScripts = true;
+    } catch {
+      repoScriptCompiled = true;
+      watchingScripts = false;
+    }
     inspectorSession = sess;
   } catch {
     profilerBroken = true;
@@ -636,9 +654,13 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
   };
 
   const drainCoverageSync = (forceBgAttribution = false, suppressForInternalSync = false): void => {
-    if (!inspectorSession || inCoverageDrain) return;
+    if (!inspectorSession || inCoverageDrain || !repoScriptCompiled) return;
     inCoverageDrain = true;
     try {
+      if (watchingScripts) {
+        watchingScripts = false;
+        inspectorSession.post("Debugger.disable");
+      }
       let rawResult: unknown;
       inspectorSession.post("Profiler.takePreciseCoverage", (err, res) => {
         if (err) profilerBroken = true;

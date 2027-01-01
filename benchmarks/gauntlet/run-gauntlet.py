@@ -7,7 +7,7 @@ Drives the Python, TypeScript, and Rust gauntlets through the REAL shipping path
   - TypeScript: `node src/action-entry.ts` -> Vitest V8 setupFile -> whole-file execution (no `-t`)
   - Rust: `node src/action-entry.ts` -> Cargo workspace execution (`benchmarks/gauntlet/run-rust-gauntlet.ts`)
 
-Run everything (222 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
+Run everything (227 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
 Pass `--skip-rust` only for local Python/TypeScript-only iteration; CI never skips Rust.
 
 Every bug case:
@@ -3234,7 +3234,7 @@ def run_standalone_python_split_job_cases() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the full sfci adversarial gauntlet (Python 111 + Python+Playwright E2E 22 + TS/Node+Playwright E2E 20 + TypeScript 52 + Rust 17 = 222 cases)."
+        description="Run the full sfci adversarial gauntlet (Python 111 + Python+Playwright E2E 22 + TS/Node+Playwright E2E 23 + TypeScript 54 + Rust 17 = 227 cases)."
     )
     parser.add_argument(
         "--skip-rust",

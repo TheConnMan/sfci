@@ -14,7 +14,8 @@ import {
   UNMAPPED_SYMBOL,
   VlqSourceMapResolver,
 } from "../e2e/sourcemap-resolver.ts";
-import { isRecord } from "../shared/node-io-hooks.ts";
+import { ambientEnvMaterial, hashDirListing, isEphemeralOutputDir } from "../shared/crypto.ts";
+import { isAmbientNoiseKey, isRecord } from "../shared/node-io-hooks.ts";
 import { JsonGraphStore } from "../store/json-store.ts";
 import { OxcAstHasher } from "./oxc-hasher.ts";
 import {
@@ -33,8 +34,10 @@ import {
   escapePlaywrightFileArg,
   findPlaywrightConfig,
   formatUnskippableSummaryLines,
+  forwardFilterFlags,
   hasPlaywrightConfig,
   parsePlaywrightJsonReport,
+  recordPlaywrightGraph,
   resolveBrowserScriptCoverage,
 } from "./playwright-runner.ts";
 
@@ -1525,6 +1528,173 @@ describe("Step Summary unskippableReason diagnostics and action.yml wiring", () 
     assert.match(text, /http:\/\/127\.0\.0\.1:4173\/assets\/index\.js/);
 
     assert.deepEqual(formatUnskippableSummaryLines([tests[0] as TestRecord]), []);
+  });
+
+  it("forwards positional spec filters in playwright-args during --list discovery while dropping non-filter flags", () => {
+    assert.deepEqual(
+      forwardFilterFlags([
+        "--project=chromium",
+        "--workers",
+        "4",
+        "--retries=2",
+        "--headed",
+        "e2e/alpha.spec.ts",
+        "e2e/beta.spec.ts",
+      ]),
+      ["--project=chromium", "e2e/alpha.spec.ts", "e2e/beta.spec.ts"],
+    );
+    assert.deepEqual(
+      forwardFilterFlags([
+        "--project",
+        "chromium",
+        "-g",
+        "smoke",
+        "--reporter",
+        "dot",
+        "--",
+        "e2e/-weird.spec.ts",
+      ]),
+      ["--project", "chromium", "-g", "smoke", "--", "e2e/-weird.spec.ts"],
+    );
+  });
+
+  it("excludes Playwright output dirs and gitignored build dirs from hashDirListing while keeping tracked dirs and real files", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-hashdir-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, ".gitignore"), "dist/\n.vite/\n.turbo/\nbuild/\n");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/app.ts"), "export const x = 1;\n");
+      commitAll(dir, "init");
+
+      const baseHash = hashDirListing(dir, dir);
+
+      // Creating Playwright output dirs and gitignored build dirs must NOT change hashDirListing
+      for (const ephemeral of [
+        "test-results",
+        "playwright-report",
+        "blob-report",
+        "dist",
+        ".vite",
+        ".turbo",
+        "build",
+      ]) {
+        NodeFS.mkdirSync(NodePath.join(dir, ephemeral), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(dir, ephemeral, "out.txt"), "generated\n");
+      }
+      assert.equal(hashDirListing(dir, dir), baseHash);
+      assert.equal(hashDirListing(dir), baseHash);
+      assert.equal(isEphemeralOutputDir(dir, "dist"), true);
+      assert.equal(isEphemeralOutputDir(dir, "dist/client"), true);
+      assert.equal(isEphemeralOutputDir(dir, "test-results"), true);
+      assert.equal(isEphemeralOutputDir(dir, "src"), false);
+
+      // Adding a real non-ignored file MUST change hashDirListing
+      NodeFS.writeFileSync(NodePath.join(dir, "extra.txt"), "real\n");
+      const withExtra = hashDirListing(dir, dir);
+      assert.notEqual(withExtra, baseHash);
+      NodeFS.rmSync(NodePath.join(dir, "extra.txt"));
+      assert.equal(hashDirListing(dir, dir), baseHash);
+
+      // A non-gitignored `.next` directory MUST NOT be ignored
+      NodeFS.mkdirSync(NodePath.join(dir, ".next"), { recursive: true });
+      assert.notEqual(hashDirListing(dir, dir), baseHash);
+      assert.equal(isEphemeralOutputDir(dir, ".next"), false);
+      NodeFS.rmSync(NodePath.join(dir, ".next"), { recursive: true, force: true });
+      assert.equal(hashDirListing(dir, dir), baseHash);
+
+      // A force-added tracked file inside a gitignored `dist/` MUST NOT be ignored
+      NodeFS.writeFileSync(NodePath.join(dir, "dist/tracked.js"), "export const t = 1;\n");
+      execFileSync("git", ["add", "-f", "dist/tracked.js"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-q", "-m", "force track dist"], {
+        cwd: dir,
+        stdio: "ignore",
+      });
+      assert.notEqual(hashDirListing(dir, dir), baseHash);
+      assert.equal(isEphemeralOutputDir(dir, "dist"), false);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles Vite 8 rolldown-runtime and preload-helper chunks cleanly while failing open on oversized or unknown chunks", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-vite8-"));
+    try {
+      const hasher = new OxcAstHasher(dir);
+      const resolver = new VlqSourceMapResolver(dir, { hasher });
+      const rolldownCode =
+        "var t=Object.defineProperty;export var r=(e)=>t(e,Symbol.toStringTag,{value:'Module'}),m='__esModule';\n";
+      const preloadCode =
+        "const rel='modulepreload';export function __vitePreload(fn){return fn();}\n";
+
+      const okRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/assets/rolldown-runtime-abc123.js": [
+            {
+              functionName: "",
+              ranges: [{ startOffset: 0, endOffset: rolldownCode.length, count: 1 }],
+            },
+          ],
+          "http://127.0.0.1:4173/assets/preload-helper-def456.js": [
+            {
+              functionName: "",
+              ranges: [{ startOffset: 0, endOffset: preloadCode.length, count: 1 }],
+            },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/assets/rolldown-runtime-abc123.js": { code: rolldownCode },
+          "http://127.0.0.1:4173/assets/preload-helper-def456.js": { code: preloadCode },
+        },
+        resolver,
+        hasher,
+      });
+      assert.equal(okRes.missingSourcemap, false);
+
+      // Oversized or non-matching chunk named rolldown-runtime MUST fail open
+      const badCode = `console.log('user-code');${" ".repeat(4200)}`;
+      const badRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/assets/rolldown-runtime-evil.js": [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: badCode.length, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/assets/rolldown-runtime-evil.js": { code: badCode },
+        },
+        resolver,
+        hasher,
+      });
+      assert.equal(badRes.missingSourcemap, true);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores ephemeral GITHUB_ARTIFACTS* env noise without suppressing secret-matching GITHUB_ARTIFACTS_TOKEN", () => {
+    assert.equal(isAmbientNoiseKey("GITHUB_ARTIFACTS"), true);
+    assert.equal(isAmbientNoiseKey("GITHUB_ARTIFACTS_LIST"), true);
+    assert.equal(isAmbientNoiseKey("GITHUB_ARTIFACTS_DIR"), true);
+    assert.equal(isAmbientNoiseKey("GITHUB_ARTIFACTS_TOKEN"), false);
+
+    const base = ambientEnvMaterial({ APP_MODE: "prod" });
+    const withNoise = ambientEnvMaterial({
+      APP_MODE: "prod",
+      GITHUB_ARTIFACTS: "/tmp/a",
+      GITHUB_ARTIFACTS_LIST: "/tmp/b",
+      GITHUB_ARTIFACTS_DIR: "/tmp/c",
+    });
+    assert.equal(withNoise, base);
+    const withSecret = ambientEnvMaterial({
+      APP_MODE: "prod",
+      GITHUB_ARTIFACTS_TOKEN: "top-secret-val",
+    });
+    assert.ok(withSecret.includes("GITHUB_ARTIFACTS_TOKEN\0"));
+    assert.equal(withSecret.includes("top-secret-val"), false);
   });
 
   it("exposes playwright language, record-workers, playwright-config, and playwright-args in action.yml", () => {
@@ -4619,6 +4789,314 @@ test("ambiguous-inline-html", async ({ page }) => {
       assert.equal(tAmbig.unskippableReason, "missing-sourcemap");
     } finally {
       NodeFS.rmSync(appDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function allocateFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const s = NodeHttp.createServer();
+    s.once("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const addr = s.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      s.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+describe("Playwright hardening: noopener popups and 20-test amortized overhead", {
+  skip: installedPwNodeModules === undefined,
+}, () => {
+  it("records noopener popups without CDP stall and attributes popup JS cleanly", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-noopener-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "public"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "server"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "noopener-app", type: "module" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "public/popup.js"),
+        "export function popupBanner() { return 'popup-ready'; }\ndocument.getElementById('pop').textContent = popupBanner();\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "public/popup.html"),
+        "<!doctype html><html><body><div id='pop'></div><script type='module' src='/public/popup.js'></script></body></html>\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "public/index.html"),
+        "<!doctype html><html><body><a id='open' href='/public/popup.html' target='_blank' rel='noopener noreferrer'>Open</a></body></html>\n",
+      );
+      const port = await allocateFreePort();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/app.mjs"),
+        `import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+http.createServer((req, res) => {
+  const p = (req.url || "/").split("?")[0];
+  if (p === "/health") { res.writeHead(200); return res.end("ok"); }
+  const fp = path.resolve(p.replace(/^\\/+/, "") || "public/index.html");
+  if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) { res.writeHead(404); return res.end("404"); }
+  const ct = fp.endsWith(".js") ? "application/javascript" : "text/html";
+  res.writeHead(200, { "content-type": ct });
+  res.end(fs.readFileSync(fp));
+}).listen(${port}, "127.0.0.1");
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  timeout: 15000,
+  webServer: {
+    command: "node server/app.mjs",
+    url: "http://127.0.0.1:${port}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/noopener.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("opens noopener popup without stalling", async ({ context, page }) => {
+  await page.goto("/public/index.html");
+  const popupPromise = context.waitForEvent("page");
+  await page.click("#open");
+  const popup = await popupPromise;
+  await expect(popup.locator("#pop")).toHaveText("popup-ready");
+  await popup.close();
+});
+`,
+      );
+      commitAll(dir, "init noopener");
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `noopener record failed:\n${rec.stdout}\n${rec.stderr}`);
+      const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      assert.ok(graph);
+      assert.equal(graph.tests.length, 1);
+      const t = graph.tests[0];
+      assert.ok(t);
+      assert.equal(
+        t.unskippable,
+        false,
+        `noopener test unexpectedly tainted: ${JSON.stringify(t)}`,
+      );
+      assert.ok(
+        t.functions.includes("public/popup.js::popupBanner"),
+        `expected popup.js::popupBanner, got ${JSON.stringify(t.functions)}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps TS Playwright amortized 20-test record overhead <= 1.35x on a realistic static-server + minified-sourcemap app", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-overhead20-"));
+    const extSrvDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-extsrv-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/assets"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/.vite"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "overhead-app", type: "module" }),
+      );
+
+      // Generate realistic 500-function source + single-line minified bundle + VLQ sourcemap
+      const srcLines = [
+        "export function usedFn(x) { return x * 2; }",
+        "export function unusedFn(x) { return x + 999; }",
+      ];
+      for (let i = 0; i < 400; i++) {
+        srcLines.push(`export function helper${i}(v) { return v + ${i}; }`);
+      }
+      srcLines.push("window.__val = usedFn(21);");
+      NodeFS.writeFileSync(NodePath.join(dir, "src/app.js"), `${srcLines.join("\n")}\n`);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "index.html"),
+        '<!doctype html><html><body><div id="out"></div><script type="module" src="/src/app.js"></script></body></html>\n',
+      );
+
+      const encVlq = (val: number): string => {
+        const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let v = val < 0 ? (-val << 1) | 1 : val << 1;
+        let s = "";
+        do {
+          let d = v & 31;
+          v >>>= 5;
+          if (v > 0) d |= 32;
+          s += b64[d] ?? "";
+        } while (v > 0);
+        return s;
+      };
+      const bundleChunks = srcLines.map((line) => line.replace(/^export /, ""));
+      const exactSegs: string[] = [];
+      let curOffset = 0;
+      let lastSegCol = 0;
+      let lastOrigLine = 0;
+      for (let i = 0; i < bundleChunks.length; i++) {
+        exactSegs.push(
+          encVlq(curOffset - lastSegCol) + encVlq(0) + encVlq(i - lastOrigLine) + encVlq(0),
+        );
+        lastSegCol = curOffset;
+        lastOrigLine = i;
+        curOffset += (bundleChunks[i] ?? "").length;
+      }
+      const bundleCode = `${bundleChunks.join("")}\n//# sourceMappingURL=app.js.map\n`;
+      const mapText = JSON.stringify({
+        version: 3,
+        sources: ["../../src/app.js"],
+        names: [],
+        mappings: exactSegs.join(","),
+      });
+      NodeFS.writeFileSync(NodePath.join(dir, "dist/assets/app.js"), bundleCode);
+      NodeFS.writeFileSync(NodePath.join(dir, "dist/assets/app.js.map"), mapText);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "dist/index.html"),
+        '<!doctype html><html><body><div id="out"></div><script src="/assets/app.js"></script>' +
+          '<script>document.getElementById("out").textContent="used:"+window.__val;' +
+          'fetch("/api/ping").then(r=>r.json()).then(()=>{document.body.dataset.ping="pong";});</script></body></html>\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "dist/.vite/manifest.json"),
+        JSON.stringify({
+          "index.html": { file: "assets/app.js", src: "index.html", isEntry: true },
+        }),
+      );
+
+      // External static server (outside repo, mimicking `vite preview`) with realistic ~150ms API delay
+      const extServerPath = NodePath.join(extSrvDir, "preview-server.mjs");
+      NodeFS.writeFileSync(
+        extServerPath,
+        `import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+const DIST = path.resolve(process.env.DIST_DIR);
+const PORT = Number(process.env.PORT);
+http.createServer((req, res) => {
+  const p = (req.url || "/").split("?")[0];
+  if (p === "/health") { res.writeHead(200); return res.end("ok"); }
+  if (p === "/api/ping") {
+    setTimeout(() => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+    }, 150);
+    return;
+  }
+  const rel = p.replace(/^\\/+/, "") || "index.html";
+  const fp = path.join(DIST, rel);
+  if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) { res.writeHead(404); return res.end("404"); }
+  const ct = rel.endsWith(".js") ? "application/javascript" : rel.endsWith(".map") ? "application/json" : "text/html";
+  res.writeHead(200, { "content-type": ct });
+  res.end(fs.readFileSync(fp));
+}).listen(PORT, "127.0.0.1");
+`,
+      );
+
+      const port = await allocateFreePort();
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 1,
+  fullyParallel: false,
+  webServer: {
+    command: "PORT=${port} DIST_DIR=./dist node ${extServerPath.replaceAll("\\", "/")}",
+    url: "http://127.0.0.1:${port}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${port}", browserName: "chromium" },
+};
+`,
+      );
+      const specLines = [
+        'import { test, expect } from "@playwright/test";',
+        "async function runCase(page, n) {",
+        "  for (let s = 0; s < 2; s++) {",
+        '    await page.goto("/index.html?n=" + n + "&s=" + s);',
+        '    await page.waitForFunction(() => document.body.dataset.ping === "pong");',
+        '    await expect(page.locator("#out")).toHaveText("used:42");',
+        "  }",
+        "}",
+      ];
+      for (let i = 1; i <= 20; i++) {
+        specLines.push(
+          `test("case_${String(i).padStart(2, "0")}", async ({ page }) => { await runCase(page, ${i}); });`,
+        );
+      }
+      NodeFS.writeFileSync(NodePath.join(dir, "e2e/bench20.spec.ts"), `${specLines.join("\n")}\n`);
+      commitAll(dir, "init overhead 20");
+
+      const pwBin = NodePath.join(installedPwNodeModules, ".bin/playwright");
+      const runRaw = (): number => {
+        const t0 = performance.now();
+        const res = spawnSync(pwBin, ["test", "--reporter=dot"], {
+          cwd: dir,
+          encoding: "utf-8",
+          timeout: 120_000,
+        });
+        const dt = performance.now() - t0;
+        assert.equal(res.status, 0, `raw playwright failed:\n${res.stdout}\n${res.stderr}`);
+        return dt;
+      };
+      const rawBest = Math.min(runRaw(), runRaw());
+      assert.ok(rawBest >= 2_000, `expected >=2000ms raw 20-test baseline, got ${rawBest}ms`);
+
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      const runRecord = async (): Promise<number> => {
+        const t0 = performance.now();
+        await recordPlaywrightGraph(dir, graphPath);
+        return performance.now() - t0;
+      };
+      const recBest = Math.min(await runRecord(), await runRecord());
+      const ratio = recBest / rawBest;
+
+      const graph = new JsonGraphStore().load(graphPath);
+      assert.ok(graph);
+      assert.equal(graph.tests.length, 20);
+      for (const t of graph.tests) {
+        assert.equal(t.unskippable, false, `${t.name} unexpectedly tainted: ${JSON.stringify(t)}`);
+        assert.ok(t.functions.includes("src/app.js::usedFn"), `${t.name} missing usedFn`);
+        assert.equal(
+          t.functions.includes("src/app.js::unusedFn"),
+          false,
+          `${t.name} included unusedFn`,
+        );
+      }
+      assert.ok(
+        ratio <= 1.35,
+        `TS Playwright 20-test amortized record overhead ${ratio.toFixed(2)}x exceeded 1.35x (raw=${rawBest.toFixed(0)}ms, sfci=${recBest.toFixed(0)}ms)`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+      NodeFS.rmSync(extSrvDir, { recursive: true, force: true });
     }
   });
 });

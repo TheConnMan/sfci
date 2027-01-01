@@ -21,4 +21,4 @@ Commit directly to feature branches (`task/<short-description>`) or `main` while
 
 ## Verification
 
-Run guardrails (`npm run check`), unit and port contract tests (`npm test`), Python hasher self-test (`python3 src/adapters/python/sfci_py/hasher.py --self-test`), and the 225-case end-to-end adversarial gauntlet (`python3 benchmarks/gauntlet/run-gauntlet.py`) before pushing.
+Run guardrails (`npm run check`), unit and port contract tests (`npm test`), Python hasher self-test (`python3 src/adapters/python/sfci_py/hasher.py --self-test`), and the 227-case end-to-end adversarial gauntlet (`python3 benchmarks/gauntlet/run-gauntlet.py`) before pushing.

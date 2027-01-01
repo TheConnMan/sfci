@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -82,6 +82,8 @@ const ENV_KEYS_CHURN_EXACT = new Set([
   "GITHUB_RETENTION_DAYS",
   "GITHUB_SERVER_URL",
   "GITHUB_API_URL",
+  "GITHUB_ARTIFACTS",
+  "GITHUB_ARTIFACTS_LIST",
   "GITHUB_GRAPHQL_URL",
   "GITHUB_TRIGGERING_ACTOR",
   "GITHUB_ACTOR",
@@ -95,6 +97,7 @@ const ENV_KEYS_CHURN_PREFIXES = [
   "GITHUB_EVENT_",
   "GITHUB_WORKFLOW",
   "GITHUB_ACTION",
+  "GITHUB_ARTIFACTS_",
   "RUNNER_",
   "ACTIONS_",
   "AGENT_",
@@ -205,14 +208,198 @@ export function hashRawFile(filePath: string): string {
   }
 }
 
-const IGNORED_DIR_ENTRIES = new Set(["__pycache__", ".pytest_cache", ".git", ".sfci"]);
+export const TEST_RUNNER_OUTPUT_DIRS = new Set([
+  "test-results",
+  "playwright-report",
+  "blob-report",
+]);
 
-export function hashDirListing(dirPath: string): string {
+const IGNORED_DIR_ENTRIES = new Set([
+  "__pycache__",
+  ".pytest_cache",
+  ".git",
+  ".sfci",
+  ...TEST_RUNNER_OUTPUT_DIRS,
+]);
+
+export const GITIGNORED_BUILD_DIR_NAMES = new Set([
+  "dist",
+  "build",
+  ".vite",
+  ".turbo",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  ".parcel-cache",
+  ".output",
+  ".astro",
+  "out",
+  "coverage",
+  ".nyc_output",
+  "storybook-static",
+  ".cache",
+]);
+
+function findGitRootForDir(startAbs: string): string | undefined {
+  let cur = NodePath.resolve(startAbs);
+  while (true) {
+    if (NodeFS.existsSync(NodePath.join(cur, ".git"))) return cur;
+    const parent = NodePath.dirname(cur);
+    if (parent === cur) return undefined;
+    cur = parent;
+  }
+}
+
+function realpathOrResolved(p: string): string {
+  const abs = NodePath.resolve(p);
   try {
-    const stat = NodeFS.statSync(dirPath);
+    return NodeFS.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function queryGitIgnoredDirRels(gitRootAbs: string, relDirs: readonly string[]): Set<string> {
+  if (relDirs.length === 0) return new Set();
+  const proc = spawnSync("git", ["check-ignore", "--stdin", "-z"], {
+    cwd: gitRootAbs,
+    input: `${relDirs.map((r) => `${r}/`).join("\0")}\0`,
+    encoding: "utf-8",
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  // git check-ignore exits 0 when >=1 path is ignored, 1 when none are ignored, 128 on error.
+  if (proc.status !== 0 || typeof proc.stdout !== "string" || proc.stdout.length === 0) {
+    return new Set();
+  }
+  const ignored = new Set<string>();
+  for (const entry of proc.stdout.split("\0")) {
+    const clean = entry.replaceAll("\\", "/").replace(/\/+$/, "");
+    if (clean) ignored.add(clean);
+  }
+  return ignored;
+}
+
+function hasAnyTrackedFilesUnder(
+  gitRootAbs: string,
+  relDirs: readonly string[],
+  trackedFiles?: ReadonlySet<string>,
+): Set<string> {
+  const withTracked = new Set<string>();
+  if (relDirs.length === 0) return withTracked;
+  if (trackedFiles !== undefined) {
+    for (const dirRel of relDirs) {
+      const prefix = `${dirRel}/`;
+      for (const f of trackedFiles) {
+        if (f === dirRel || f.startsWith(prefix)) {
+          withTracked.add(dirRel);
+          break;
+        }
+      }
+    }
+    return withTracked;
+  }
+  const proc = spawnSync("git", ["ls-files", "-z", "--", ...relDirs], {
+    cwd: gitRootAbs,
+    encoding: "utf-8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (proc.status !== 0 || typeof proc.stdout !== "string") {
+    // Fail safe: if git ls-files cannot run, assume tracked so we never ignore anything.
+    for (const d of relDirs) withTracked.add(d);
+    return withTracked;
+  }
+  for (const entry of proc.stdout.split("\0")) {
+    const norm = entry.replaceAll("\\", "/");
+    if (!norm) continue;
+    for (const dirRel of relDirs) {
+      if (norm === dirRel || norm.startsWith(`${dirRel}/`)) {
+        withTracked.add(dirRel);
+      }
+    }
+  }
+  return withTracked;
+}
+
+/**
+ * Returns true when `relDir` is (or sits inside) an untracked Playwright/test-runner
+ * output directory or a gitignored build-output directory with zero tracked files.
+ */
+export function isEphemeralOutputDir(
+  gitRoot: string,
+  relDir: string,
+  trackedFiles?: ReadonlySet<string>,
+): boolean {
+  const norm = relDir.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+  if (!norm || norm === ".") return false;
+  const parts = norm.split("/");
+  const gitRootReal = realpathOrResolved(gitRoot);
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (seg === undefined) continue;
+    if (TEST_RUNNER_OUTPUT_DIRS.has(seg)) {
+      const prefix = parts.slice(0, i + 1).join("/");
+      return hasAnyTrackedFilesUnder(gitRootReal, [prefix], trackedFiles).size === 0;
+    }
+    if (GITIGNORED_BUILD_DIR_NAMES.has(seg)) {
+      const prefix = parts.slice(0, i + 1).join("/");
+      const ignored = queryGitIgnoredDirRels(gitRootReal, [prefix]);
+      if (!ignored.has(prefix)) continue;
+      return hasAnyTrackedFilesUnder(gitRootReal, [prefix], trackedFiles).size === 0;
+    }
+  }
+  return false;
+}
+
+export function hashDirListing(
+  dirPath: string,
+  gitRoot?: string,
+  trackedFiles?: ReadonlySet<string>,
+): string {
+  try {
+    const absDir = NodePath.resolve(dirPath);
+    const stat = NodeFS.statSync(absDir);
     if (!stat.isDirectory()) return "MISSING";
-    const entries = NodeFS.readdirSync(dirPath)
-      .filter((name) => !IGNORED_DIR_ENTRIES.has(name) && !name.endsWith(".pyc"))
+    const dirents = NodeFS.readdirSync(absDir, { withFileTypes: true }).filter(
+      (d) => !IGNORED_DIR_ENTRIES.has(d.name) && !d.name.endsWith(".pyc"),
+    );
+
+    const buildDirCandidates = dirents.filter(
+      (d) => d.isDirectory() && GITIGNORED_BUILD_DIR_NAMES.has(d.name),
+    );
+    const excludedNames = new Set<string>();
+    if (buildDirCandidates.length > 0) {
+      const effectiveGitRoot = gitRoot ? NodePath.resolve(gitRoot) : findGitRootForDir(absDir);
+      if (effectiveGitRoot !== undefined) {
+        const realGitRoot = realpathOrResolved(effectiveGitRoot);
+        const realAbsDir = realpathOrResolved(absDir);
+        const dirRel = NodePath.relative(realGitRoot, realAbsDir).replaceAll("\\", "/");
+        if (!dirRel.startsWith("..") && !NodePath.isAbsolute(dirRel)) {
+          const relToName = new Map<string, string>();
+          for (const d of buildDirCandidates) {
+            const rel = dirRel === "" || dirRel === "." ? d.name : `${dirRel}/${d.name}`;
+            relToName.set(rel, d.name);
+          }
+          const ignoredRels = queryGitIgnoredDirRels(realGitRoot, [...relToName.keys()]);
+          if (ignoredRels.size > 0) {
+            const trackedRels = hasAnyTrackedFilesUnder(
+              realGitRoot,
+              [...ignoredRels],
+              trackedFiles,
+            );
+            for (const rel of ignoredRels) {
+              if (!trackedRels.has(rel)) {
+                const name = relToName.get(rel);
+                if (name !== undefined) excludedNames.add(name);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const entries = dirents
+      .map((d) => d.name)
+      .filter((name) => !excludedNames.has(name))
       .sort();
     return sha16(entries.join("\n"));
   } catch {

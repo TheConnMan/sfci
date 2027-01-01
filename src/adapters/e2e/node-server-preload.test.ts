@@ -5408,4 +5408,175 @@ srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
       NodeFS.rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("skips V8 coverage drains on static servers with zero repo scripts and activates automatically when a repo script loads later", async () => {
+    const repoDir = makeTempDir("sfci-static-skip-repo-");
+    const extDir = makeTempDir("sfci-static-skip-ext-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(collectorDir, { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "public"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "plugins"), { recursive: true });
+    try {
+      NodeFS.writeFileSync(NodePath.join(repoDir, "public/hello.txt"), "hello-static\n");
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "plugins/lazy-handler.mjs"),
+        "export function computeAnswer() { return 'answer-42'; }\n",
+      );
+
+      // Spy preload installed BEFORE node-server-preload.ts to count real Profiler.takePreciseCoverage calls.
+      const spyPreloadPath = NodePath.join(extDir, "inspector-spy.mjs");
+      NodeFS.writeFileSync(
+        spyPreloadPath,
+        `import inspector from "node:inspector";
+globalThis.__sfciTestTakeCoverageCalls = 0;
+const origPost = inspector.Session.prototype.post;
+inspector.Session.prototype.post = function patchedPost(method, ...rest) {
+  if (method === "Profiler.takePreciseCoverage") {
+    globalThis.__sfciTestTakeCoverageCalls += 1;
+  }
+  return origPost.call(this, method, ...rest);
+};
+`,
+      );
+
+      // Server script lives OUTSIDE the repo (mimicking node_modules/vite preview):
+      // before /load-repo, zero repo scripts are compiled so V8 coverage drains must stay 0;
+      // after /load-repo dynamically imports a repo script, V8 drain activates automatically.
+      const extServerPath = NodePath.join(extDir, "static-server.mjs");
+      NodeFS.writeFileSync(
+        extServerPath,
+        `import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const REPO = process.env.TARGET_REPO;
+let lazyMod = null;
+const srv = http.createServer(async (req, res) => {
+  const url = (req.url || "/").split("?")[0];
+  if (url === "/static") {
+    const body = fs.readFileSync(path.join(REPO, "public/hello.txt"), "utf-8");
+    res.writeHead(200);
+    res.end(body);
+    return;
+  }
+  if (url === "/drain-count") {
+    res.writeHead(200);
+    res.end(String(globalThis.__sfciTestTakeCoverageCalls ?? -1));
+    return;
+  }
+  if (url === "/load-repo") {
+    if (!lazyMod) {
+      lazyMod = await import(pathToFileURL(path.join(REPO, "plugins/lazy-handler.mjs")).href);
+    }
+    res.writeHead(200);
+    res.end(lazyMod.computeAnswer());
+    return;
+  }
+  res.writeHead(404);
+  res.end("not found");
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+
+      const existingNodeOpts = process.env["NODE_OPTIONS"] ?? "";
+      const spyFlag = `--import ${NodeURL.pathToFileURL(spyPreloadPath).href}`;
+      const importFlag = `--import ${NodeURL.pathToFileURL(PRELOAD_PATH).href}`;
+      const nodeOptions = existingNodeOpts
+        ? `${existingNodeOpts} ${spyFlag} ${importFlag}`
+        : `${spyFlag} ${importFlag}`;
+      const proc = spawn(process.execPath, [extServerPath], {
+        cwd: repoDir,
+        env: {
+          ...process.env,
+          TARGET_REPO: repoDir,
+          NODE_OPTIONS: nodeOptions,
+          SFCI_GIT_ROOT: repoDir,
+          SFCI_TRACE_COLLECTOR_DIR: collectorDir,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      proc.stderr?.on("data", (d: Buffer) => {
+        stderrBuf += d.toString("utf-8");
+      });
+      const port = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          proc.kill("SIGKILL");
+          reject(new Error(`Static server failed to start:\n${stderrBuf}`));
+        }, 10_000);
+        proc.stdout?.on("data", (d: Buffer) => {
+          stdoutBuf += d.toString("utf-8");
+          const m = /READY:(\d+)/.exec(stdoutBuf);
+          if (m?.[1]) {
+            clearTimeout(timer);
+            resolve(Number(m[1]));
+          }
+        });
+      });
+
+      try {
+        // 1. Static requests before any repo script compiles: must trace HTTP + fs IO with 0 V8 drains
+        for (let i = 0; i < 3; i++) {
+          const rStatic = await httpRequest(port, {
+            path: "/static",
+            headers: { "X-SFCI-Test-Id": "t-static", "X-SFCI-Req-Id": `r-static-${i}` },
+          });
+          assert.equal(rStatic.status, 200);
+          assert.equal(rStatic.body.trim(), "hello-static");
+        }
+        const beforeCount = await httpRequest(port, { path: "/drain-count" });
+        assert.equal(
+          Number(beforeCount.body),
+          0,
+          `expected 0 Profiler.takePreciseCoverage calls before any repo script compiled, got ${beforeCount.body}`,
+        );
+
+        // 2. Dynamic import of repo script activates V8 drain automatically
+        const rRepo = await httpRequest(port, {
+          path: "/load-repo",
+          headers: { "X-SFCI-Test-Id": "t-repo", "X-SFCI-Req-Id": "r-repo" },
+        });
+        assert.equal(rRepo.status, 200);
+        assert.equal(rRepo.body, "answer-42");
+
+        await httpRequest(port, { method: "HEAD", path: "/__sfci_flush" });
+        const afterCount = await httpRequest(port, { path: "/drain-count" });
+        assert.ok(
+          Number(afterCount.body) > 0,
+          `expected >0 Profiler.takePreciseCoverage calls after repo script compiled, got ${afterCount.body}`,
+        );
+      } finally {
+        const exitPromise = new Promise<void>((res) => proc.once("exit", () => res()));
+        proc.kill("SIGKILL");
+        await exitPromise;
+      }
+
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const staticSpan = reqs.find((s) => s.testToken === "t-static");
+      const repoSpan = reqs.find((s) => s.testToken === "t-repo");
+      assert.ok(staticSpan, "static request span must be recorded");
+      assert.ok(
+        staticSpan.assets?.includes("public/hello.txt"),
+        `static span must record public/hello.txt IO, got ${JSON.stringify(staticSpan.assets)}`,
+      );
+      assert.equal(staticSpan.modules?.length ?? 0, 0);
+
+      assert.ok(repoSpan, "repo request span must be recorded");
+      assert.ok(
+        repoSpan.modules?.includes("plugins/lazy-handler.mjs"),
+        `repo span must activate V8 drain and record plugins/lazy-handler.mjs, got ${JSON.stringify(repoSpan.modules)}`,
+      );
+      assert.ok(
+        repoSpan.functions?.includes("plugins/lazy-handler.mjs::computeAnswer"),
+        `repo span must attribute computeAnswer, got ${JSON.stringify(repoSpan.functions)}`,
+      );
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+      NodeFS.rmSync(extDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1364,6 +1364,7 @@ export class RawCdpClient {
 
   private async setupSession(sid: string, targetInfo: Record<string, unknown>): Promise<void> {
     const tType = typeof targetInfo["type"] === "string" ? targetInfo["type"] : "";
+    let resumed: Promise<unknown> | undefined;
     try {
       if (tType === "service_worker") {
         this.owner.markActiveUnskippable("unprofiled-target");
@@ -1380,7 +1381,10 @@ export class RawCdpClient {
         }
       }
 
-      await Promise.all([
+      // Chromium answers nothing on a paused `noopener` popup until it is resumed, so never
+      // await a reply before sending `Runtime.runIfWaitingForDebugger`: CDP executes commands
+      // on one session in send order, keeping coverage and the test token ahead of page scripts.
+      const enabled = Promise.all([
         this.tryRpc("Profiler.enable", {}, sid),
         this.tryRpc("Debugger.enable", {}, sid),
         this.tryRpc("Network.enable", {}, sid),
@@ -1413,6 +1417,8 @@ export class RawCdpClient {
         }
       }
 
+      resumed = this.tryRpc("Runtime.runIfWaitingForDebugger", {}, sid);
+      await enabled;
       const results = await Promise.all(batch2);
       const covRes = results[0];
       const info = this.sessions.get(sid);
@@ -1427,7 +1433,7 @@ export class RawCdpClient {
         this.owner.markActiveUnskippable("unprofiled-target");
       }
     } finally {
-      await this.tryRpc("Runtime.runIfWaitingForDebugger", {}, sid);
+      await (resumed ?? this.tryRpc("Runtime.runIfWaitingForDebugger", {}, sid));
     }
   }
 

@@ -742,6 +742,7 @@ class RawCdpClient:
 
     async def _setup_session(self, sid: str, target_info: dict[str, Any]) -> None:
         t_type = str(target_info.get("type") or "")
+        resume_sent = False
         try:
             if t_type == "service_worker":
                 self._owner.mark_active_unskippable("unprofiled-target")
@@ -753,16 +754,18 @@ class RawCdpClient:
             if self._owner.active_token and len(self._sessions) > 1:
                 await self._flush_existing_sessions_into_owner(exclude_sid=sid)
 
-            # Enable domains in parallel batches BEFORE resuming the paused target
-            # (cuts per-page attach latency from 12 sequential round-trips to 3).
-            await asyncio.gather(
+            # Chromium answers nothing on a paused `noopener` popup until it is resumed, so never
+            # await a reply first: commands on one session run in send order, which still puts
+            # coverage and the test token in place before any page script.
+            commands: list[Any] = [
                 self._try_rpc("Profiler.enable", {}, session_id=sid),
                 self._try_rpc("Debugger.enable", {}, session_id=sid),
                 self._try_rpc("Network.enable", {}, session_id=sid),
                 self._try_rpc("Page.enable", {}, session_id=sid),
                 self._try_rpc("Runtime.enable", {}, session_id=sid),
-            )
-            batch2: list[Any] = [
+            ]
+            coverage_idx = len(commands)
+            commands += [
                 self._try_rpc(
                     "Profiler.startPreciseCoverage",
                     {"callCount": True, "detailed": True},
@@ -776,8 +779,9 @@ class RawCdpClient:
                     session_id=sid,
                 ),
             ]
+            token_script_idx: int | None = None
             if t_type in ("page", "iframe"):
-                batch2.append(
+                commands.append(
                     self._try_rpc(
                         "Page.addScriptToEvaluateOnNewDocument",
                         {"source": _WS_INIT_SCRIPT},
@@ -787,15 +791,22 @@ class RawCdpClient:
                 )
                 active_tok = self._owner.active_token
                 if active_tok:
-                    batch2.append(self._install_token_on_session(sid, active_tok))
-            batch2_res = await asyncio.gather(*batch2)
-            cov_res = batch2_res[0]
-            if cov_res is not None and sid in self._sessions:
+                    token_commands, add_idx = self._token_commands(sid, active_tok)
+                    if add_idx is not None:
+                        token_script_idx = len(commands) + add_idx
+                    commands += token_commands
+            resume_sent = True
+            commands.append(self._try_rpc("Runtime.runIfWaitingForDebugger", {}, session_id=sid))
+            results = await asyncio.gather(*commands)
+            if token_script_idx is not None:
+                self._remember_token_script(sid, results[token_script_idx])
+            if results[coverage_idx] is not None and sid in self._sessions:
                 self._sessions[sid]["profiled"] = True
             elif t_type in ("page", "iframe", "worker", "shared_worker"):
                 self._owner.mark_active_unskippable("unprofiled-target")
         finally:
-            await self._try_rpc("Runtime.runIfWaitingForDebugger", {}, session_id=sid)
+            if not resume_sent:
+                await self._try_rpc("Runtime.runIfWaitingForDebugger", {}, session_id=sid)
 
     async def _flush_existing_sessions_into_owner(self, exclude_sid: str) -> None:
         tok = self._owner.active_token
@@ -805,7 +816,7 @@ class RawCdpClient:
         if scripts or smaps:
             self._owner.merge_coverage_into_bucket(tok, scripts, smaps)
 
-    async def _install_token_on_session(self, sid: str, token: str | None) -> None:
+    def _token_commands(self, sid: str, token: str | None) -> tuple[list[Any], int | None]:
         expr = f"window.__sfci_tid = {json.dumps(token)};"
         prev_id = self._doc_script_ids.pop(sid, None)
         tasks: list[Any] = []
@@ -837,11 +848,17 @@ class RawCdpClient:
                 timeout=2.0,
             )
         )
+        return tasks, add_idx
+
+    def _remember_token_script(self, sid: str, added: dict[str, Any] | None) -> None:
+        if added and isinstance(added.get("identifier"), str):
+            self._doc_script_ids[sid] = added["identifier"]
+
+    async def _install_token_on_session(self, sid: str, token: str | None) -> None:
+        tasks, add_idx = self._token_commands(sid, token)
         results = await asyncio.gather(*tasks)
         if add_idx is not None:
-            res = results[add_idx]
-            if res and isinstance(res.get("identifier"), str):
-                self._doc_script_ids[sid] = res["identifier"]
+            self._remember_token_script(sid, results[add_idx])
 
     async def _handle_fetch_paused(self, sid: str | None, params: dict[str, Any]) -> None:
         fetch_req_id = params.get("requestId")
@@ -1113,6 +1130,9 @@ class PlaywrightRunServerManager:
                 rewritten_first = b"GET " + m.group(2) + b" HTTP/1.1"
                 out_buf = rewritten_first + b"\r\n" + rest
             upstream = socket.create_connection((self.host, target_port), timeout=5.0)
+            # The connect timeout must not outlive the handshake: an idle driver channel
+            # waits for the test app and a timed-out recv would kill the browser.
+            upstream.settimeout(None)
             try:
                 upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:

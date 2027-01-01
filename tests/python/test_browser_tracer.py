@@ -1459,3 +1459,36 @@ def test_remote_debugging_port_zero_no_prebind_race(tmp_path: Path) -> None:
     ws_url, port = _discover_cdp_ws_url(None, user_data_dir=tmp_path, timeout=2.0)
     assert port == 45678
     assert ws_url == "ws://127.0.0.1:45678/devtools/browser/test-uuid"
+
+
+def test_setup_session_resumes_paused_noopener_popup_without_stalling(tmp_path: Path) -> None:
+    """Paused noopener popups do not answer CDP commands until Runtime.runIfWaitingForDebugger is sent."""
+    import asyncio
+
+    tracer = BrowserTracer(tmp_path)
+    tracer.begin_test("t-w0-noopener")
+    cdp = RawCdpClient("ws://127.0.0.1:1/unused", tracer)
+    cdp._sessions["sid-pop"] = {"type": "page", "url": "about:blank", "targetId": "t-pop", "profiled": False}
+
+    sent_methods: list[str] = []
+    resumed = asyncio.Event()
+
+    async def _paused_popup_rpc(method: str, params: dict[str, Any], session_id: str | None = None, timeout: float = 5.0) -> dict[str, Any]:
+        sent_methods.append(method)
+        if method == "Runtime.runIfWaitingForDebugger":
+            resumed.set()
+            return {}
+        # Simulate Chromium holding replies on a paused noopener popup until resumed
+        await asyncio.wait_for(resumed.wait(), timeout=1.0)
+        if method == "Page.addScriptToEvaluateOnNewDocument":
+            return {"identifier": "doc-1"}
+        return {}
+
+    cdp._try_rpc = _paused_popup_rpc  # type: ignore[method-assign]
+    asyncio.run(cdp._setup_session("sid-pop", {"type": "page"}))
+    assert "Runtime.runIfWaitingForDebugger" in sent_methods
+    assert sent_methods.index("Profiler.startPreciseCoverage") < sent_methods.index("Runtime.runIfWaitingForDebugger")
+    assert cdp._sessions["sid-pop"]["profiled"] is True
+    assert cdp._doc_script_ids.get("sid-pop") == "doc-1"
+    bucket = tracer.end_test("t-w0-noopener")
+    assert bucket.unskippable is False

@@ -279,6 +279,9 @@ describe("Python adapter contracts shared with TypeScript", () => {
     const noise = {
       AZURE_EXTENSION_DIR: "/opt/az/azcliextensions",
       XAUTHORITY: "/run/xauth",
+      GITHUB_ARTIFACTS: "/runner/_work/_temp/artifacts",
+      GITHUB_ARTIFACTS_LIST: "/runner/_work/_temp/artifacts_list",
+      GITHUB_ARTIFACTS_DIR: "/runner/_work/_temp/artifacts_dir",
       GITHUB_PATH: "/runner/add_path",
       GITHUB_SHA: "abc",
       GITHUB_RUN_ID: "1",

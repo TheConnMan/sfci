@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .browser_tracer import POLYGLOT_JS_EXTS, hash_polyglot_files
 from .hasher import hash_python_source
 from .runner import (
     decode_graph_string_table,
@@ -99,7 +100,9 @@ def merge_incremental(
         return {**fresh.get(section, {}), **{k: old[k] for k in sorted(kept_refs) if k in old}}
 
     # Taken before inheritance: an input that only a re-recorded test verified needs its fresh digest
-    kept_assets = refs(kept, "assets") | {m for m in refs(kept, "modules") if not m.endswith(".py")}
+    kept_assets = refs(kept, "assets") | {
+        m for m in refs(kept, "modules") if not m.endswith(".py") and not m.endswith(POLYGLOT_JS_EXTS)
+    }
     kept_env, kept_dirs = refs(kept, "envKeys"), refs(kept, "dirReads")
     fresh_ids = {t["id"] for t in fresh.get("tests", [])}
     _inherit_mutator_state(tests, fresh_ids, {tid: pos for pos, tid in enumerate(discovered)})
@@ -111,6 +114,9 @@ def merge_incremental(
         except (OSError, SyntaxError, UnicodeDecodeError):
             # A test still referencing this file then fails graph validation, which fails open
             continue
+    polyglot_mods = sorted(m for m in modules if m.endswith(POLYGLOT_JS_EXTS))
+    if polyglot_mods:
+        file_hashes.update(hash_polyglot_files(git_root, polyglot_mods))
 
     # Kept tests carry env keys only when selection verified their digests against the active
     # HMAC key, so prior and fresh digests always share one key.

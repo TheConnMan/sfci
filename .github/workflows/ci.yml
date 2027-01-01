@@ -44,9 +44,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci
-      - run: pip install pytest pytest-xdist
+      - run: npm install --no-save @playwright/test
+      - run: pip install pytest pytest-xdist playwright
+      - run: playwright install --with-deps chromium-headless-shell
       - run: npm run check
       - run: npm test
+      - run: pytest tests/python/
       - run: python3 src/adapters/python/sfci_py/hasher.py --self-test
       - run: python3 benchmarks/oss-miner/mine.py --self-test
       - run: python3 benchmarks/gauntlet/run-gauntlet.py

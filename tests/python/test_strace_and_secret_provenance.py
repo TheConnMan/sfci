@@ -901,7 +901,7 @@ class TestSfciCliIoUringExemption:
             [
                 '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
                 '100 bind(3, {sa_family=AF_INET, sin_port=htons(45123), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
-                '100 connect(4, {sa_family=AF_INET6, sin6_port=htons(45123), sin6_addr=inet_pton(AF_INET6, "::1")}, 28) = -1 ECONNREFUSED (Connection refused)',
+                '100 connect(4, {sa_family=AF_INET6, sin6_port=htons(45123), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "::1", &sin6_addr), sin6_scope_id=0}, 28) = -1 ECONNREFUSED (Connection refused)',
                 '100 connect(5, {sa_family=AF_INET, sin_port=htons(45123), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
                 '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
             ]
@@ -915,6 +915,6 @@ class TestSfciCliIoUringExemption:
         assert res_succ["test:0"]["unskippable"] is True
 
         # Refused connect to an unbound port MUST still taint!
-        log_other_port = log_ok.replace("htons(45123), sin6_addr", "htons(45999), sin6_addr")
+        log_other_port = log_ok.replace("sin6_port=htons(45123)", "sin6_port=htons(45999)")
         res_other = parse_strace_per_scope(log_other_port, repo, repo)
         assert res_other["test:0"]["unskippable"] is True

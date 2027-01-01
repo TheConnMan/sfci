@@ -1425,6 +1425,7 @@ class BrowserTracer:
         self._buckets: dict[str, _BrowserTestBucket] = {}
         self._client_requests: list[dict[str, Any]] = []
         self._contacted_servers: set[tuple[str, int]] = set()
+        self._resolved_server_hosts: dict[tuple[str, int], str] = {}
         self._cdp_clients: list[RawCdpClient] = []
         self._browser_to_cdp: dict[int, RawCdpClient] = {}
         self._context_ids: dict[int, str] = {}
@@ -1592,7 +1593,13 @@ class BrowserTracer:
         self._in_internal_http.active = True
         try:
             for host, port in servers:
-                hosts_to_try = ("127.0.0.1", "::1") if host.strip().lower() == "localhost" else (host,)
+                cached_host = self._resolved_server_hosts.get((host, port))
+                if cached_host is not None:
+                    hosts_to_try: tuple[str, ...] = (cached_host,)
+                elif host.strip().lower() == "localhost":
+                    hosts_to_try = ("127.0.0.1", "::1")
+                else:
+                    hosts_to_try = (host,)
                 for try_host in hosts_to_try:
                     conn: http.client.HTTPConnection | None = None
                     try:
@@ -1602,6 +1609,7 @@ class BrowserTracer:
                         conn.request("HEAD", SFCI_FLUSH_PATH)
                         resp = conn.getresponse()
                         resp.read()
+                        self._resolved_server_hosts[(host, port)] = try_host
                         break
                     except Exception:
                         pass

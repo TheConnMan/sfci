@@ -62,7 +62,7 @@ _EXIT_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+\+\+\+ (?:exited|killed)\b"
 _QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _ESCAPE_RE = re.compile(r"\\([0-7]{1,3}|.)", re.DOTALL)
 _INET_ADDR_RE = re.compile(r'inet_addr\("([^"]+)"\)')
-_ISSIX_ADDR_RE = re.compile(r'inet_pton\(AF_INET6,\s*"([^"]+)"\)')
+_ISSIX_ADDR_RE = re.compile(r'inet_pton\(AF_INET6,\s*"([^"]+)"(?:,\s*[^)]*)?\)')
 _HTONS_RE = re.compile(r"htons\((\d+)\)")
 _SUN_PATH_RE = re.compile(r'sun_path="((?:[^"\\]|\\.)*)"')
 # One decoded sockaddr struct. Quoted strings are consumed whole so a `}` in a socket path is safe.

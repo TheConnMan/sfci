@@ -2057,7 +2057,9 @@ async function main(): Promise<void> {
       );
       const reportedFileSet = new Set(res.reportedFiles);
       const missingSelectedFiles = selectedFiles.filter((f) => !reportedFileSet.has(f));
-      if (res.exitCode === 0 && (res.executedCount === 0 || missingSelectedFiles.length > 0)) {
+      const zeroExecutedNoFailures = res.executedCount === 0 && res.failedCount === 0;
+      const missingFilesOnGreen = res.exitCode === 0 && missingSelectedFiles.length > 0;
+      if (zeroExecutedNoFailures || missingFilesOnGreen) {
         const reasonDetail =
           missingSelectedFiles.length > 0
             ? `selected file(s) missing from Playwright JSON report: ${missingSelectedFiles.join(", ")}`

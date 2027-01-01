@@ -731,6 +731,73 @@ describe("RawCdpClient protocol over RFC 6455 WebSocket", () => {
       await mock.close();
     }
   });
+
+  it("fails open as unprofiled-target when a profiled local target detaches before coverage flush (Acceptance Finding 6)", async () => {
+    const mock = await startMockCdpServer((msg, send) => {
+      const id = typeof msg["id"] === "number" ? msg["id"] : 0;
+      send({ id, result: {} });
+    });
+    const unskippableReasons: UnskippableReason[] = [];
+    const owner: CdpOwner = {
+      getActiveToken: () => "t-0-9",
+      nextReqId: () => "r-1",
+      isInternalPort: (p) => p === mock.port,
+      markActiveUnskippable: (reason) => {
+        unskippableReasons.push(reason);
+      },
+      recordFileAsset: () => undefined,
+      recordContactedServer: () => undefined,
+      recordClientRequest: (testToken, reqId, host, port, finished) => ({
+        testToken,
+        reqId,
+        host,
+        port,
+        finished,
+      }),
+      mergeCoverageIntoBucket: () => undefined,
+      hasScriptSource: () => false,
+      recordScriptSource: () => undefined,
+    };
+
+    const client = new RawCdpClient(mock.wsUrl, owner);
+    try {
+      await client.start();
+      mock.broadcast({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "sess-ephemeral",
+          targetInfo: {
+            type: "page",
+            targetId: "t-ephemeral",
+            url: "http://127.0.0.1:3000/popup",
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      mock.broadcast({
+        sessionId: "sess-ephemeral",
+        method: "Debugger.scriptParsed",
+        params: {
+          scriptId: "s-ephemeral",
+          url: "http://127.0.0.1:3000/assets/popup.js",
+          sourceMapURL: "",
+        },
+      });
+      // Target detaches BEFORE flushCoverage ever runs on it -> must fail open, never silently drop!
+      mock.broadcast({
+        method: "Target.detachedFromTarget",
+        params: { sessionId: "sess-ephemeral" },
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      assert.ok(
+        unskippableReasons.includes("unprofiled-target"),
+        `expected unprofiled-target on pre-flush detach, got ${JSON.stringify(unskippableReasons)}`,
+      );
+    } finally {
+      await client.close();
+      await mock.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1210,18 +1277,21 @@ describe("resolveBrowserScriptCoverage through SourceMapResolverPort", () => {
     }
   });
 
-  it("fails open with missing-sourcemap when a resolved source-map module does not exist on disk (Finding 6)", () => {
+  it("resolves Vite worker relative source paths to existing repo files while failing open on truly nonexistent source-map modules (Round 1 Finding 6 & Acceptance Finding 4)", () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-missing-mod-"));
     try {
       NodeFS.mkdirSync(NodePath.join(dir, "web/src"), { recursive: true });
       NodeFS.mkdirSync(NodePath.join(dir, "dist/assets"), { recursive: true });
-      // Real file is at web/src/worker.ts, NOT dist/web/src/worker.ts
+      // Real file is at web/src/worker.ts; Vite's worker Rollup sub-build emits "../web/src/worker.ts"
+      // relative to dist/ instead of dist/assets/.
       NodeFS.writeFileSync(
         NodePath.join(dir, "web/src/worker.ts"),
-        "self.onmessage = () => postMessage('ok');\n",
+        "export function runWork() { return 'ok'; }\nself.onmessage = () => postMessage(runWork());\n",
       );
-      const bundleCode = "self.onmessage=()=>{postMessage('ok')};\n";
-      const badWorkerMap = JSON.stringify({
+      const bundleCode =
+        "function runWork(){return'ok'}self.onmessage=()=>{postMessage(runWork())};\n";
+      NodeFS.writeFileSync(NodePath.join(dir, "dist/assets/worker-abc123.js"), bundleCode);
+      const viteWorkerMap = JSON.stringify({
         version: 3,
         sources: ["../web/src/worker.ts"],
         names: [],
@@ -1231,47 +1301,76 @@ describe("resolveBrowserScriptCoverage through SourceMapResolverPort", () => {
       const hasher = new OxcAstHasher(dir);
       const vlqResolver = new VlqSourceMapResolver(dir, { hasher });
 
-      const res = resolveBrowserScriptCoverage({
+      const resolvedVite = resolveBrowserScriptCoverage({
         gitRoot: dir,
         bucketScripts: {
           [workerUrl]: [
-            { functionName: "", ranges: [{ startOffset: 0, endOffset: 30, count: 1 }] },
+            { functionName: "runWork", ranges: [{ startOffset: 0, endOffset: 30, count: 1 }] },
           ],
         },
         bucketSourcemaps: {},
         scriptSources: {
           [workerUrl]: {
             code: `${bundleCode}//# sourceMappingURL=worker-abc123.js.map\n`,
-            sourceMapText: badWorkerMap,
+            sourceMapText: viteWorkerMap,
+          },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(resolvedVite.missingSourcemap, false);
+      assert.deepEqual(resolvedVite.modules, ["web/src/worker.ts"]);
+      assert.ok(resolvedVite.promotedAssets.includes("dist/assets/worker-abc123.js"));
+
+      // Truly nonexistent source-map module MUST still fail open as missing-sourcemap
+      const brokenMap = JSON.stringify({
+        version: 3,
+        sources: ["../web/src/does-not-exist.ts"],
+        names: [],
+        mappings: buildVlqMappings([[{ genCol: 0, src: 0, origLine: 0, origCol: 0 }]]),
+      });
+      const brokenUrl = "http://127.0.0.1:4173/dist/assets/broken-abc123.js";
+      const res = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          [brokenUrl]: [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: 30, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          [brokenUrl]: {
+            code: `${bundleCode}//# sourceMappingURL=broken-abc123.js.map\n`,
+            sourceMapText: brokenMap,
           },
         },
         resolver: vlqResolver,
         hasher,
       });
       assert.equal(res.missingSourcemap, true);
-      assert.deepEqual(res.missingSourcemapUrls, [workerUrl]);
+      assert.deepEqual(res.missingSourcemapUrls, [brokenUrl]);
 
       // FakeSourceMapResolver returning a nonexistent module path also fails open
       const fakeMissing = new FakeSourceMapResolver({
-        modules: ["dist/web/src/worker.ts"],
-        functions: ["dist/web/src/worker.ts::onMsg"],
+        modules: ["dist/web/src/nonexistent.ts"],
+        functions: ["dist/web/src/nonexistent.ts::onMsg"],
         missingSourcemap: false,
         diagnostics: [],
       });
       const fakeRes = resolveBrowserScriptCoverage({
         gitRoot: dir,
         bucketScripts: {
-          [workerUrl]: [
+          [brokenUrl]: [
             { functionName: "", ranges: [{ startOffset: 0, endOffset: 10, count: 1 }] },
           ],
         },
         bucketSourcemaps: {},
-        scriptSources: { [workerUrl]: { code: bundleCode } },
+        scriptSources: { [brokenUrl]: { code: bundleCode } },
         resolver: fakeMissing,
         hasher,
       });
       assert.equal(fakeRes.missingSourcemap, true);
-      assert.deepEqual(fakeRes.missingSourcemapUrls, [workerUrl]);
+      assert.deepEqual(fakeRes.missingSourcemapUrls, [brokenUrl]);
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
@@ -1417,7 +1516,11 @@ const selectedFiles = fileArgs.length > 0
     )
   : allFiles;
 
-const zeroExecOnSubset = process.env.SFCI_SHIM_ZERO_EXEC_SUBSET === "1" && fileArgs.length > 0;
+const zeroExecOnSubset =
+  (process.env.SFCI_SHIM_ZERO_EXEC_SUBSET === "1" ||
+    process.env.SFCI_SHIM_ZERO_EXEC_EXIT1 === "1") &&
+  fileArgs.length > 0;
+const zeroExecExit1 = process.env.SFCI_SHIM_ZERO_EXEC_EXIT1 === "1" && fileArgs.length > 0;
 const dropBetaOnSubset = process.env.SFCI_SHIM_DROP_BETA === "1" && fileArgs.length > 0;
 const failAlpha = process.env.SFCI_SHIM_FAIL_ALPHA === "1";
 const failBeta = process.env.SFCI_SHIM_FAIL_BETA === "1";
@@ -1552,7 +1655,7 @@ const anyFailed = !isList && !zeroExecOnSubset && (
   (selectedFiles.includes("alpha.spec.ts") && failAlpha) ||
   (selectedFiles.includes("beta.spec.ts") && failBeta)
 );
-process.exit(anyFailed ? 1 : 0);
+process.exit(anyFailed || zeroExecExit1 ? 1 : 0);
 `;
     const binPath = NodePath.join(dir, "node_modules/.bin/playwright");
     NodeFS.writeFileSync(binPath, shimScript, "utf-8");
@@ -1655,7 +1758,7 @@ process.exit(anyFailed ? 1 : 0);
         "record-workers must not be passed in select mode",
       );
 
-      // 3. Silent 0-execution filter failure triggers fail-open to full suite
+      // 3. Silent 0-execution filter failure (both exit 0 and Playwright exit 1 "No tests found") fails open to full suite
       NodeFS.writeFileSync(logFile, "", "utf-8");
       const zeroExec = runAction(dir, {
         SFCI_INPUT_MODE: "select",
@@ -1667,6 +1770,17 @@ process.exit(anyFailed ? 1 : 0);
       assert.equal(zeroExec.status, 0, zeroExec.stderr);
       assert.equal(zeroExec.outputs["run-all"], "true");
       assert.match(zeroExec.summary, /executed-count invariant violated/);
+
+      const zeroExecExit1Res = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_SHIM_LOG: logFile,
+        SFCI_SHIM_ZERO_EXEC_EXIT1: "1",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.equal(zeroExecExit1Res.status, 0, zeroExecExit1Res.stderr);
+      assert.equal(zeroExecExit1Res.outputs["run-all"], "true");
+      assert.match(zeroExecExit1Res.summary, /executed-count invariant violated/);
 
       // 4. merge_group auto -> mode: audit catches failure in selected alpha (0 escapes)
       const auditCaught = runAction(dir, {
@@ -2727,6 +2841,374 @@ test("plain sibling spec", async () => {
       assert.equal(bracketSel.outputs["run-all"], "false");
       assert.equal(bracketSel.outputs["selected-tests"], "2");
       assert.equal(bracketSel.outputs["skipped-tests"], "1");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps Express-like full-env boot clean, strips gitignored dist/sourcemap assets, attributes adjacent-map Web Workers, isolates record-workers=1 dynamic imports, and pins Service Workers as unprofiled-target (Acceptance Findings 1, 2, 4, 5, 7)", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-accept-journey-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/assets"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "server"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "vendor_dep/node_modules/fake-debug"), {
+        recursive: true,
+      });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\ndist/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "accept-journey-app", type: "module" }),
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "README.md"), "# Accept Journey\n");
+
+      // Simulate Express's `debug` dependency enumerating process.env at boot inside node_modules/
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vendor_dep/node_modules/fake-debug/package.json"),
+        JSON.stringify({ name: "fake-debug", main: "index.cjs" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "vendor_dep/node_modules/fake-debug/index.cjs"),
+        "const keys = Object.keys(process.env);\nmodule.exports = { envCount: keys.length };\n",
+      );
+
+      // Two independent frontend modules + a Web Worker module
+      const stockSrc = "export function renderStock(): string { return 'STOCK:42'; }\n";
+      const cartSrc = "export function renderCart(): string { return 'CART:7'; }\n";
+      const workerSrc = "export function computeWork(v: string): string { return 'WORK:' + v; }\n";
+      NodeFS.writeFileSync(NodePath.join(dir, "src/stock.ts"), stockSrc);
+      NodeFS.writeFileSync(NodePath.join(dir, "src/cart.ts"), cartSrc);
+      NodeFS.writeFileSync(NodePath.join(dir, "src/worker.ts"), workerSrc);
+      NodeFS.writeFileSync(NodePath.join(dir, "src/w2-only.mjs"), "export const W2_TAG = 'w2';\n");
+
+      const writeBuiltAssets = (stockText: string, hashSuffix: string): void => {
+        const stockJs = `function renderStock(){return ${JSON.stringify(stockText)};}document.getElementById("out").textContent=renderStock();\n`;
+        const cartJs =
+          'function renderCart(){return "CART:7";}document.getElementById("out").textContent=renderCart();\n';
+        const workerJs =
+          'function computeWork(v){return "WORK:"+v;}self.onmessage=e=>{self.postMessage(computeWork(String(e.data)));};\n';
+        const stockMap = JSON.stringify({
+          version: 3,
+          sources: ["../../src/stock.ts"],
+          names: [],
+          mappings: buildVlqMappings([
+            [
+              {
+                genCol: stockJs.indexOf("return"),
+                src: 0,
+                origLine: 0,
+                origCol: stockSrc.indexOf("return"),
+              },
+            ],
+          ]),
+        });
+        const cartMap = JSON.stringify({
+          version: 3,
+          sources: ["../../src/cart.ts"],
+          names: [],
+          mappings: buildVlqMappings([
+            [
+              {
+                genCol: cartJs.indexOf("return"),
+                src: 0,
+                origLine: 0,
+                origCol: cartSrc.indexOf("return"),
+              },
+            ],
+          ]),
+        });
+        const workerMap = JSON.stringify({
+          version: 3,
+          sources: ["../../src/worker.ts"],
+          names: [],
+          mappings: buildVlqMappings([
+            [
+              {
+                genCol: workerJs.indexOf("return"),
+                src: 0,
+                origLine: 0,
+                origCol: workerSrc.indexOf("return"),
+              },
+            ],
+          ]),
+        });
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "dist/index.html"),
+          `<!doctype html><body><div id="out"></div><script src="/assets/stock.js?v=${hashSuffix}"></script></body>\n`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "dist/cart.html"),
+          `<!doctype html><body><div id="out"></div><script src="/assets/cart.js?v=${hashSuffix}"></script></body>\n`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "dist/assets/stock.js"),
+          `${stockJs}//# sourceMappingURL=stock.js.map\n`,
+        );
+        NodeFS.writeFileSync(NodePath.join(dir, "dist/assets/stock.js.map"), stockMap);
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "dist/assets/cart.js"),
+          `${cartJs}//# sourceMappingURL=cart.js.map\n`,
+        );
+        NodeFS.writeFileSync(NodePath.join(dir, "dist/assets/cart.js.map"), cartMap);
+        // Web Worker with valid adjacent .map on disk (and server returns SPA HTML 200 for .map URL!)
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "dist/assets/worker.js"),
+          `${workerJs}//# sourceMappingURL=worker.js.map\n`,
+        );
+        NodeFS.writeFileSync(NodePath.join(dir, "dist/assets/worker.js.map"), workerMap);
+      };
+      writeBuiltAssets("STOCK:42", "v1");
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/w1.mjs"),
+        "export function h1() { return 'w1'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/w2.mjs"),
+        "export function h2() { return 'w2'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/w3.mjs"),
+        "export function h3() { return 'w3'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/w4.mjs"),
+        "export function h4() { return 'w4'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/app.mjs"),
+        `import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { h1 } from "./w1.mjs";
+import { h2 } from "./w2.mjs";
+import { h3 } from "./w3.mjs";
+import { h4 } from "./w4.mjs";
+
+const cjsReq = createRequire(import.meta.url);
+const fakeDbg = cjsReq("../vendor_dep/node_modules/fake-debug/index.cjs");
+const root = process.cwd();
+const port = Number(process.env.ACCEPT_PORT || "0");
+
+http.createServer((req, res) => {
+  const u = (req.url || "/").split("?")[0];
+  if (u === "/health") { res.writeHead(200); res.end("ok:" + fakeDbg.envCount); return; }
+  if (u === "/api/w1") { res.writeHead(200); res.end(h1()); return; }
+  if (u === "/api/w2") { res.writeHead(200); res.end(h2()); return; }
+  if (u === "/api/w3") { res.writeHead(200); res.end(h3()); return; }
+  if (u === "/api/w4") { res.writeHead(200); res.end(h4()); return; }
+  if (u === "/stock") {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(fs.readFileSync(path.join(root, "dist/index.html"), "utf-8"));
+    return;
+  }
+  if (u === "/cart") {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(fs.readFileSync(path.join(root, "dist/cart.html"), "utf-8"));
+    return;
+  }
+  if (u === "/worker-page") {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end('<!doctype html><body><div id="out"></div><script>const w=new Worker("/assets/worker.js");w.onmessage=e=>{document.getElementById("out").textContent=e.data;};w.postMessage("go");</script></body>');
+    return;
+  }
+  if (u === "/sw.js") {
+    res.writeHead(200, { "Content-Type": "application/javascript" });
+    res.end("self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',e=>{if(e.request.url.includes('/api/sw-hit'))e.respondWith(new Response('from-sw'));});");
+    return;
+  }
+  if (u === "/sw-page") {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end('<!doctype html><body><div id="out"></div><script>navigator.serviceWorker.register("/sw.js").then(()=>navigator.serviceWorker.ready).then(()=>fetch("/api/sw-hit")).then(r=>r.text()).then(t=>{document.getElementById("out").textContent=t;});</script></body>');
+    return;
+  }
+  // Simulate Express SPA fallback returning 200 HTML for /assets/worker.js.map while dist/assets/worker.js.map exists on disk!
+  if (u === "/assets/worker.js.map") {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end("<!doctype html><body>SPA fallback</body>");
+    return;
+  }
+  if (u.startsWith("/assets/")) {
+    res.writeHead(200, { "Content-Type": "application/javascript" });
+    res.end(fs.readFileSync(path.join(root, "dist", u.slice(1)), "utf-8"));
+    return;
+  }
+  res.writeHead(404);
+  res.end("nf");
+}).listen(port, "127.0.0.1");
+`,
+      );
+
+      const probeSrv = NodeHttp.createServer();
+      await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+      const addr = probeSrv.address();
+      assert.ok(addr && typeof addr === "object");
+      const acceptPort = addr.port;
+      await new Promise<void>((r) => probeSrv.close(() => r()));
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 4,
+  webServer: {
+    command: "ACCEPT_PORT=${acceptPort} node server/app.mjs",
+    url: "http://127.0.0.1:${acceptPort}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${acceptPort}", browserName: "chromium" },
+};
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/stock.spec.mjs"),
+        `import { test, expect } from "@playwright/test";
+test("stock page", async ({ page }) => {
+  await page.goto("/stock");
+  await expect(page.locator("#out")).toHaveText("STOCK:42");
+});
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/cart.spec.mjs"),
+        `import { test, expect } from "@playwright/test";
+test("cart page", async ({ page }) => {
+  await page.goto("/cart");
+  await expect(page.locator("#out")).toHaveText("CART:7");
+});
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/worker.spec.mjs"),
+        `import { test, expect } from "@playwright/test";
+test("adjacent-map web worker", async ({ page }) => {
+  await page.goto("/worker-page");
+  await expect(page.locator("#out")).toHaveText("WORK:go");
+});
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/workers-seq.spec.mjs"),
+        `import { test, expect } from "@playwright/test";
+test("w1", async ({ request }) => { expect(await (await request.get("/api/w1")).text()).toBe("w1"); });
+test("w2", async ({ request }) => {
+  const dyn = await import("../src/w2-only.mjs");
+  expect(await (await request.get("/api/w2")).text()).toBe(dyn.W2_TAG);
+});
+test("w3", async ({ request }) => { expect(await (await request.get("/api/w3")).text()).toBe("w3"); });
+test("w4", async ({ request }) => { expect(await (await request.get("/api/w4")).text()).toBe("w4"); });
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/sw.spec.mjs"),
+        `import { test } from "@playwright/test";
+test("service worker", async ({ page }) => {
+  await page.goto("/sw-page");
+  await page.waitForTimeout(200);
+});
+`,
+      );
+
+      commitAll(dir, "init acceptance journey app");
+
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_INPUT_RECORD_WORKERS: "1",
+        SFCI_HMAC_KEY: "accept-journey-hmac-key-0123456789abcdef",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `record failed:\n${rec.stdout}\n${rec.stderr}`);
+
+      const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      assert.ok(graph);
+      const byId = new Map(graph.tests.map((t) => [t.id, t]));
+
+      const stockTest = byId.get("e2e/stock.spec.mjs::stock page");
+      const cartTest = byId.get("e2e/cart.spec.mjs::cart page");
+      const workerTest = byId.get("e2e/worker.spec.mjs::adjacent-map web worker");
+      const w2Test = byId.get("e2e/workers-seq.spec.mjs::w2");
+      const w3Test = byId.get("e2e/workers-seq.spec.mjs::w3");
+      const w4Test = byId.get("e2e/workers-seq.spec.mjs::w4");
+      const swTest = byId.get("e2e/sw.spec.mjs::service worker");
+
+      assert.ok(stockTest && cartTest && workerTest && w2Test && w3Test && w4Test && swTest);
+
+      // Finding 1: node_modules fake-debug Object.keys(process.env) must NOT pin tests full-env!
+      for (const t of [stockTest, cartTest, workerTest, w2Test, w3Test, w4Test]) {
+        assert.equal(
+          t.unskippable,
+          false,
+          `${t.id} unexpectedly unskippable: ${t.unskippableReason}`,
+        );
+      }
+
+      // Finding 2: gitignored dist/ files & sfci sourcemap fetches must NOT appear in recorded assets!
+      for (const t of [stockTest, cartTest, workerTest]) {
+        assert.ok(
+          !t.assets.some((a) => a.startsWith("dist/")),
+          `${t.id} leaked built dist/ assets: ${JSON.stringify(t.assets)}`,
+        );
+      }
+
+      // Finding 4: Web Worker with valid adjacent .map resolves src/worker.ts::computeWork cleanly!
+      assert.ok(workerTest.modules.includes("src/worker.ts"));
+      assert.ok(workerTest.functions.includes("src/worker.ts::computeWork"));
+
+      // Finding 5: record-workers=1 isolates w2's dynamic import & handler from w3 and w4!
+      assert.ok(w2Test.modules.includes("src/w2-only.mjs"));
+      assert.ok(w2Test.functions.includes("server/w2.mjs::h2"));
+      assert.ok(!w3Test.modules.includes("src/w2-only.mjs"));
+      assert.ok(!w4Test.modules.includes("src/w2-only.mjs"));
+      assert.ok(!w3Test.functions.includes("server/w2.mjs::h2"));
+      assert.ok(!w4Test.functions.includes("server/w2.mjs::h2"));
+
+      // Finding 7: Service Worker stays unprofiled-target (NOT incomplete-server-trace)!
+      assert.equal(swTest.unskippable, true);
+      assert.equal(swTest.unskippableReason, "unprofiled-target");
+
+      // README-only PR selects ONLY the unskippable SW test (all 7 skippable tests skipped!)
+      NodeFS.writeFileSync(NodePath.join(dir, "README.md"), "# Accept Journey v2\n");
+      commitAll(dir, "readme edit");
+      const readmeSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: "accept-journey-hmac-key-0123456789abcdef",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.equal(readmeSel.status, 0, readmeSel.stderr);
+      assert.equal(readmeSel.outputs["run-all"], "false");
+      assert.equal(readmeSel.outputs["selected-tests"], "1");
+      assert.equal(readmeSel.outputs["skipped-tests"], "7");
+
+      // One-module frontend edit (src/stock.ts) + rebuild of gitignored dist/ selects ONLY stock (+ SW), NOT cart or w1..w4!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/stock.ts"),
+        "export function renderStock(): string { return 'STOCK:42'; /* changed */ }\nexport const EXTRA_STOCK = 1;\n",
+      );
+      writeBuiltAssets("STOCK:42", "v2");
+      commitAll(dir, "frontend stock module edit");
+      const stockSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: "accept-journey-hmac-key-0123456789abcdef",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.equal(stockSel.status, 0, stockSel.stderr);
+      assert.equal(stockSel.outputs["run-all"], "false");
+      assert.equal(stockSel.outputs["selected-tests"], "2");
+      assert.equal(stockSel.outputs["skipped-tests"], "6");
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }

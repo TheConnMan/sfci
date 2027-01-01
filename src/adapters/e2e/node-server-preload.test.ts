@@ -4615,4 +4615,134 @@ export function readViaRequire() { return state.count; }
       NodeFS.rmSync(astDir, { recursive: true, force: true });
     }
   });
+
+  it("ignores node_modules full-env enumeration (e.g. express debug) and suppresses X-SFCI-Internal sourcemap fetches", async () => {
+    const repoDir = makeTempDir("sfci-node-e2e-express-env-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(collectorDir, { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules/fake-debug"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "dist"), { recursive: true });
+
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules/fake-debug/package.json"),
+      JSON.stringify({ name: "fake-debug", main: "index.cjs" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules/fake-debug/index.cjs"),
+      "const keys = Object.keys(process.env);\nmodule.exports = { envCount: keys.length };\n",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "dist/app.js.map"),
+      JSON.stringify({ version: 3, sources: [], names: [], mappings: "" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "server.mjs"),
+      `import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+const req = createRequire(import.meta.url);
+const dbg = req("fake-debug");
+
+export function handleClean() {
+  return { envCount: dbg.envCount };
+}
+export function handleRepoFullEnv() {
+  return { count: Object.keys(process.env).length };
+}
+
+const server = http.createServer((rq, res) => {
+  const u = (rq.url || "/").split("?")[0];
+  if (u === "/clean") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(handleClean()));
+    return;
+  }
+  if (u === "/full-env") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(handleRepoFullEnv()));
+    return;
+  }
+  if (u === "/app.js.map") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(fs.readFileSync(path.join(process.cwd(), "dist/app.js.map"), "utf-8"));
+    return;
+  }
+  res.writeHead(404);
+  res.end("nf");
+});
+server.listen(0, "127.0.0.1", () => {
+  const addr = server.address();
+  console.log("READY:" + addr.port);
+});
+`,
+    );
+
+    const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+    try {
+      const cleanRes = await httpRequest(srv.port, {
+        path: "/clean",
+        headers: { "X-SFCI-Test-Id": "tok-clean", "X-SFCI-Req-Id": "r-clean" },
+      });
+      assert.equal(cleanRes.status, 200);
+
+      // Simulate sfci's internal .js.map fetch with X-SFCI-Internal: 1
+      const mapRes = await httpRequest(srv.port, {
+        path: "/app.js.map",
+        headers: { "X-SFCI-Internal": "1" },
+      });
+      assert.equal(mapRes.status, 200);
+      assert.ok(mapRes.body.includes('"version":3'));
+
+      // Direct repo Object.keys(process.env) MUST still taint full-env
+      const fullRes = await httpRequest(srv.port, {
+        path: "/full-env",
+        headers: { "X-SFCI-Test-Id": "tok-full", "X-SFCI-Req-Id": "r-full" },
+      });
+      assert.equal(fullRes.status, 200);
+
+      await httpRequest(srv.port, { path: "/__sfci_flush", method: "HEAD" });
+      const col = new NdjsonTraceCollector().load(collectorDir);
+
+      const boots = col.spans.filter((s) => s.kind === "server_boot");
+      assert.ok(boots.length >= 1);
+      for (const b of boots) {
+        assert.equal(
+          b.unskippable ?? false,
+          false,
+          `node_modules Object.keys(process.env) must not taint boot span: ${JSON.stringify(b)}`,
+        );
+      }
+
+      const reqSpans = col.spans.filter((s) => s.kind === "server_request");
+      // Internal .map fetch must NOT emit any tokenless server_request or record dist/app.js.map
+      assert.equal(
+        reqSpans.filter((s) => !s.testToken).length,
+        0,
+        `internal sourcemap fetch emitted tokenless server_request: ${JSON.stringify(reqSpans)}`,
+      );
+      for (const s of col.spans) {
+        if ("assets" in s) {
+          assert.equal(
+            s.assets?.includes("dist/app.js.map") ?? false,
+            false,
+            `internal sourcemap fetch leaked dist/app.js.map into span: ${JSON.stringify(s)}`,
+          );
+        }
+      }
+
+      const cleanSpan = reqSpans.find((s) => s.testToken === "tok-clean");
+      assert.ok(cleanSpan);
+      assert.equal(cleanSpan.unskippable ?? false, false);
+      assert.ok(cleanSpan.functions?.includes("server.mjs::handleClean"));
+
+      const fullSpan = reqSpans.find((s) => s.testToken === "tok-full");
+      assert.ok(fullSpan);
+      assert.equal(fullSpan.unskippable, true);
+      assert.equal(fullSpan.unskippableReason, "full-env");
+    } finally {
+      await srv.killAndWait("SIGKILL");
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

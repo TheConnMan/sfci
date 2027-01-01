@@ -574,6 +574,7 @@ function rawLoopbackGetText(urlStr: string, timeoutMs = 2000): Promise<string | 
         port: parsed.port,
         path: `${url.pathname}${url.search}`,
         method: "GET",
+        headers: { "X-SFCI-Internal": "1" },
         timeout: timeoutMs,
       },
       (res) => {
@@ -873,6 +874,36 @@ interface SessionInfo {
   url: string;
   targetId: string;
   profiled: boolean;
+  sawLocalScript: boolean;
+  flushedOnce: boolean;
+}
+
+function isValidSourceMapJson(text: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return (
+      isRecord(parsed) &&
+      (typeof parsed["mappings"] === "string" || Array.isArray(parsed["sections"]))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isLocalUserScriptUrl(url: string): boolean {
+  if (!url || url === "about:blank") return false;
+  if (url.startsWith("file://")) return true;
+  const p = parseNetworkUrl(url);
+  if (!p || !isLoopbackHost(p.host)) return false;
+  if (
+    p.pathname.startsWith("/@vite/") ||
+    p.pathname.startsWith("/@react-refresh") ||
+    p.pathname.startsWith("/node_modules/") ||
+    p.pathname.includes("/.vite/deps/")
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export class RawCdpClient {
@@ -890,6 +921,8 @@ export class RawCdpClient {
     }
   >();
   private readonly sessions = new Map<string, SessionInfo>();
+  private readonly pendingSetups = new Set<Promise<void>>();
+  private flushChain: Promise<void> = Promise.resolve();
   private readonly scriptUrls = new Map<string, string>();
   private readonly scriptSourcemaps = new Map<string, string>();
   private readonly documentUrls = new Set<string>();
@@ -1006,12 +1039,30 @@ export class RawCdpClient {
           url: typeof ti["url"] === "string" ? ti["url"] : "",
           targetId: typeof ti["targetId"] === "string" ? ti["targetId"] : "",
           profiled: false,
+          sawLocalScript: false,
+          flushedOnce: false,
         });
-        void this.setupSession(childSid, ti);
+        const setupPromise = this.setupSession(childSid, ti).finally(() => {
+          this.pendingSetups.delete(setupPromise);
+        });
+        this.pendingSetups.add(setupPromise);
       }
     } else if (method === "Target.detachedFromTarget") {
       const childSid = typeof params["sessionId"] === "string" ? params["sessionId"] : "";
-      if (childSid) this.sessions.delete(childSid);
+      if (childSid) {
+        const detached = this.sessions.get(childSid);
+        this.sessions.delete(childSid);
+        if (
+          detached?.sawLocalScript &&
+          !detached.flushedOnce &&
+          (detached.type === "page" ||
+            detached.type === "iframe" ||
+            detached.type === "worker" ||
+            detached.type === "shared_worker")
+        ) {
+          this.owner.markActiveUnskippable("unprofiled-target");
+        }
+      }
     } else if (method === "Debugger.scriptParsed") {
       const scriptId = typeof params["scriptId"] === "string" ? params["scriptId"] : "";
       const url = typeof params["url"] === "string" ? params["url"] : "";
@@ -1020,6 +1071,16 @@ export class RawCdpClient {
         const key = `${sid}\0${scriptId}`;
         if (url) this.scriptUrls.set(key, url);
         if (smap) this.scriptSourcemaps.set(key, smap);
+        const sess = this.sessions.get(sid);
+        if (sess && isLocalUserScriptUrl(url) && !(this.documentUrls.has(url) && !smap)) {
+          sess.sawLocalScript = true;
+          if (
+            (sess.type === "worker" || sess.type === "shared_worker") &&
+            !this.owner.hasScriptSource(url)
+          ) {
+            void this.fetchAndCacheScriptSource(sid, scriptId, url, smap || undefined);
+          }
+        }
       }
     } else if (method === "Fetch.requestPaused") {
       void this.handleFetchPaused(sid, params);
@@ -1257,10 +1318,41 @@ export class RawCdpClient {
   }
 
   hasProfiledSessions(): boolean {
+    if (this.pendingSetups.size > 0) return true;
     for (const info of this.sessions.values()) {
       if (info.profiled) return true;
     }
     return false;
+  }
+
+  private async fetchAndCacheScriptSource(
+    sid: string,
+    scriptId: string,
+    url: string,
+    smap: string | undefined,
+  ): Promise<void> {
+    if (this.owner.hasScriptSource(url)) return;
+    const srcRes = await this.tryRpc("Debugger.getScriptSource", { scriptId }, sid, 3_000);
+    const code =
+      srcRes && typeof srcRes["scriptSource"] === "string" ? srcRes["scriptSource"] : undefined;
+    if (code === undefined) return;
+    const mapRef = smap || extractSourceMappingUrl(code);
+    let mapText: string | undefined;
+    if (mapRef && !mapRef.startsWith("data:") && !url.startsWith("file://")) {
+      try {
+        const resolvedMapUrl = new URL(mapRef, url).href;
+        const p = parseNetworkUrl(resolvedMapUrl);
+        if (p && isLoopbackHost(p.host)) {
+          const rawMap = await rawLoopbackGetText(resolvedMapUrl, 2_000);
+          if (rawMap !== undefined && isValidSourceMapJson(rawMap)) {
+            mapText = rawMap;
+          }
+        }
+      } catch {
+        // ignore unresolvable map URL; runner falls back to disk or missing-sourcemap
+      }
+    }
+    this.owner.recordScriptSource(url, code, mapRef, mapText);
   }
 
   async setActiveTokenOnPages(token: string | undefined): Promise<void> {
@@ -1277,17 +1369,39 @@ export class RawCdpClient {
     scripts: Map<string, V8ExecutedFunctionEntry[]>;
     sourcemaps: Map<string, string>;
   }> {
+    let result: {
+      scripts: Map<string, V8ExecutedFunctionEntry[]>;
+      sourcemaps: Map<string, string>;
+    } = { scripts: new Map(), sourcemaps: new Map() };
+    const run = async (): Promise<void> => {
+      result = await this.flushCoverageUnlocked(excludeSid);
+    };
+    const next = this.flushChain.then(run, run);
+    this.flushChain = next.catch(() => undefined);
+    await next;
+    return result;
+  }
+
+  private async flushCoverageUnlocked(excludeSid?: string): Promise<{
+    scripts: Map<string, V8ExecutedFunctionEntry[]>;
+    sourcemaps: Map<string, string>;
+  }> {
     const mergedScripts = new Map<string, V8ExecutedFunctionEntry[]>();
     const sourcemaps = new Map<string, string>();
-    const targetSids: string[] = [];
+    // When called outside setupSession (excludeSid === undefined), wait for any in-flight
+    // Target.attachedToTarget setup so newly attached targets are never skipped silently.
+    if (excludeSid === undefined && this.pendingSetups.size > 0) {
+      await Promise.allSettled([...this.pendingSetups]);
+    }
+    const targets: Array<{ sid: string; info: SessionInfo }> = [];
     for (const [sid, info] of this.sessions.entries()) {
       if (excludeSid !== undefined && sid === excludeSid) continue;
-      if (info.profiled) targetSids.push(sid);
+      if (info.profiled) targets.push({ sid, info });
     }
-    if (targetSids.length === 0) return { scripts: mergedScripts, sourcemaps };
+    if (targets.length === 0) return { scripts: mergedScripts, sourcemaps };
 
     const results = await Promise.all(
-      targetSids.map((sid) => this.tryRpc("Profiler.takePreciseCoverage", {}, sid, 5_000)),
+      targets.map(({ sid }) => this.tryRpc("Profiler.takePreciseCoverage", {}, sid, 5_000)),
     );
 
     const pendingSourceFetches: Array<{
@@ -1298,15 +1412,18 @@ export class RawCdpClient {
     }> = [];
     const queuedUrls = new Set<string>();
 
-    for (let i = 0; i < targetSids.length; i++) {
-      const sid = targetSids[i] ?? "";
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i];
+      if (!target) continue;
+      const { sid, info } = target;
       const res = results[i];
       if (!res) {
-        if (this.sessions.has(sid)) {
+        if (this.sessions.has(sid) || info.sawLocalScript || !info.flushedOnce) {
           this.owner.markActiveUnskippable("unprofiled-target");
         }
         continue;
       }
+      info.flushedOnce = true;
       const scriptList = Array.isArray(res["result"]) ? res["result"] : [];
       for (const script of scriptList) {
         if (!isRecord(script)) continue;
@@ -1368,28 +1485,9 @@ export class RawCdpClient {
 
     if (pendingSourceFetches.length > 0) {
       await Promise.all(
-        pendingSourceFetches.map(async ({ sid, scriptId, url, smap }) => {
-          const srcRes = await this.tryRpc("Debugger.getScriptSource", { scriptId }, sid, 3_000);
-          const code =
-            srcRes && typeof srcRes["scriptSource"] === "string"
-              ? srcRes["scriptSource"]
-              : undefined;
-          if (code === undefined) return;
-          const mapRef = smap || extractSourceMappingUrl(code);
-          let mapText: string | undefined;
-          if (mapRef && !mapRef.startsWith("data:") && !url.startsWith("file://")) {
-            try {
-              const resolvedMapUrl = new URL(mapRef, url).href;
-              const p = parseNetworkUrl(resolvedMapUrl);
-              if (p && isLoopbackHost(p.host)) {
-                mapText = await rawLoopbackGetText(resolvedMapUrl, 2_000);
-              }
-            } catch {
-              // ignore unresolvable map URL; runner falls back to disk or missing-sourcemap
-            }
-          }
-          this.owner.recordScriptSource(url, code, mapRef, mapText);
-        }),
+        pendingSourceFetches.map(({ sid, scriptId, url, smap }) =>
+          this.fetchAndCacheScriptSource(sid, scriptId, url, smap),
+        ),
       );
     }
 
@@ -1805,8 +1903,12 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     projectName?: string | undefined;
     workerId: string;
   }): Promise<{ token: string; order: number; startedAtMs: number }> {
-    // Flush any pre-test worker/setup browser coverage before binding the new test token.
-    await this.flushCdpCoverage(this.defaultSetupToken);
+    // Flush any pre-test worker/setup browser coverage before binding the first test token;
+    // subsequent tests already flushed during the prior test's endTest so stale coverage never
+    // smears into the worker-wide setup bucket.
+    if (this.testOrder === 0) {
+      await this.flushCdpCoverage(this.defaultSetupToken);
+    }
     const order = this.testOrder;
     this.testOrder += 1;
     const token = `t-${meta.workerId}-${order}`;
@@ -3281,12 +3383,13 @@ if (
         const resolved = nextResolve(specifier, context);
         const childRel = resolved.url ? ioMapper.toRepoRel(resolved.url) : undefined;
         if (childRel && childRel !== ".") {
-          const parentRel = context.parentURL ? ioMapper.toRepoRel(context.parentURL) : undefined;
-          if (parentRel && parentRel !== "." && parentRel !== childRel) {
-            tracer.recordModuleImportEdge(parentRel, childRel);
-          }
           if (tracer.hasActiveTestToken()) {
             tracer.recordRuntimeImport(childRel);
+          } else {
+            const parentRel = context.parentURL ? ioMapper.toRepoRel(context.parentURL) : undefined;
+            if (parentRel && parentRel !== "." && parentRel !== childRel) {
+              tracer.recordModuleImportEdge(parentRel, childRel);
+            }
           }
         }
         return resolved;
@@ -3393,16 +3496,17 @@ if (
               if (typeof resolvedPath === "string") {
                 const childRel = ioMapper.toRepoRel(resolvedPath);
                 if (childRel && childRel !== ".") {
-                  const parentFile =
-                    isRecord(this) && typeof this["filename"] === "string"
-                      ? this["filename"]
-                      : undefined;
-                  const parentRel = parentFile ? ioMapper.toRepoRel(parentFile) : undefined;
-                  if (parentRel && parentRel !== "." && parentRel !== childRel) {
-                    tracer.recordModuleImportEdge(parentRel, childRel);
-                  }
                   if (tracer.hasActiveTestToken()) {
                     tracer.recordRuntimeImport(childRel);
+                  } else {
+                    const parentFile =
+                      isRecord(this) && typeof this["filename"] === "string"
+                        ? this["filename"]
+                        : undefined;
+                    const parentRel = parentFile ? ioMapper.toRepoRel(parentFile) : undefined;
+                    if (parentRel && parentRel !== "." && parentRel !== childRel) {
+                      tracer.recordModuleImportEdge(parentRel, childRel);
+                    }
                   }
                 }
               }

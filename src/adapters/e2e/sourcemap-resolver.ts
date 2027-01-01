@@ -429,10 +429,20 @@ export class VlqSourceMapResolver implements SourceMapResolverPort {
     }
 
     const usable = candidates.filter((c) => isUsableRepoRel(c));
-    if (usable.length > 0) {
-      for (const cand of usable) {
-        if (this.readOriginal(cand) !== undefined) return { kind: "repo", rel: cand };
+    for (const cand of usable) {
+      if (this.readOriginal(cand) !== undefined) return { kind: "repo", rel: cand };
+    }
+    // Vite's worker Rollup sub-build (and HTTP-fetched maps whose disk directory depth is
+    // unknown) can emit relative sources like `../web/src/worker.ts` relative to `dist/`
+    // instead of `dist/assets/`. Accept the repo-relative suffix ONLY when that exact file
+    // genuinely exists on disk inside the repository.
+    if (!NodePath.isAbsolute(s) && /^(?:\.\.\/)+/.test(s)) {
+      const stripped = NodePath.posix.normalize(s.replace(/^(?:\.\.\/)+/, ""));
+      if (isUsableRepoRel(stripped) && this.readOriginal(stripped) !== undefined) {
+        return { kind: "repo", rel: stripped };
       }
+    }
+    if (usable.length > 0) {
       const first = usable[0];
       if (first !== undefined) return { kind: "repo", rel: first };
     }

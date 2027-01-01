@@ -439,8 +439,7 @@ export function createRepoPathMapper(options: RepoPathMapperOptions): RepoPathMa
     for (const line of stack.split("\n").slice(2, 25)) {
       if (isSfciPreloadFrame(line, extraSkipFragments)) continue;
       if (
-        line.includes("Reflect.get (<anonymous>)") ||
-        line.includes("Reflect.has (<anonymous>)")
+        /^\s*at\s+(?:Object|Reflect|JSON|Function)\.[A-Za-z0-9_$]+\s+\(<anonymous>\)$/.test(line)
       ) {
         continue;
       }

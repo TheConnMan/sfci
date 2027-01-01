@@ -562,6 +562,22 @@ function isBuildOutputRel(rel: string): boolean {
   return parts.some((seg) => BUILD_OUTPUT_SEGMENTS.has(seg));
 }
 
+function findGitignoredPaths(gitRoot: string, relPaths: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  if (relPaths.length === 0) return out;
+  const proc = spawnSync("git", ["check-ignore", "-z", "--stdin"], {
+    cwd: gitRoot,
+    input: `${relPaths.join("\0")}\0`,
+    encoding: "utf-8",
+  });
+  if (proc.status !== 0 || !proc.stdout) return out;
+  for (const entry of proc.stdout.split("\0")) {
+    const norm = entry.replaceAll("\\", "/");
+    if (norm) out.add(norm);
+  }
+  return out;
+}
+
 function resolveDiskCandidateForUrl(
   url: string,
   gitRoot: string,
@@ -600,6 +616,10 @@ function resolveDiskCandidateForUrl(
   }
   for (const prefix of [
     "dist",
+    "web/dist",
+    "client/dist",
+    "frontend/dist",
+    "app/dist",
     "build",
     "public",
     "static",
@@ -684,6 +704,7 @@ export interface BrowserScriptResolutionResult {
   modules: string[];
   functions: string[];
   assets: string[];
+  promotedAssets: string[];
   missingSourcemap: boolean;
   missingSourcemapUrls: string[];
   diagnostics: string[];
@@ -704,9 +725,19 @@ export function resolveBrowserScriptCoverage(options: {
   const modules = new Set<string>();
   const functions = new Set<string>();
   const assets = new Set<string>();
+  const promotedAssets = new Set<string>();
   const missingSourcemapUrls = new Set<string>();
   const diagnostics: string[] = [];
   let missingSourcemap = false;
+  const recordPromotedDiskAsset = (relOrAbs: string | undefined): void => {
+    if (!relOrAbs) return;
+    const rel = NodePath.isAbsolute(relOrAbs)
+      ? NodePath.relative(absGit, relOrAbs).replaceAll("\\", "/")
+      : relOrAbs.replaceAll("\\", "/");
+    if (rel && !rel.startsWith("..") && !NodePath.isAbsolute(rel)) {
+      promotedAssets.add(rel);
+    }
+  };
 
   for (const [url, fnEntries] of Object.entries(options.bucketScripts)) {
     const parsedNet = parseNetworkUrl(url);
@@ -776,6 +807,7 @@ export function resolveBrowserScriptCoverage(options: {
       sha256Hex(diskText) === sha256Hex(bundleCode)
     ) {
       modules.add(diskRel);
+      recordPromotedDiskAsset(diskRel);
       for (const range of executedRanges) {
         const sym = options.hasher.resolveSymbolAtRange(
           diskText,
@@ -802,6 +834,8 @@ export function resolveBrowserScriptCoverage(options: {
     // 2. Bundled / transformed JS (or anything with a source map, esbuild metafile, or Vite moduleGraph):
     //    always resolve through SourceMapResolverPort and fail open on missingSourcemap.
     if (isViteModulePreloadPolyfill(url, bundleCode, captured?.sourceMapText, adjacentMapPath)) {
+      recordPromotedDiskAsset(diskRel);
+      recordPromotedDiskAsset(adjacentMapPath);
       continue;
     }
     const servedUrlPath = parsedNet ? parsedNet.pathname : undefined;
@@ -854,6 +888,10 @@ export function resolveBrowserScriptCoverage(options: {
     if (res.missingSourcemap || missingOnDisk) {
       missingSourcemap = true;
       missingSourcemapUrls.add(url);
+    } else {
+      recordPromotedDiskAsset(diskRel);
+      recordPromotedDiskAsset(adjacentMapPath);
+      recordPromotedDiskAsset(derivedMapPath);
     }
   }
 
@@ -861,6 +899,7 @@ export function resolveBrowserScriptCoverage(options: {
     modules: [...modules].sort(),
     functions: [...functions].sort(),
     assets: [...assets].sort(),
+    promotedAssets: [...promotedAssets].sort(),
     missingSourcemap,
     missingSourcemapUrls: [...missingSourcemapUrls].sort(),
     diagnostics,
@@ -1329,6 +1368,8 @@ export async function recordPlaywrightGraph(
 
     const browserSpans: TraceSpan[] = [];
     const missingSourcemapUrls = new Set<string>();
+    const promotedAssetsByTestId = new Map<string, Set<string>>();
+    const allPromotedBundleAssets = new Set<string>();
 
     const allTestIds = [...initialTestsById.keys()].sort();
     const testsByFileProject = new Map<string, string[]>();
@@ -1389,6 +1430,7 @@ export async function recordPlaywrightGraph(
           serverAssetPaths,
         });
         for (const u of resolved.missingSourcemapUrls) missingSourcemapUrls.add(u);
+        for (const pa of resolved.promotedAssets) allPromotedBundleAssets.add(pa);
 
         const bucketNodeMods = bucket.nodeModules ?? [];
         const mods = [...new Set([...resolved.modules, ...bucketNodeMods])].sort();
@@ -1462,6 +1504,28 @@ export async function recordPlaywrightGraph(
         if (!metaEntry) continue;
         const metaObj: TestTokenMeta =
           typeof metaEntry === "string" ? { testId: metaEntry } : metaEntry;
+
+        if (resolved.promotedAssets.length > 0) {
+          let pSet = promotedAssetsByTestId.get(metaObj.testId);
+          if (!pSet) {
+            pSet = new Set();
+            promotedAssetsByTestId.set(metaObj.testId, pSet);
+          }
+          for (const pa of resolved.promotedAssets) pSet.add(pa);
+        }
+
+        // Preserve primary browser/worker unskippable reasons (for example `unprofiled-target`
+        // on Service Workers) on the initial TestRecord BEFORE mergeDistributedTraces processes
+        // clientRequests so secondary `incomplete-server-trace` never masks the primary cause.
+        if (unskippable) {
+          const initRec = initialTestsById.get(metaObj.testId);
+          if (initRec) {
+            initRec.unskippable = true;
+            if (initRec.unskippableReason === undefined && unskippableReason !== undefined) {
+              initRec.unskippableReason = unskippableReason;
+            }
+          }
+        }
 
         const ctxIds =
           bucket.contextsUsed.length > 0 ? [...bucket.contextsUsed].sort() : [`browser-${token}`];
@@ -1599,6 +1663,34 @@ export async function recordPlaywrightGraph(
     }
     if (setupProjectSpans.length > 0) {
       mergedTests = mergeDistributedTraces(mergedTests, setupProjectSpans, [], {});
+    }
+
+    // Strip promoted bundle/sourcemap assets and gitignored build-output web artifacts
+    // (such as Vite dist/index.html, dist/assets/*.js, dist/assets/*.css, dist/assets/*.map)
+    // whose underlying source modules are already tracked via SourceMapResolverPort or git diff.
+    // Non-build-dir gitignored fixtures (e.g. fixtures/seed.json) and tracked assets stay intact.
+    const buildWebAssetCandidates = new Set<string>();
+    for (const t of mergedTests) {
+      const testPromoted = promotedAssetsByTestId.get(t.id);
+      if (testPromoted && testPromoted.size > 0) {
+        t.assets = t.assets.filter((a) => !testPromoted.has(a));
+      }
+      for (const a of t.assets) {
+        if (allPromotedBundleAssets.has(a) && isBuildOutputRel(a)) continue;
+        if (isBuildOutputRel(a) && /\.(?:html?|css|map|[cm]?js)$/i.test(a)) {
+          buildWebAssetCandidates.add(a);
+        }
+      }
+    }
+    const gitignoredBuildWebAssets = findGitignoredPaths(gitRoot, [...buildWebAssetCandidates]);
+    for (const t of mergedTests) {
+      if (allPromotedBundleAssets.size > 0 || gitignoredBuildWebAssets.size > 0) {
+        t.assets = t.assets.filter(
+          (a) =>
+            !(allPromotedBundleAssets.has(a) && isBuildOutputRel(a)) &&
+            !gitignoredBuildWebAssets.has(a),
+        );
+      }
     }
 
     // Hash all referenced source files, assets, dirs, test files, env keys, and global files

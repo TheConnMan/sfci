@@ -75,6 +75,7 @@ export {
 
 const SFCI_TEST_ID_HEADER = "x-sfci-test-id";
 const SFCI_REQ_ID_HEADER = "x-sfci-req-id";
+const SFCI_INTERNAL_HEADER = "x-sfci-internal";
 const SFCI_HEADERS_LOWER = new Set([SFCI_TEST_ID_HEADER, SFCI_REQ_ID_HEADER]);
 const SFCI_QUERY_TID = "__sfci_tid";
 const SFCI_QUERY_RID = "__sfci_rid";
@@ -338,6 +339,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     { dbInstanceId: string; host: string; port: number } | undefined
   >();
   const inIntrospectionAls = new AsyncLocalStorage<boolean>();
+  const inInternalReqAls = new AsyncLocalStorage<boolean>();
   const inBgTimerAls = new AsyncLocalStorage<boolean>();
 
   const bootStartedMs = Date.now();
@@ -636,6 +638,10 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
 
       if (deltaModules.size === 0 && deltaFuncs.length === 0) return;
 
+      if (inInternalReqAls.getStore() === true && activeRequests.size === 0) {
+        return;
+      }
+
       if (forceBgAttribution) {
         bgHasRepoCode = true;
         bgDirty = true;
@@ -896,6 +902,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
 
   const ioSink: NodeIoHookSink = {
     onAssetRead(rel) {
+      if (inInternalReqAls.getStore() === true) return;
       const { bucket, req } = currentTargetBucket();
       bucket.assets.add(rel);
       if (req && (req.method === "GET" || req.method === "HEAD") && req.urlPath) {
@@ -908,23 +915,29 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       }
     },
     onRepoWrite(rel) {
+      if (inInternalReqAls.getStore() === true) return;
       const { bucket } = currentTargetBucket();
       bucket.mutates.add(`fs:${rel}`);
       bucket.mutatesState = true;
     },
     onDirRead(rel) {
+      if (inInternalReqAls.getStore() === true) return;
       currentTargetBucket().bucket.dirReads.add(rel);
     },
     onSubprocess() {
+      if (inInternalReqAls.getStore() === true) return;
       markBucketUnskippable(currentTargetBucket().bucket, "subprocess");
     },
     onWorkerThread() {
+      if (inInternalReqAls.getStore() === true) return;
       markBucketUnskippable(currentTargetBucket().bucket, "background-worker");
     },
     onDlopen(kind) {
+      if (inInternalReqAls.getStore() === true) return;
       markBucketUnskippable(currentTargetBucket().bucket, kind);
     },
     onEnvRead(prop, strVal) {
+      if (inInternalReqAls.getStore() === true) return;
       if (isSecretEnvKey(prop)) {
         if (!mapper.isDirectRepoCodeCaller()) return;
         const { bucket } = currentTargetBucket();
@@ -941,12 +954,16 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       }
     },
     onEnvWrite(prop, val) {
+      if (inInternalReqAls.getStore() === true) return;
       secretProvenance.recordWrite(prop, val, mapper.isDirectTrackedTestOrFixtureWriter());
     },
     onEnvDelete(prop) {
+      if (inInternalReqAls.getStore() === true) return;
       secretProvenance.recordDelete(prop);
     },
     onFullEnvRead() {
+      if (inInternalReqAls.getStore() === true) return;
+      if (!mapper.isDirectRepoCodeCaller()) return;
       markBucketUnskippable(currentTargetBucket().bucket, "full-env");
     },
   };
@@ -1344,6 +1361,23 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
               }
             }
 
+            const hdrInternal = readString(headers, SFCI_INTERNAL_HEADER);
+            delete headers[SFCI_INTERNAL_HEADER];
+            if (hdrInternal === "1") {
+              drainCoverageSync();
+              const onceFn = Reflect.get(stream, "once");
+              if (typeof onceFn === "function") {
+                const cleanup = (): void => {
+                  inInternalReqAls.run(true, () => drainCoverageSync());
+                };
+                Reflect.apply(onceFn, stream, ["finish", cleanup]);
+                Reflect.apply(onceFn, stream, ["close", cleanup]);
+              }
+              return inInternalReqAls.run(true, () =>
+                requestAls.run(undefined, () => origEmit.call(this, event, ...args)),
+              );
+            }
+
             const hdrTid = readString(headers, SFCI_TEST_ID_HEADER);
             const hdrRid = readString(headers, SFCI_REQ_ID_HEADER);
             delete headers[SFCI_TEST_ID_HEADER];
@@ -1384,6 +1418,22 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
               if (typeof writeHeadFn === "function") Reflect.apply(writeHeadFn, res, [204]);
               if (typeof endFn === "function") Reflect.apply(endFn, res, []);
               return true;
+            }
+
+            const hdrInternal = stripRequestHeader(req, SFCI_INTERNAL_HEADER);
+            if (hdrInternal === "1") {
+              drainCoverageSync();
+              const onceFn = Reflect.get(res, "once");
+              if (typeof onceFn === "function") {
+                const cleanup = (): void => {
+                  inInternalReqAls.run(true, () => drainCoverageSync());
+                };
+                Reflect.apply(onceFn, res, ["finish", cleanup]);
+                Reflect.apply(onceFn, res, ["close", cleanup]);
+              }
+              return inInternalReqAls.run(true, () =>
+                requestAls.run(undefined, () => origEmit.call(this, event, ...args)),
+              );
             }
 
             if (method === "OPTIONS") rewriteCorsPreflightHttp(req, res);

@@ -28,6 +28,7 @@ import {
   WS_INIT_SCRIPT,
 } from "./playwright-preload.ts";
 import {
+  escapePlaywrightFileArg,
   findPlaywrightConfig,
   formatUnskippableSummaryLines,
   hasPlaywrightConfig,
@@ -1028,6 +1029,145 @@ describe("resolveBrowserScriptCoverage through SourceMapResolverPort", () => {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("ignores Vite modulepreload-polyfill empty-source maps while still failing open on other empty-source bundles (Finding 5)", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-polyfill-"));
+    try {
+      const hasher = new OxcAstHasher(dir);
+      const vlqResolver = new VlqSourceMapResolver(dir, { hasher });
+      const polyfillCode =
+        '(function(){const t=document.createElement("link").relList;if(t&&t.supports&&t.supports("modulepreload"))return;window.dispatchEvent(new Event("vite:preloadError"));})();\n';
+      const emptyMap = JSON.stringify({
+        version: 3,
+        file: "modulepreload-polyfill-B5Qt9EMX.js",
+        sources: [],
+        sourcesContent: [],
+        names: [],
+        mappings: "",
+      });
+
+      const polyRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/assets/modulepreload-polyfill-B5Qt9EMX.js": [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: 50, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/assets/modulepreload-polyfill-B5Qt9EMX.js": {
+            code: `${polyfillCode}//# sourceMappingURL=modulepreload-polyfill-B5Qt9EMX.js.map\n`,
+            sourceMapText: emptyMap,
+          },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(polyRes.missingSourcemap, false);
+      assert.deepEqual(polyRes.missingSourcemapUrls, []);
+
+      // Arbitrary chunk with empty sources[] MUST still fail open as missing-sourcemap
+      const appCode = "window.__appRan = true;\n";
+      const emptyAppMap = JSON.stringify({
+        version: 3,
+        file: "app-deadbeef.js",
+        sources: [],
+        sourcesContent: [],
+        names: [],
+        mappings: "",
+      });
+      const appRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          "http://127.0.0.1:4173/assets/app-deadbeef.js": [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: 20, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          "http://127.0.0.1:4173/assets/app-deadbeef.js": {
+            code: `${appCode}//# sourceMappingURL=app-deadbeef.js.map\n`,
+            sourceMapText: emptyAppMap,
+          },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(appRes.missingSourcemap, true);
+      assert.deepEqual(appRes.missingSourcemapUrls, [
+        "http://127.0.0.1:4173/assets/app-deadbeef.js",
+      ]);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open with missing-sourcemap when a resolved source-map module does not exist on disk (Finding 6)", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-missing-mod-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "web/src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "dist/assets"), { recursive: true });
+      // Real file is at web/src/worker.ts, NOT dist/web/src/worker.ts
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "web/src/worker.ts"),
+        "self.onmessage = () => postMessage('ok');\n",
+      );
+      const bundleCode = "self.onmessage=()=>{postMessage('ok')};\n";
+      const badWorkerMap = JSON.stringify({
+        version: 3,
+        sources: ["../web/src/worker.ts"],
+        names: [],
+        mappings: buildVlqMappings([[{ genCol: 0, src: 0, origLine: 0, origCol: 0 }]]),
+      });
+      const workerUrl = "http://127.0.0.1:4173/dist/assets/worker-abc123.js";
+      const hasher = new OxcAstHasher(dir);
+      const vlqResolver = new VlqSourceMapResolver(dir, { hasher });
+
+      const res = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          [workerUrl]: [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: 30, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: {
+          [workerUrl]: {
+            code: `${bundleCode}//# sourceMappingURL=worker-abc123.js.map\n`,
+            sourceMapText: badWorkerMap,
+          },
+        },
+        resolver: vlqResolver,
+        hasher,
+      });
+      assert.equal(res.missingSourcemap, true);
+      assert.deepEqual(res.missingSourcemapUrls, [workerUrl]);
+
+      // FakeSourceMapResolver returning a nonexistent module path also fails open
+      const fakeMissing = new FakeSourceMapResolver({
+        modules: ["dist/web/src/worker.ts"],
+        functions: ["dist/web/src/worker.ts::onMsg"],
+        missingSourcemap: false,
+        diagnostics: [],
+      });
+      const fakeRes = resolveBrowserScriptCoverage({
+        gitRoot: dir,
+        bucketScripts: {
+          [workerUrl]: [
+            { functionName: "", ranges: [{ startOffset: 0, endOffset: 10, count: 1 }] },
+          ],
+        },
+        bucketSourcemaps: {},
+        scriptSources: { [workerUrl]: { code: bundleCode } },
+        resolver: fakeMissing,
+        hasher,
+      });
+      assert.equal(fakeRes.missingSourcemap, true);
+      assert.deepEqual(fakeRes.missingSourcemapUrls, [workerUrl]);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1155,13 +1295,22 @@ if (logFile) {
 }
 
 const isList = args.includes("--list");
-const fileArgs = args.filter((a) => a.endsWith(".spec.ts") || a.endsWith(".spec.mjs"));
+const fileArgs = args.filter((a) => !a.startsWith("-") && a !== "test");
 const allFiles = ["alpha.spec.ts", "beta.spec.ts"];
 const selectedFiles = fileArgs.length > 0
-  ? allFiles.filter((f) => fileArgs.some((fa) => fa.endsWith(f)))
+  ? allFiles.filter((f) =>
+      fileArgs.some((fa) => {
+        try {
+          return new RegExp(fa).test("e2e/" + f);
+        } catch {
+          return fa.endsWith(f);
+        }
+      }),
+    )
   : allFiles;
 
 const zeroExecOnSubset = process.env.SFCI_SHIM_ZERO_EXEC_SUBSET === "1" && fileArgs.length > 0;
+const dropBetaOnSubset = process.env.SFCI_SHIM_DROP_BETA === "1" && fileArgs.length > 0;
 const failAlpha = process.env.SFCI_SHIM_FAIL_ALPHA === "1";
 const failBeta = process.env.SFCI_SHIM_FAIL_BETA === "1";
 
@@ -1190,7 +1339,10 @@ const buildSuite = (file) => {
   };
 };
 
-const suites = zeroExecOnSubset ? [] : selectedFiles.map(buildSuite);
+const executedSelectedFiles = dropBetaOnSubset
+  ? selectedFiles.filter((f) => f !== "beta.spec.ts")
+  : selectedFiles;
+const suites = zeroExecOnSubset ? [] : executedSelectedFiles.map(buildSuite);
 const report = {
   config: {
     configFile: path.join(cwd, ${JSON.stringify(configName)}),
@@ -1388,8 +1540,8 @@ process.exit(anyFailed ? 1 : 0);
         .map((l) => JSON.parse(l) as { args: string[] });
       const runCall = selCalls.find((c) => !c.args.includes("--list"));
       assert.ok(runCall);
-      assert.ok(runCall.args.includes("e2e/alpha.spec.ts"));
-      assert.ok(!runCall.args.includes("e2e/beta.spec.ts"));
+      assert.ok(runCall.args.includes(escapePlaywrightFileArg("e2e/alpha.spec.ts")));
+      assert.ok(!runCall.args.includes(escapePlaywrightFileArg("e2e/beta.spec.ts")));
       assert.ok(
         !runCall.args.some((a) => a.startsWith("--workers")),
         "record-workers must not be passed in select mode",
@@ -1433,7 +1585,27 @@ process.exit(anyFailed ? 1 : 0);
       assert.equal(auditEscape.outputs["audit-passed"], "false");
       assert.match(auditEscape.summary, /e2e\/beta\.spec\.ts::\[chromium\]::renders beta/);
 
-      // 6. Ambiguous auto-detection when both playwright.config.ts and vitest.config.ts exist
+      // 6. Partial missing selected file fails open even when executedCount > 0 (Finding 3)
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "src/beta.ts"),
+        "export function beta(): number { return 20; }\n",
+      );
+      commitAll(dir, "edit beta as well");
+      const missingSubset = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_SHIM_LOG: logFile,
+        SFCI_SHIM_DROP_BETA: "1",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.equal(missingSubset.status, 0, missingSubset.stderr);
+      assert.equal(missingSubset.outputs["run-all"], "true");
+      assert.match(
+        missingSubset.summary,
+        /selected file\(s\) missing from Playwright JSON report: e2e\/beta\.spec\.ts/,
+      );
+
+      // 7. Ambiguous auto-detection when both playwright.config.ts and vitest.config.ts exist
       NodeFS.writeFileSync(NodePath.join(dir, "vitest.config.ts"), "export default {};\n");
       const ambig = runAction(dir, {
         SFCI_INPUT_MODE: "select",
@@ -1446,6 +1618,38 @@ process.exit(anyFailed ? 1 : 0);
       NodeFS.rmSync(logDir, { recursive: true, force: true });
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("escapes regex metacharacters in Playwright file args and keeps preload/taint shift-left invariants intact (Findings 2, 3, 7)", () => {
+    const bracketPattern = escapePlaywrightFileArg("tests/ids/[slug].spec.ts");
+    const bracketRe = new RegExp(bracketPattern);
+    assert.equal(bracketRe.test("tests/ids/[slug].spec.ts"), true);
+    assert.equal(bracketRe.test("/repo/tests/ids/[slug].spec.ts"), true);
+    assert.equal(bracketRe.test("tests/ids/s.spec.ts"), false);
+    assert.equal(bracketRe.test("tests/ids/[slug].spec.ts.bak"), false);
+
+    const parenPattern = escapePlaywrightFileArg("tests/(auth)/login+v2.spec.ts");
+    const parenRe = new RegExp(parenPattern);
+    assert.equal(parenRe.test("tests/(auth)/login+v2.spec.ts"), true);
+    assert.equal(parenRe.test("tests/auth/loginv2.spec.ts"), false);
+
+    // Shift-left check for Finding 2: node-io-hooks must skip playwright-preload.ts frames
+    const hooksSrc = NodeFS.readFileSync(
+      NodePath.join(REPO_ROOT, "src/adapters/shared/node-io-hooks.ts"),
+      "utf-8",
+    );
+    assert.match(hooksSrc, /playwright-preload\.ts/);
+
+    // Shift-left check for Finding 7: cli.ts and playwright-runner.ts share applyTraceCollectionTaints
+    const cliSrc = NodeFS.readFileSync(NodePath.join(REPO_ROOT, "src/cli.ts"), "utf-8");
+    const pwRunnerSrc = NodeFS.readFileSync(
+      NodePath.join(REPO_ROOT, "src/adapters/ts/playwright-runner.ts"),
+      "utf-8",
+    );
+    assert.match(cliSrc, /applyTraceCollectionTaints\(/);
+    assert.match(pwRunnerSrc, /applyTraceCollectionTaints\(/);
+    assert.doesNotMatch(cliSrc, /function buildServerTestContacts\(/);
+    assert.doesNotMatch(pwRunnerSrc, /function buildServerTestContacts\(/);
   });
 });
 
@@ -1988,6 +2192,433 @@ test("second reads state from shared context", async () => {
         secondShared.assets.includes("fixtures/local.html"),
         `expected shared context closure to propagate fixtures/local.html into secondShared, got ${JSON.stringify(secondShared.assets)}`,
       );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("traces main-process globalSetup seed reads and worker fs/env/secret reads end-to-end (Findings 1 & 2)", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-io-seed-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "server"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "fixtures"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e"), { recursive: true });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\nfixtures/seed.json\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "io-seed-app", type: "module" }),
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "README.md"), "# Seed App\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "fixtures/seed.json"),
+        JSON.stringify({ greeting: "hello-seed" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "fixtures/pricing.json"),
+        JSON.stringify({ currency: "USD" }),
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "server/app.mjs"),
+        `import http from "node:http";
+const port = Number(process.env.SEED_PORT || "0");
+let seedData = { greeting: "unseeded" };
+const server = http.createServer((req, res) => {
+  const urlPath = (req.url || "/").split("?")[0];
+  if (urlPath === "/health") {
+    res.writeHead(200);
+    res.end("ok");
+    return;
+  }
+  if (urlPath === "/api/seed" && req.method === "POST") {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      seedData = JSON.parse(body);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ seeded: true }));
+    });
+    return;
+  }
+  if (urlPath === "/api/seed") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(seedData));
+    return;
+  }
+  res.writeHead(404);
+  res.end("not found");
+});
+server.listen(port, "127.0.0.1");
+`,
+      );
+
+      const probeSrv = NodeHttp.createServer();
+      await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+      const addr = probeSrv.address();
+      assert.ok(addr && typeof addr === "object");
+      const seedPort = addr.port;
+      await new Promise<void>((r) => probeSrv.close(() => r()));
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/global-setup.mjs"),
+        `import fs from "node:fs";
+import path from "node:path";
+export default async function globalSetup() {
+  const seed = fs.readFileSync(path.join(process.cwd(), "fixtures/seed.json"), "utf-8");
+  const res = await fetch("http://127.0.0.1:${seedPort}/api/seed", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: seed,
+  });
+  if (!res.ok) throw new Error("seed failed: " + res.status);
+}
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.mjs"),
+        `export default {
+  testDir: "./e2e",
+  workers: 2,
+  globalSetup: "./e2e/global-setup.mjs",
+  webServer: {
+    command: "SEED_PORT=${seedPort} node server/app.mjs",
+    url: "http://127.0.0.1:${seedPort}/health",
+    reuseExistingServer: false,
+  },
+  use: { baseURL: "http://127.0.0.1:${seedPort}", browserName: "chromium" },
+};
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/seeded.spec.mjs"),
+        `import { test, expect } from "@playwright/test";
+test("reads seeded value from server", async ({ request }) => {
+  const res = await request.get("/api/seed");
+  const data = await res.json();
+  expect(data.greeting).toBe("hello-seed");
+});
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/pricing.spec.mjs"),
+        `import fs from "node:fs";
+import path from "node:path";
+import { test, expect } from "@playwright/test";
+test("reads worker env and tracked pricing fixture", async () => {
+  const cfg = JSON.parse(fs.readFileSync(path.join(process.cwd(), "fixtures/pricing.json"), "utf-8"));
+  expect(cfg.currency).toBe("USD");
+  const mode = process.env.PRICE_MODE || "net";
+  expect(mode).toBe("net");
+});
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/secret-env.spec.mjs"),
+        `import { test, expect } from "@playwright/test";
+test("reads ambient secret env key", async () => {
+  expect(process.env.STRIPE_SECRET_KEY).toBeTruthy();
+});
+`,
+      );
+
+      commitAll(dir, "init seed and worker io app");
+
+      const testHmacKey = "seed-and-worker-io-hmac-key-0123456789abcdef";
+      const secretVal = "sk_test_99887766554433221100";
+
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: testHmacKey,
+        PRICE_MODE: "net",
+        STRIPE_SECRET_KEY: secretVal,
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `record failed:\n${rec.stdout}\n${rec.stderr}`);
+
+      const rawGraph = NodeFS.readFileSync(NodePath.join(dir, ".sfci/graph.json"), "utf-8");
+      assert.ok(!rawGraph.includes(secretVal), "secret env value leaked into graph.json");
+      const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      assert.ok(graph);
+
+      const byId = new Map(graph.tests.map((t) => [t.id, t]));
+      const seeded = byId.get("e2e/seeded.spec.mjs::reads seeded value from server");
+      const pricing = byId.get(
+        "e2e/pricing.spec.mjs::reads worker env and tracked pricing fixture",
+      );
+      const secretSpec = byId.get("e2e/secret-env.spec.mjs::reads ambient secret env key");
+
+      assert.ok(seeded, `missing seeded in ${[...byId.keys()].join(", ")}`);
+      assert.equal(seeded.unskippable, false, `seeded unskippable: ${seeded.unskippableReason}`);
+      assert.ok(
+        seeded.assets.includes("fixtures/seed.json"),
+        `expected fixtures/seed.json in seeded.assets, got ${JSON.stringify(seeded.assets)}`,
+      );
+      assert.ok(graph.assetHashes["fixtures/seed.json"], "seed.json hash must be recorded");
+
+      assert.ok(pricing);
+      assert.equal(pricing.unskippable, false, `pricing unskippable: ${pricing.unskippableReason}`);
+      assert.ok(
+        pricing.assets.includes("fixtures/pricing.json"),
+        `expected fixtures/pricing.json in pricing.assets, got ${JSON.stringify(pricing.assets)}`,
+      );
+      assert.ok(
+        pricing.envKeys.includes("PRICE_MODE"),
+        `expected PRICE_MODE in pricing.envKeys, got ${JSON.stringify(pricing.envKeys)}`,
+      );
+
+      assert.ok(secretSpec);
+      assert.equal(secretSpec.unskippable, true);
+      assert.equal(secretSpec.unskippableReason, "secret-env");
+
+      // Commit a docs-only README change, then change PRICE_MODE=gross -> pricing.spec.mjs MUST run and fail!
+      NodeFS.writeFileSync(NodePath.join(dir, "README.md"), "# Seed App (docs update)\n");
+      commitAll(dir, "docs update");
+
+      const envChangeSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: testHmacKey,
+        PRICE_MODE: "gross",
+        STRIPE_SECRET_KEY: secretVal,
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.notEqual(
+        envChangeSel.status,
+        0,
+        `expected select to run and fail pricing.spec.mjs under PRICE_MODE=gross!\nSTDOUT:\n${envChangeSel.stdout}\nSUMMARY:\n${envChangeSel.summary}`,
+      );
+      assert.equal(envChangeSel.outputs["run-all"], "false");
+
+      // Restore PRICE_MODE=net, rewrite gitignored fixtures/seed.json -> seeded.spec.mjs MUST run and fail!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "fixtures/seed.json"),
+        JSON.stringify({ greeting: "broken-seed" }),
+      );
+      const seedChangeSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        SFCI_HMAC_KEY: testHmacKey,
+        PRICE_MODE: "net",
+        STRIPE_SECRET_KEY: secretVal,
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.notEqual(
+        seedChangeSel.status,
+        0,
+        `expected select to run and fail seeded.spec.mjs after gitignored seed.json rewrite!\nSTDOUT:\n${seedChangeSel.stdout}\nSUMMARY:\n${seedChangeSel.summary}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("executes bracketed spec paths and records spec-side imports including tsconfig aliases, helpers, and dynamic import (Findings 3 & 4)", async () => {
+    assert.ok(installedPwNodeModules);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-pw-bracket-imp-"));
+    try {
+      initGitRepo(dir);
+      NodeFS.symlinkSync(installedPwNodeModules, NodePath.join(dir, "node_modules"), "dir");
+      NodeFS.mkdirSync(NodePath.join(dir, "web/src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e/helpers"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(dir, "e2e/ids"), { recursive: true });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, ".gitignore"),
+        "node_modules/\n.sfci/\ntest-results/\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "package.json"),
+        JSON.stringify({ name: "bracket-imports-app" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "tsconfig.json"),
+        JSON.stringify({
+          compilerOptions: {
+            baseUrl: ".",
+            paths: {
+              "@web/*": ["./web/src/*"],
+            },
+          },
+        }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "playwright.config.ts"),
+        'export default { testDir: "./e2e", workers: 2 };\n',
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "web/src/rates.ts"), "export const RATE = 3;\n");
+      NodeFS.writeFileSync(NodePath.join(dir, "web/src/dyn.mjs"), "export const BONUS = 7;\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/helpers/calc.ts"),
+        "export function doubleVal(n: number): number { return n * 2; }\n",
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/rates.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+import { RATE } from "@web/rates";
+import { doubleVal } from "./helpers/calc";
+
+test("uses aliased app module, helper, and dynamic import", async () => {
+  const dyn = await import("../web/src/dyn.mjs");
+  expect(RATE).toBe(3);
+  expect(doubleVal(RATE) + dyn.BONUS).toBe(13);
+});
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/ids/[slug].spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("bracketed slug route", async () => {
+  expect("slug-ok").toBe("slug-ok");
+});
+`,
+      );
+
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/ids/one.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("plain sibling spec", async () => {
+  expect(1 + 1).toBe(2);
+});
+`,
+      );
+
+      commitAll(dir, "init bracket and spec-imports app");
+
+      const rec = runAction(dir, {
+        SFCI_INPUT_MODE: "record",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+      });
+      assert.equal(rec.status, 0, `record failed:\n${rec.stdout}\n${rec.stderr}`);
+
+      const graph = new JsonGraphStore().load(NodePath.join(dir, ".sfci/graph.json"));
+      assert.ok(graph);
+      const byId = new Map(graph.tests.map((t) => [t.id, t]));
+      const ratesTest = byId.get(
+        "e2e/rates.spec.ts::uses aliased app module, helper, and dynamic import",
+      );
+      const oneTest = byId.get("e2e/ids/one.spec.ts::plain sibling spec");
+      assert.ok(ratesTest, `missing ratesTest in ${[...byId.keys()].join(", ")}`);
+      assert.ok(oneTest);
+
+      assert.equal(
+        ratesTest.unskippable,
+        false,
+        `ratesTest unskippable: ${ratesTest.unskippableReason}`,
+      );
+      assert.ok(
+        ratesTest.modules.includes("web/src/rates.ts"),
+        `expected web/src/rates.ts in ${JSON.stringify(ratesTest.modules)}`,
+      );
+      assert.ok(
+        ratesTest.modules.includes("e2e/helpers/calc.ts"),
+        `expected e2e/helpers/calc.ts in ${JSON.stringify(ratesTest.modules)}`,
+      );
+      assert.ok(
+        ratesTest.modules.includes("web/src/dyn.mjs"),
+        `expected web/src/dyn.mjs in ${JSON.stringify(ratesTest.modules)}`,
+      );
+      assert.ok(!oneTest.modules.includes("web/src/rates.ts"));
+      assert.ok(!oneTest.modules.includes("e2e/helpers/calc.ts"));
+
+      // Finding 4a: Changing web/src/rates.ts selects ONLY rates.spec.ts (run-all=false) and fails it
+      NodeFS.writeFileSync(NodePath.join(dir, "web/src/rates.ts"), "export const RATE = 4;\n");
+      const rateSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.notEqual(
+        rateSel.status,
+        0,
+        `expected rates.spec.ts to run and fail!\nSTDOUT:\n${rateSel.stdout}\nSUMMARY:\n${rateSel.summary}`,
+      );
+      assert.equal(rateSel.outputs["run-all"], "false");
+      assert.equal(rateSel.outputs["selected-tests"], "1");
+      assert.equal(rateSel.outputs["skipped-tests"], "2");
+
+      // Finding 4b: Editing only e2e/helpers/calc.ts selects ONLY rates.spec.ts (not run-all unrecognized file)
+      NodeFS.writeFileSync(NodePath.join(dir, "web/src/rates.ts"), "export const RATE = 3;\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/helpers/calc.ts"),
+        "export function doubleVal(n: number): number { return n * 2 + 0; }\n",
+      );
+      const helperSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.equal(
+        helperSel.status,
+        0,
+        `helper select failed:\n${helperSel.stdout}\n${helperSel.stderr}`,
+      );
+      assert.equal(helperSel.outputs["run-all"], "false");
+      assert.equal(helperSel.outputs["selected-tests"], "1");
+      assert.equal(helperSel.outputs["skipped-tests"], "2");
+
+      // Finding 4c: Editing dynamic-imported web/src/dyn.mjs selects ONLY rates.spec.ts
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/helpers/calc.ts"),
+        "export function doubleVal(n: number): number { return n * 2; }\n",
+      );
+      NodeFS.writeFileSync(NodePath.join(dir, "web/src/dyn.mjs"), "export const BONUS = 8;\n");
+      const dynSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.notEqual(dynSel.status, 0, "expected rates.spec.ts to run and fail on dyn.mjs edit");
+      assert.equal(dynSel.outputs["run-all"], "false");
+      assert.equal(dynSel.outputs["selected-tests"], "1");
+
+      // Finding 3: Break e2e/ids/[slug].spec.ts AND touch e2e/ids/one.spec.ts -> both execute and failure is caught!
+      NodeFS.writeFileSync(NodePath.join(dir, "web/src/dyn.mjs"), "export const BONUS = 7;\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/ids/[slug].spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("bracketed slug route", async () => {
+  expect("slug-broken").toBe("slug-ok");
+});
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "e2e/ids/one.spec.ts"),
+        `import { test, expect } from "@playwright/test";
+test("plain sibling spec", async () => {
+  expect(2 + 2).toBe(4);
+});
+`,
+      );
+      const bracketSel = runAction(dir, {
+        SFCI_INPUT_MODE: "select",
+        SFCI_INPUT_LANGUAGE: "playwright",
+        GITHUB_EVENT_NAME: "pull_request",
+      });
+      assert.notEqual(
+        bracketSel.status,
+        0,
+        `expected bracketed [slug].spec.ts to execute and fail!\nSTDOUT:\n${bracketSel.stdout}\nSUMMARY:\n${bracketSel.summary}`,
+      );
+      assert.equal(bracketSel.outputs["run-all"], "false");
+      assert.equal(bracketSel.outputs["selected-tests"], "2");
+      assert.equal(bracketSel.outputs["skipped-tests"], "1");
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }

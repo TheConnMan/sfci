@@ -795,6 +795,7 @@ export interface CapturedScriptSource {
 export interface SerializedBrowserBucket {
   scripts: Record<string, V8ExecutedFunctionEntry[]>;
   scriptSourcemaps: Record<string, string>;
+  nodeModules?: string[] | undefined;
   assets: string[];
   dirReads: string[];
   envKeys: string[];
@@ -829,6 +830,7 @@ export interface PlaywrightWorkerShard {
   buckets: Record<string, SerializedBrowserBucket>;
   clientRequests: ClientRequestRecord[];
   scriptSources: Record<string, CapturedScriptSource>;
+  moduleImportGraph?: Record<string, string[]> | undefined;
   projectDependencies?: Record<string, string[]> | undefined;
   projectStorageStates?: Record<string, string[]> | undefined;
   globalSetup?: string | undefined;
@@ -1411,6 +1413,7 @@ export class RawCdpClient {
 interface InternalBucket {
   scripts: Map<string, V8ExecutedFunctionEntry[]>;
   scriptSourcemaps: Map<string, string>;
+  nodeModules: Set<string>;
   assets: Set<string>;
   dirReads: Set<string>;
   envKeys: Set<string>;
@@ -1426,6 +1429,7 @@ function createInternalBucket(): InternalBucket {
   return {
     scripts: new Map(),
     scriptSourcemaps: new Map(),
+    nodeModules: new Set(),
     assets: new Set(),
     dirReads: new Set(),
     envKeys: new Set(),
@@ -1523,10 +1527,14 @@ export class PlaywrightBrowserTracer implements CdpOwner {
   private readonly requestContextBaseUrls = new WeakMap<object, string>();
 
   private readonly patchedProtos = new WeakSet<object>();
+  private readonly moduleImportGraph = new Map<string, Set<string>>();
   private readonly projectDependencies: Record<string, string[]> = {};
   private readonly projectStorageStates: Record<string, string[]> = {};
   private globalSetupPath: string | undefined;
   private getCurrentTestInfoFn: (() => unknown) | undefined;
+  private getLoadingFileSuiteFn: (() => unknown) | undefined;
+  private readonly rawWriteFileSync = NodeFS.writeFileSync.bind(NodeFS);
+  private readonly rawRenameSync = NodeFS.renameSync.bind(NodeFS);
 
   constructor(options: {
     gitRoot: string;
@@ -1554,6 +1562,27 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     this.getCurrentTestInfoFn = fn;
   }
 
+  setLoadingFileSuiteGetter(fn: () => unknown): void {
+    this.getLoadingFileSuiteFn = fn;
+  }
+
+  hasActiveTestToken(): boolean {
+    return this.activeTestToken !== undefined;
+  }
+
+  private getCurrentlyLoadingSpecRel(): string | undefined {
+    if (!this.getLoadingFileSuiteFn) return undefined;
+    const suite = this.getLoadingFileSuiteFn();
+    if (!isRecord(suite)) return undefined;
+    const loc = isRecord(suite["location"]) ? suite["location"] : undefined;
+    const rawFile =
+      (typeof suite["_file"] === "string" && suite["_file"]) ||
+      (loc && typeof loc["file"] === "string" && loc["file"]) ||
+      undefined;
+    if (!rawFile) return undefined;
+    return this.mapper.toRepoRel(rawFile);
+  }
+
   getActiveToken(): string | undefined {
     // Attribute `beforeAll` / `afterAll` hooks to a file+project suite_setup token so
     // every test in that spec file & project inherits their setup side effects.
@@ -1573,7 +1602,61 @@ export class PlaywrightBrowserTracer implements CdpOwner {
         }
       }
     }
-    return this.activeHookToken ?? this.activeTestToken ?? this.defaultSetupToken;
+    if (this.activeHookToken) return this.activeHookToken;
+    if (this.activeTestToken) return this.activeTestToken;
+    const loadingSpecRel = this.getCurrentlyLoadingSpecRel();
+    if (loadingSpecRel) {
+      return `__suite_setup__:file:${loadingSpecRel}:*`;
+    }
+    return this.defaultSetupToken;
+  }
+
+  recordModuleImportEdge(parentRel: string, childRel: string): void {
+    if (
+      !parentRel ||
+      !childRel ||
+      parentRel === "." ||
+      childRel === "." ||
+      parentRel === childRel
+    ) {
+      return;
+    }
+    let set = this.moduleImportGraph.get(parentRel);
+    if (!set) {
+      set = new Set();
+      this.moduleImportGraph.set(parentRel, set);
+    }
+    set.add(childRel);
+  }
+
+  recordRuntimeImport(childRel: string, token?: string): void {
+    if (!childRel || childRel === ".") return;
+    const b = this.bucket(token);
+    if (/\.[cm]?[jt]sx?$/i.test(childRel)) {
+      b.nodeModules.add(childRel);
+    } else {
+      b.assets.add(childRel);
+    }
+  }
+
+  attachSpecModuleClosure(specRel: string, token: string): void {
+    const visited = new Set<string>();
+    const queue = [specRel];
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      if (!cur || visited.has(cur)) continue;
+      visited.add(cur);
+      const children = this.moduleImportGraph.get(cur);
+      if (!children) continue;
+      for (const child of children) {
+        if (!visited.has(child)) {
+          queue.push(child);
+          if (child !== specRel) {
+            this.recordRuntimeImport(child, token);
+          }
+        }
+      }
+    }
   }
 
   nextReqId(): string {
@@ -1730,6 +1813,7 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     const startedAtMs = Date.now();
     this.activeTestToken = token;
     this.bucket(token);
+    this.attachSpecModuleClosure(meta.file, token);
     this.tokenMap[token] = {
       testId: meta.id,
       workerId: meta.workerId,
@@ -1758,6 +1842,7 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     startedAtMs: number;
     status?: string | undefined;
   }): Promise<void> {
+    this.attachSpecModuleClosure(meta.file, meta.token);
     await this.flushCdpCoverage(meta.token);
     await this.flushContactedServers();
     const endedAtMs = Date.now();
@@ -2867,9 +2952,11 @@ export class PlaywrightBrowserTracer implements CdpOwner {
       for (const [url, sm] of b.scriptSourcemaps.entries()) {
         scriptSourcemaps[url] = sm;
       }
+      const nodeMods = [...b.nodeModules].sort();
       serializedBuckets[token] = {
         scripts,
         scriptSourcemaps,
+        ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
         assets: [...b.assets].sort(),
         dirReads: [...b.dirReads].sort(),
         envKeys: [...b.envKeys].sort(),
@@ -2885,6 +2972,10 @@ export class PlaywrightBrowserTracer implements CdpOwner {
     for (const [url, src] of this.scriptSources.entries()) {
       scriptSourcesObj[url] = src;
     }
+    const moduleImportGraphObj: Record<string, string[]> = {};
+    for (const [parent, children] of this.moduleImportGraph.entries()) {
+      if (children.size > 0) moduleImportGraphObj[parent] = [...children].sort();
+    }
     return {
       pid: process.pid,
       role: this.role,
@@ -2894,6 +2985,9 @@ export class PlaywrightBrowserTracer implements CdpOwner {
       buckets: serializedBuckets,
       clientRequests: [...this.clientRequests],
       scriptSources: scriptSourcesObj,
+      ...(Object.keys(moduleImportGraphObj).length > 0
+        ? { moduleImportGraph: moduleImportGraphObj }
+        : {}),
       ...(Object.keys(this.projectDependencies).length > 0
         ? { projectDependencies: this.projectDependencies }
         : {}),
@@ -2909,8 +3003,8 @@ export class PlaywrightBrowserTracer implements CdpOwner {
       this.rawFs.mkdirSync(shardDir, { recursive: true });
       const outPath = NodePath.join(shardDir, `pw-${this.role}-${process.pid}.json`);
       const tmpPath = `${outPath}.tmp`;
-      NodeFS.writeFileSync(tmpPath, JSON.stringify(this.serializeShard()), "utf-8");
-      NodeFS.renameSync(tmpPath, outPath);
+      this.rawWriteFileSync(tmpPath, JSON.stringify(this.serializeShard()), "utf-8");
+      this.rawRenameSync(tmpPath, outPath);
     } catch {
       // never crash runner/worker on exit
     }
@@ -3113,72 +3207,91 @@ if (
   // 2. Patch Node HTTP/fetch clients inside test runner & globalSetup
   tracer.installNodeHttpClientHooks(cjsRequire);
 
-  // 3. Patch fs and process.env inside workers (strict secret provenance)
-  if (isWorker) {
-    const rawFs = captureRawFs();
-    const rawEnv = process.env;
-    const rawHmacKey = rawEnv["SFCI_HMAC_KEY"] ?? "";
-    const hmacTrackedKeys = parseHmacTrackedEnvKeys(
-      rawEnv["SFCI_HMAC_TRACKED_ENV_KEYS"] ?? rawEnv["SFCI_INPUT_HMAC_TRACKED_ENV_KEYS"] ?? "",
-    );
-    const secretProvenance = new SecretEnvProvenance(rawEnv);
-    const mapper = createRepoPathMapper({
-      gitRoot,
-      rawFs,
-      collectorDir,
-      ignoredInternalFiles: [thisFile, serverPreloadFile],
-    });
-    const PW_NOISE_ENV_PREFIXES = [
-      "PLAYWRIGHT_",
-      "PW_",
-      "PWDEBUG",
-      "TEST_WORKER_INDEX",
-      "TEST_PARALLEL_INDEX",
-    ];
-    const ioSink: NodeIoHookSink = {
-      onAssetRead(rel) {
-        if (mapper.isDirectRepoCodeCaller()) tracer.recordFileAsset(NodePath.join(gitRoot, rel));
-      },
-      onDirRead(rel) {
-        if (mapper.isDirectRepoCodeCaller()) tracer.recordDirRead(rel);
-      },
-      onSubprocess() {
-        tracer.markActiveUnskippable("subprocess");
-      },
-      onWorkerThread() {
-        tracer.markActiveUnskippable("background-worker");
-      },
-      onDlopen(kind) {
-        tracer.markActiveUnskippable(kind);
-      },
-      onEnvRead(prop, strVal) {
-        if (PW_NOISE_ENV_PREFIXES.some((p) => prop.startsWith(p))) return;
-        if (!mapper.isDirectRepoCodeCaller()) return;
-        if (isSecretEnvKey(prop)) {
-          const decision = secretProvenance.classifySecretRead(
-            prop,
-            strVal,
-            rawHmacKey,
-            hmacTrackedKeys,
-          );
-          if (decision === "hmac_tracked") tracer.recordEnvKey(prop);
-          else if (decision === "unskippable") tracer.markActiveUnskippable("secret-env");
-        } else {
-          tracer.recordEnvKey(prop);
+  // 3. Patch fs and process.env in BOTH main process (globalSetup) and workers (strict secret provenance)
+  const rawFs = captureRawFs();
+  const rawEnv = process.env;
+  const rawHmacKey = rawEnv["SFCI_HMAC_KEY"] ?? "";
+  const hmacTrackedKeys = parseHmacTrackedEnvKeys(
+    rawEnv["SFCI_HMAC_TRACKED_ENV_KEYS"] ?? rawEnv["SFCI_INPUT_HMAC_TRACKED_ENV_KEYS"] ?? "",
+  );
+  const secretProvenance = new SecretEnvProvenance(rawEnv);
+  const ioMapper = createRepoPathMapper({
+    gitRoot,
+    rawFs,
+    collectorDir,
+    ignoredInternalFiles: [thisFile, serverPreloadFile],
+  });
+  const PW_NOISE_ENV_PREFIXES = [
+    "PLAYWRIGHT_",
+    "PW_",
+    "PWDEBUG",
+    "TEST_WORKER_INDEX",
+    "TEST_PARALLEL_INDEX",
+  ];
+  const ioSink: NodeIoHookSink = {
+    onAssetRead(rel) {
+      if (ioMapper.callerIsRepoCode()) tracer.recordFileAsset(NodePath.join(gitRoot, rel));
+    },
+    onDirRead(rel) {
+      if (ioMapper.callerIsRepoCode()) tracer.recordDirRead(rel);
+    },
+    onSubprocess() {
+      tracer.markActiveUnskippable("subprocess");
+    },
+    onWorkerThread() {
+      tracer.markActiveUnskippable("background-worker");
+    },
+    onDlopen(kind) {
+      tracer.markActiveUnskippable(kind);
+    },
+    onEnvRead(prop, strVal) {
+      if (PW_NOISE_ENV_PREFIXES.some((p) => prop.startsWith(p))) return;
+      if (!ioMapper.isDirectRepoCodeCaller()) return;
+      if (isSecretEnvKey(prop)) {
+        const decision = secretProvenance.classifySecretRead(
+          prop,
+          strVal,
+          rawHmacKey,
+          hmacTrackedKeys,
+        );
+        if (decision === "hmac_tracked") tracer.recordEnvKey(prop);
+        else if (decision === "unskippable") tracer.markActiveUnskippable("secret-env");
+      } else {
+        tracer.recordEnvKey(prop);
+      }
+    },
+    onEnvWrite(prop, val) {
+      secretProvenance.recordWrite(prop, val, ioMapper.isDirectTrackedTestOrFixtureWriter());
+    },
+    onEnvDelete(prop) {
+      secretProvenance.recordDelete(prop);
+    },
+    onFullEnvRead() {
+      if (ioMapper.isDirectRepoCodeCaller()) tracer.markActiveUnskippable("full-env");
+    },
+  };
+  installNodeFsHooks(ioSink, ioMapper, cjsRequire, rawFs);
+  installEnvProxy(ioSink, rawEnv);
+
+  // Register synchronous ESM resolve hook (Node 22.15+/24) to capture static + dynamic ESM
+  // imports (including tsconfig aliases and JSON imports) in specs and globalSetup.
+  if (typeof NodeModule.registerHooks === "function") {
+    NodeModule.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const resolved = nextResolve(specifier, context);
+        const childRel = resolved.url ? ioMapper.toRepoRel(resolved.url) : undefined;
+        if (childRel && childRel !== ".") {
+          const parentRel = context.parentURL ? ioMapper.toRepoRel(context.parentURL) : undefined;
+          if (parentRel && parentRel !== "." && parentRel !== childRel) {
+            tracer.recordModuleImportEdge(parentRel, childRel);
+          }
+          if (tracer.hasActiveTestToken()) {
+            tracer.recordRuntimeImport(childRel);
+          }
         }
+        return resolved;
       },
-      onEnvWrite(prop, val) {
-        secretProvenance.recordWrite(prop, val, mapper.isDirectTrackedTestOrFixtureWriter());
-      },
-      onEnvDelete(prop) {
-        secretProvenance.recordDelete(prop);
-      },
-      onFullEnvRead() {
-        if (mapper.isDirectRepoCodeCaller()) tracer.markActiveUnskippable("full-env");
-      },
-    };
-    installNodeFsHooks(ioSink, mapper, cjsRequire, rawFs);
-    installEnvProxy(ioSink, rawEnv);
+    });
   }
 
   NodeModule.syncBuiltinESMExports();
@@ -3263,6 +3376,7 @@ if (
   };
 
   const moduleProto: unknown = NodeModule.Module.prototype;
+  const resolveFilenameFn = Reflect.get(NodeModule.Module, "_resolveFilename");
   if (isObject(moduleProto)) {
     const wrappedExportsCache = new WeakMap<object, Record<string, unknown>>();
     patchProtoMethod(
@@ -3270,6 +3384,32 @@ if (
       "require",
       (origRequire) =>
         function patchedRequire(this: unknown, id: unknown, ...rest: unknown[]) {
+          if (typeof id === "string" && typeof resolveFilenameFn === "function") {
+            try {
+              const resolvedPath: unknown = Reflect.apply(resolveFilenameFn, NodeModule.Module, [
+                id,
+                this,
+              ]);
+              if (typeof resolvedPath === "string") {
+                const childRel = ioMapper.toRepoRel(resolvedPath);
+                if (childRel && childRel !== ".") {
+                  const parentFile =
+                    isRecord(this) && typeof this["filename"] === "string"
+                      ? this["filename"]
+                      : undefined;
+                  const parentRel = parentFile ? ioMapper.toRepoRel(parentFile) : undefined;
+                  if (parentRel && parentRel !== "." && parentRel !== childRel) {
+                    tracer.recordModuleImportEdge(parentRel, childRel);
+                  }
+                  if (tracer.hasActiveTestToken()) {
+                    tracer.recordRuntimeImport(childRel);
+                  }
+                }
+              }
+            } catch {
+              // ignore unresolvable require probes; origRequire reports real errors
+            }
+          }
           const loaded = origRequire.call(this, id, ...rest);
           if (typeof id !== "string" || !isObject(loaded)) return loaded;
           const normId = id.replaceAll("\\", "/");
@@ -3293,6 +3433,10 @@ if (
             const setInfo = Reflect.get(loaded, "setCurrentTestInfo");
             if (typeof getInfo === "function" && typeof setInfo === "function") {
               tracer.setCurrentTestInfoGetter(() => Reflect.apply(getInfo, loaded, []));
+            }
+            const getLoading = Reflect.get(loaded, "currentlyLoadingFileSuite");
+            if (typeof getLoading === "function") {
+              tracer.setLoadingFileSuiteGetter(() => Reflect.apply(getLoading, loaded, []));
             }
             return loaded;
           }

@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  applyTraceCollectionTaints,
   InMemoryTraceCollector,
   NdjsonTraceCollector,
   type TraceCollection,
@@ -682,6 +683,64 @@ describe("cli.ts merge-e2e bridge", () => {
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("applyTraceCollectionTaints shares incomplete and scrubbed taint semantics across CLI and Playwright callers", () => {
+    const mkTest = (id: string, reason?: TestRecord["unskippableReason"]): TestRecord => ({
+      id,
+      file: `tests/${id}.spec.ts`,
+      name: id,
+      durationMs: 10,
+      modules: [],
+      functions: [],
+      assets: [],
+      envKeys: [],
+      dirReads: [],
+      unskippable: reason !== undefined,
+      ...(reason !== undefined ? { unskippableReason: reason } : {}),
+    });
+
+    const tests = [mkTest("t1"), mkTest("t2"), mkTest("t3", "non-chromium")];
+    const collection: TraceCollection = {
+      spans: [
+        {
+          kind: "server_boot",
+          serverId: "srv-1",
+          host: "127.0.0.1",
+          port: 4000,
+          modules: [],
+          functions: [],
+        },
+        {
+          kind: "server_request",
+          serverId: "srv-1",
+          reqId: "r1",
+          testToken: "tok-1",
+          completed: true,
+          modules: [],
+          functions: [],
+        },
+      ],
+      incompleteServerIds: ["srv-1"],
+      unknownIncomplete: false,
+      truncatedFiles: ["4000.ndjson"],
+      corruptLines: 0,
+      scrubbed: true,
+      scrubbedServerIds: [],
+      scrubbedTestTokens: ["tok-2"],
+      scrubbedUnattributed: false,
+      diagnostics: [],
+    };
+    const tokenMap = { "tok-1": "t1", "tok-2": "t2", "tok-3": "t3" };
+    applyTraceCollectionTaints(tests, collection, [], tokenMap);
+
+    assert.equal(tests[0]?.unskippable, true);
+    assert.equal(tests[0]?.unskippableReason, "incomplete-server-trace");
+    assert.equal(tests[1]?.unskippable, true);
+    assert.equal(tests[1]?.unskippableReason, "redacted-secret");
+    // Existing unskippableReason is preserved
+    assert.equal(tests[2]?.unskippable, true);
+    assert.equal(tests[2]?.unskippableReason, "non-chromium");
   });
 });
 

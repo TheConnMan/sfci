@@ -4,16 +4,22 @@ import * as NodePath from "node:path";
 import type {
   BackgroundFrameSpan,
   BrowserContextSpan,
+  ClientRequestRecord,
   DbEventSpan,
   ServerBootSpan,
   ServerRequestSpan,
   SocketEventSpan,
   SpanEdges,
   SuiteSetupSpan,
+  TokenMap,
   TraceSpan,
 } from "../../domain/e2e-merge.ts";
 import { isSecretEnvKey } from "../../domain/selector.ts";
-import { UNSKIPPABLE_REASONS, type UnskippableReason } from "../../domain/types.ts";
+import {
+  type TestRecord,
+  UNSKIPPABLE_REASONS,
+  type UnskippableReason,
+} from "../../domain/types.ts";
 
 /**
  * Result of loading every PID-scoped NDJSON trace file in a collector directory.
@@ -742,5 +748,131 @@ export class InMemoryTraceCollector implements TraceCollectorPort {
     col.incompleteServerIds.push(...this.incompleteServerIds);
     col.unknownIncomplete = this.unknownIncomplete;
     return finalizeCollection(col);
+  }
+}
+
+const COLLECTOR_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
+
+function collectorEndpointKey(host: string, port: number): string {
+  const lower = host.trim().toLowerCase();
+  const normalized = COLLECTOR_LOOPBACK_HOSTS.has(lower) ? "loopback" : lower;
+  return `${normalized}:${port}`;
+}
+
+function resolveCollectorTokenTestId(tokenMap: TokenMap, token: string): string | undefined {
+  const entry = tokenMap[token];
+  if (entry === undefined) return undefined;
+  return typeof entry === "string" ? entry : entry.testId;
+}
+
+export function buildServerTestContacts(
+  spans: readonly TraceSpan[],
+  clientRequests: readonly ClientRequestRecord[],
+  tokenMap: TokenMap,
+): Map<string, Set<string>> {
+  const contacts = new Map<string, Set<string>>();
+  const endpointToServer = new Map<string, string>();
+  const link = (serverId: string, testId: string): void => {
+    let set = contacts.get(serverId);
+    if (!set) {
+      set = new Set();
+      contacts.set(serverId, set);
+    }
+    set.add(testId);
+  };
+  const registerEndpoint = (serverId: string, host: string, port: number): void => {
+    const key = collectorEndpointKey(host, port);
+    if (!endpointToServer.has(key)) endpointToServer.set(key, serverId);
+  };
+
+  for (const span of spans) {
+    if (span.kind === "server_boot") {
+      if (span.host !== undefined && span.port !== undefined) {
+        registerEndpoint(span.serverId, span.host, span.port);
+      }
+      for (const ep of span.endpoints ?? []) registerEndpoint(span.serverId, ep.host, ep.port);
+    } else if (span.kind === "server_request") {
+      if (span.host !== undefined && span.port !== undefined) {
+        registerEndpoint(span.serverId, span.host, span.port);
+      }
+      if (span.testToken !== undefined) {
+        const testId = resolveCollectorTokenTestId(tokenMap, span.testToken);
+        if (testId !== undefined) link(span.serverId, testId);
+      }
+    } else if (span.kind === "db_event" || span.kind === "socket_event") {
+      if (span.serverId !== undefined && span.testToken !== undefined) {
+        const testId = resolveCollectorTokenTestId(tokenMap, span.testToken);
+        if (testId !== undefined) link(span.serverId, testId);
+      }
+    }
+  }
+
+  for (const cr of clientRequests) {
+    const testId = resolveCollectorTokenTestId(tokenMap, cr.testToken);
+    if (testId === undefined) continue;
+    const serverId = cr.serverId ?? endpointToServer.get(collectorEndpointKey(cr.host, cr.port));
+    if (serverId !== undefined) link(serverId, testId);
+  }
+  return contacts;
+}
+
+function applyTestTaint(
+  tests: TestRecord[],
+  testIds: ReadonlySet<string> | undefined,
+  reason: UnskippableReason,
+): void {
+  for (const test of tests) {
+    if (testIds !== undefined && !testIds.has(test.id)) continue;
+    if (!test.unskippable) {
+      test.unskippable = true;
+      test.unskippableReason = reason;
+    } else if (test.unskippableReason === undefined) {
+      test.unskippableReason = reason;
+    }
+  }
+}
+
+/**
+ * Single canonical collector-level taint propagator shared by `cli.ts merge-e2e`
+ * and `playwright-runner.ts`. Must run BEFORE `mergeDistributedTraces` so
+ * incomplete-trace and secret-redaction taints propagate across DB and browser
+ * context causal edges.
+ */
+export function applyTraceCollectionTaints(
+  tests: TestRecord[],
+  collection: TraceCollection,
+  clientRequests: readonly ClientRequestRecord[],
+  tokenMap: TokenMap,
+): void {
+  const contacts = buildServerTestContacts(collection.spans, clientRequests, tokenMap);
+  if (collection.unknownIncomplete) {
+    applyTestTaint(tests, undefined, "incomplete-server-trace");
+  }
+  for (const serverId of collection.incompleteServerIds) {
+    const contacted = contacts.get(serverId);
+    applyTestTaint(
+      tests,
+      contacted !== undefined && contacted.size > 0 ? contacted : undefined,
+      "incomplete-server-trace",
+    );
+  }
+  const scrubbedTestIds = new Set<string>();
+  let scrubbedOrphaned = collection.scrubbedUnattributed;
+  for (const token of collection.scrubbedTestTokens) {
+    const testId = resolveCollectorTokenTestId(tokenMap, token);
+    if (testId !== undefined) scrubbedTestIds.add(testId);
+    else scrubbedOrphaned = true;
+  }
+  if (scrubbedTestIds.size > 0) applyTestTaint(tests, scrubbedTestIds, "redacted-secret");
+  for (const serverId of collection.scrubbedServerIds) {
+    const contacted = contacts.get(serverId);
+    if (contacted !== undefined && contacted.size > 0) {
+      applyTestTaint(tests, contacted, "redacted-secret");
+    } else {
+      scrubbedOrphaned = true;
+    }
+  }
+  if (scrubbedOrphaned) {
+    applyTestTaint(tests, undefined, "redacted-secret");
   }
 }

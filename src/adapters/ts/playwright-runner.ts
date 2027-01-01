@@ -40,7 +40,7 @@ import {
   UNMAPPED_SYMBOL,
   VlqSourceMapResolver,
 } from "../e2e/sourcemap-resolver.ts";
-import { NdjsonTraceCollector } from "../e2e/trace-collector.ts";
+import { applyTraceCollectionTaints, NdjsonTraceCollector } from "../e2e/trace-collector.ts";
 import {
   collectGlobalFileHashes,
   computePlaywrightConfigFingerprint,
@@ -135,6 +135,8 @@ export interface ParsedPlaywrightReport {
   tests: DiscoveredTest[];
   executedIds: Set<string>;
   skippedIds: Set<string>;
+  reportedFiles: string[];
+  executedFiles: string[];
   executedCount: number;
   passedCount: number;
   failedCount: number;
@@ -151,6 +153,8 @@ export interface PlaywrightRunResult {
   failedCount: number;
   skippedCount: number;
   totalCount: number;
+  reportedFiles: string[];
+  executedFiles: string[];
   failures: PlaywrightFailedTest[];
 }
 
@@ -399,11 +403,19 @@ export function parsePlaywrightJsonReport(
     }
   }
 
+  const executedFiles = new Set<string>();
+  const reportedFiles = new Set<string>();
+  for (const t of tests) {
+    reportedFiles.add(t.file);
+    if (executedIds.has(t.id)) executedFiles.add(t.file);
+  }
   tests.sort((a, b) => a.id.localeCompare(b.id));
   return {
     tests,
     executedIds,
     skippedIds,
+    reportedFiles: [...reportedFiles].sort(),
+    executedFiles: [...executedFiles].sort(),
     executedCount: passedCount + failedCount,
     passedCount,
     failedCount,
@@ -605,6 +617,63 @@ function resolveDiskCandidateForUrl(
   return undefined;
 }
 
+const VITE_PRELOAD_POLYFILL_FILE_RE = /^modulepreload-polyfill(?:-[A-Za-z0-9_-]+)?\.js$/i;
+
+function isViteModulePreloadPolyfill(
+  url: string,
+  bundleCode: string,
+  sourceMapText: string | undefined,
+  adjacentMapPath: string | undefined,
+): boolean {
+  if (bundleCode.length > 16_384) return false;
+  if (!bundleCode.includes("modulepreload")) return false;
+  if (!bundleCode.includes("relList") && !bundleCode.includes("vite:preloadError")) return false;
+
+  let mapRaw = sourceMapText;
+  if (mapRaw === undefined && adjacentMapPath && NodeFS.existsSync(adjacentMapPath)) {
+    try {
+      mapRaw = NodeFS.readFileSync(adjacentMapPath, "utf-8");
+    } catch {
+      return false;
+    }
+  }
+  if (mapRaw === undefined) {
+    const inlineUrl = extractSourceMappingUrl(bundleCode);
+    if (inlineUrl?.startsWith("data:")) {
+      const comma = inlineUrl.indexOf(",");
+      if (comma !== -1) {
+        try {
+          const header = inlineUrl.slice(0, comma);
+          const data = inlineUrl.slice(comma + 1);
+          mapRaw = header.includes(";base64")
+            ? Buffer.from(data, "base64").toString("utf-8")
+            : decodeURIComponent(data);
+        } catch {
+          return false;
+        }
+      }
+    }
+  }
+  if (!mapRaw) return false;
+  let parsedMap: unknown;
+  try {
+    parsedMap = JSON.parse(mapRaw);
+  } catch {
+    return false;
+  }
+  if (!isRecord(parsedMap)) return false;
+  const sources = parsedMap["sources"];
+  if (!Array.isArray(sources) || sources.length !== 0) return false;
+
+  const mapFile =
+    typeof parsedMap["file"] === "string" ? NodePath.posix.basename(parsedMap["file"]) : "";
+  const urlBase = (() => {
+    const p = parseNetworkUrl(url);
+    return p ? NodePath.posix.basename(p.pathname) : NodePath.posix.basename(url);
+  })();
+  return VITE_PRELOAD_POLYFILL_FILE_RE.test(urlBase) || VITE_PRELOAD_POLYFILL_FILE_RE.test(mapFile);
+}
+
 export interface BrowserScriptResolutionResult {
   modules: string[];
   functions: string[];
@@ -726,6 +795,9 @@ export function resolveBrowserScriptCoverage(options: {
 
     // 2. Bundled / transformed JS (or anything with a source map, esbuild metafile, or Vite moduleGraph):
     //    always resolve through SourceMapResolverPort and fail open on missingSourcemap.
+    if (isViteModulePreloadPolyfill(url, bundleCode, captured?.sourceMapText, adjacentMapPath)) {
+      continue;
+    }
     const servedUrlPath = parsedNet ? parsedNet.pathname : undefined;
     const derivedMapPath =
       adjacentMapPath ??
@@ -761,10 +833,19 @@ export function resolveBrowserScriptCoverage(options: {
       executedRanges,
     });
 
-    for (const m of res.modules) modules.add(m);
+    let missingOnDisk = false;
+    for (const m of res.modules) {
+      const mAbs = NodePath.join(absGit, m);
+      if (NodeFS.existsSync(mAbs) && NodeFS.statSync(mAbs).isFile()) {
+        modules.add(m);
+      } else {
+        missingOnDisk = true;
+        diagnostics.push(`${url}: resolved source map module ${m} does not exist on disk`);
+      }
+    }
     for (const f of res.functions) functions.add(f);
     for (const d of res.diagnostics) diagnostics.push(`${url}: ${d}`);
-    if (res.missingSourcemap) {
+    if (res.missingSourcemap || missingOnDisk) {
       missingSourcemap = true;
       missingSourcemapUrls.add(url);
     }
@@ -778,89 +859,6 @@ export function resolveBrowserScriptCoverage(options: {
     missingSourcemapUrls: [...missingSourcemapUrls].sort(),
     diagnostics,
   };
-}
-
-// ---------------------------------------------------------------------------
-// Collector Taint Helpers (Parity with src/cli.ts merge-e2e)
-// ---------------------------------------------------------------------------
-
-function endpointKey(host: string, port: number): string {
-  const lower = host.trim().toLowerCase();
-  const normalized = isLoopbackHost(lower) ? "loopback" : lower;
-  return `${normalized}:${port}`;
-}
-
-function resolveTokenTestId(tokenMap: TokenMap, token: string): string | undefined {
-  const entry = tokenMap[token];
-  if (entry === undefined) return undefined;
-  return typeof entry === "string" ? entry : entry.testId;
-}
-
-function buildServerTestContacts(
-  spans: readonly TraceSpan[],
-  clientRequests: readonly ClientRequestRecord[],
-  tokenMap: TokenMap,
-): Map<string, Set<string>> {
-  const contacts = new Map<string, Set<string>>();
-  const endpointToServer = new Map<string, string>();
-  const link = (serverId: string, testId: string): void => {
-    let set = contacts.get(serverId);
-    if (!set) {
-      set = new Set();
-      contacts.set(serverId, set);
-    }
-    set.add(testId);
-  };
-  const registerEndpoint = (serverId: string, host: string, port: number): void => {
-    const key = endpointKey(host, port);
-    if (!endpointToServer.has(key)) endpointToServer.set(key, serverId);
-  };
-
-  for (const span of spans) {
-    if (span.kind === "server_boot") {
-      if (span.host !== undefined && span.port !== undefined) {
-        registerEndpoint(span.serverId, span.host, span.port);
-      }
-      for (const ep of span.endpoints ?? []) registerEndpoint(span.serverId, ep.host, ep.port);
-    } else if (span.kind === "server_request") {
-      if (span.host !== undefined && span.port !== undefined) {
-        registerEndpoint(span.serverId, span.host, span.port);
-      }
-      if (span.testToken !== undefined) {
-        const testId = resolveTokenTestId(tokenMap, span.testToken);
-        if (testId !== undefined) link(span.serverId, testId);
-      }
-    } else if (span.kind === "db_event" || span.kind === "socket_event") {
-      if (span.serverId !== undefined && span.testToken !== undefined) {
-        const testId = resolveTokenTestId(tokenMap, span.testToken);
-        if (testId !== undefined) link(span.serverId, testId);
-      }
-    }
-  }
-
-  for (const cr of clientRequests) {
-    const testId = resolveTokenTestId(tokenMap, cr.testToken);
-    if (testId === undefined) continue;
-    const serverId = cr.serverId ?? endpointToServer.get(endpointKey(cr.host, cr.port));
-    if (serverId !== undefined) link(serverId, testId);
-  }
-  return contacts;
-}
-
-function applyTaint(
-  tests: TestRecord[],
-  testIds: ReadonlySet<string> | undefined,
-  reason: UnskippableReason,
-): void {
-  for (const test of tests) {
-    if (testIds !== undefined && !testIds.has(test.id)) continue;
-    if (!test.unskippable) {
-      test.unskippable = true;
-      test.unskippableReason = reason;
-    } else if (test.unskippableReason === undefined) {
-      test.unskippableReason = reason;
-    }
-  }
 }
 
 function findOptionalMetafileText(absScope: string, absGit: string): string | undefined {
@@ -998,9 +996,11 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
       const strArr = (v: unknown): string[] =>
         Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
       const reason = parseUnskippableReason(bRaw["unskippableReason"]);
+      const nodeMods = strArr(bRaw["nodeModules"]);
       buckets[tok] = {
         scripts,
         scriptSourcemaps,
+        ...(nodeMods.length > 0 ? { nodeModules: nodeMods } : {}),
         assets: strArr(bRaw["assets"]),
         dirReads: strArr(bRaw["dirReads"]),
         envKeys: strArr(bRaw["envKeys"]),
@@ -1066,6 +1066,15 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
     }
   }
 
+  const moduleImportGraph: Record<string, string[]> = {};
+  if (isRecord(raw["moduleImportGraph"])) {
+    for (const [k, v] of Object.entries(raw["moduleImportGraph"])) {
+      if (Array.isArray(v)) {
+        moduleImportGraph[k] = v.filter((x): x is string => typeof x === "string");
+      }
+    }
+  }
+
   return {
     pid,
     role,
@@ -1075,6 +1084,7 @@ function parseShardFile(raw: unknown): PlaywrightWorkerShard | undefined {
     buckets,
     clientRequests,
     scriptSources,
+    ...(Object.keys(moduleImportGraph).length > 0 ? { moduleImportGraph } : {}),
     ...(Object.keys(projectDependencies).length > 0 ? { projectDependencies } : {}),
     ...(Object.keys(projectStorageStates).length > 0 ? { projectStorageStates } : {}),
     ...(typeof raw["globalSetup"] === "string" ? { globalSetup: raw["globalSetup"] } : {}),
@@ -1316,6 +1326,7 @@ export async function recordPlaywrightGraph(
 
     const allTestIds = [...initialTestsById.keys()].sort();
     const testsByFileProject = new Map<string, string[]>();
+    const testsByFile = new Map<string, string[]>();
     for (const tid of allTestIds) {
       const rec = initialTestsById.get(tid);
       if (!rec) continue;
@@ -1324,7 +1335,39 @@ export async function recordPlaywrightGraph(
       const list = testsByFileProject.get(key) ?? [];
       list.push(tid);
       testsByFileProject.set(key, list);
+      const fList = testsByFile.get(rec.file) ?? [];
+      fList.push(tid);
+      testsByFile.set(rec.file, fList);
     }
+
+    // Merge runtime module import graphs collected across main + worker shards
+    const mergedImportGraph = new Map<string, Set<string>>();
+    for (const shard of shards) {
+      for (const [parent, children] of Object.entries(shard.moduleImportGraph ?? {})) {
+        let set = mergedImportGraph.get(parent);
+        if (!set) {
+          set = new Set();
+          mergedImportGraph.set(parent, set);
+        }
+        for (const child of children) set.add(child);
+      }
+    }
+    const walkRuntimeImports = (startRel: string): Set<string> => {
+      const visited = new Set<string>();
+      const queue = [startRel];
+      while (queue.length > 0) {
+        const cur = queue.pop();
+        if (!cur || visited.has(cur)) continue;
+        visited.add(cur);
+        const children = mergedImportGraph.get(cur);
+        if (!children) continue;
+        for (const child of children) {
+          if (!visited.has(child)) queue.push(child);
+        }
+      }
+      visited.delete(startRel);
+      return visited;
+    };
 
     for (const shard of shards) {
       for (const [token, bucket] of Object.entries(shard.buckets)) {
@@ -1341,8 +1384,14 @@ export async function recordPlaywrightGraph(
         });
         for (const u of resolved.missingSourcemapUrls) missingSourcemapUrls.add(u);
 
-        const mods = [...new Set(resolved.modules)].sort();
-        const funcs = [...new Set(resolved.functions)].sort();
+        const bucketNodeMods = bucket.nodeModules ?? [];
+        const mods = [...new Set([...resolved.modules, ...bucketNodeMods])].sort();
+        const funcs = [
+          ...new Set([
+            ...resolved.functions,
+            ...bucketNodeMods.map((m) => `${m}::${UNMAPPED_SYMBOL}`),
+          ]),
+        ].sort();
         const assets = [...new Set([...bucket.assets, ...resolved.assets])].sort();
         const dirReads = [...new Set(bucket.dirReads)].sort();
         const envKeys = [...new Set(bucket.envKeys)].sort();
@@ -1372,7 +1421,12 @@ export async function recordPlaywrightGraph(
             dependentTestIds = workerTestIds.get(wId) ?? [];
           } else if (suffix.startsWith("file:")) {
             const fpKey = suffix.slice("file:".length);
-            dependentTestIds = testsByFileProject.get(fpKey) ?? [];
+            if (fpKey.endsWith(":*")) {
+              const fileOnly = fpKey.slice(0, -2);
+              dependentTestIds = testsByFile.get(fileOnly) ?? [];
+            } else {
+              dependentTestIds = testsByFileProject.get(fpKey) ?? [];
+            }
           }
           const hasAnyContent =
             mods.length > 0 ||
@@ -1441,42 +1495,39 @@ export async function recordPlaywrightGraph(
       });
     }
 
+    // Attach runtime spec-level module import closures (captured across main + worker
+    // CJS require and ESM resolve hooks, including tsconfig path aliases) to each spec's tests.
+    for (const [specFile, specTestIds] of testsByFile.entries()) {
+      const runtimeDeps = walkRuntimeImports(specFile);
+      if (runtimeDeps.size === 0) continue;
+      const specMods: string[] = [];
+      const specFuncs: string[] = [];
+      const specAssets: string[] = [];
+      for (const dep of [...runtimeDeps].sort()) {
+        if (/\.[cm]?[jt]sx?$/i.test(dep)) {
+          specMods.push(dep);
+          specFuncs.push(`${dep}::${UNMAPPED_SYMBOL}`);
+        } else {
+          specAssets.push(dep);
+        }
+      }
+      if (specMods.length > 0 || specAssets.length > 0) {
+        browserSpans.push({
+          kind: "suite_setup",
+          setupId: `__suite_setup__:spec-imports:${specFile}`,
+          dependentTestIds: specTestIds,
+          ...(specMods.length > 0 ? { modules: specMods, functions: specFuncs } : {}),
+          ...(specAssets.length > 0 ? { assets: specAssets } : {}),
+        });
+      }
+    }
+
     const initialTests = [...initialTestsById.values()].sort((a, b) => a.id.localeCompare(b.id));
     const allSpans: TraceSpan[] = [...collection.spans, ...browserSpans];
 
-    // Apply collector-level incomplete/scrubbed taints before merging so they propagate
-    // through DB and browser-context causal closure.
-    const contacts = buildServerTestContacts(collection.spans, allClientRequests, tokenMap);
-    if (collection.unknownIncomplete) {
-      applyTaint(initialTests, undefined, "incomplete-server-trace");
-    }
-    for (const serverId of collection.incompleteServerIds) {
-      const contacted = contacts.get(serverId);
-      applyTaint(
-        initialTests,
-        contacted !== undefined && contacted.size > 0 ? contacted : undefined,
-        "incomplete-server-trace",
-      );
-    }
-    const scrubbedTestIds = new Set<string>();
-    let scrubbedOrphaned = collection.scrubbedUnattributed;
-    for (const tok of collection.scrubbedTestTokens) {
-      const tid = resolveTokenTestId(tokenMap, tok);
-      if (tid !== undefined) scrubbedTestIds.add(tid);
-      else scrubbedOrphaned = true;
-    }
-    if (scrubbedTestIds.size > 0) applyTaint(initialTests, scrubbedTestIds, "redacted-secret");
-    for (const serverId of collection.scrubbedServerIds) {
-      const contacted = contacts.get(serverId);
-      if (contacted !== undefined && contacted.size > 0) {
-        applyTaint(initialTests, contacted, "redacted-secret");
-      } else {
-        scrubbedOrphaned = true;
-      }
-    }
-    if (scrubbedOrphaned) {
-      applyTaint(initialTests, undefined, "redacted-secret");
-    }
+    // Apply canonical collector-level incomplete/scrubbed taints before merging so they
+    // propagate through DB and browser-context causal closure.
+    applyTraceCollectionTaints(initialTests, collection, allClientRequests, tokenMap);
 
     // Pass 1: merge distributed server + browser + DB + context + globalSetup spans
     let mergedTests = mergeDistributedTraces(initialTests, allSpans, allClientRequests, tokenMap);
@@ -1576,17 +1627,30 @@ export async function recordPlaywrightGraph(
     for (const t of mergedTests) {
       const cleanMods: string[] = [];
       const extraAssets = new Set(t.assets);
+      let droppedUnresolvableModule = false;
       for (const m of t.modules) {
         if (Object.hasOwn(fileHashes, m)) cleanMods.push(m);
         else if (movedToAssets.has(m)) extraAssets.add(m);
+        else droppedUnresolvableModule = true;
       }
       t.modules = cleanMods;
       t.assets = [...extraAssets].sort();
-      t.functions = t.functions.filter((fnKey) => {
+      const cleanFuncs: string[] = [];
+      for (const fnKey of t.functions) {
         const sep = fnKey.indexOf("::");
         const fileRel = sep === -1 ? fnKey : fnKey.slice(0, sep);
-        return Object.hasOwn(fileHashes, fileRel);
-      });
+        if (Object.hasOwn(fileHashes, fileRel)) cleanFuncs.push(fnKey);
+        else if (!movedToAssets.has(fileRel)) droppedUnresolvableModule = true;
+      }
+      t.functions = cleanFuncs;
+      // Soundness rule #1: never silently drop a non-existent source-map/runtime module
+      // while leaving the test skippable.
+      if (droppedUnresolvableModule) {
+        t.unskippable = true;
+        if (t.unskippableReason === undefined) {
+          t.unskippableReason = "missing-sourcemap";
+        }
+      }
     }
 
     const assetHashes: Record<string, string> = {};
@@ -1628,7 +1692,11 @@ export async function recordPlaywrightGraph(
       closureSeeds.push(globalSetupRel);
     }
     for (const seedRel of closureSeeds) {
-      for (const depRel of computeStaticImportClosure(gitRoot, seedRel)) {
+      const deps = new Set([
+        ...computeStaticImportClosure(gitRoot, seedRel),
+        ...walkRuntimeImports(seedRel),
+      ]);
+      for (const depRel of deps) {
         globalHashes[depRel] = hashRawFile(NodePath.join(gitRoot, depRel));
       }
     }
@@ -1663,8 +1731,19 @@ export async function recordPlaywrightGraph(
 }
 
 /**
+ * Escape and anchor a repo/scope-relative POSIX file path so Playwright's regex
+ * positional file filter matches bracketed/parenthesised filenames (e.g.
+ * `tests/ids/[slug].spec.ts`, `tests/(group)/a.spec.ts`) literally.
+ */
+export function escapePlaywrightFileArg(scopeRelPosix: string): string {
+  const escaped = scopeRelPosix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return `(?:^|[\\\\/])${escaped}$`;
+}
+
+/**
  * Execute whole selected Playwright test files (never `-g` regexes) and parse
- * Playwright's JSON reporter output to enforce the `executedCount > 0` invariant.
+ * Playwright's JSON reporter output to enforce the `executedCount > 0` and
+ * selected-file coverage invariants.
  */
 export function runPlaywrightFiles(
   scopeRoot: string,
@@ -1701,10 +1780,14 @@ export function runPlaywrightFiles(
           }
         }
       }
-      const scopeFiles = files.map((f) =>
-        NodePath.relative(absScope, NodePath.join(absGit, f)).replaceAll("\\", "/"),
-      );
-      args.push(...scopeFiles);
+      const scopeFilePatterns = files.map((f) => {
+        const scopeRel = NodePath.relative(absScope, NodePath.join(absGit, f)).replaceAll(
+          "\\",
+          "/",
+        );
+        return escapePlaywrightFileArg(scopeRel);
+      });
+      args.push(...scopeFilePatterns);
     } else {
       args.push(...cleanedExtra);
     }
@@ -1737,6 +1820,8 @@ export function runPlaywrightFiles(
           failedCount: parsed.failedCount,
           skippedCount: parsed.skippedCount,
           totalCount: parsed.totalCount,
+          reportedFiles: parsed.reportedFiles,
+          executedFiles: parsed.executedFiles,
           failures: parsed.failures,
         };
       } catch {
@@ -1751,6 +1836,8 @@ export function runPlaywrightFiles(
       failedCount: 0,
       skippedCount: 0,
       totalCount: 0,
+      reportedFiles: [],
+      executedFiles: [],
       failures: [],
     };
   } finally {

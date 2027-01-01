@@ -2055,12 +2055,18 @@ async function main(): Promise<void> {
         playwrightConfig,
         extraPlaywrightArgs,
       );
-      if (res.exitCode === 0 && res.executedCount === 0) {
+      const reportedFileSet = new Set(res.reportedFiles);
+      const missingSelectedFiles = selectedFiles.filter((f) => !reportedFileSet.has(f));
+      if (res.exitCode === 0 && (res.executedCount === 0 || missingSelectedFiles.length > 0)) {
+        const reasonDetail =
+          missingSelectedFiles.length > 0
+            ? `selected file(s) missing from Playwright JSON report: ${missingSelectedFiles.join(", ")}`
+            : "0 tests executed";
         process.stderr.write(
-          "sfci: executed-count invariant violated (Playwright executed 0 tests for selected files); failing open to full suite.\n",
+          `sfci: executed-count invariant violated (${reasonDetail}); failing open to full suite.\n`,
         );
         effectiveRunAll = true;
-        effectiveReason = "executed-count invariant violated (0 tests executed)";
+        effectiveReason = `executed-count invariant violated (${reasonDetail})`;
         const fallback = runPlaywrightFiles(
           scopeRoot,
           gitRoot,

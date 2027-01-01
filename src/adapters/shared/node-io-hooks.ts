@@ -390,11 +390,15 @@ export function createRepoPathMapper(options: RepoPathMapperOptions): RepoPathMa
       line.includes("node-io-hooks.ts") ||
       line.includes("node-server-preload.ts") ||
       line.includes("node-test-preload.ts") ||
+      line.includes("playwright-preload.ts") ||
       line.includes("node-db-hooks.ts") ||
       line.includes("node-ast-mutators.ts") ||
       line.includes("sql-parser.ts")
     ) {
       return true;
+    }
+    for (const ignored of ignoredFileSet) {
+      if (line.includes(ignored)) return true;
     }
     if (extra) {
       for (const frag of extra) {

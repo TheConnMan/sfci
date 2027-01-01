@@ -2,7 +2,10 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { type ExecutedRange, VlqSourceMapResolver } from "./adapters/e2e/sourcemap-resolver.ts";
-import { NdjsonTraceCollector } from "./adapters/e2e/trace-collector.ts";
+import {
+  applyTraceCollectionTaints,
+  NdjsonTraceCollector,
+} from "./adapters/e2e/trace-collector.ts";
 import { PythonAstHasher } from "./adapters/python/py-hasher-port.ts";
 import { discoverRustTests, recordRustGraph } from "./adapters/rust/cargo-runner.ts";
 import {
@@ -19,7 +22,6 @@ import {
   mergeDistributedTraces,
   type TestTokenMeta,
   type TokenMap,
-  type TraceSpan,
 } from "./domain/e2e-merge.ts";
 import { selectAffectedTests } from "./domain/selector.ts";
 import {
@@ -347,87 +349,6 @@ async function cmdHash(args: string[]): Promise<number> {
   return 0;
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
-
-function endpointKey(host: string, port: number): string {
-  const lower = host.trim().toLowerCase();
-  const normalized = LOOPBACK_HOSTS.has(lower) ? "loopback" : lower;
-  return `${normalized}:${port}`;
-}
-
-function resolveTokenTestId(tokenMap: TokenMap, token: string): string | undefined {
-  const entry = tokenMap[token];
-  if (entry === undefined) return undefined;
-  return typeof entry === "string" ? entry : entry.testId;
-}
-
-function buildServerTestContacts(
-  spans: readonly TraceSpan[],
-  clientRequests: readonly ClientRequestRecord[],
-  tokenMap: TokenMap,
-): Map<string, Set<string>> {
-  const contacts = new Map<string, Set<string>>();
-  const endpointToServer = new Map<string, string>();
-  const link = (serverId: string, testId: string): void => {
-    let set = contacts.get(serverId);
-    if (!set) {
-      set = new Set();
-      contacts.set(serverId, set);
-    }
-    set.add(testId);
-  };
-  const registerEndpoint = (serverId: string, host: string, port: number): void => {
-    const key = endpointKey(host, port);
-    if (!endpointToServer.has(key)) endpointToServer.set(key, serverId);
-  };
-
-  for (const span of spans) {
-    if (span.kind === "server_boot") {
-      if (span.host !== undefined && span.port !== undefined) {
-        registerEndpoint(span.serverId, span.host, span.port);
-      }
-      for (const ep of span.endpoints ?? []) registerEndpoint(span.serverId, ep.host, ep.port);
-    } else if (span.kind === "server_request") {
-      if (span.host !== undefined && span.port !== undefined) {
-        registerEndpoint(span.serverId, span.host, span.port);
-      }
-      if (span.testToken !== undefined) {
-        const testId = resolveTokenTestId(tokenMap, span.testToken);
-        if (testId !== undefined) link(span.serverId, testId);
-      }
-    } else if (span.kind === "db_event" || span.kind === "socket_event") {
-      if (span.serverId !== undefined && span.testToken !== undefined) {
-        const testId = resolveTokenTestId(tokenMap, span.testToken);
-        if (testId !== undefined) link(span.serverId, testId);
-      }
-    }
-  }
-
-  for (const cr of clientRequests) {
-    const testId = resolveTokenTestId(tokenMap, cr.testToken);
-    if (testId === undefined) continue;
-    const serverId = cr.serverId ?? endpointToServer.get(endpointKey(cr.host, cr.port));
-    if (serverId !== undefined) link(serverId, testId);
-  }
-  return contacts;
-}
-
-function applyTaint(
-  tests: TestRecord[],
-  testIds: ReadonlySet<string> | undefined,
-  reason: UnskippableReason,
-): void {
-  for (const test of tests) {
-    if (testIds !== undefined && !testIds.has(test.id)) continue;
-    if (!test.unskippable) {
-      test.unskippable = true;
-      test.unskippableReason = reason;
-    } else if (test.unskippableReason === undefined) {
-      test.unskippableReason = reason;
-    }
-  }
-}
-
 function readJsonFile(pathValue: string): unknown {
   return JSON.parse(NodeFS.readFileSync(NodePath.resolve(pathValue), "utf-8"));
 }
@@ -476,42 +397,7 @@ async function cmdMergeE2e(args: string[]): Promise<number> {
   }
 
   const collection = new NdjsonTraceCollector().load(spansDirAbs);
-  const contacts = buildServerTestContacts(collection.spans, clientRequests, tokenMap);
-
-  // Taint the input records BEFORE merging so incomplete-trace and redaction
-  // propagate through DB and browser-context causal edges in the merger.
-  if (collection.unknownIncomplete) {
-    applyTaint(tests, undefined, "incomplete-server-trace");
-  }
-  for (const serverId of collection.incompleteServerIds) {
-    const contacted = contacts.get(serverId);
-    applyTaint(
-      tests,
-      contacted !== undefined && contacted.size > 0 ? contacted : undefined,
-      "incomplete-server-trace",
-    );
-  }
-  const scrubbedTestIds = new Set<string>();
-  let scrubbedOrphaned = collection.scrubbedUnattributed;
-  for (const token of collection.scrubbedTestTokens) {
-    const testId = resolveTokenTestId(tokenMap, token);
-    if (testId !== undefined) scrubbedTestIds.add(testId);
-    else scrubbedOrphaned = true;
-  }
-  if (scrubbedTestIds.size > 0) applyTaint(tests, scrubbedTestIds, "redacted-secret");
-  for (const serverId of collection.scrubbedServerIds) {
-    const contacted = contacts.get(serverId);
-    if (contacted !== undefined && contacted.size > 0) {
-      applyTaint(tests, contacted, "redacted-secret");
-    } else {
-      scrubbedOrphaned = true;
-    }
-  }
-  // Mirror the incomplete-trace fallback: a scrubbed payload whose server or
-  // token cannot be attributed to any test taints every test fail-open.
-  if (scrubbedOrphaned) {
-    applyTaint(tests, undefined, "redacted-secret");
-  }
+  applyTraceCollectionTaints(tests, collection, clientRequests, tokenMap);
 
   const merged = mergeDistributedTraces(tests, collection.spans, clientRequests, tokenMap);
 

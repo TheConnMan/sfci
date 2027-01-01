@@ -1501,6 +1501,117 @@ function runStandaloneTsCouncil4Cases(): number {
     }
   }
 
+  // TS50: Vitest MASKED recordStat on .mjs file (statSync size regression while importer masks fallback)
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts50-"));
+    try {
+      const szSrc = "export const pluginTag = 'v1';\n";
+      const szBytes = Buffer.byteLength(szSrc, "utf-8");
+      NodeFS.mkdirSync(NodePath.join(dir, "plugins"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dir, "plugins/sz.mjs"), szSrc);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "stat_size.test.ts"),
+        `import { statSync } from "node:fs";\nimport * as p from "node:path";\nimport { expect, test } from "vitest";\ntest("statSync size", () => { expect(statSync(p.resolve(import.meta.dirname, "plugins/sz.mjs")).size).toBe(${szBytes}); });\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "importer.test.ts"),
+        `import { expect, test } from "vitest";\nimport { pluginTag } from "./plugins/sz.mjs";\ntest("imports sz", () => { expect(pluginTag).toBe("v1"); });\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "unrelated.test.ts"),
+        `import { expect, test } from "vitest";\ntest("unrelated", () => { expect(1 + 1).toBe(2); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record");
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      const raw = JSON.parse(NodeFS.readFileSync(graphPath, "utf-8")) as {
+        stringTable: string[];
+        tests: Array<{ id: string; assets: number[]; modules: number[] }>;
+      };
+      const szIdx = raw.stringTable.indexOf("plugins/sz.mjs");
+      const tStat = raw.tests.find((t) => t.id.includes("stat_size.test.ts"));
+      const tImp = raw.tests.find((t) => t.id.includes("importer.test.ts"));
+      const statHasAsset = szIdx >= 0 && (tStat?.assets.includes(szIdx) ?? false);
+      const impNoAsset = szIdx < 0 || !(tImp?.assets.includes(szIdx) ?? false);
+
+      NodeFS.writeFileSync(NodePath.join(dir, "plugins/sz.mjs"), `${szSrc}// size changed\n`);
+      const gt = runVitestGroundTruth(dir);
+      const sel = runActionEntry(dir, "select");
+      const skippedUnrelated = ![...sel.executedIds].some((id) => id.includes("unrelated.test.ts"));
+      report(
+        rec.exitCode === 0 &&
+          statHasAsset &&
+          impNoAsset &&
+          gt.failedIds.size > 0 &&
+          sel.exitCode !== 0 &&
+          sel.outputs["run-all"] === "false" &&
+          [...gt.failedIds].every((id) => sel.failedIds.has(id)) &&
+          skippedUnrelated,
+        "TS50. Vitest MASKED recordStat on .mjs file (statSync size regression)",
+        `statHasAsset=${statHasAsset} impNoAsset=${impNoAsset} skippedUnrelated=${skippedUnrelated} gt=${JSON.stringify([...gt.failedIds])} sel=${JSON.stringify([...sel.failedIds])} out=${JSON.stringify(sel.outputs)}\n${sel.logs}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS51: node-test MASKED recordStat on .mjs file (statSync size regression while importer masks fallback)
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts51-"));
+    try {
+      const szSrc = "export const pluginTag = 'v1';\n";
+      const szBytes = Buffer.byteLength(szSrc, "utf-8");
+      NodeFS.mkdirSync(NodePath.join(dir, "plugins"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dir, "plugins/sz.mjs"), szSrc);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "stat_size.test.ts"),
+        `import assert from "node:assert/strict";\nimport { statSync } from "node:fs";\nimport * as p from "node:path";\nimport { test } from "node:test";\ntest("statSync size", () => { assert.equal(statSync(p.resolve(import.meta.dirname, "plugins/sz.mjs")).size, ${szBytes}); });\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "importer.test.ts"),
+        `import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { pluginTag } from "./plugins/sz.mjs";\ntest("imports sz", () => { assert.equal(pluginTag, "v1"); });\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "unrelated.test.ts"),
+        `import assert from "node:assert/strict";\nimport { test } from "node:test";\ntest("unrelated", () => { assert.equal(1 + 1, 2); });\n`,
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      const raw = JSON.parse(NodeFS.readFileSync(graphPath, "utf-8")) as {
+        stringTable: string[];
+        tests: Array<{ id: string; assets: number[]; modules: number[] }>;
+      };
+      const szIdx = raw.stringTable.indexOf("plugins/sz.mjs");
+      const tStat = raw.tests.find((t) => t.id.includes("stat_size.test.ts"));
+      const tImp = raw.tests.find((t) => t.id.includes("importer.test.ts"));
+      const statHasAsset = szIdx >= 0 && (tStat?.assets.includes(szIdx) ?? false);
+      const impNoAsset = szIdx < 0 || !(tImp?.assets.includes(szIdx) ?? false);
+
+      NodeFS.writeFileSync(NodePath.join(dir, "plugins/sz.mjs"), `${szSrc}// size changed\n`);
+      const gt = spawnSync("node", ["--test", "stat_size.test.ts", "importer.test.ts", "unrelated.test.ts"], {
+        cwd: dir,
+        encoding: "utf-8",
+      });
+      const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      report(
+        rec.exitCode === 0 &&
+          statHasAsset &&
+          impNoAsset &&
+          (gt.status ?? 0) !== 0 &&
+          sel.exitCode !== 0 &&
+          sel.outputs["run-all"] === "false" &&
+          Number(sel.outputs["skipped-tests"] ?? 0) >= 1,
+        "TS51. node-test MASKED recordStat on .mjs file (statSync size regression)",
+        `statHasAsset=${statHasAsset} impNoAsset=${impNoAsset} gtStatus=${gt.status} selStatus=${sel.exitCode} out=${JSON.stringify(sel.outputs)}\n${sel.logs}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
   return failures;
 }
 
@@ -1822,7 +1933,7 @@ function main(): number {
     failedCases += runStandaloneTsCouncil3Cases();
     failedCases += runStandaloneTsCouncil4Cases();
 
-    const totalTsCases = cases.length + 10 + 19;
+    const totalTsCases = cases.length + 10 + 21;
     console.log(
       `\nTS SUMMARY: ${totalTsCases - failedCases}/${totalTsCases} cases passed (failed_cases=${failedCases}, vacuous=${vacuousCases}, precision_failures=${precisionFailures}).`,
     );

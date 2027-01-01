@@ -5298,4 +5298,100 @@ srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
       NodeFS.rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("recordStat records direct repo statSync/existsSync/accessSync on .mjs/.ts while ignoring module imports", async () => {
+    const repoDir = makeTempDir("sfci-stat-js-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(NodePath.join(repoDir, "plugins"), { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "plugins/sz.mjs"),
+      "export const pluginTag = 'v1';\n",
+      "utf-8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "plugins/helper.ts"),
+      "export const helperTag = 'h1';\n",
+      "utf-8",
+    );
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+const srv = http.createServer(async (req, res) => {
+  if (req.url === "/stat-mjs") {
+    const st = fs.statSync(path.resolve("plugins/sz.mjs"));
+    res.writeHead(200);
+    res.end(String(st.size));
+    return;
+  }
+  if (req.url === "/exists-ts") {
+    res.writeHead(200);
+    res.end(String(fs.existsSync(path.resolve("plugins/helper.ts"))));
+    return;
+  }
+  if (req.url === "/access-mjs") {
+    fs.accessSync(path.resolve("plugins/sz.mjs"));
+    res.writeHead(200);
+    res.end("ok");
+    return;
+  }
+  if (req.url === "/import-only") {
+    const mod = await import("./plugins/sz.mjs");
+    res.writeHead(200);
+    res.end(mod.pluginTag);
+    return;
+  }
+  res.writeHead(200);
+  res.end("ok");
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        for (const [ep, tid] of [
+          ["/stat-mjs", "t-stat-mjs"],
+          ["/exists-ts", "t-exists-ts"],
+          ["/access-mjs", "t-access-mjs"],
+          ["/import-only", "t-import-only"],
+        ] as const) {
+          await httpRequest(srv.port, {
+            path: ep,
+            headers: { "X-SFCI-Test-Id": tid, "X-SFCI-Req-Id": `r-${tid}` },
+          });
+        }
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const statMjs = reqs.find((s) => s.testToken === "t-stat-mjs");
+      const existsTs = reqs.find((s) => s.testToken === "t-exists-ts");
+      const accessMjs = reqs.find((s) => s.testToken === "t-access-mjs");
+      const importOnly = reqs.find((s) => s.testToken === "t-import-only");
+      assert.ok(
+        statMjs?.assets?.includes("plugins/sz.mjs"),
+        `statMjs=${JSON.stringify(statMjs?.assets)}`,
+      );
+      assert.ok(
+        existsTs?.assets?.includes("plugins/helper.ts"),
+        `existsTs=${JSON.stringify(existsTs?.assets)}`,
+      );
+      assert.ok(
+        accessMjs?.assets?.includes("plugins/sz.mjs"),
+        `accessMjs=${JSON.stringify(accessMjs?.assets)}`,
+      );
+      assert.equal(
+        importOnly?.assets?.includes("plugins/sz.mjs") ?? false,
+        false,
+        `dynamic import should not record JS/TS asset edge via stat, got ${JSON.stringify(importOnly?.assets)}`,
+      );
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

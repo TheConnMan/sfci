@@ -46,7 +46,7 @@ ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
 RUST_GAUNTLET = Path(__file__).resolve().parent / "run-rust-gauntlet.ts"
 EXPECTED_PY_CASES = 111
-EXPECTED_TS_CASES = 52
+EXPECTED_TS_CASES = 54
 EXPECTED_RUST_CASES = 17
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
 
@@ -429,10 +429,24 @@ def parse_pytest_failed(output: str) -> list[str]:
     return sorted(set(failed))
 
 
+_VOLATILE_SHELL_ENV_KEYS = ("OLDPWD", "SHLVL", "DIRSTACK", "PROMPT_COMMAND")
+
+
+def _gauntlet_child_env() -> dict[str, str]:
+    """Copy os.environ without volatile shell directory vars or ambient host secrets."""
+    env = dict(os.environ)
+    for k in _VOLATILE_SHELL_ENV_KEYS:
+        env.pop(k, None)
+    for k in list(env):
+        if is_secret_env_key(k):
+            env.pop(k, None)
+    return env
+
+
 def run_pytest_ground_truth(
     root: Path, env_overrides: dict[str, str] | None = None, cmd_prefix: tuple[str, ...] = ()
 ) -> tuple[int, list[str]]:
-    env = dict(os.environ)
+    env = _gauntlet_child_env()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if env_overrides:
         env.update(env_overrides)
@@ -458,7 +472,7 @@ def run_action_entry(
     with tempfile.NamedTemporaryFile(prefix="sfci-ghout-", suffix=".txt", delete=False) as tf:
         gh_out = Path(tf.name)
     try:
-        env = dict(os.environ)
+        env = _gauntlet_child_env()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["SFCI_INPUT_MODE"] = mode
         env["SFCI_INPUT_LANGUAGE"] = "python"
@@ -1663,15 +1677,16 @@ def run_standalone_python_council4_cases() -> int:
         )
         (r / "b" / "test_b.py").write_text("def test_b(bval):\n    assert bval == 10\n")
         _init_git(r)
-        rc_rec, _, out_rec = run_action_entry(r, "record")
+        c83_env = {"GAUNTLET_C83_SECRET_TOKEN": "synthetic"}
+        rc_rec, _, out_rec = run_action_entry(r, "record", env_overrides=c83_env)
         graph83 = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
         by_id83 = {t["id"]: t for t in graph83["tests"]}
         a_rec = by_id83.get("a/test_a.py::test_a", {})
         b_rec = by_id83.get("b/test_b.py::test_b", {})
         flags_ok = rc_rec == 0 and a_rec.get("unskippable") is True and b_rec.get("unskippable") is False
         (r / "app" / "util.py").write_text("def fn():\n    # benign comment\n    return 10\n")
-        rc_gt, gt = run_pytest_ground_truth(r)
-        rc_sel, out83, out_sel = run_action_entry(r, "select")
+        rc_gt, gt = run_pytest_ground_truth(r, env_overrides=c83_env)
+        rc_sel, out83, out_sel = run_action_entry(r, "select", env_overrides=c83_env)
         select_ok = rc_gt == 0 and rc_sel == 0 and out83.get("selected-tests") == "1"
         report(
             flags_ok and select_ok,

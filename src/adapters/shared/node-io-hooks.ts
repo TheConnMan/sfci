@@ -712,7 +712,8 @@ export function installNodeFsHooks(
       }
     }
     for (const rel of mapper.toRecordedRels(s)) {
-      if (rel === "." || /\.[cm]?[jt]sx?$/i.test(rel)) continue;
+      if (rel === ".") continue;
+      if (/\.[cm]?[jt]sx?$/i.test(rel) && !mapper.isDirectRepoCodeCaller()) continue;
       if (!isDir) sink.onAssetRead(rel);
       const parent = NodePath.dirname(rel).replaceAll("\\", "/");
       if ((!exists || isDir) && parent !== ".") sink.onDirRead(parent);

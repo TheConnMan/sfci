@@ -47,7 +47,7 @@ PW_BIN = SFCI_ROOT / "node_modules" / ".bin" / "playwright"
 ESBUILD_BIN = SFCI_ROOT / "node_modules" / ".bin" / "esbuild"
 VITE_BIN = SFCI_ROOT / "node_modules" / ".bin" / "vite"
 
-EXPECTED_TS_E2E_CASES = 20
+EXPECTED_TS_E2E_CASES = 21
 GAUNTLET_HMAC_KEY = "sfci-ts-e2e-gauntlet-hmac-key-never-leak-32b"
 
 
@@ -2435,6 +2435,100 @@ def run_ts_e2e_cases() -> int:
                 ok19,
                 "TS-E2E-19. Newly added spec via --list (project ID) + executed-count invariant",
                 "" if ok19 else f"a=({ok_a19}) {detail_a19[:300]} b=({ok_b19}) {detail_b19[:300]}",
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-21: MASKED recordStat on .mjs file (direct stat/existsSync/accessSync)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-21-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "server").mkdir()
+        (r / "plugins").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-21","type":"module"}\n', encoding="utf-8")
+        sz_src = "export const pluginTag = 'v1';\n"
+        sz_bytes = len(sz_src.encode("utf-8"))
+        (r / "plugins" / "sz.mjs").write_text(sz_src, encoding="utf-8")
+        (r / "server" / "app.mjs").write_text(
+            'import fs from "node:fs";\n'
+            'import http from "node:http";\n'
+            'import path from "node:path";\n'
+            'import { pluginTag } from "../plugins/sz.mjs";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (p === "/api/stat-size") {\n'
+            '    const st = fs.statSync(path.resolve("plugins/sz.mjs"));\n'
+            '    res.writeHead(200); return res.end(String(st.size));\n'
+            "  }\n"
+            '  if (p === "/api/plugin-tag") { res.writeHead(200); return res.end(pluginTag); }\n'
+            '  if (p === "/api/unrelated") { res.writeHead(200); return res.end("unrelated-ok"); }\n'
+            '  res.writeHead(404); res.end("not found");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "tests" / "01_stat_size.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('asserts plugin byte size via statSync', async ({ page }) => {\n"
+            f"  expect(await (await page.request.get('/api/stat-size')).text()).toBe('{sz_bytes}');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "02_importer.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('imports plugin module', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/plugin-tag')).text()).toBe('v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "03_unrelated.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('unrelated endpoint stays skipped', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/unrelated')).text()).toBe('unrelated-ok');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server/app.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-21 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            t_stat = _find_test(dec, "01_stat_size.spec.ts")
+            t_imp = _find_test(dec, "02_importer.spec.ts")
+            t_unrel = _find_test(dec, "03_unrelated.spec.ts")
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-21. MASKED recordStat on .mjs file (statSync size regression)",
+                root=r,
+                reset=reset,
+                mutate=lambda: (r / "plugins" / "sz.mjs").write_text(
+                    sz_src + "// size changed\n", encoding="utf-8"
+                ),
+                expect_fail=True,
+                expect_run_all=False,
+                must_catch_substr={"01_stat_size.spec.ts"},
+                must_not_catch_substr={"03_unrelated.spec.ts"},
+                extra_check=lambda _o, _s, _l, _gt: (
+                    t_stat is not None
+                    and "plugins/sz.mjs" in t_stat["assets"]
+                    and t_imp is not None
+                    and "plugins/sz.mjs" in t_imp["modules"]
+                    and "plugins/sz.mjs" not in t_imp["assets"]
+                    and t_unrel is not None
+                    and "plugins/sz.mjs" not in t_unrel["assets"],
+                    f"t_stat={t_stat} t_imp={t_imp} t_unrel={t_unrel}",
+                ),
             )
 
     return failures

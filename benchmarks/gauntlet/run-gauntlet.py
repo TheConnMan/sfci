@@ -7,7 +7,7 @@ Drives the Python, TypeScript, and Rust gauntlets through the REAL shipping path
   - TypeScript: `node src/action-entry.ts` -> Vitest V8 setupFile -> whole-file execution (no `-t`)
   - Rust: `node src/action-entry.ts` -> Cargo workspace execution (`benchmarks/gauntlet/run-rust-gauntlet.ts`)
 
-Run everything (202 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
+Run everything (222 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
 Pass `--skip-rust` only for local Python/TypeScript-only iteration; CI never skips Rust.
 
 Every bug case:
@@ -39,6 +39,7 @@ SFCI_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SFCI_ROOT / "src" / "adapters" / "python"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cases_py_e2e import EXPECTED_PY_E2E_CASES, run_py_e2e_cases  # noqa: E402
+from cases_ts_e2e import EXPECTED_TS_E2E_CASES, run_ts_e2e_cases  # noqa: E402
 from sfci_py.runner import is_secret_env_key  # noqa: E402
 
 ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
@@ -3218,7 +3219,7 @@ def run_standalone_python_split_job_cases() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the full sfci adversarial gauntlet (Python 111 + Python+Playwright E2E 22 + TypeScript 52 + Rust 17 = 202 cases)."
+        description="Run the full sfci adversarial gauntlet (Python 111 + Python+Playwright E2E 22 + TS/Node+Playwright E2E 20 + TypeScript 52 + Rust 17 = 222 cases)."
     )
     parser.add_argument(
         "--skip-rust",
@@ -3498,6 +3499,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"(failed_cases={py_e2e_failed}).\n"
             )
 
+            # Run the 20-case TS/Node @playwright/test adversarial E2E gauntlet (hard-fails if tools/browsers missing)
+            ts_e2e_failed = run_ts_e2e_cases()
+            ts_e2e_total = EXPECTED_TS_E2E_CASES
+            ts_e2e_passed = max(0, ts_e2e_total - ts_e2e_failed)
+            print(
+                f"\nTS E2E SUMMARY: {ts_e2e_passed}/{ts_e2e_total} cases passed "
+                f"(failed_cases={ts_e2e_failed}).\n"
+            )
+
             # Run the TypeScript / Vitest V8 end-to-end gauntlet
             ts_proc = subprocess.run(["node", str(TS_GAUNTLET)], capture_output=True, text=True, check=False)
             if ts_proc.stdout:
@@ -3561,25 +3571,31 @@ def main(argv: list[str] | None = None) -> int:
                         )
 
             py_passed = total_py - failed_cases
-            combined_passed = py_passed + py_e2e_passed + ts_passed + rust_passed
-            combined_total = total_py + py_e2e_total + ts_total + rust_total
+            combined_passed = py_passed + py_e2e_passed + ts_e2e_passed + ts_passed + rust_passed
+            combined_total = total_py + py_e2e_total + ts_e2e_total + ts_total + rust_total
             print(
                 f"\nCOMBINED SUMMARY: {combined_passed}/{combined_total} cases passed "
                 f"(Python {py_passed}/{total_py}, Python E2E {py_e2e_passed}/{py_e2e_total}, "
+                f"TS E2E {ts_e2e_passed}/{ts_e2e_total}, "
                 f"TypeScript {ts_passed}/{ts_total}, "
                 f"Rust {rust_passed}/{rust_total}"
                 f"{', skipped via --skip-rust' if args.skip_rust else ''})."
             )
-            totals_ok = total_py == EXPECTED_PY_CASES and py_e2e_total == EXPECTED_PY_E2E_CASES and ts_total == EXPECTED_TS_CASES and (
-                args.skip_rust or rust_total == EXPECTED_RUST_CASES
+            totals_ok = (
+                total_py == EXPECTED_PY_CASES
+                and py_e2e_total == EXPECTED_PY_E2E_CASES
+                and ts_e2e_total == EXPECTED_TS_E2E_CASES
+                and ts_total == EXPECTED_TS_CASES
+                and (args.skip_rust or rust_total == EXPECTED_RUST_CASES)
             )
             if not totals_ok:
                 print(
                     f"Case totals drifted from expectations (Python={total_py}/{EXPECTED_PY_CASES}, "
                     f"Python E2E={py_e2e_total}/{EXPECTED_PY_E2E_CASES}, "
+                    f"TS E2E={ts_e2e_total}/{EXPECTED_TS_E2E_CASES}, "
                     f"TypeScript={ts_total}/{EXPECTED_TS_CASES}, Rust={rust_total}/{EXPECTED_RUST_CASES})."
                 )
-            return 0 if (failed_cases == 0 and py_e2e_failed == 0 and ts_ok and rust_ok and totals_ok) else 1
+            return 0 if (failed_cases == 0 and py_e2e_failed == 0 and ts_e2e_failed == 0 and ts_ok and rust_ok and totals_ok) else 1
     finally:
         http_server.shutdown()
         tcp_server.shutdown()

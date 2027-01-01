@@ -702,9 +702,11 @@ export function installNodeFsHooks(
     if (!s) return;
     const abs = mapper.toAbsolutePath(s);
     let isDir = false;
+    let exists = false;
     if (abs) {
       try {
         isDir = rawFs.statSync(abs).isDirectory();
+        exists = true;
       } catch {
         // non-existent path; treat as file stat probe
       }
@@ -713,7 +715,7 @@ export function installNodeFsHooks(
       if (rel === "." || /\.[cm]?[jt]sx?$/i.test(rel)) continue;
       if (!isDir) sink.onAssetRead(rel);
       const parent = NodePath.dirname(rel).replaceAll("\\", "/");
-      if (parent !== ".") sink.onDirRead(parent);
+      if ((!exists || isDir) && parent !== ".") sink.onDirRead(parent);
     }
   };
 

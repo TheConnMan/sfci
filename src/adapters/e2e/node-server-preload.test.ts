@@ -5224,4 +5224,78 @@ srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
       NodeFS.rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("recordStat omits parent dirReads for existing regular files while preserving missing-file and directory probes", async () => {
+    const repoDir = makeTempDir("sfci-stat-dir-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(NodePath.join(repoDir, "dist/assets"), { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(repoDir, "dist/assets/beta.css"), "body{}", "utf-8");
+    NodeFS.mkdirSync(NodePath.join(repoDir, "data/sub"), { recursive: true });
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(repoDir, "server.mjs"),
+        `
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+const srv = http.createServer((req, res) => {
+  if (req.url === "/existing") {
+    res.writeHead(200);
+    res.end(String(fs.existsSync(path.resolve("dist/assets/beta.css")) && fs.statSync(path.resolve("dist/assets/beta.css")).isFile()));
+    return;
+  }
+  if (req.url === "/missing") {
+    res.writeHead(200);
+    res.end(String(fs.existsSync(path.resolve("data/absent.flag"))));
+    return;
+  }
+  if (req.url === "/dir") {
+    res.writeHead(200);
+    res.end(String(fs.statSync(path.resolve("data/sub")).isDirectory()));
+    return;
+  }
+  res.writeHead(200);
+  res.end("ok");
+});
+srv.listen(0, "127.0.0.1", () => console.log("READY:" + srv.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(repoDir, "server.mjs", collectorDir);
+      try {
+        await httpRequest(srv.port, {
+          path: "/existing",
+          headers: { "X-SFCI-Test-Id": "t-existing", "X-SFCI-Req-Id": "r-existing" },
+        });
+        await httpRequest(srv.port, {
+          path: "/missing",
+          headers: { "X-SFCI-Test-Id": "t-missing", "X-SFCI-Req-Id": "r-missing" },
+        });
+        await httpRequest(srv.port, {
+          path: "/dir",
+          headers: { "X-SFCI-Test-Id": "t-dir", "X-SFCI-Req-Id": "r-dir" },
+        });
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      const existingSpan = reqs.find((s) => s.testToken === "t-existing");
+      const missingSpan = reqs.find((s) => s.testToken === "t-missing");
+      const dirSpan = reqs.find((s) => s.testToken === "t-dir");
+      assert.ok(existingSpan);
+      assert.ok(existingSpan.assets?.includes("dist/assets/beta.css"));
+      assert.equal(
+        existingSpan.dirReads?.includes("dist/assets") ?? false,
+        false,
+        `existing regular file stat should not add parent dirReads, got ${JSON.stringify(existingSpan.dirReads)}`,
+      );
+      assert.ok(missingSpan);
+      assert.ok(missingSpan.dirReads?.includes("data"));
+      assert.ok(dirSpan);
+      assert.ok(dirSpan.dirReads?.includes("data"));
+    } finally {
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

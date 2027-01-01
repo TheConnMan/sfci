@@ -1,0 +1,2389 @@
+#!/usr/bin/env python3
+"""
+20-case adversarial TypeScript/Node @playwright/test E2E battle-test gauntlet.
+
+Every case drives the REAL shipping path:
+  `node src/action-entry.ts` -> `playwright-runner.ts` -> `playwright-preload.ts` /
+  `node-server-preload.ts` -> `mergeDistributedTraces` -> `src/cli.ts`
+
+Every bug case:
+  1. Asserts ground truth ACTUALLY fails in a fresh @playwright/test run (no vacuous passes)
+  2. Runs selection AND execution through the real `src/action-entry.ts` pipeline
+  3. Verifies non-zero exit code and zero missed ground-truth failures (and exit 0 on skip cases)
+  4. Uses MASKED decoy specs on cases 02, 03, and 13 so run-all cannot mask missing edges
+  5. Fails loudly (exit 1) when @playwright/test, esbuild, vite, Chromium, or Firefox is missing
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+SFCI_ROOT = Path(__file__).resolve().parents[2]
+ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
+CLI_ENTRY = SFCI_ROOT / "src" / "cli.ts"
+PW_BIN = SFCI_ROOT / "node_modules" / ".bin" / "playwright"
+ESBUILD_BIN = SFCI_ROOT / "node_modules" / ".bin" / "esbuild"
+VITE_BIN = SFCI_ROOT / "node_modules" / ".bin" / "vite"
+
+PY_ADAPTER_DIR = SFCI_ROOT / "src" / "adapters" / "python"
+if str(PY_ADAPTER_DIR) not in sys.path:
+    sys.path.insert(0, str(PY_ADAPTER_DIR))
+
+from sfci_py.runner import is_secret_env_key  # noqa: E402
+
+EXPECTED_TS_E2E_CASES = 20
+GAUNTLET_HMAC_KEY = "sfci-ts-e2e-gauntlet-hmac-key-never-leak-32b"
+
+
+def _real_node_bin() -> str:
+    try:
+        out = subprocess.check_output(
+            ["node", "-e", "process.stdout.write(process.execPath)"],
+            text=True,
+            timeout=5,
+        )
+        if out and Path(out).is_file():
+            return out
+    except Exception:
+        pass
+    return "node"
+
+
+_NODE_BIN = _real_node_bin()
+
+
+def _clean_base_env() -> dict[str, str]:
+    keep_keys = (
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "XDG_CACHE_HOME",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "LD_LIBRARY_PATH",
+    )
+    env = {k: os.environ[k] for k in keep_keys if k in os.environ}
+    node_dir = str(Path(_NODE_BIN).parent)
+    bin_dir = str(SFCI_ROOT / "node_modules" / ".bin")
+    parts = [bin_dir, node_dir]
+    if env.get("PATH"):
+        parts.append(env["PATH"])
+    env["PATH"] = os.pathsep.join(parts)
+    for k in list(env):
+        if is_secret_env_key(k):
+            env.pop(k, None)
+    return env
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _ensure_ts_e2e_toolchain() -> tuple[bool, str]:
+    missing = [str(p) for p in (PW_BIN, ESBUILD_BIN, VITE_BIN) if not p.exists()]
+    if missing:
+        return False, f"Missing required TS E2E tools: {', '.join(missing)}"
+    probe = (
+        "import('@playwright/test').then(async ({ chromium, firefox }) => {\n"
+        "  const c = await chromium.launch({ headless: true });\n"
+        "  await c.close();\n"
+        "  const f = await firefox.launch({ headless: true });\n"
+        "  await f.close();\n"
+        "  console.log('TS_PW_OK');\n"
+        "}).catch(e => { console.error(String(e)); process.exit(1); });"
+    )
+    try:
+        proc = subprocess.run(
+            [_NODE_BIN, "-e", probe],
+            cwd=str(SFCI_ROOT),
+            env=_clean_base_env(),
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+    except Exception as exc:
+        return False, f"Failed probing @playwright/test browsers: {exc}"
+    if proc.returncode != 0 or "TS_PW_OK" not in proc.stdout:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        return False, (
+            f"@playwright/test Chromium/Firefox unavailable (exit={proc.returncode}). "
+            f"Run `npm install --no-save @playwright/test esbuild vite && "
+            f"npx --no-install playwright install --with-deps chromium-headless-shell firefox`. "
+            f"{detail[:400]}"
+        )
+    return True, "ok"
+
+
+def _link_playwright_node_modules(root: Path, full_link: bool = True) -> None:
+    nm = root / "node_modules"
+    if full_link:
+        if not nm.exists():
+            nm.symlink_to(SFCI_ROOT / "node_modules")
+        return
+    nm.mkdir(parents=True, exist_ok=True)
+    for name in ("@playwright", "playwright", "playwright-core", "esbuild", "vite", ".bin"):
+        src = SFCI_ROOT / "node_modules" / name
+        dst = nm / name
+        if src.exists() and not dst.exists():
+            dst.symlink_to(src)
+
+
+def _init_git(root: Path) -> None:
+    (root / ".gitignore").write_text("node_modules/\ndist/\n.sfci/\ntest-results/\n", encoding="utf-8")
+    subprocess.check_call(["git", "init", "-q", "-b", "main"], cwd=str(root))
+    subprocess.check_call(["git", "config", "user.email", "sfci@example.com"], cwd=str(root))
+    subprocess.check_call(["git", "config", "user.name", "sfci"], cwd=str(root))
+    subprocess.check_call(["git", "add", "."], cwd=str(root))
+    subprocess.check_call(["git", "commit", "-q", "-m", "baseline"], cwd=str(root))
+
+
+def _canonical_pw_id(rel_file: str, project_name: str | None, titles: list[str]) -> str:
+    norm_file = rel_file.replace("\\", "/")
+    full_title = " > ".join([t for t in titles if t]) or "<test>"
+    proj = (project_name or "").strip()
+    if proj:
+        return f"{norm_file}::[{proj}]::{full_title}"
+    return f"{norm_file}::{full_title}"
+
+
+def _parse_pw_report(json_path: Path, root: Path) -> tuple[set[str], set[str], int]:
+    """Return (failed_ids, executed_ids, total_count) from Playwright JSON reporter output."""
+    if not json_path.exists():
+        return set(), set(), 0
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+    except Exception:
+        return set(), set(), 0
+    cfg = data.get("config") or {}
+    root_dir = Path(cfg.get("rootDir") or str(root)).resolve()
+    abs_git = root.resolve()
+    failed: set[str] = set()
+    executed: set[str] = set()
+    seen: set[str] = set()
+
+    def to_rel(raw: str) -> str:
+        p = Path(raw)
+        abs_p = p if p.is_absolute() else (root_dir / p)
+        try:
+            return abs_p.resolve().relative_to(abs_git).as_posix()
+        except Exception:
+            return raw.replace("\\", "/")
+
+    def visit(suite: dict[str, Any], titles: list[str], inherited_file: str) -> None:
+        suite_file = suite.get("file") or inherited_file
+        suite_title = suite.get("title") or ""
+        is_file_suite = (
+            suite_title == suite_file
+            or (suite_title and suite_file and Path(suite_file.replace("\\", "/")).name == suite_title)
+        )
+        next_titles = titles if (not suite_title or is_file_suite) else [*titles, suite_title]
+        for spec in suite.get("specs") or []:
+            spec_title = spec.get("title") or "<test>"
+            spec_file = spec.get("file") or suite_file
+            rel = to_rel(spec_file)
+            for t in spec.get("tests") or []:
+                proj = t.get("projectName")
+                tid = _canonical_pw_id(rel, proj, [*next_titles, spec_title])
+                seen.add(tid)
+                results = t.get("results") or []
+                status = t.get("status") or ""
+                any_exec = any((r.get("status") or "") not in ("", "skipped") for r in results)
+                last_status = results[-1].get("status") if results else ""
+                is_failed = status == "unexpected" or last_status in ("failed", "timedOut", "interrupted")
+                if any_exec:
+                    executed.add(tid)
+                    if is_failed:
+                        failed.add(tid)
+        for child in suite.get("suites") or []:
+            visit(child, next_titles, suite_file)
+
+    for root_suite in data.get("suites") or []:
+        visit(root_suite, [], "")
+    return failed, executed, len(seen)
+
+
+def _run_pw_gt(
+    root: Path,
+    extra_args: list[str] | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> tuple[int, set[str], set[str], str]:
+    with tempfile.NamedTemporaryFile(prefix="sfci-ts-e2e-gt-", suffix=".json", delete=False) as tf:
+        json_out = Path(tf.name)
+    try:
+        env = _clean_base_env()
+        env["PLAYWRIGHT_JSON_OUTPUT_NAME"] = str(json_out)
+        if env_overrides:
+            env.update(env_overrides)
+        cmd = [str(PW_BIN), "test", "--reporter=json", *(extra_args or [])]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        failed, executed, _ = _parse_pw_report(json_out, root)
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        return proc.returncode, failed, executed, out
+    finally:
+        json_out.unlink(missing_ok=True)
+
+
+def _run_action_entry(
+    root: Path,
+    mode: str,
+    env_overrides: dict[str, str] | None = None,
+    hmac_key: str | None = GAUNTLET_HMAC_KEY,
+    pw_args: str | None = None,
+    record_workers: str | None = None,
+    capture_pw_json: bool = False,
+) -> tuple[int, dict[str, str], str, str, set[str]]:
+    with (
+        tempfile.NamedTemporaryFile(prefix="sfci-ts-e2e-out-", suffix=".txt", delete=False) as tf_out,
+        tempfile.NamedTemporaryFile(prefix="sfci-ts-e2e-sum-", suffix=".md", delete=False) as tf_sum,
+        tempfile.NamedTemporaryFile(prefix="sfci-ts-e2e-pw-", suffix=".json", delete=False) as tf_pw,
+    ):
+        gh_out = Path(tf_out.name)
+        gh_sum = Path(tf_sum.name)
+        pw_json = Path(tf_pw.name)
+    pw_json.unlink(missing_ok=True)
+    try:
+        env = _clean_base_env()
+        env["SFCI_INPUT_MODE"] = mode
+        env["SFCI_INPUT_LANGUAGE"] = "playwright"
+        env["SFCI_INPUT_SCOPE"] = str(root)
+        env["SFCI_NO_GIT_FETCH"] = "1"
+        env["GITHUB_OUTPUT"] = str(gh_out)
+        env["GITHUB_STEP_SUMMARY"] = str(gh_sum)
+        if hmac_key is not None:
+            env["SFCI_HMAC_KEY"] = hmac_key
+        if pw_args:
+            env["SFCI_INPUT_PLAYWRIGHT_ARGS"] = pw_args
+        if record_workers:
+            env["SFCI_INPUT_PLAYWRIGHT_RECORD_WORKERS"] = record_workers
+        if capture_pw_json:
+            env["SFCI_PLAYWRIGHT_JSON_OUT"] = str(pw_json)
+        if env_overrides:
+            env.update(env_overrides)
+        proc = subprocess.run(
+            [_NODE_BIN, str(ACTION_ENTRY)],
+            cwd=str(SFCI_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        outputs: dict[str, str] = {}
+        if gh_out.exists():
+            for line in gh_out.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    outputs[k.strip()] = v.strip()
+        summary = gh_sum.read_text(encoding="utf-8") if gh_sum.exists() else ""
+        pw_failed, _, _ = _parse_pw_report(pw_json, root) if capture_pw_json else (set(), set(), 0)
+        return proc.returncode, outputs, summary, (proc.stdout or "") + "\n" + (proc.stderr or ""), pw_failed
+    finally:
+        gh_out.unlink(missing_ok=True)
+        gh_sum.unlink(missing_ok=True)
+        pw_json.unlink(missing_ok=True)
+
+
+def _decode_graph_tests(graph: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    st = graph.get("stringTable", [])
+
+    def dec(vals: Any) -> set[str]:
+        if not vals:
+            return set()
+        out: set[str] = set()
+        for item in vals:
+            if isinstance(item, int) and 0 <= item < len(st):
+                out.add(str(st[item]))
+            elif isinstance(item, str):
+                out.add(item)
+        return out
+
+    result: dict[str, dict[str, Any]] = {}
+    for t in graph.get("tests", []):
+        result[t["id"]] = {
+            "id": t["id"],
+            "file": t.get("file", ""),
+            "name": t.get("name", ""),
+            "modules": dec(t.get("modules")),
+            "functions": dec(t.get("functions")),
+            "assets": dec(t.get("assets")),
+            "envKeys": dec(t.get("envKeys")),
+            "dirReads": dec(t.get("dirReads")),
+            "dbReads": dec(t.get("dbReads")),
+            "dbWrites": dec(t.get("dbWrites")),
+            "mutates": dec(t.get("mutates")),
+            "unskippable": bool(t.get("unskippable", False)),
+            "unskippableReason": t.get("unskippableReason"),
+        }
+    return result
+
+
+def _edit(root: Path, rel: str, old: str, new: str) -> None:
+    p = root / rel
+    txt = p.read_text(encoding="utf-8")
+    assert old in txt, f"Pattern {old!r} not found in {rel}"
+    p.write_text(txt.replace(old, new, 1), encoding="utf-8")
+
+
+def _make_resetter(root: Path, graph_path: Path, raw_graph_text: str) -> Callable[[], None]:
+    orig_files: dict[Path, bytes] = {}
+    for p in root.rglob("*"):
+        if any(part in (".git", ".sfci", "node_modules", "test-results") for part in p.parts):
+            continue
+        if p.is_file():
+            orig_files[p.relative_to(root)] = p.read_bytes()
+
+    def reset() -> None:
+        for p in list(root.rglob("*")):
+            if any(part in (".git", ".sfci", "node_modules", "test-results") for part in p.parts):
+                continue
+            if p.is_file() and p.relative_to(root) not in orig_files:
+                p.unlink()
+        for rel, data in orig_files.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        graph_path.write_text(raw_graph_text, encoding="utf-8")
+
+    return reset
+
+
+def _pw_config_ts(port: int, server_cmd: str, extra: str = "") -> str:
+    return (
+        'import { defineConfig } from "@playwright/test";\n'
+        "export default defineConfig({\n"
+        '  testDir: "./tests",\n'
+        "  retries: 0,\n"
+        f"{extra}"
+        "  webServer: {\n"
+        f"    command: {server_cmd!r},\n"
+        f"    url: 'http://127.0.0.1:{port}/health',\n"
+        "    reuseExistingServer: false,\n"
+        "    timeout: 15000,\n"
+        "  },\n"
+        "  use: {\n"
+        f"    baseURL: 'http://127.0.0.1:{port}',\n"
+        "  },\n"
+        "});\n"
+    )
+
+
+def _static_http_server_mjs() -> str:
+    return (
+        'import http from "node:http";\n'
+        'import fs from "node:fs";\n'
+        'import path from "node:path";\n'
+        "const PORT = Number(process.env.PORT);\n"
+        'const DIST = path.resolve("dist");\n'
+        'const PUBLIC = path.resolve("public");\n'
+        "const HAS_PUBLIC = fs.existsSync(PUBLIC);\n"
+        "const MIME = {\n"
+        '  ".html": "text/html; charset=utf-8",\n'
+        '  ".js": "application/javascript; charset=utf-8",\n'
+        '  ".mjs": "application/javascript; charset=utf-8",\n'
+        '  ".css": "text/css; charset=utf-8",\n'
+        '  ".map": "application/json; charset=utf-8",\n'
+        '  ".json": "application/json; charset=utf-8",\n'
+        "};\n"
+        "http.createServer((req, res) => {\n"
+        '  const reqPath = (req.url || "/").split("?")[0];\n'
+        '  if (reqPath === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+        '  if (reqPath === "/favicon.ico") { res.writeHead(204); return res.end(); }\n'
+        '  const rel = reqPath === "/" ? "index.html" : reqPath.replace(/^\\/+/, "");\n'
+        '  if (HAS_PUBLIC && rel.endsWith(".html")) {\n'
+        "    const pubFull = path.join(PUBLIC, rel);\n"
+        "    if (pubFull.startsWith(PUBLIC + path.sep) && fs.existsSync(pubFull) && fs.statSync(pubFull).isFile()) {\n"
+        '      res.writeHead(200, { "Content-Type": MIME[".html"] });\n'
+        "      return fs.createReadStream(pubFull).pipe(res);\n"
+        "    }\n"
+        "  }\n"
+        "  const full = path.join(DIST, rel);\n"
+        "  if (!full.startsWith(DIST + path.sep) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {\n"
+        '    res.writeHead(404); return res.end("not found");\n'
+        "  }\n"
+        "  const ext = path.extname(full);\n"
+        '  res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });\n'
+        "  fs.createReadStream(full).pipe(res);\n"
+        '}).listen(PORT, "127.0.0.1");\n'
+    )
+
+
+def _run_esbuild(root: Path, args: list[str]) -> None:
+    subprocess.check_call([str(ESBUILD_BIN), *args], cwd=str(root), env=_clean_base_env())
+
+
+def _find_test(decoded: dict[str, dict[str, Any]], substr: str) -> dict[str, Any] | None:
+    for tid, rec in decoded.items():
+        if substr in tid:
+            return rec
+    return None
+
+
+def _start_tcp_mock_server(state: dict[str, bytes]) -> tuple[int, Callable[[], None]]:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(32)
+    srv.settimeout(0.2)
+    port = int(srv.getsockname()[1])
+    stop_ev = threading.Event()
+
+    def serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(1.0)
+                _ = conn.recv(1024)
+                conn.sendall(state["reply"])
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+
+    def shutdown() -> None:
+        stop_ev.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        t.join(timeout=2.0)
+
+    return port, shutdown
+
+
+def run_ts_e2e_cases() -> int:
+    """Run all 20 adversarial TS/Node @playwright/test E2E cases and return failure count."""
+    failures = 0
+
+    def report(ok: bool, label: str, detail: str = "") -> None:
+        nonlocal failures
+        if not ok:
+            failures += 1
+        status = "PASS" if ok else "FAIL"
+        print(f"{status:10s} | ts-e2e           | {label}")
+        if not ok and detail:
+            print(detail[:900])
+
+    def verify_select_case(
+        *,
+        label: str,
+        root: Path,
+        reset: Callable[[], None],
+        mutate: Callable[[], None],
+        expect_fail: bool,
+        min_skip_pct: float | None = None,
+        expect_run_all: bool = False,
+        must_catch_substr: set[str] | None = None,
+        must_not_catch_substr: set[str] | None = None,
+        env_overrides: dict[str, str] | None = None,
+        extra_check: Callable[[dict[str, str], str, str, set[str]], tuple[bool, str]] | None = None,
+    ) -> None:
+        reset()
+        mutate()
+        gt_rc, gt_failed, _gt_exec, gt_out = _run_pw_gt(root, env_overrides=env_overrides)
+        if expect_fail and (gt_rc == 0 or not gt_failed):
+            report(False, label, f"VACUOUS: expected GT failure but got rc={gt_rc}\n{gt_out}")
+            return
+        if not expect_fail and gt_rc != 0:
+            report(False, label, f"UNEXPECTED GT FAILURE: rc={gt_rc} failed={sorted(gt_failed)}\n{gt_out}")
+            return
+
+        sel_rc, outputs, summary, sel_out, sel_failed = _run_action_entry(
+            root, "select", env_overrides=env_overrides, capture_pw_json=True
+        )
+        skip_pct = float(outputs.get("skip-pct") or 0.0)
+        run_all_out = outputs.get("run-all") == "true"
+
+        missed = sorted(gt_failed - sel_failed) if expect_fail else []
+        repro_ok = (sel_rc != 0 and not missed) if expect_fail else (sel_rc == 0)
+        run_all_ok = run_all_out == expect_run_all
+        prec_ok = min_skip_pct is None or skip_pct >= min_skip_pct
+        catch_ok = True
+        if must_catch_substr:
+            for sub in must_catch_substr:
+                if not any(sub in tid for tid in sel_failed):
+                    catch_ok = False
+        not_catch_ok = True
+        if must_not_catch_substr:
+            for sub in must_not_catch_substr:
+                if any(sub in tid for tid in sel_failed):
+                    not_catch_ok = False
+        extra_ok, extra_detail = (
+            (True, "") if extra_check is None else extra_check(outputs, summary, sel_out, gt_failed)
+        )
+        ok = repro_ok and run_all_ok and prec_ok and catch_ok and not_catch_ok and extra_ok
+        detail = (
+            f"gt_rc={gt_rc} gt_failed={sorted(gt_failed)} sel_rc={sel_rc} sel_failed={sorted(sel_failed)} "
+            f"missed={missed} out={outputs} extra={extra_detail}\n{sel_out}"
+        )
+        report(ok, f"{label} (skip {skip_pct:.1f}%)", "" if ok else detail)
+
+    ok_tc, msg_tc = _ensure_ts_e2e_toolchain()
+    if not ok_tc:
+        print(f"FAIL       | ts-e2e           | Toolchain check failed: {msg_tc}")
+        return EXPECTED_TS_E2E_CASES
+
+    # ------------------------------------------------------------------
+    # TS-E2E-01: Bundled TS/TSX components via VLQ source maps >= 60% skip
+    #            + plain node:http static server verification
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-01-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "src").mkdir()
+        (r / "public").mkdir()
+        (r / "dist").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-01","type":"module"}\n', encoding="utf-8")
+        (r / "server.mjs").write_text(_static_http_server_mjs(), encoding="utf-8")
+        for i in range(5):
+            (r / "src" / f"comp{i}.tsx").write_text(
+                f"export function renderComp{i}(): string {{ return 'comp-val-{i}'; }}\n",
+                encoding="utf-8",
+            )
+            (r / "src" / f"entry{i}.ts").write_text(
+                f"import {{ renderComp{i} }} from './comp{i}.tsx';\n"
+                f"document.getElementById('out')!.textContent = renderComp{i}();\n",
+                encoding="utf-8",
+            )
+            (r / "public" / f"page{i}.html").write_text(
+                f"<!doctype html><html><body><div id='out'></div>"
+                f"<script src='/entry{i}.js'></script></body></html>",
+                encoding="utf-8",
+            )
+            (r / "tests" / f"comp{i}.spec.ts").write_text(
+                'import { test, expect } from "@playwright/test";\n'
+                f"test('comp {i} renders', async ({{ page }}) => {{\n"
+                f"  await page.goto('/page{i}.html');\n"
+                f"  await expect(page.locator('#out')).toHaveText('comp-val-{i}');\n"
+                "});\n",
+                encoding="utf-8",
+            )
+
+        def build_01() -> None:
+            _run_esbuild(
+                r,
+                [
+                    *[f"src/entry{i}.ts" for i in range(5)],
+                    "--bundle",
+                    "--sourcemap",
+                    "--outdir=dist",
+                    "--format=iife",
+                ],
+            )
+
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs"), encoding="utf-8"
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+        build_01()
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-01 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            t2 = _find_test(dec, "comp2.spec.ts")
+            unskippable_count = sum(1 for v in dec.values() if v["unskippable"])
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-01. Bundled TSX VLQ sourcemap + plain node:http (>=60% skip)",
+                root=r,
+                reset=reset,
+                mutate=lambda: (_edit(r, "src/comp2.tsx", "comp-val-2", "comp-val-2-BROKEN"), build_01()),
+                expect_fail=True,
+                min_skip_pct=60.0,
+                must_catch_substr={"comp2.spec.ts"},
+                extra_check=lambda _o, _s, _out, _g: (
+                    unskippable_count == 0 and t2 is not None and "src/comp2.tsx" in t2["modules"],
+                    f"unskippable_count={unskippable_count} t2_mods={t2['modules'] if t2 else None}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-02: MASKED inlined constant in minified esbuild sourcemap
+    #            (sources[] transitive closure + decoy spec)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-02-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "src").mkdir()
+        (r / "public").mkdir()
+        (r / "dist").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-02","type":"module"}\n', encoding="utf-8")
+        (r / "server.mjs").write_text(_static_http_server_mjs(), encoding="utf-8")
+        (r / "src" / "inlined_const.ts").write_text("export const LIMIT_VAL = 42;\n", encoding="utf-8")
+        (r / "src" / "target.ts").write_text(
+            "import { LIMIT_VAL } from './inlined_const.ts';\n"
+            "document.getElementById('out')!.textContent = String(LIMIT_VAL);\n",
+            encoding="utf-8",
+        )
+        (r / "src" / "other.ts").write_text(
+            "document.getElementById('out')!.textContent = 'other-ok';\n",
+            encoding="utf-8",
+        )
+        (r / "public" / "target.html").write_text(
+            "<!doctype html><html><body><div id='out'></div><script src='/target.js'></script></body></html>",
+            encoding="utf-8",
+        )
+        (r / "public" / "other.html").write_text(
+            "<!doctype html><html><body><div id='out'></div><script src='/other.js'></script></body></html>",
+            encoding="utf-8",
+        )
+        (r / "tests" / "target.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('target constant', async ({ page }) => {\n"
+            "  await page.goto('/target.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('42');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        # MASKED decoy spec imports inlined_const.ts so graph.fileHashes knows it and run-all cannot mask
+        (r / "tests" / "decoy.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            'import { LIMIT_VAL } from "../src/inlined_const.ts";\n'
+            "test('decoy tracks constant file', async () => {\n"
+            "  expect(typeof LIMIT_VAL).toBe('number');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "other.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('other page', async ({ page }) => {\n"
+            "  await page.goto('/other.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('other-ok');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+
+        def build_02() -> None:
+            _run_esbuild(
+                r,
+                [
+                    "src/target.ts",
+                    "src/other.ts",
+                    "--bundle",
+                    "--minify",
+                    "--sourcemap",
+                    "--outdir=dist",
+                    "--format=iife",
+                ],
+            )
+
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs"), encoding="utf-8"
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+        build_02()
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-02 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            graph = json.loads(raw_g)
+            dec = _decode_graph_tests(graph)
+            tgt = _find_test(dec, "target.spec.ts")
+            map_sources = json.loads((r / "dist" / "target.js.map").read_text(encoding="utf-8")).get("sources", [])
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-02. MASKED inlined const in minified esbuild sourcemap",
+                root=r,
+                reset=reset,
+                mutate=lambda: (_edit(r, "src/inlined_const.ts", "42", "99"), build_02()),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=30.0,
+                must_catch_substr={"target.spec.ts"},
+                extra_check=lambda _o, _s, _out, _g: (
+                    "src/inlined_const.ts" in graph.get("fileHashes", {})
+                    and tgt is not None
+                    and not tgt["unskippable"]
+                    and "src/inlined_const.ts" in tgt["modules"],
+                    f"map_sources={map_sources} tgt_mods={tgt['modules'] if tgt else None} tgt_unskippable={tgt['unskippable'] if tgt else None}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-03: MASKED esbuild metafile byte-bound fallback (sourcemap: false)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-03-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "src").mkdir()
+        (r / "public").mkdir()
+        (r / "dist").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-03","type":"module"}\n', encoding="utf-8")
+        (r / "server.mjs").write_text(_static_http_server_mjs(), encoding="utf-8")
+        (r / "src" / "meta_const.ts").write_text("export const META_LIMIT = 77;\n", encoding="utf-8")
+        (r / "src" / "target.ts").write_text(
+            "import { META_LIMIT } from './meta_const.ts';\n"
+            "document.getElementById('out')!.textContent = String(META_LIMIT);\n",
+            encoding="utf-8",
+        )
+        (r / "src" / "other.ts").write_text(
+            "document.getElementById('out')!.textContent = 'meta-other-ok';\n",
+            encoding="utf-8",
+        )
+        (r / "public" / "target.html").write_text(
+            "<!doctype html><html><body><div id='out'></div><script src='/target.js'></script></body></html>",
+            encoding="utf-8",
+        )
+        (r / "public" / "other.html").write_text(
+            "<!doctype html><html><body><div id='out'></div><script src='/other.js'></script></body></html>",
+            encoding="utf-8",
+        )
+        (r / "tests" / "target.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('target metafile constant', async ({ page }) => {\n"
+            "  await page.goto('/target.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('77');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "decoy.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            'import { META_LIMIT } from "../src/meta_const.ts";\n'
+            "test('decoy tracks meta constant', async () => {\n"
+            "  expect(typeof META_LIMIT).toBe('number');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "other.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('other meta page', async ({ page }) => {\n"
+            "  await page.goto('/other.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('meta-other-ok');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+
+        def build_03() -> None:
+            _run_esbuild(
+                r,
+                [
+                    "src/target.ts",
+                    "src/other.ts",
+                    "--bundle",
+                    "--minify",
+                    "--outdir=dist",
+                    "--format=iife",
+                    "--metafile=dist/metafile.json",
+                ],
+            )
+
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs"), encoding="utf-8"
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+        build_03()
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-03 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            graph = json.loads(raw_g)
+            dec = _decode_graph_tests(graph)
+            tgt = _find_test(dec, "target.spec.ts")
+            has_no_maps = not (r / "dist" / "target.js.map").exists()
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-03. MASKED esbuild metafile byte-bound fallback (no sourcemap)",
+                root=r,
+                reset=reset,
+                mutate=lambda: (_edit(r, "src/meta_const.ts", "77", "123"), build_03()),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=30.0,
+                must_catch_substr={"target.spec.ts"},
+                extra_check=lambda _o, _s, _out, _g: (
+                    has_no_maps
+                    and "src/meta_const.ts" in graph.get("fileHashes", {})
+                    and tgt is not None
+                    and not tgt["unskippable"]
+                    and "src/meta_const.ts" in tgt["modules"],
+                    f"no_maps={has_no_maps} tgt={tgt}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-04: Missing sourcemap + no metafile fail-open (missing-sourcemap)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-04-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "src").mkdir()
+        (r / "public").mkdir()
+        (r / "dist").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-04","type":"module"}\n', encoding="utf-8")
+        (r / "server.mjs").write_text(_static_http_server_mjs(), encoding="utf-8")
+        (r / "src" / "app.ts").write_text(
+            "document.getElementById('out')!.textContent = 'nomap-v1';\n", encoding="utf-8"
+        )
+        (r / "public" / "index.html").write_text(
+            "<!doctype html><html><body><div id='out'></div><script src='/app.js'></script></body></html>",
+            encoding="utf-8",
+        )
+        (r / "tests" / "app.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('app without map', async ({ page }) => {\n"
+            "  await page.goto('/index.html');\n"
+            "  await expect(page.locator('#out')).toHaveText('nomap-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+
+        def build_04() -> None:
+            _run_esbuild(r, ["src/app.ts", "--bundle", "--minify", "--outdir=dist", "--format=iife"])
+
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs"), encoding="utf-8"
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+        build_04()
+
+        rec_rc, _, rec_sum, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-04 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            t0 = _find_test(dec, "app.spec.ts")
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-04. Missing sourcemap + no metafile fails open",
+                root=r,
+                reset=reset,
+                mutate=lambda: (_edit(r, "src/app.ts", "nomap-v1", "nomap-BROKEN"), build_04()),
+                expect_fail=True,
+                expect_run_all=True,
+                must_catch_substr={"app.spec.ts"},
+                extra_check=lambda _o, summary, _out, _g: (
+                    t0 is not None
+                    and t0["unskippable"] is True
+                    and t0["unskippableReason"] == "missing-sourcemap"
+                    and "missing-sourcemap" in rec_sum
+                    and "missing-sourcemap" in summary,
+                    f"t0={t0} rec_sum_has={'missing-sourcemap' in rec_sum}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-05, 06, 11, 20: Node backend routes (>=60% skip), fs.readFile
+    #   JSON/template IO, boot middleware edit, merge_group audit escape
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-b-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "server" / "routes").mkdir(parents=True)
+        (r / "config").mkdir()
+        (r / "templates").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-b","type":"module"}\n', encoding="utf-8")
+        (r / "config" / "card.json").write_text('{"title":"card-v1"}\n', encoding="utf-8")
+        (r / "templates" / "banner.html").write_text("<span>banner-v1</span>", encoding="utf-8")
+        (r / "server" / "middleware.mjs").write_text(
+            "export const BOOT_TAG = 'mw-v1';\n"
+            "export function getBootHeader() { return BOOT_TAG; }\n",
+            encoding="utf-8",
+        )
+        for i in range(5):
+            (r / "server" / "routes" / f"r{i}.mjs").write_text(
+                f"export function handleR{i}() {{ return 'route-val-{i}'; }}\n",
+                encoding="utf-8",
+            )
+            (r / "tests" / f"route{i}.spec.ts").write_text(
+                'import { test, expect } from "@playwright/test";\n'
+                f"test('route {i}', async ({{ page }}) => {{\n"
+                f"  await page.goto('/page/r{i}');\n"
+                f"  await expect(page.locator('#out')).toHaveText('route-val-{i}|mw-v1');\n"
+                "});\n",
+                encoding="utf-8",
+            )
+        (r / "server" / "io_route.mjs").write_text(
+            'import fs from "node:fs";\n'
+            'import path from "node:path";\n'
+            "export function readCardAndBanner() {\n"
+            "  return new Promise((resolve, reject) => {\n"
+            '    fs.readFile(path.resolve("config/card.json"), "utf-8", (err, cardRaw) => {\n'
+            "      if (err) return reject(err);\n"
+            '      fs.promises.readFile(path.resolve("templates/banner.html"), "utf-8").then((tpl) => {\n'
+            "        resolve({ title: JSON.parse(cardRaw).title, tpl });\n"
+            "      }, reject);\n"
+            "    });\n"
+            "  });\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (r / "server" / "app.mjs").write_text(
+            'import http from "node:http";\n'
+            'import { getBootHeader } from "./middleware.mjs";\n'
+            'import { handleR0 } from "./routes/r0.mjs";\n'
+            'import { handleR1 } from "./routes/r1.mjs";\n'
+            'import { handleR2 } from "./routes/r2.mjs";\n'
+            'import { handleR3 } from "./routes/r3.mjs";\n'
+            'import { handleR4 } from "./routes/r4.mjs";\n'
+            'import { readCardAndBanner } from "./io_route.mjs";\n'
+            "const ROUTES = [handleR0, handleR1, handleR2, handleR3, handleR4];\n"
+            "const BOOT_VAL = getBootHeader();\n"
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer(async (req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            "  const rm = /^\\/api\\/r([0-4])$/.exec(p);\n"
+            "  if (rm) {\n"
+            "    const val = ROUTES[Number(rm[1])]();\n"
+            '    res.writeHead(200, { "Content-Type": "application/json" });\n'
+            "    return res.end(JSON.stringify({ val, mw: BOOT_VAL }));\n"
+            "  }\n"
+            "  const pm = /^\\/page\\/r([0-4])$/.exec(p);\n"
+            "  if (pm) {\n"
+            '    res.writeHead(200, { "Content-Type": "text/html" });\n'
+            "    return res.end(`<!doctype html><body><div id='out'></div><script>fetch('/api/r${pm[1]}').then(r=>r.json()).then(d=>{document.getElementById('out').textContent=d.val+'|'+d.mw;})</script></body>`);\n"
+            "  }\n"
+            '  if (p === "/api/io") {\n'
+            "    const data = await readCardAndBanner();\n"
+            '    res.writeHead(200, { "Content-Type": "application/json" });\n'
+            "    return res.end(JSON.stringify(data));\n"
+            "  }\n"
+            '  if (p === "/page/io") {\n'
+            '    res.writeHead(200, { "Content-Type": "text/html" });\n'
+            "    return res.end(`<!doctype html><body><div id='title'></div><div id='tpl'></div><script>fetch('/api/io').then(r=>r.json()).then(d=>{document.getElementById('title').textContent=d.title;document.getElementById('tpl').innerHTML=d.tpl;})</script></body>`);\n"
+            "  }\n"
+            '  res.writeHead(404); res.end("not found");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "tests" / "io.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('fs.readFile json and template', async ({ page }) => {\n"
+            "  await page.goto('/page/io');\n"
+            "  await expect(page.locator('#title')).toHaveText('card-v1');\n"
+            "  await expect(page.locator('#tpl')).toHaveText('banner-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server/app.mjs"), encoding="utf-8"
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "Group B record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            t_io = _find_test(dec, "io.spec.ts")
+            reset = _make_resetter(r, gpath, raw_g)
+
+            # Case 05: Node backend API route regression >= 60% skip
+            verify_select_case(
+                label="TS-E2E-05. Node backend API route regression (>=60% skip)",
+                root=r,
+                reset=reset,
+                mutate=lambda: _edit(r, "server/routes/r2.mjs", "route-val-2", "route-val-2-BROKEN"),
+                expect_fail=True,
+                min_skip_pct=60.0,
+                must_catch_substr={"route2.spec.ts"},
+            )
+            # Case 06: Node server fs.readFile JSON/template IO regression
+            verify_select_case(
+                label="TS-E2E-06. Node server fs.readFile JSON/template IO regression",
+                root=r,
+                reset=reset,
+                mutate=lambda: (
+                    _edit(r, "config/card.json", "card-v1", "card-BROKEN"),
+                    _edit(r, "templates/banner.html", "banner-v1", "banner-BROKEN"),
+                ),
+                expect_fail=True,
+                min_skip_pct=60.0,
+                must_catch_substr={"io.spec.ts"},
+                extra_check=lambda _o, _s, _out, _g: (
+                    t_io is not None
+                    and "config/card.json" in t_io["assets"]
+                    and "templates/banner.html" in t_io["assets"],
+                    f"t_io_assets={t_io['assets'] if t_io else None}",
+                ),
+            )
+            # Case 11: Node server boot middleware edit
+            verify_select_case(
+                label="TS-E2E-11. Node server boot middleware edit catches all routes",
+                root=r,
+                reset=reset,
+                mutate=lambda: _edit(r, "server/middleware.mjs", "mw-v1", "mw-BROKEN"),
+                expect_fail=True,
+                must_catch_substr={f"route{i}.spec.ts" for i in range(5)},
+            )
+            # Case 20: merge_group mode audit escape detection
+            reset()
+            _edit(r, "server/routes/r1.mjs", "route-val-1", "route-val-1-ESCAPE")
+            hashed_raw = subprocess.check_output(
+                [_NODE_BIN, str(CLI_ENTRY), "hash", "--repo", str(r), "server/routes/r1.mjs"],
+                cwd=str(SFCI_ROOT),
+                env=_clean_base_env(),
+                text=True,
+            )
+            hashed_obj = json.loads(hashed_raw)
+            stale_g = json.loads(gpath.read_text(encoding="utf-8"))
+            stale_g["fileHashes"]["server/routes/r1.mjs"] = hashed_obj["server/routes/r1.mjs"]
+            gpath.write_text(json.dumps(stale_g), encoding="utf-8")
+            aud_rc, aud_out, _aud_sum, aud_log, _ = _run_action_entry(
+                r,
+                "auto",
+                env_overrides={"GITHUB_EVENT_NAME": "merge_group"},
+            )
+            ok20 = (
+                aud_rc != 0
+                and aud_out.get("audit-escapes") == "1"
+                and aud_out.get("audit-passed") == "false"
+            )
+            report(
+                ok20,
+                "TS-E2E-20. merge_group audit escape detection (escapes=1, passed=false)",
+                "" if ok20 else f"rc={aud_rc} out={aud_out}\n{aud_log}",
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-07: Redis/external TCP socket fail-open (external-socket)
+    # ------------------------------------------------------------------
+    tcp_state = {"reply": b"+PONG-V1\r\n"}
+    redis_port, stop_redis = _start_tcp_mock_server(tcp_state)
+    try:
+        with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-07-") as td:
+            r = Path(td)
+            port = _free_port()
+            (r / "server").mkdir()
+            (r / "tests").mkdir()
+            (r / "package.json").write_text('{"name":"ts-e2e-07","type":"module"}\n', encoding="utf-8")
+            (r / "server" / "app.mjs").write_text(
+                'import http from "node:http";\n'
+                'import net from "node:net";\n'
+                f"const REDIS_PORT = {redis_port};\n"
+                "const PORT = Number(process.env.PORT);\n"
+                "function pingRedis() {\n"
+                "  return new Promise((resolve, reject) => {\n"
+                '    const sock = net.createConnection({ host: "127.0.0.1", port: REDIS_PORT });\n'
+                '    sock.on("connect", () => sock.write("PING\\r\\n"));\n'
+                '    sock.on("data", (d) => { sock.end(); resolve(d.toString().trim()); });\n'
+                '    sock.on("error", reject);\n'
+                "  });\n"
+                "}\n"
+                "http.createServer(async (req, res) => {\n"
+                '  const p = (req.url || "/").split("?")[0];\n'
+                '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+                '  if (p === "/api/redis") {\n'
+                "    const pong = await pingRedis();\n"
+                '    res.writeHead(200, { "Content-Type": "text/plain" });\n'
+                "    return res.end(pong);\n"
+                "  }\n"
+                '  if (p === "/api/plain") {\n'
+                '    res.writeHead(200, { "Content-Type": "text/plain" });\n'
+                '    return res.end("plain-ok");\n'
+                "  }\n"
+                '  res.writeHead(404); res.end("not found");\n'
+                '}).listen(PORT, "127.0.0.1");\n',
+                encoding="utf-8",
+            )
+            (r / "tests" / "redis.spec.ts").write_text(
+                'import { test, expect } from "@playwright/test";\n'
+                "test('redis tcp ping', async ({ page }) => {\n"
+                "  const res = await page.request.get('/api/redis');\n"
+                "  expect(await res.text()).toBe('+PONG-V1');\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            (r / "tests" / "plain.spec.ts").write_text(
+                'import { test, expect } from "@playwright/test";\n'
+                "test('plain route stays skippable', async ({ page }) => {\n"
+                "  const res = await page.request.get('/api/plain');\n"
+                "  expect(await res.text()).toBe('plain-ok');\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            (r / "playwright.config.ts").write_text(
+                _pw_config_ts(port, f"PORT={port} node server/app.mjs"), encoding="utf-8"
+            )
+            _link_playwright_node_modules(r)
+            _init_git(r)
+
+            rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+            gpath = r / ".sfci" / "graph.json"
+            if rec_rc != 0 or not gpath.exists():
+                report(False, "TS-E2E-07 record failed", rec_out)
+            else:
+                raw_g = gpath.read_text(encoding="utf-8")
+                dec = _decode_graph_tests(json.loads(raw_g))
+                t_redis = _find_test(dec, "redis.spec.ts")
+                t_plain = _find_test(dec, "plain.spec.ts")
+                reset = _make_resetter(r, gpath, raw_g)
+                verify_select_case(
+                    label="TS-E2E-07. Redis/external TCP socket fails open (external-socket)",
+                    root=r,
+                    reset=reset,
+                    mutate=lambda: tcp_state.__setitem__("reply", b"+PONG-BROKEN\r\n"),
+                    expect_fail=True,
+                    expect_run_all=False,
+                    min_skip_pct=40.0,
+                    must_catch_substr={"redis.spec.ts"},
+                    extra_check=lambda _o, _s, _out, _g: (
+                        t_redis is not None
+                        and t_redis["unskippable"] is True
+                        and t_redis["unskippableReason"] == "external-socket"
+                        and t_plain is not None
+                        and t_plain["unskippable"] is False,
+                        f"t_redis={t_redis} t_plain={t_plain}",
+                    ),
+                )
+    finally:
+        stop_redis()
+
+    # ------------------------------------------------------------------
+    # TS-E2E-08: Cross-origin CORS preflight transparency + header stripping
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-08-") as td:
+        r = Path(td)
+        web_port = _free_port()
+        api_port = _free_port()
+        (r / "server").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-08","type":"module"}\n', encoding="utf-8")
+        (r / "server" / "api_logic.mjs").write_text(
+            "export function corsPayload() { return 'cors-ok-v1'; }\n", encoding="utf-8"
+        )
+        (r / "server" / "api.mjs").write_text(
+            'import http from "node:http";\n'
+            'import { corsPayload } from "./api_logic.mjs";\n'
+            "const PORT = Number(process.env.API_PORT);\n"
+            "function hasSfciLeak(req) {\n"
+            '  const acrh = String(req.headers["access-control-request-headers"] || "").toLowerCase();\n'
+            '  if (acrh.includes("x-sfci-")) return true;\n'
+            "  for (const k of Object.keys(req.headers)) {\n"
+            '    if (k.toLowerCase().startsWith("x-sfci-")) return true;\n'
+            "  }\n"
+            "  for (let i = 0; i < req.rawHeaders.length; i += 2) {\n"
+            '    if (String(req.rawHeaders[i]).toLowerCase().startsWith("x-sfci-")) return true;\n'
+            "  }\n"
+            "  return false;\n"
+            "}\n"
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (req.method === "OPTIONS") {\n'
+            '    if (hasSfciLeak(req)) { res.writeHead(400); return res.end("sfci-header-leak-options"); }\n'
+            '    const acrh = String(req.headers["access-control-request-headers"] || "");\n'
+            "    res.writeHead(204, {\n"
+            '      "Access-Control-Allow-Origin": "*",\n'
+            '      "Access-Control-Allow-Methods": "GET, OPTIONS",\n'
+            '      "Access-Control-Allow-Headers": acrh || "X-Custom-Client",\n'
+            "    });\n"
+            "    return res.end();\n"
+            "  }\n"
+            '  if (p === "/api/data") {\n'
+            '    if (hasSfciLeak(req)) { res.writeHead(400); return res.end("sfci-header-leak-get"); }\n'
+            '    res.writeHead(200, { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" });\n'
+            "    return res.end(corsPayload());\n"
+            "  }\n"
+            '  res.writeHead(404); res.end("not found");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "server" / "web.mjs").write_text(
+            'import http from "node:http";\n'
+            "const PORT = Number(process.env.WEB_PORT);\n"
+            "const API_PORT = Number(process.env.API_PORT);\n"
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (p === "/page/cors") {\n'
+            '    res.writeHead(200, { "Content-Type": "text/html" });\n'
+            "    return res.end(`<!doctype html><body><div id='out'></div><script>fetch('http://127.0.0.1:${API_PORT}/api/data',{headers:{'X-Custom-Client':'1'}}).then(async r=>{document.getElementById('out').textContent=r.status+':'+(await r.text());})</script></body>`);\n"
+            "  }\n"
+            '  res.writeHead(200, { "Content-Type": "text/html" });\n'
+            '  res.end("<!doctype html><body><div id=\'out\'>other-ok</div></body>");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "tests" / "cors.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('cross-origin CORS preflight stripped cleanly', async ({ page }) => {\n"
+            "  await page.goto('/page/cors');\n"
+            "  await expect(page.locator('#out')).toHaveText('200:cors-ok-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "other.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('other skips', async ({ page }) => {\n"
+            "  await page.goto('/other');\n"
+            "  await expect(page.locator('#out')).toHaveText('other-ok');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            'import { defineConfig } from "@playwright/test";\n'
+            "export default defineConfig({\n"
+            '  testDir: "./tests",\n'
+            "  retries: 0,\n"
+            "  webServer: [\n"
+            f"    {{ command: 'API_PORT={api_port} node server/api.mjs', url: 'http://127.0.0.1:{api_port}/health', reuseExistingServer: false }},\n"
+            f"    {{ command: 'WEB_PORT={web_port} API_PORT={api_port} node server/web.mjs', url: 'http://127.0.0.1:{web_port}/health', reuseExistingServer: false }},\n"
+            "  ],\n"
+            f"  use: {{ baseURL: 'http://127.0.0.1:{web_port}' }},\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-08 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            t_cors = _find_test(dec, "cors.spec.ts")
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-08. Cross-origin CORS preflight transparency + header strip",
+                root=r,
+                reset=reset,
+                mutate=lambda: _edit(r, "server/api_logic.mjs", "cors-ok-v1", "cors-BROKEN"),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=40.0,
+                must_catch_substr={"cors.spec.ts"},
+                extra_check=lambda _o, _s, _out, _g: (
+                    t_cors is not None and "server/api_logic.mjs" in t_cors["modules"],
+                    f"t_cors={t_cors}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-09: WS upgrade + post-upgrade socket.emit frame ALS attribution
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-09-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "server").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-09","type":"module"}\n', encoding="utf-8")
+        (r / "server" / "ws_handler.mjs").write_text(
+            "export function handleWsMessage(msg) { return `echo:${msg}:v1`; }\n", encoding="utf-8"
+        )
+        (r / "server" / "app.mjs").write_text(
+            'import http from "node:http";\n'
+            'import crypto from "node:crypto";\n'
+            'import { handleWsMessage } from "./ws_handler.mjs";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            "let sawTidInReqUrl = false;\n"
+            "function encodeTextFrame(str) {\n"
+            '  const payload = Buffer.from(str, "utf-8");\n'
+            "  const header = Buffer.from([0x81, payload.length]);\n"
+            "  return Buffer.concat([header, payload]);\n"
+            "}\n"
+            "const server = http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (p === "/page/ws") {\n'
+            '    res.writeHead(200, { "Content-Type": "text/html" });\n'
+            "    return res.end(`<!doctype html><body><div id='out'></div><div id='url'></div><script>const ws=new WebSocket('ws://'+location.host+'/ws');document.getElementById('url').textContent=ws.url;ws.onopen=()=>ws.send('hi');ws.onmessage=e=>{document.getElementById('out').textContent=e.data;ws.close();};</script></body>`);\n"
+            "  }\n"
+            '  if (p === "/page/other") {\n'
+            '    res.writeHead(200, { "Content-Type": "text/html" });\n'
+            '    return res.end("<!doctype html><body><div id=\'out\'>other-ok</div></body>");\n'
+            "  }\n"
+            '  res.writeHead(200, { "Content-Type": "text/plain" });\n'
+            '  res.end(String(sawTidInReqUrl));\n'
+            "});\n"
+            'server.on("upgrade", (req, socket) => {\n'
+            '  if ((req.url || "").includes("__sfci_tid")) sawTidInReqUrl = true;\n'
+            '  const key = req.headers["sec-websocket-key"];\n'
+            '  const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");\n'
+            '  socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + accept + "\\r\\n\\r\\n");\n'
+            '  socket.on("data", (buf) => {\n'
+            "    if (buf.length < 2) return;\n"
+            "    const opcode = buf[0] & 0x0f;\n"
+            "    if (opcode === 0x8) { socket.end(); return; }\n"
+            "    const masked = (buf[1] & 0x80) !== 0;\n"
+            "    const len = buf[1] & 0x7f;\n"
+            "    const offset = masked ? 6 : 2;\n"
+            "    if (buf.length < offset + len) return;\n"
+            "    const data = Buffer.alloc(len);\n"
+            "    for (let i = 0; i < len; i++) data[i] = masked ? (buf[offset + i] ^ buf[2 + (i & 3)]) : buf[offset + i];\n"
+            '    const reply = handleWsMessage(data.toString("utf-8"));\n'
+            "    socket.write(encodeTextFrame(reply));\n"
+            "  });\n"
+            "});\n"
+            'server.listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "tests" / "ws.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('ws frame attribution and clean url', async ({ page }) => {\n"
+            "  await page.goto('/page/ws');\n"
+            "  await expect(page.locator('#out')).toHaveText('echo:hi:v1');\n"
+            "  const url = await page.locator('#url').textContent();\n"
+            "  expect(url).not.toContain('__sfci_tid');\n"
+            "  expect(url).not.toContain('__sfci_rid');\n"
+            "  const leak = await page.request.get('/check-leak');\n"
+            "  expect(await leak.text()).toBe('false');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "other.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('other skips ws edit', async ({ page }) => {\n"
+            "  await page.goto('/page/other');\n"
+            "  await expect(page.locator('#out')).toHaveText('other-ok');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server/app.mjs"), encoding="utf-8"
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-09 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            t_ws = _find_test(dec, "ws.spec.ts")
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-09. WS upgrade + post-upgrade socket.emit frame ALS attribution",
+                root=r,
+                reset=reset,
+                mutate=lambda: _edit(r, "server/ws_handler.mjs", ":v1", ":BROKEN"),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=40.0,
+                must_catch_substr={"ws.spec.ts"},
+                extra_check=lambda _o, _s, _out, _g: (
+                    t_ws is not None and "server/ws_handler.mjs" in t_ws["modules"],
+                    f"t_ws={t_ws}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-10: 4-worker concurrent @playwright/test on one shared Node webServer
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-10-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "server" / "routes").mkdir(parents=True)
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-10","type":"module"}\n', encoding="utf-8")
+        for i in range(8):
+            (r / "server" / "routes" / f"w{i}.mjs").write_text(
+                f"export function work{i}() {{ return 'w-val-{i}'; }}\n", encoding="utf-8"
+            )
+            (r / "tests" / f"w{i}.spec.ts").write_text(
+                'import { test, expect } from "@playwright/test";\n'
+                f"test('concurrent worker route {i}', async ({{ page }}) => {{\n"
+                f"  await page.goto('/page/w{i}');\n"
+                f"  await expect(page.locator('#out')).toHaveText('w-val-{i}');\n"
+                "});\n",
+                encoding="utf-8",
+            )
+        (r / "server" / "app.mjs").write_text(
+            'import http from "node:http";\n'
+            + "".join(f'import {{ work{i} }} from "./routes/w{i}.mjs";\n' for i in range(8))
+            + "const FNS = ["
+            + ", ".join(f"work{i}" for i in range(8))
+            + "];\n"
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            "  const am = /^\\/api\\/w([0-7])$/.exec(p);\n"
+            "  if (am) {\n"
+            "    const idx = Number(am[1]);\n"
+            "    setTimeout(() => {\n"
+            '      res.writeHead(200, { "Content-Type": "text/plain" });\n'
+            "      res.end(FNS[idx]());\n"
+            "    }, 20 + (idx % 3) * 15);\n"
+            "    return;\n"
+            "  }\n"
+            "  const pm = /^\\/page\\/w([0-7])$/.exec(p);\n"
+            "  if (pm) {\n"
+            '    res.writeHead(200, { "Content-Type": "text/html" });\n'
+            "    return res.end(`<!doctype html><body><div id='out'></div><script>fetch('/api/w${pm[1]}').then(r=>r.text()).then(t=>{document.getElementById('out').textContent=t;})</script></body>`);\n"
+            "  }\n"
+            '  res.writeHead(404); res.end("not found");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server/app.mjs", "  workers: 4,\n  fullyParallel: true,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record", record_workers="4")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-10 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-10. 4-worker concurrent @playwright/test on shared webServer",
+                root=r,
+                reset=reset,
+                mutate=lambda: _edit(r, "server/routes/w5.mjs", "w-val-5", "w-val-5-BROKEN"),
+                expect_fail=True,
+                expect_run_all=False,
+                min_skip_pct=50.0,
+                must_catch_substr={"w5.spec.ts"},
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-12: Playwright / Vite / Tailwind config fail-open
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-12-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-12","type":"module"}\n', encoding="utf-8")
+        (r / "vite.config.ts").write_text("export default { base: '/' };\n", encoding="utf-8")
+        (r / "tailwind.config.js").write_text("export default { content: ['./tests/**/*.ts'] };\n", encoding="utf-8")
+        (r / "server.mjs").write_text(
+            'import http from "node:http";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            'http.createServer((req, res) => { res.writeHead(200); res.end("ok"); }).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "tests" / "a.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('cfg check', async ({ page }) => { await page.goto('/'); expect(await page.textContent('body')).toBe('ok'); });\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs"), encoding="utf-8"
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-12 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            reset = _make_resetter(r, gpath, raw_g)
+            results_12: list[str] = []
+            for cfg_file, old, new in (
+                ("playwright.config.ts", "timeout: 15000", "timeout: 16000"),
+                ("vite.config.ts", "base: '/'", "base: './'"),
+                ("tailwind.config.js", "['./tests/**/*.ts']", "['./tests/**/*.ts', './src/**/*.ts']"),
+            ):
+                reset()
+                _edit(r, cfg_file, old, new)
+                rc, out, _, log, _ = _run_action_entry(r, "select")
+                if rc != 0 or out.get("run-all") != "true":
+                    results_12.append(f"{cfg_file}: rc={rc} out={out}\n{log[:200]}")
+            report(
+                len(results_12) == 0,
+                "TS-E2E-12. Playwright/Vite/Tailwind config edits fail open (run-all=true)",
+                "; ".join(results_12),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-13: MASKED Vite-built CSS and HTML regression (with decoy spec)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-13-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "src").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-13","type":"module"}\n', encoding="utf-8")
+        (r / "server.mjs").write_text(_static_http_server_mjs(), encoding="utf-8")
+        (r / "src" / "alpha.css").write_text("#box { display: block; width: 100px; height: 40px; }\n", encoding="utf-8")
+        (r / "src" / "beta.css").write_text("#box { display: block; width: 80px; height: 40px; }\n", encoding="utf-8")
+        (r / "src" / "alpha.ts").write_text(
+            "export function alphaLabel() { return 'alpha-v1'; }\n"
+            "document.getElementById('out')!.textContent = alphaLabel();\n",
+            encoding="utf-8",
+        )
+        (r / "src" / "beta.ts").write_text(
+            "export function betaLabel() { return 'beta-v1'; }\n"
+            "document.getElementById('out')!.textContent = betaLabel();\n",
+            encoding="utf-8",
+        )
+        (r / "alpha.html").write_text(
+            "<!doctype html><html><head><link rel='stylesheet' href='./src/alpha.css'></head>"
+            "<body><div id='box'>alpha-box</div><div id='out'></div>"
+            "<script type='module' src='./src/alpha.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (r / "beta.html").write_text(
+            "<!doctype html><html><head><link rel='stylesheet' href='./src/beta.css'></head>"
+            "<body><div id='box'>beta-box</div><div id='out'></div>"
+            "<script type='module' src='./src/beta.ts'></script></body></html>\n",
+            encoding="utf-8",
+        )
+        (r / "vite.config.ts").write_text(
+            'import { defineConfig } from "vite";\n'
+            "export default defineConfig({\n"
+            "  build: {\n"
+            "    outDir: 'dist',\n"
+            "    emptyOutDir: true,\n"
+            "    sourcemap: true,\n"
+            "    manifest: true,\n"
+            "    assetsInlineLimit: 0,\n"
+            "    rollupOptions: { input: { alpha: 'alpha.html', beta: 'beta.html' } },\n"
+            "  },\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "alpha.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('alpha css and html', async ({ page }) => {\n"
+            "  await page.goto('/alpha.html');\n"
+            "  await expect(page.locator('#box')).toBeVisible();\n"
+            "  await expect(page.locator('#box')).toHaveText('alpha-box');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        # MASKED decoy spec reads alpha.css and alpha.html directly so assetHashes contains both
+        (r / "tests" / "decoy.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            'import fs from "node:fs";\n'
+            "test('decoy reads alpha css and html', async () => {\n"
+            '  expect(fs.readFileSync("src/alpha.css", "utf-8").length).toBeGreaterThan(0);\n'
+            '  expect(fs.readFileSync("alpha.html", "utf-8").length).toBeGreaterThan(0);\n'
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "beta.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('beta unaffected', async ({ page }) => {\n"
+            "  await page.goto('/beta.html');\n"
+            "  await expect(page.locator('#box')).toBeVisible();\n"
+            "});\n",
+            encoding="utf-8",
+        )
+
+        def build_13() -> None:
+            subprocess.check_call([str(VITE_BIN), "build"], cwd=str(r), env=_clean_base_env(), stdout=subprocess.DEVNULL)
+
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server.mjs"), encoding="utf-8"
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+        build_13()
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-13 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            graph = json.loads(raw_g)
+            dec = _decode_graph_tests(graph)
+            t_alpha = _find_test(dec, "alpha.spec.ts")
+            reset = _make_resetter(r, gpath, raw_g)
+
+            # Check CSS mutation
+            reset()
+            _edit(r, "src/alpha.css", "display: block;", "display: none;")
+            build_13()
+            gt_css_rc, gt_css_f, _, _ = _run_pw_gt(r)
+            sel_css_rc, out_css, _, log_css, sel_css_f = _run_action_entry(r, "select", capture_pw_json=True)
+
+            # Check HTML mutation
+            reset()
+            _edit(r, "alpha.html", "alpha-box", "alpha-BROKEN")
+            build_13()
+            gt_html_rc, gt_html_f, _, _ = _run_pw_gt(r)
+            sel_html_rc, out_html, _, log_html, sel_html_f = _run_action_entry(r, "select", capture_pw_json=True)
+
+            ok13 = (
+                "src/alpha.css" in graph.get("assetHashes", {})
+                and "alpha.html" in graph.get("assetHashes", {})
+                and t_alpha is not None
+                and "src/alpha.css" in t_alpha["assets"]
+                and "alpha.html" in t_alpha["assets"]
+                and gt_css_rc != 0
+                and sel_css_rc != 0
+                and gt_css_f <= sel_css_f
+                and out_css.get("run-all") == "false"
+                and float(out_css.get("skip-pct") or 0.0) >= 30.0
+                and gt_html_rc != 0
+                and sel_html_rc != 0
+                and gt_html_f <= sel_html_f
+                and out_html.get("run-all") == "false"
+                and float(out_html.get("skip-pct") or 0.0) >= 30.0
+            )
+            report(
+                ok13,
+                "TS-E2E-13. MASKED Vite-built CSS & HTML regression (with decoy spec)",
+                ""
+                if ok13
+                else (
+                    f"t_alpha_assets={t_alpha['assets'] if t_alpha else None} "
+                    f"css_out={out_css} css_gt={sorted(gt_css_f)} css_sel={sorted(sel_css_f)} "
+                    f"html_out={out_html} html_gt={sorted(gt_html_f)} html_sel={sorted(sel_html_f)}\n"
+                    f"{log_css[:300]}\n{log_html[:300]}"
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-14: Shared-DB (node:sqlite + pg reset barrier) table R/W causal
+    #            closure + DROP SCHEMA/TRUNCATE barrier (positive control)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-14-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "server").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-14","type":"module"}\n', encoding="utf-8")
+        # Minimal mock pg driver wrapped by node-db-hooks.ts to prove TRUNCATE/DROP SCHEMA barriers
+        pg_dir = r / "node_modules" / "pg"
+        pg_dir.mkdir(parents=True)
+        (pg_dir / "package.json").write_text('{"name":"pg","main":"index.js"}\n', encoding="utf-8")
+        (pg_dir / "index.js").write_text(
+            "class Client {\n"
+            "  constructor(opts) { this.opts = opts || {}; }\n"
+            "  async connect() {}\n"
+            "  async query(sql) {\n"
+            '    if (String(sql).includes("pg_views") || String(sql).includes("pg_trigger") || String(sql).includes("information_schema")) return { rows: [] };\n'
+            "    return { rows: [] };\n"
+            "  }\n"
+            "  async end() {}\n"
+            "}\n"
+            "class Pool extends Client {}\n"
+            "module.exports = { Client, Pool };\n",
+            encoding="utf-8",
+        )
+        (r / "server" / "db_writer.mjs").write_text(
+            "export function itemValue() { return 'seed-v1'; }\n", encoding="utf-8"
+        )
+        (r / "server" / "app.mjs").write_text(
+            'import http from "node:http";\n'
+            'import { DatabaseSync } from "node:sqlite";\n'
+            'import { createRequire } from "node:module";\n'
+            'import { itemValue } from "./db_writer.mjs";\n'
+            "const require = createRequire(import.meta.url);\n"
+            'const { Client } = require("pg");\n'
+            'const db = new DatabaseSync(":memory:");\n'
+            'db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");\n'
+            'db.exec("CREATE TABLE other_tbl (id INTEGER PRIMARY KEY, val TEXT)");\n'
+            'const pg = new Client({ host: "127.0.0.1", port: 5432, database: "testdb" });\n'
+            "await pg.connect();\n"
+            'const USE_RESET = process.env.USE_RESET === "1";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer(async (req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (p === "/api/write") {\n'
+            "    const v = itemValue();\n"
+            '    db.prepare("INSERT OR REPLACE INTO items (id, val) VALUES (1, ?)").run(v);\n'
+            '    await pg.query("INSERT INTO pg_items (id, val) VALUES (1, $1)", [v]);\n'
+            '    res.writeHead(200); return res.end(v);\n'
+            "  }\n"
+            '  if (p === "/api/reset") {\n'
+            '    if (USE_RESET) await pg.query("TRUNCATE TABLE pg_items");\n'
+            '    res.writeHead(200); return res.end("reset");\n'
+            "  }\n"
+            '  if (p === "/api/read") {\n'
+            '    const row = db.prepare("SELECT val FROM items WHERE id = 1").get();\n'
+            '    await pg.query("SELECT val FROM pg_items WHERE id = 1");\n'
+            '    res.writeHead(200); return res.end(row ? row.val : "empty");\n'
+            "  }\n"
+            '  if (p === "/api/read-other") {\n'
+            '    const row = db.prepare("SELECT val FROM other_tbl WHERE id = 1").get();\n'
+            '    res.writeHead(200); return res.end(row ? row.val : "other-empty");\n'
+            "  }\n"
+            '  res.writeHead(404); res.end("not found");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        # Single worker so write -> (optional reset) -> read order is deterministic
+        (r / "tests" / "01_write.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('db write', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/write')).text()).toBe('seed-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "02_reset.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('db reset barrier', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/reset')).text()).toBe('reset');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "03_read.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('db read items', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/read')).text()).toBe('seed-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "04_other.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('db read unrelated', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/read-other')).text()).toBe('other-empty');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server/app.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+        _init_git(r)
+
+        # Positive control: NO reset -> read inherits db_writer.mjs via node:sqlite + pg R/W
+        rec_pos_rc, _, _, rec_pos_out, _ = _run_action_entry(r, "record", env_overrides={"USE_RESET": "0"})
+        gpath = r / ".sfci" / "graph.json"
+        if rec_pos_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-14 positive control record failed", rec_pos_out)
+        else:
+            raw_pos = gpath.read_text(encoding="utf-8")
+            dec_pos = _decode_graph_tests(json.loads(raw_pos))
+            t_read_pos = _find_test(dec_pos, "03_read.spec.ts")
+            t_other_pos = _find_test(dec_pos, "04_other.spec.ts")
+            pos_edge_ok = (
+                t_read_pos is not None
+                and "server/db_writer.mjs::itemValue" in t_read_pos["functions"]
+                and t_other_pos is not None
+                and "server/db_writer.mjs::itemValue" not in t_other_pos["functions"]
+            )
+            # Barrier control: pg-only writer/reader separated by TRUNCATE TABLE pg_items
+            (r / "tests" / "03_read_pg.spec.ts").write_text(
+                'import { test, expect } from "@playwright/test";\n'
+                "test('pg only read', async ({ page }) => {\n"
+                "  expect(await (await page.request.get('/api/pg-read')).text()).toBe('pg-ok');\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            (r / "server" / "pg_writer.mjs").write_text(
+                "export function pgWriteVal() { return 'pg-v1'; }\n", encoding="utf-8"
+            )
+            (r / "server" / "app.mjs").write_text(
+                'import http from "node:http";\n'
+                'import { createRequire } from "node:module";\n'
+                'import { pgWriteVal } from "./pg_writer.mjs";\n'
+                "const require = createRequire(import.meta.url);\n"
+                'const { Client } = require("pg");\n'
+                'const pg = new Client({ host: "127.0.0.1", port: 5432, database: "testdb" });\n'
+                "await pg.connect();\n"
+                'const USE_RESET = process.env.USE_RESET === "1";\n'
+                "const PORT = Number(process.env.PORT);\n"
+                "http.createServer(async (req, res) => {\n"
+                '  const p = (req.url || "/").split("?")[0];\n'
+                '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+                '  if (p === "/api/write") { await pg.query("INSERT INTO pg_items (id, val) VALUES (1, $1)", [pgWriteVal()]); res.writeHead(200); return res.end("seed-v1"); }\n'
+                '  if (p === "/api/reset") { if (USE_RESET) await pg.query("DROP SCHEMA public CASCADE"); res.writeHead(200); return res.end("reset"); }\n'
+                '  if (p === "/api/read") { await pg.query("SELECT val FROM pg_items WHERE id = 1"); res.writeHead(200); return res.end("seed-v1"); }\n'
+                '  if (p === "/api/read-other") { await pg.query("SELECT val FROM pg_other WHERE id = 1"); res.writeHead(200); return res.end("other-empty"); }\n'
+                '  if (p === "/api/pg-read") { await pg.query("SELECT val FROM pg_items WHERE id = 1"); res.writeHead(200); return res.end("pg-ok"); }\n'
+                '  res.writeHead(404); res.end("not found");\n'
+                '}).listen(PORT, "127.0.0.1");\n',
+                encoding="utf-8",
+            )
+            _run_action_entry(r, "record", env_overrides={"USE_RESET": "0"})
+            dec_no_reset = _decode_graph_tests(json.loads(gpath.read_text(encoding="utf-8")))
+            _run_action_entry(r, "record", env_overrides={"USE_RESET": "1"})
+            dec_with_reset = _decode_graph_tests(json.loads(gpath.read_text(encoding="utf-8")))
+            tr_no = _find_test(dec_no_reset, "03_read_pg.spec.ts")
+            tr_yes = _find_test(dec_with_reset, "03_read_pg.spec.ts")
+            barrier_ok = (
+                tr_no is not None
+                and "server/pg_writer.mjs::pgWriteVal" in tr_no["functions"]
+                and tr_yes is not None
+                and "server/pg_writer.mjs::pgWriteVal" not in tr_yes["functions"]
+            )
+            ok14 = pos_edge_ok and barrier_ok
+            report(
+                ok14,
+                "TS-E2E-14. Shared-DB table R/W causal closure + DROP SCHEMA reset barrier",
+                ""
+                if ok14
+                else f"pos={pos_edge_ok} t_read_pos={t_read_pos} t_other_pos={t_other_pos} barrier={barrier_ok} tr_no={tr_no} tr_yes={tr_yes}",
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-15: Dynamic SQL (CALL) wildcard '*' taint + unhooked DB driver
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-15-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "server").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-15","type":"module"}\n', encoding="utf-8")
+        mongo_dir = r / "node_modules" / "mongodb"
+        mongo_dir.mkdir(parents=True)
+        (mongo_dir / "package.json").write_text('{"name":"mongodb","main":"index.js"}\n', encoding="utf-8")
+        (mongo_dir / "index.js").write_text(
+            "module.exports = { MongoClient: class { async connect() {} } };\n", encoding="utf-8"
+        )
+        (r / "server" / "call_writer.mjs").write_text(
+            "export function callTag() { return 'call-v1'; }\n", encoding="utf-8"
+        )
+        (r / "server" / "app.mjs").write_text(
+            'import http from "node:http";\n'
+            'import { DatabaseSync } from "node:sqlite";\n'
+            'import { createRequire } from "node:module";\n'
+            'import { callTag } from "./call_writer.mjs";\n'
+            "const require = createRequire(import.meta.url);\n"
+            'const db = new DatabaseSync(":memory:");\n'
+            'db.exec("CREATE TABLE audit_logs (id INTEGER PRIMARY KEY, msg TEXT)");\n'
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (p === "/api/call") {\n'
+            "    const tag = callTag();\n"
+            '    try { db.exec("CALL dynamic_proc()"); } catch (_e) {}\n'
+            '    res.writeHead(200); return res.end(tag);\n'
+            "  }\n"
+            '  if (p === "/api/audit-read") {\n'
+            '    const row = db.prepare("SELECT msg FROM audit_logs WHERE id = 1").get();\n'
+            '    res.writeHead(200); return res.end(row ? row.msg : "empty");\n'
+            "  }\n"
+            '  if (p === "/api/mongo") {\n'
+            '    require("mongodb");\n'
+            '    res.writeHead(200); return res.end("mongo-ok");\n'
+            "  }\n"
+            '  res.writeHead(404); res.end("not found");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "tests" / "01_call.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('dynamic CALL wildcard write', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/call')).text()).toBe('call-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "02_reader.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('unrelated table tainted by CALL wildcard', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/audit-read')).text()).toBe('empty');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "03_mongo.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('unhooked db driver fails open', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/mongo')).text()).toBe('mongo-ok');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server/app.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r, full_link=False)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-15 record failed", rec_out)
+        else:
+            dec = _decode_graph_tests(json.loads(gpath.read_text(encoding="utf-8")))
+            t_call = _find_test(dec, "01_call.spec.ts")
+            t_read = _find_test(dec, "02_reader.spec.ts")
+            t_mongo = _find_test(dec, "03_mongo.spec.ts")
+            ok15 = (
+                t_call is not None
+                and any(w.endswith("::*") for w in t_call["dbWrites"])
+                and t_read is not None
+                and "server/call_writer.mjs" in t_read["modules"]
+                and t_mongo is not None
+                and t_mongo["unskippable"] is True
+                and t_mongo["unskippableReason"] == "unhooked-db"
+            )
+            report(
+                ok15,
+                "TS-E2E-15. Dynamic SQL (CALL) wildcard '*' taint + unhooked DB fail-open",
+                "" if ok15 else f"t_call={t_call} t_read={t_read} t_mongo={t_mongo}",
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-16: page.request loopback + external origin + tokenless request
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-16-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "server").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-16","type":"module"}\n', encoding="utf-8")
+        (r / "server" / "loop_mod.mjs").write_text(
+            "export function loopVal() { return 'loop-v1'; }\n", encoding="utf-8"
+        )
+        (r / "server" / "tok_mod.mjs").write_text(
+            "let count = 0;\n"
+            "export function bumpTokenless() { count += 1; return count; }\n",
+            encoding="utf-8",
+        )
+        (r / "server" / "app.mjs").write_text(
+            'import http from "node:http";\n'
+            'import { loopVal } from "./loop_mod.mjs";\n'
+            'import { bumpTokenless } from "./tok_mod.mjs";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (p === "/api/loop") { res.writeHead(200); return res.end(loopVal()); }\n'
+            '  if (p === "/api/tokenless-mut") { res.writeHead(200); return res.end(String(bumpTokenless())); }\n'
+            '  res.writeHead(404); res.end("not found");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "tests" / "01_loop.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('page.request loopback attributed', async ({ page }) => {\n"
+            "  const res = await page.request.get('/api/loop');\n"
+            "  expect(await res.text()).toBe('loop-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "02_ext.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('page.request external origin fails open', async ({ page }) => {\n"
+            "  await page.request.get('http://external.invalid/ping', { timeout: 1000 }).catch(() => {});\n"
+            "  expect(true).toBe(true);\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "03_tokenless.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            'import net from "node:net";\n'
+            f"const PORT = {port};\n"
+            "test('tokenless mutating server request fails open', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/loop')).text()).toBe('loop-v1');\n"
+            "  await new Promise<void>((resolve, reject) => {\n"
+            "    const s = net.connect({ host: '127.0.0.1', port: PORT }, () => {\n"
+            "      s.write(`POST /api/tokenless-mut HTTP/1.1\\r\\nHost: 127.0.0.1:${PORT}\\r\\nConnection: close\\r\\nContent-Length: 0\\r\\n\\r\\n`);\n"
+            "    });\n"
+            "    s.resume();\n"
+            "    s.on('end', () => resolve());\n"
+            "    s.on('error', reject);\n"
+            "  });\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            _pw_config_ts(port, f"PORT={port} node server/app.mjs", "  workers: 1,\n  fullyParallel: false,\n"),
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-16 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            t_loop = _find_test(dec, "01_loop.spec.ts")
+            t_ext = _find_test(dec, "02_ext.spec.ts")
+            t_tok = _find_test(dec, "03_tokenless.spec.ts")
+            reset = _make_resetter(r, gpath, raw_g)
+            verify_select_case(
+                label="TS-E2E-16. page.request loopback + external origin + tokenless request",
+                root=r,
+                reset=reset,
+                mutate=lambda: _edit(r, "server/loop_mod.mjs", "loop-v1", "loop-BROKEN"),
+                expect_fail=True,
+                expect_run_all=False,
+                must_catch_substr={"01_loop.spec.ts"},
+                extra_check=lambda _o, _s, _out, _g: (
+                    t_loop is not None
+                    and "server/loop_mod.mjs" in t_loop["modules"]
+                    and t_ext is not None
+                    and t_ext["unskippable"] is True
+                    and t_ext["unskippableReason"] == "external-socket"
+                    and t_tok is not None
+                    and t_tok["unskippable"] is True
+                    and t_tok["unskippableReason"] == "unattributed-request"
+                    and "server/tok_mod.mjs" in t_tok["modules"],
+                    f"t_loop={t_loop} t_ext={t_ext} t_tok={t_tok}",
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-17: Service Worker registration fail-open + non-Chromium fail-open
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-17-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-17","type":"module"}\n', encoding="utf-8")
+        (r / "server.mjs").write_text(
+            'import http from "node:http";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (p === "/sw.js") {\n'
+            '    res.writeHead(200, { "Content-Type": "application/javascript" });\n'
+            '    return res.end("self.addEventListener(\'install\', () => self.skipWaiting());");\n'
+            "  }\n"
+            '  if (p === "/sw-page") {\n'
+            '    res.writeHead(200, { "Content-Type": "text/html" });\n'
+            "    return res.end(\"<!doctype html><body><div id='out'></div><script>navigator.serviceWorker.register('/sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{document.getElementById('out').textContent='sw-ready';});</script></body>\");\n"
+            "  }\n"
+            '  res.writeHead(200, { "Content-Type": "text/html" });\n'
+            "  res.end(\"<!doctype html><body><div id='out'>clean-ok</div></body>\");\n"
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "tests" / "sw.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('service worker registers', async ({ page }) => {\n"
+            "  await page.goto('/sw-page');\n"
+            "  await expect(page.locator('#out')).toHaveText('sw-ready');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "clean.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('clean page', async ({ page }) => {\n"
+            "  await page.goto('/clean');\n"
+            "  await expect(page.locator('#out')).toHaveText('clean-ok');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            'import { defineConfig, devices } from "@playwright/test";\n'
+            "export default defineConfig({\n"
+            '  testDir: "./tests",\n'
+            "  retries: 0,\n"
+            "  projects: [\n"
+            "    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },\n"
+            "    { name: 'firefox', testMatch: /clean\\.spec\\.ts/, use: { ...devices['Desktop Firefox'] } },\n"
+            "  ],\n"
+            "  webServer: {\n"
+            f"    command: 'PORT={port} node server.mjs',\n"
+            f"    url: 'http://127.0.0.1:{port}/health',\n"
+            "    reuseExistingServer: false,\n"
+            "  },\n"
+            f"  use: {{ baseURL: 'http://127.0.0.1:{port}' }},\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-17 record failed", rec_out)
+        else:
+            dec = _decode_graph_tests(json.loads(gpath.read_text(encoding="utf-8")))
+            t_sw = _find_test(dec, "sw.spec.ts::[chromium]")
+            t_ff = _find_test(dec, "clean.spec.ts::[firefox]")
+            t_clean = _find_test(dec, "clean.spec.ts::[chromium]")
+            ok17 = (
+                t_sw is not None
+                and t_sw["unskippable"] is True
+                and t_sw["unskippableReason"] == "unprofiled-target"
+                and t_ff is not None
+                and t_ff["unskippable"] is True
+                and t_ff["unskippableReason"] == "non-chromium"
+                and t_clean is not None
+                and t_clean["unskippable"] is False
+            )
+            report(
+                ok17,
+                "TS-E2E-17. Service Worker (unprofiled-target) + Firefox (non-chromium) fail-open",
+                "" if ok17 else f"t_sw={t_sw} t_ff={t_ff} t_clean={t_clean}",
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-18: globalSetup/storageState + Node Oxc module-mutator singleton
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-18-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "server").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-18","type":"module"}\n', encoding="utf-8")
+        (r / "setup_helper.ts").write_text(
+            "export function sessionToken() { return 'tok-v1'; }\n", encoding="utf-8"
+        )
+        (r / "global-setup.ts").write_text(
+            'import fs from "node:fs";\n'
+            'import { sessionToken } from "./setup_helper.ts";\n'
+            "export default async function globalSetup() {\n"
+            "  const state = {\n"
+            "    cookies: [],\n"
+            f"    origins: [{{ origin: 'http://127.0.0.1:{port}', localStorage: [{{ name: 'tok', value: sessionToken() }}] }}],\n"
+            "  };\n"
+            '  fs.writeFileSync("storageState.json", JSON.stringify(state));\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        (r / "server" / "seed_val.mjs").write_text(
+            "export function warmVal() { return 'warm-v1'; }\n", encoding="utf-8"
+        )
+        (r / "server" / "state.mjs").write_text(
+            "let mode = 'init';\n"
+            "export function setMode(v) { mode = v; }\n"
+            "export function getMode() { return mode; }\n",
+            encoding="utf-8",
+        )
+        (r / "server" / "app.mjs").write_text(
+            'import http from "node:http";\n'
+            'import { warmVal } from "./seed_val.mjs";\n'
+            'import { setMode, getMode } from "./state.mjs";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            '  const p = (req.url || "/").split("?")[0];\n'
+            '  if (p === "/health") { res.writeHead(200); return res.end("ok"); }\n'
+            '  if (p === "/api/warm") { setMode(warmVal()); res.writeHead(200); return res.end("warmed"); }\n'
+            '  if (p === "/api/read") { res.writeHead(200); return res.end(getMode()); }\n'
+            '  if (p === "/page") {\n'
+            '    res.writeHead(200, { "Content-Type": "text/html" });\n'
+            "    return res.end(\"<!doctype html><body><div id='tok'></div><script>document.getElementById('tok').textContent=localStorage.getItem('tok')||'';</script></body>\");\n"
+            "  }\n"
+            '  res.writeHead(404); res.end("not found");\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "tests" / "01_warm.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('warms singleton', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/api/warm')).text()).toBe('warmed');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "02_reader.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('reads singleton and storageState', async ({ page }) => {\n"
+            "  await page.goto('/page');\n"
+            "  await expect(page.locator('#tok')).toHaveText('tok-v1');\n"
+            "  expect(await (await page.request.get('/api/read')).text()).toBe('warm-v1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            'import { defineConfig } from "@playwright/test";\n'
+            "export default defineConfig({\n"
+            '  testDir: "./tests",\n'
+            "  retries: 0,\n"
+            "  workers: 1,\n"
+            "  fullyParallel: false,\n"
+            "  globalSetup: './global-setup.ts',\n"
+            "  webServer: {\n"
+            f"    command: 'PORT={port} node server/app.mjs',\n"
+            f"    url: 'http://127.0.0.1:{port}/health',\n"
+            "    reuseExistingServer: false,\n"
+            "  },\n"
+            f"  use: {{ baseURL: 'http://127.0.0.1:{port}', storageState: 'storageState.json' }},\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+        with (r / ".gitignore").open("a", encoding="utf-8") as gi:
+            gi.write("storageState.json\n")
+        subprocess.check_call(["git", "add", ".gitignore"], cwd=str(r))
+        subprocess.check_call(["git", "commit", "-q", "-m", "ignore storageState"], cwd=str(r))
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-18 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            dec = _decode_graph_tests(json.loads(raw_g))
+            t_read = _find_test(dec, "02_reader.spec.ts")
+            reset = _make_resetter(r, gpath, raw_g)
+
+            # Sub-check A: Node Oxc module-mutator singleton propagation
+            reset()
+            _edit(r, "server/seed_val.mjs", "warm-v1", "warm-BROKEN")
+            gt_a_rc, gt_a_f, _, _ = _run_pw_gt(r)
+            sel_a_rc, out_a, _, log_a, sel_a_f = _run_action_entry(r, "select", capture_pw_json=True)
+
+            # Sub-check B: globalSetup helper edit
+            reset()
+            _edit(r, "setup_helper.ts", "tok-v1", "tok-BROKEN")
+            gt_b_rc, gt_b_f, _, _ = _run_pw_gt(r)
+            sel_b_rc, out_b, _, log_b, sel_b_f = _run_action_entry(r, "select", capture_pw_json=True)
+
+            ok18 = (
+                t_read is not None
+                and "server/seed_val.mjs" in t_read["modules"]
+                and gt_a_rc != 0
+                and sel_a_rc != 0
+                and gt_a_f <= sel_a_f
+                and out_a.get("run-all") == "false"
+                and gt_b_rc != 0
+                and sel_b_rc != 0
+                and gt_b_f <= sel_b_f
+                and out_b.get("run-all") == "true"
+            )
+            report(
+                ok18,
+                "TS-E2E-18. globalSetup/storageState + Oxc module-mutator singleton propagation",
+                ""
+                if ok18
+                else (
+                    f"t_read={t_read} a_out={out_a} a_gt={sorted(gt_a_f)} a_sel={sorted(sel_a_f)} "
+                    f"b_out={out_b} b_gt={sorted(gt_b_f)} b_sel={sorted(sel_b_f)}\n{log_a[:250]}\n{log_b[:250]}"
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # TS-E2E-19: Newly added Playwright spec via --list (with project ID)
+    #            + executed-count invariant
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-ts-e2e-19-") as td:
+        r = Path(td)
+        port = _free_port()
+        (r / "server").mkdir()
+        (r / "tests").mkdir()
+        (r / "package.json").write_text('{"name":"ts-e2e-19","type":"module"}\n', encoding="utf-8")
+        (r / "server" / "val.mjs").write_text("export function v() { return 'ok-19'; }\n", encoding="utf-8")
+        (r / "server" / "app.mjs").write_text(
+            'import http from "node:http";\n'
+            'import { v } from "./val.mjs";\n'
+            "const PORT = Number(process.env.PORT);\n"
+            "http.createServer((req, res) => {\n"
+            '  if ((req.url || "").startsWith("/health")) { res.writeHead(200); return res.end("ok"); }\n'
+            '  res.writeHead(200); res.end(v());\n'
+            '}).listen(PORT, "127.0.0.1");\n',
+            encoding="utf-8",
+        )
+        (r / "tests" / "existing.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('existing passes', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/')).text()).toBe('ok-19');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "tests" / "second.spec.ts").write_text(
+            'import { test, expect } from "@playwright/test";\n'
+            "test('second passes', async ({ page }) => {\n"
+            "  expect(await (await page.request.get('/')).text()).toBe('ok-19');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        (r / "playwright.config.ts").write_text(
+            'import { defineConfig, devices } from "@playwright/test";\n'
+            "export default defineConfig({\n"
+            '  testDir: "./tests",\n'
+            "  retries: 0,\n"
+            "  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],\n"
+            "  webServer: {\n"
+            f"    command: 'PORT={port} node server/app.mjs',\n"
+            f"    url: 'http://127.0.0.1:{port}/health',\n"
+            "    reuseExistingServer: false,\n"
+            "  },\n"
+            f"  use: {{ baseURL: 'http://127.0.0.1:{port}' }},\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        _link_playwright_node_modules(r)
+        _init_git(r)
+
+        rec_rc, _, _, rec_out, _ = _run_action_entry(r, "record")
+        gpath = r / ".sfci" / "graph.json"
+        if rec_rc != 0 or not gpath.exists():
+            report(False, "TS-E2E-19 record failed", rec_out)
+        else:
+            raw_g = gpath.read_text(encoding="utf-8")
+            reset = _make_resetter(r, gpath, raw_g)
+
+            # Sub-check A: brand-new failing spec discovered via --list with [chromium] project ID
+            reset()
+            (r / "tests" / "brand_new.spec.ts").write_text(
+                'import { test, expect } from "@playwright/test";\n'
+                "test('brand new failing', async () => { expect(1).toBe(2); });\n",
+                encoding="utf-8",
+            )
+            gt_rc, gt_f, _, _ = _run_pw_gt(r)
+            sel_rc, sel_out_d, sel_sum, sel_log, sel_f = _run_action_entry(
+                r, "select", capture_pw_json=True
+            )
+            proj_ok = any("[chromium]" in tid and "brand_new.spec.ts" in tid for tid in sel_f)
+
+            # Sub-check B: executed-count invariant (selected spec silently skips -> full suite fallback)
+            reset()
+            (r / "tests" / "existing.spec.ts").write_text(
+                'import { test, expect } from "@playwright/test";\n'
+                "test.skip('existing passes', async () => { expect(true).toBe(true); });\n",
+                encoding="utf-8",
+            )
+            inv_rc, inv_out, _inv_sum, inv_log, _ = _run_action_entry(r, "select")
+            inv_ok = (
+                inv_rc == 0
+                and inv_out.get("run-all") == "true"
+                and "executed-count invariant violated" in inv_log
+            )
+
+            ok19 = (
+                gt_rc != 0
+                and sel_rc != 0
+                and gt_f <= sel_f
+                and proj_ok
+                and sel_out_d.get("run-all") == "false"
+                and inv_ok
+            )
+            report(
+                ok19,
+                "TS-E2E-19. Newly added spec via --list (project ID) + executed-count invariant",
+                ""
+                if ok19
+                else f"proj_ok={proj_ok} sel_out={sel_out_d} sel_f={sorted(sel_f)} inv_ok={inv_ok} inv_out={inv_out}\n{sel_log[:250]}\n{inv_log[:250]}",
+            )
+
+    return failures

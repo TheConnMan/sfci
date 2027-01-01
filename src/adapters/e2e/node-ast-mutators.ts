@@ -101,7 +101,15 @@ const ITERATION_CALLBACK_METHODS = new Set([
   "some",
   "every",
   "flatMap",
+  "reduce",
+  "reduceRight",
 ]);
+
+function iterationItemParamIndex(propName: string): number {
+  // forEach/map/... pass the item as callback parameter 0, while
+  // reduce/reduceRight pass the accumulator at 0 and the item at 1.
+  return propName === "reduce" || propName === "reduceRight" ? 1 : 0;
+}
 
 const HTTP_RESPONSE_NAMES = new Set(["res", "reply", "response"]);
 const HTTP_RESPONSE_SINK_METHODS = new Set([
@@ -440,6 +448,12 @@ interface RawStateRange {
   deferredCallArgs?: DeferredCallArgMutation[] | undefined;
 }
 
+interface ReExportInfo {
+  named: Map<string, { source: string; importedName: string }>;
+  wildcardSources: string[];
+  exportedNames: Set<string>;
+}
+
 interface RawAnalysis {
   program: unknown;
   mutators: Map<string, Set<string>>;
@@ -455,6 +469,7 @@ interface RawAnalysis {
   mutatedParamIndices: Map<string, Set<number>>;
   deferredGetterMutations: Map<string, DeferredGetterRef[]>;
   deferredCallArgMutations: Map<string, DeferredCallArgMutation[]>;
+  reExportInfo: ReExportInfo;
 }
 
 interface ExprResolution {
@@ -518,6 +533,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       mutatedParamIndices,
       deferredGetterMutations,
       deferredCallArgMutations,
+      reExportInfo: { named: new Map(), wildcardSources: [], exportedNames: new Set() },
     };
   }
 
@@ -530,6 +546,9 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     { source: string; importedName: string; isNamespace: boolean }
   >();
   const localExportAliases = new Map<string, Set<string>>();
+  const reExportNamed = new Map<string, { source: string; importedName: string }>();
+  const reWildcardSources: string[] = [];
+  const exportedNames = new Set<string>();
   const localFunctions = new Map<
     string,
     { fnNode: Record<string, unknown>; thisBinding: string | undefined }
@@ -630,6 +649,70 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       const src = readString(rawItem["source"], "value");
       if (src) staticImportSet.add(src);
     }
+    if (rawItem["type"] === "ExportAllDeclaration" && isRecord(rawItem["source"])) {
+      const allSrc = readString(rawItem["source"], "value");
+      if (allSrc) {
+        const exportedAll =
+          rawItem["exported"] !== null && rawItem["exported"] !== undefined
+            ? getPropertyKeyName(rawItem["exported"])
+            : undefined;
+        if (exportedAll) {
+          reExportNamed.set(exportedAll, { source: allSrc, importedName: "*" });
+          exportedNames.add(exportedAll);
+        } else {
+          reWildcardSources.push(allSrc);
+        }
+      }
+    }
+    if (rawItem["type"] === "ExportNamedDeclaration") {
+      const namedSrc = isRecord(rawItem["source"])
+        ? readString(rawItem["source"], "value")
+        : undefined;
+      if (namedSrc && Array.isArray(rawItem["specifiers"])) {
+        for (const spec of rawItem["specifiers"]) {
+          if (!isRecord(spec)) continue;
+          const expName = getPropertyKeyName(spec["exported"]);
+          if (expName) {
+            reExportNamed.set(expName, {
+              source: namedSrc,
+              importedName: getPropertyKeyName(spec["local"]) ?? "*",
+            });
+            exportedNames.add(expName);
+          }
+        }
+      } else if (!namedSrc) {
+        if (Array.isArray(rawItem["specifiers"])) {
+          for (const spec of rawItem["specifiers"]) {
+            if (!isRecord(spec)) continue;
+            const expName = getPropertyKeyName(spec["exported"]);
+            if (expName) exportedNames.add(expName);
+          }
+        }
+        const declNode = rawItem["declaration"];
+        if (isRecord(declNode)) {
+          if (
+            declNode["type"] === "VariableDeclaration" &&
+            Array.isArray(declNode["declarations"])
+          ) {
+            for (const d of declNode["declarations"]) {
+              if (!isRecord(d)) continue;
+              const ids = new Set<string>();
+              collectPatternIdentifiers(d["id"], ids);
+              for (const id of ids) exportedNames.add(id);
+            }
+          } else if (
+            declNode["type"] === "FunctionDeclaration" ||
+            declNode["type"] === "ClassDeclaration"
+          ) {
+            const declName = getIdentifierName(declNode["id"]);
+            if (declName) exportedNames.add(declName);
+          }
+        }
+      }
+    }
+    if (rawItem["type"] === "ExportDefaultDeclaration") {
+      exportedNames.add("default");
+    }
     if (rawItem["type"] === "ExportDefaultDeclaration") {
       const defId = getIdentifierName(rawItem["declaration"]);
       if (defId) addExportAlias(defId, "default");
@@ -655,11 +738,42 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
         const reqSpec = readRequireSpecifier(d["init"]);
         if (reqSpec) {
           staticImportSet.add(reqSpec);
-          const reqIds = new Set<string>();
-          collectPatternIdentifiers(d["id"], reqIds);
-          for (const id of reqIds) {
-            importBindings.set(id, { source: reqSpec, importedName: id, isNamespace: false });
-            if (reqSpec.startsWith("node:")) nodeBuiltinImports.add(id);
+          const spec = reqSpec;
+          const bindRequire = (id: string, importedName: string, isNamespace: boolean): void => {
+            importBindings.set(id, { source: spec, importedName, isNamespace });
+            if (spec.startsWith("node:")) nodeBuiltinImports.add(id);
+          };
+          const pat = d["id"];
+          if (isRecord(pat) && pat["type"] === "Identifier") {
+            // Whole-object require (`const state = require("./state.ts")`)
+            // binds like a namespace import so `state.count` resolves to the
+            // defining module's `count` binding.
+            const id = getIdentifierName(pat);
+            if (id) bindRequire(id, "*", true);
+          } else if (
+            isRecord(pat) &&
+            pat["type"] === "ObjectPattern" &&
+            Array.isArray(pat["properties"])
+          ) {
+            for (const prop of pat["properties"]) {
+              if (!isRecord(prop)) continue;
+              const propIds = new Set<string>();
+              if (prop["type"] === "RestElement") {
+                collectPatternIdentifiers(prop["argument"], propIds);
+                for (const id of propIds) bindRequire(id, "*", true);
+              } else {
+                const propName =
+                  prop["computed"] === true ? undefined : getPropertyKeyName(prop["key"]);
+                collectPatternIdentifiers(prop["value"], propIds);
+                for (const id of propIds) {
+                  bindRequire(id, propName ?? "*", propName === undefined);
+                }
+              }
+            }
+          } else {
+            const reqIds = new Set<string>();
+            collectPatternIdentifiers(pat, reqIds);
+            for (const id of reqIds) bindRequire(id, "*", true);
           }
         } else {
           collectPatternIdentifiers(d["id"], moduleBindings);
@@ -816,6 +930,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     inheritedNsAliases?: ReadonlyMap<string, string>,
     inheritedDeferredGetters?: ReadonlyMap<string, DeferredGetterRef[]>,
     extraParamAliasTargets?: readonly StateTarget[],
+    extraParamAliasIdx = 0,
   ): FunctionAliasEnv => {
     const locals = new Set<string>(inheritedLocals);
     const localAliases = new Map<string, StateTarget[]>();
@@ -850,7 +965,11 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
             localParamAliases.set(id, set);
           }
           set.add(idx);
-          if (idx === 0 && extraParamAliasTargets && extraParamAliasTargets.length > 0) {
+          if (
+            idx === extraParamAliasIdx &&
+            extraParamAliasTargets &&
+            extraParamAliasTargets.length > 0
+          ) {
             localAliases.set(id, [...extraParamAliasTargets]);
           }
         }
@@ -1135,7 +1254,11 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
 
     const bindPatternFromInit = (pat: unknown, init: unknown): boolean => {
       if (!isRecord(pat)) return false;
-      const initRes = resolveExpr(init, false);
+      const reqSpec = readRequireSpecifier(init);
+      const initRes: ExprResolution =
+        reqSpec !== undefined
+          ? { targets: [], paramIndices: new Set<number>(), nsSource: reqSpec, deferredGetters: [] }
+          : resolveExpr(init, false);
       if (pat["type"] === "Identifier") {
         const id = readString(pat, "name");
         return id && locals.has(id) ? bindAliasResult(id, initRes) : false;
@@ -1322,6 +1445,40 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       ...env.localParamAliases.keys(),
     ]);
 
+    // Decide whether an iteration callback (inline, named same-file, or
+    // unknown/imported) mutates the item parameter that receives each
+    // collection element. Unknown callbacks fail open as mutating.
+    const cbMutatesItemParam = (cbNode: unknown, itemIdx: number): boolean => {
+      const c = unwrapExpr(cbNode);
+      if (c === undefined || c === null) return false;
+      if (!isRecord(c)) return true;
+      if (isFunctionLike(c)) {
+        const innerMutated = new Set<number>();
+        collectParamMutationsInFn(c, undefined, innerMutated);
+        return innerMutated.has(itemIdx);
+      }
+      if (c["type"] === "Identifier") {
+        const name = getIdentifierName(c);
+        if (!name || env.locals.has(name)) return true;
+        if (localFunctions.has(name)) {
+          return mutatedParamIndices.get(name)?.has(itemIdx) === true;
+        }
+        return true;
+      }
+      if (c["type"] === "MemberExpression") {
+        const prop = getStaticMemberProp(c);
+        const objId = getIdentifierName(unwrapExpr(c["object"]));
+        if (objId && prop && !env.locals.has(objId)) {
+          const key = `${objId}.${prop}`;
+          if (localFunctions.has(key)) {
+            return mutatedParamIndices.get(key)?.has(itemIdx) === true;
+          }
+        }
+        return true;
+      }
+      return true;
+    };
+
     const walk = (node: unknown): void => {
       if (!node || typeof node !== "object") return;
       if (Array.isArray(node)) {
@@ -1363,6 +1520,14 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
             }
           } else if (propName && MUTATOR_METHOD_NAMES.has(propName)) {
             markParams(env.resolveExpr(callee["object"], false).paramIndices);
+          } else if (propName && ITERATION_CALLBACK_METHODS.has(propName)) {
+            const objParams = env.resolveExpr(callee["object"], false).paramIndices;
+            if (
+              objParams.size > 0 &&
+              cbMutatesItemParam(argsList[0], iterationItemParamIndex(propName))
+            ) {
+              markParams(objParams);
+            }
           } else if (
             !isPureReadonlyCall(callee, env.locals, argsList.length, stateAliasNames) &&
             !isNodeBuiltinCall(callee, env.locals) &&
@@ -1661,6 +1826,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     extraParamAliasTargets?: readonly StateTarget[],
     deferredGetterRangeCollector?: DeferredGetterRef[],
     deferredCallArgRangeCollector?: DeferredCallArgMutation[],
+    extraParamAliasIdx = 0,
   ): void => {
     const env = buildFunctionAliasEnv(
       fnNode,
@@ -1670,6 +1836,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
       inheritedNsAliases,
       inheritedDeferredGetters,
       extraParamAliasTargets,
+      extraParamAliasIdx,
     );
     const { locals, localAliases, localNsAliases, localDeferredGetters, resolveExpr } = env;
     const stateAliasNames = new Set<string>([
@@ -1840,10 +2007,18 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
             hitResolution(resolveExpr(obj, false));
             handledSpecializedCall = true;
           } else if (propName && ITERATION_CALLBACK_METHODS.has(propName)) {
-            // `items.forEach(item => { item.done = true; })`: bind callback param 0 to `items`
+            // `items.forEach(item => { item.done = true; })`: bind the callback
+            // item parameter to the collection targets. Named callbacks are
+            // resolved through same-file summaries or deferred cross-file
+            // checks instead of being silently skipped.
+            const itemParamIdx = iterationItemParamIndex(propName);
             const objRes = resolveExpr(obj, false);
+            const objTargets: StateTarget[] = objRes.targets.filter(isMutableArgTarget);
+            if (objRes.nsSource !== undefined) {
+              objTargets.push({ moduleSpec: objRes.nsSource, binding: "*" });
+            }
             const cb = argsList[0];
-            if (isRecord(cb) && isFunctionLike(cb) && objRes.targets.length > 0) {
+            if (isRecord(cb) && isFunctionLike(cb) && objTargets.length > 0) {
               inspectFnBody(
                 symbols,
                 cb,
@@ -1854,14 +2029,76 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
                 localAliases,
                 localNsAliases,
                 localDeferredGetters,
-                objRes.targets,
+                objTargets,
                 deferredGetterRangeCollector,
                 deferredCallArgRangeCollector,
+                itemParamIdx,
               );
               // Walk callee and any remaining args, skipping cb (already walked)
               walk(callee);
               for (let i = 1; i < argsList.length; i++) walk(argsList[i]);
               return;
+            }
+            if (cb !== undefined && (objTargets.length > 0 || objRes.deferredGetters.length > 0)) {
+              const applyHit = (): void => {
+                for (const target of objTargets) hitTarget(target);
+                for (const dg of objRes.deferredGetters) hitDeferredGetter(dg);
+              };
+              const applyDeferred = (source: string, calleeName: string): void => {
+                if (objTargets.length > 0) {
+                  hitDeferredCallArg({
+                    source,
+                    calleeName,
+                    argIdx: itemParamIdx,
+                    targets: objTargets,
+                  });
+                }
+                for (const dg of objRes.deferredGetters) hitDeferredGetter(dg);
+              };
+              const cbNode = unwrapExpr(cb);
+              let handledNamed = false;
+              if (isRecord(cbNode) && cbNode["type"] === "Identifier") {
+                const cbName = getIdentifierName(cbNode);
+                if (cbName && !locals.has(cbName)) {
+                  if (localFunctions.has(cbName)) {
+                    if (mutatedParamIndices.get(cbName)?.has(itemParamIdx)) applyHit();
+                    handledNamed = true;
+                  } else {
+                    const imp = importBindings.get(cbName);
+                    if (imp && !imp.isNamespace && imp.source.startsWith(".")) {
+                      applyDeferred(imp.source, imp.importedName);
+                      handledNamed = true;
+                    }
+                  }
+                }
+              } else if (isRecord(cbNode) && cbNode["type"] === "MemberExpression") {
+                const cbProp = getStaticMemberProp(cbNode);
+                const cbObjNode = unwrapExpr(cbNode["object"]);
+                const cbObjId = getIdentifierName(cbObjNode);
+                if (cbObjId && cbProp && !locals.has(cbObjId)) {
+                  const key = `${cbObjId}.${cbProp}`;
+                  if (localFunctions.has(key)) {
+                    if (mutatedParamIndices.get(key)?.has(itemParamIdx)) applyHit();
+                    handledNamed = true;
+                  }
+                }
+                if (!handledNamed && cbProp !== undefined) {
+                  const cbObjRes = resolveExpr(cbObjNode, false);
+                  const cbNs = cbObjRes.nsSource;
+                  if (cbNs?.startsWith(".")) {
+                    applyDeferred(cbNs, cbProp);
+                    handledNamed = true;
+                  }
+                }
+              }
+              if (!handledNamed) {
+                // Inline callbacks over a parameter or fresh local collection
+                // are covered by the parameter-mutation summary pass. Every
+                // other callback shape is unknown, so fail open by recording
+                // a mutation of the collection targets.
+                const isInlineFn = isRecord(cbNode) && isFunctionLike(cbNode);
+                if (!isInlineFn) applyHit();
+              }
             }
             handledSpecializedCall = true;
           } else if (propName && READONLY_LOOKUP_METHODS.has(propName)) {
@@ -2140,6 +2377,7 @@ function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
     mutatedParamIndices,
     deferredGetterMutations,
     deferredCallArgMutations,
+    reExportInfo: { named: reExportNamed, wildcardSources: reWildcardSources, exportedNames },
   };
 }
 
@@ -2271,6 +2509,7 @@ export function createModuleAnalysisCache(
   const astCache = new Map<string, AnalyzedModuleAst | null>();
   const transitiveTopLevelCache = new Map<string, readonly string[]>();
   const resolvingModules = new Set<string>();
+  const reExportInfoCache = new Map<string, ReExportInfo>();
 
   const resolveLocalImportRel = (fromRel: string, specifier: string): string | undefined => {
     if (!specifier.startsWith(".")) return undefined;
@@ -2299,6 +2538,64 @@ export function createModuleAnalysisCache(
     return undefined;
   };
 
+  function ensureReExportInfo(modRel: string): ReExportInfo | undefined {
+    const cached = reExportInfoCache.get(modRel);
+    if (cached) return cached;
+    if (resolvingModules.has(modRel)) return undefined;
+    getModuleAst(modRel);
+    return reExportInfoCache.get(modRel);
+  }
+
+  function moduleExportsBinding(modRel: string, binding: string, visited: Set<string>): boolean {
+    const key = `${modRel}::${binding}`;
+    if (visited.has(key)) return false;
+    visited.add(key);
+    const info = ensureReExportInfo(modRel);
+    if (!info) return false;
+    if (binding === "*") return true;
+    if (info.named.has(binding) || info.exportedNames.has(binding)) return true;
+    for (const src of info.wildcardSources) {
+      const next = resolveLocalImportRel(modRel, src);
+      if (next && moduleExportsBinding(next, binding, visited)) return true;
+    }
+    return false;
+  }
+
+  function chaseReExport(
+    modRel: string,
+    binding: string,
+    visited: Set<string>,
+  ): { modRel: string; binding: string } {
+    const key = `${modRel}::${binding}`;
+    if (visited.has(key)) return { modRel, binding };
+    visited.add(key);
+    const info = ensureReExportInfo(modRel);
+    if (!info) return { modRel, binding };
+    if (binding === "*") {
+      const onlyWildcard = info.wildcardSources.length === 1 ? info.wildcardSources[0] : undefined;
+      if (onlyWildcard) {
+        const next = resolveLocalImportRel(modRel, onlyWildcard);
+        if (next) return chaseReExport(next, "*", visited);
+      }
+      return { modRel, binding };
+    }
+    const named = info.named.get(binding);
+    if (named) {
+      const next = resolveLocalImportRel(modRel, named.source);
+      if (next) return chaseReExport(next, named.importedName, visited);
+      return { modRel, binding };
+    }
+    if (info.exportedNames.has(binding)) return { modRel, binding };
+    for (const src of info.wildcardSources) {
+      const next = resolveLocalImportRel(modRel, src);
+      if (!next) continue;
+      if (moduleExportsBinding(next, binding, new Set(visited))) {
+        return chaseReExport(next, binding, visited);
+      }
+    }
+    return { modRel, binding };
+  }
+
   const getModuleAst = (rel: string): AnalyzedModuleAst | null => {
     const cached = astCache.get(rel);
     if (cached !== undefined) return cached;
@@ -2308,6 +2605,7 @@ export function createModuleAnalysisCache(
       const full = NodePath.join(mapper.realGitRoot, rel);
       const code = rawFs.readFileSync(full, "utf-8");
       const analyzed = analyzeProgramInternal(rel, code);
+      reExportInfoCache.set(rel, analyzed.reExportInfo);
       if (!analyzed.program) {
         astCache.set(rel, null);
         return null;
@@ -2326,7 +2624,8 @@ export function createModuleAnalysisCache(
         if (t.moduleSpec.startsWith(".")) {
           const resolvedMod = resolveLocalImportRel(rel, t.moduleSpec);
           if (!resolvedMod) return undefined;
-          return { stateKey: `${resolvedMod}::${t.binding}`, modTarget: resolvedMod };
+          const chased = chaseReExport(resolvedMod, t.binding, new Set<string>());
+          return { stateKey: `${chased.modRel}::${chased.binding}`, modTarget: chased.modRel };
         }
         // Node builtins (`import * as net from "node:net"`) are not repo module state.
         if (t.moduleSpec.startsWith("node:")) return undefined;

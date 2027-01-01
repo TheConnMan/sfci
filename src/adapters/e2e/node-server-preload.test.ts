@@ -4018,3 +4018,601 @@ server.listen(0, "127.0.0.1", () => console.log("READY:" + server.address().port
     }
   });
 });
+
+// ============================================================================
+// 6. Round 2 Review Blocking Findings (nested transactions, named iteration
+//    callbacks, re-export and CJS require state keys)
+// ============================================================================
+
+describe("Round 2 review blocking findings", () => {
+  it("Finding 1A: nested better-sqlite3 transaction rollback discards only inner resets", () => {
+    const events: Array<{
+      dbId: string;
+      op: string;
+      tables: string[];
+      resetKind?: string | undefined;
+    }> = [];
+    const sink = {
+      recordDbEvent: (
+        dbId: string,
+        op: "read" | "write" | "reset",
+        tables: string[],
+        resetKind?: "drop_schema_cascade" | "truncate" | "fresh_schema",
+      ) => {
+        events.push({ dbId, op, tables, resetKind });
+      },
+      recordSocketEvent: () => {},
+      runInHookedDbConnect: <T>(
+        _meta: { dbInstanceId: string; host: string; port: number },
+        fn: () => T,
+      ) => fn(),
+      isInIntrospection: () => false,
+      runInIntrospection: <T>(fn: () => T) => fn(),
+    };
+
+    class FakeStmt {
+      sql: string;
+      constructor(sql: string) {
+        this.sql = sql;
+      }
+      run(): { changes: number } {
+        return { changes: 1 };
+      }
+      all(): unknown[] {
+        return [];
+      }
+      get(): unknown {
+        return undefined;
+      }
+    }
+    class FakeBetterSqlite {
+      filename: string;
+      constructor(filename: string) {
+        this.filename = filename;
+      }
+      exec(_sql: string): this {
+        return this;
+      }
+      prepare(sql: string): FakeStmt {
+        return new FakeStmt(sql);
+      }
+      transaction<T extends (...args: unknown[]) => unknown>(fn: T): T {
+        return fn;
+      }
+    }
+
+    const Wrapped = wrapBetterSqlite3Export(FakeBetterSqlite, sink) as typeof FakeBetterSqlite;
+    const db = new Wrapped(":memory:");
+
+    // Inner transaction truncates inner_t, throws, and is caught by the outer
+    // transaction, which truncates outer_t and commits. Only [["outer_t"]]
+    // may be emitted: the rolled-back inner reset must be discarded.
+    const inner = db.transaction(() => {
+      db.exec("TRUNCATE TABLE inner_t");
+      throw new Error("inner failure");
+    });
+    const outer = db.transaction(() => {
+      try {
+        inner();
+      } catch {
+        // Inner rollback must not discard resets buffered by the outer transaction.
+      }
+      db.exec("TRUNCATE TABLE outer_t");
+    });
+    outer();
+    assert.deepEqual(
+      events.filter((e) => e.op === "reset").map((e) => e.tables),
+      [["outer_t"]],
+      `inner rolled-back TRUNCATE must be discarded, outer committed TRUNCATE kept: ${JSON.stringify(events)}`,
+    );
+
+    // Inner rollback followed by outer rollback discards everything.
+    events.length = 0;
+    const inner2 = db.transaction(() => {
+      db.exec("TRUNCATE TABLE inner_t");
+      throw new Error("inner failure 2");
+    });
+    const outer2 = db.transaction(() => {
+      try {
+        inner2();
+      } catch {
+        // Swallow the inner failure, then fail the outer transaction.
+      }
+      db.exec("TRUNCATE TABLE outer_t");
+      throw new Error("outer failure");
+    });
+    assert.throws(() => outer2(), /outer failure/);
+    assert.deepEqual(
+      events.filter((e) => e.op === "reset").map((e) => e.tables),
+      [],
+      `outer rollback must discard all buffered resets: ${JSON.stringify(events)}`,
+    );
+  });
+
+  it("Finding 1B: nested postgres begin/savepoint with distinct handles shares the outer transaction buffer", async () => {
+    clearDbCatalogCache();
+    const events: Array<{
+      dbId: string;
+      op: string;
+      tables: string[];
+      resetKind?: string | undefined;
+    }> = [];
+    let inIntrospection = false;
+    const sink = {
+      recordDbEvent: (
+        dbId: string,
+        op: "read" | "write" | "reset",
+        tables: string[],
+        resetKind?: "drop_schema_cascade" | "truncate" | "fresh_schema",
+      ) => {
+        events.push({ dbId, op, tables, resetKind });
+      },
+      recordSocketEvent: () => {},
+      runInHookedDbConnect: <T>(
+        _meta: { dbInstanceId: string; host: string; port: number },
+        fn: () => T,
+      ) => fn(),
+      isInIntrospection: () => inIntrospection,
+      runInIntrospection: <T>(fn: () => T) => {
+        const prev = inIntrospection;
+        inIntrospection = true;
+        try {
+          return fn();
+        } finally {
+          inIntrospection = prev;
+        }
+      },
+    };
+
+    // Fake porsager/postgres where every begin/savepoint hands the callback a
+    // distinct transaction handle object, mirroring the real driver.
+    type FakeSqlHandle = {
+      unsafe: (q: string) => Promise<unknown[]>;
+      begin: (fn: (tx: FakeSqlHandle) => Promise<unknown>) => Promise<unknown>;
+      savepoint: (name: string, fn: (tx: FakeSqlHandle) => Promise<unknown>) => Promise<unknown>;
+    };
+    const makeFakeSqlHandle = (): FakeSqlHandle &
+      ((strings: TemplateStringsArray, ...vals: unknown[]) => Promise<unknown[]>) => {
+      const tag = async (
+        _strings: TemplateStringsArray,
+        ..._vals: unknown[]
+      ): Promise<unknown[]> => [];
+      const handle = Object.assign(tag, {
+        unsafe: async (_q: string): Promise<unknown[]> => [],
+        begin: async (fn: (tx: FakeSqlHandle) => Promise<unknown>): Promise<unknown> =>
+          fn(makeFakeSqlHandle()),
+        savepoint: async (...args: unknown[]): Promise<unknown> => {
+          const fn = args.find((a) => typeof a === "function") as (
+            tx: FakeSqlHandle,
+          ) => Promise<unknown>;
+          return fn(makeFakeSqlHandle());
+        },
+      });
+      return handle;
+    };
+    const fakeFactory = (_url?: string) => makeFakeSqlHandle();
+    const wrappedPostgres = wrapPostgresExport(fakeFactory, sink) as typeof fakeFactory;
+    const sql = wrappedPostgres("postgres://127.0.0.1:5432/nested_tx_db");
+
+    // Inner begin truncates inner_t and resolves, then the outer begin throws
+    // and rolls back. The inner commit must merge into the outer transaction
+    // instead of flushing early, so no reset may be emitted.
+    await assert.rejects(
+      sql.begin(async (tx) => {
+        await tx.begin(async (inner) => {
+          await inner.unsafe("TRUNCATE TABLE inner_t");
+        });
+        throw new Error("outer failure");
+      }),
+      /outer failure/,
+    );
+    assert.deepEqual(
+      events.filter((e) => e.op === "reset").map((e) => e.tables),
+      [],
+      `inner postgres begin commit must not flush before outer rollback: ${JSON.stringify(events)}`,
+    );
+
+    // Inner savepoint truncates inner_t and resolves, then the outer begin
+    // throws and rolls back. Again nothing may be emitted.
+    events.length = 0;
+    await assert.rejects(
+      sql.begin(async (tx) => {
+        await tx.savepoint("sp1", async (sp) => {
+          await sp.unsafe("TRUNCATE TABLE inner_t");
+        });
+        throw new Error("outer failure 2");
+      }),
+      /outer failure 2/,
+    );
+    assert.deepEqual(
+      events.filter((e) => e.op === "reset").map((e) => e.tables),
+      [],
+      `inner postgres savepoint commit must not flush before outer rollback: ${JSON.stringify(events)}`,
+    );
+
+    // Inner begin throws and is caught by the outer transaction, which
+    // truncates outer_t and commits. Only [["outer_t"]] may be emitted.
+    events.length = 0;
+    await sql.begin(async (tx) => {
+      try {
+        await tx.begin(async (inner) => {
+          await inner.unsafe("TRUNCATE TABLE inner_t");
+          throw new Error("inner failure");
+        });
+      } catch {
+        // Inner rollback must discard only the inner buffered reset.
+      }
+      await tx.unsafe("TRUNCATE TABLE outer_t");
+    });
+    assert.deepEqual(
+      events.filter((e) => e.op === "reset").map((e) => e.tables),
+      [["outer_t"]],
+      `inner postgres rollback must discard only inner resets: ${JSON.stringify(events)}`,
+    );
+
+    // Inner savepoint throws and is caught by the outer transaction, which
+    // truncates outer_t and commits. Only [["outer_t"]] may be emitted.
+    events.length = 0;
+    await sql.begin(async (tx) => {
+      try {
+        await tx.savepoint("sp2", async (sp) => {
+          await sp.unsafe("TRUNCATE TABLE inner_t");
+          throw new Error("savepoint failure");
+        });
+      } catch {
+        // Savepoint rollback must discard only the inner buffered reset.
+      }
+      await tx.unsafe("TRUNCATE TABLE outer_t");
+    });
+    assert.deepEqual(
+      events.filter((e) => e.op === "reset").map((e) => e.tables),
+      [["outer_t"]],
+      `inner postgres savepoint rollback must discard only inner resets: ${JSON.stringify(events)}`,
+    );
+  });
+
+  it("Finding 1C: bracket-quoted SQLite savepoint names parse and roll back", async () => {
+    assert.equal(parseSql("SAVEPOINT [s]").txControl, "savepoint");
+    assert.equal(parseSql("SAVEPOINT [s]").savepointName, "s");
+    assert.equal(parseSql("ROLLBACK TO [s]").txControl, "rollback_to_savepoint");
+    assert.equal(parseSql("ROLLBACK TO [s]").savepointName, "s");
+    assert.equal(parseSql("ROLLBACK TO SAVEPOINT [My_Sp]").savepointName, "my_sp");
+    assert.equal(parseSql("RELEASE [s]").txControl, "release_savepoint");
+    assert.equal(parseSql("RELEASE [s]").savepointName, "s");
+    assert.equal(parseSql("RELEASE SAVEPOINT [s]").savepointName, "s");
+
+    clearDbCatalogCache();
+    const events: Array<{ op: string; tables: string[] }> = [];
+    let inIntrospection = false;
+    const sink = {
+      recordDbEvent: (_dbId: string, op: "read" | "write" | "reset", tables: string[]) => {
+        events.push({ op, tables });
+      },
+      recordSocketEvent: () => {},
+      runInHookedDbConnect: <T>(
+        _meta: { dbInstanceId: string; host: string; port: number },
+        fn: () => T,
+      ) => fn(),
+      isInIntrospection: () => inIntrospection,
+      runInIntrospection: <T>(fn: () => T) => {
+        const prev = inIntrospection;
+        inIntrospection = true;
+        try {
+          return fn();
+        } finally {
+          inIntrospection = prev;
+        }
+      },
+    };
+    class BracketPgClient {
+      database: string;
+      constructor(cfg: { database?: string } = {}) {
+        this.database = cfg.database ?? "bracket_sp_db";
+      }
+      async connect(): Promise<void> {}
+      async query(_sql: string): Promise<{ rows: Record<string, unknown>[] }> {
+        return { rows: [] };
+      }
+    }
+    const wrapped = wrapPgExport({ Client: BracketPgClient }, sink) as {
+      Client: typeof BracketPgClient;
+    };
+    const client = new wrapped.Client({ database: "bracket_sp_db" });
+    await client.connect();
+    await client.query("BEGIN; SAVEPOINT [s]; TRUNCATE items; ROLLBACK TO [s]; COMMIT");
+    assert.equal(
+      events.filter((e) => e.op === "reset").length,
+      0,
+      `bracket-quoted savepoint rollback must discard TRUNCATE: ${JSON.stringify(events)}`,
+    );
+    events.length = 0;
+    await client.query("BEGIN; SAVEPOINT [s]; TRUNCATE items; RELEASE [s]; COMMIT");
+    assert.deepEqual(
+      events.filter((e) => e.op === "reset").map((e) => e.tables),
+      [["items"]],
+      `bracket-quoted savepoint release must keep TRUNCATE until COMMIT: ${JSON.stringify(events)}`,
+    );
+  });
+
+  it("Finding 2: named same-file and imported iteration callbacks record collection mutations", async () => {
+    const astDir = makeTempDir("sfci-r2-f2-");
+    const collectorDir = NodePath.join(astDir, ".collector");
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "helper.mjs"),
+        `
+export function markItem(it) { it.done = true; }
+export function inspectItem(it) { return it.id; }
+export function markAccItem(acc, item) { item.done = true; return acc; }
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "routes.mjs"),
+        `
+import { markItem, inspectItem, markAccItem } from "./helper.mjs";
+import * as helpers from "./helper.mjs";
+
+const items = [{ id: 1, done: false }];
+const callbacks = {
+  mark(it) { it.done = true; },
+  inspect(it) { return it.id; },
+};
+
+function mark(it) { it.done = true; }
+function inspectOnly(it) { return it.id; }
+function markReduce(acc, item) { item.done = true; return acc; }
+function processItems(list) { list.forEach(mark); }
+
+export function viaForEachNamed() { items.forEach(mark); }
+export function viaMapNamed() { items.map(mark); }
+export function viaFilterNamed() { items.filter(mark); }
+export function viaSomeNamed() { items.some(mark); }
+export function viaEveryNamed() { items.every(mark); }
+export function viaFindNamed() { items.find(mark); }
+export function viaFindIndexNamed() { items.findIndex(mark); }
+export function viaFlatMapNamed() { items.flatMap(mark); }
+export function viaReduceNamed() { items.reduce(markReduce, null); }
+export function viaReduceRightNamed() { items.reduceRight(markReduce, null); }
+export function viaInlineReduce() {
+  items.reduce((acc, item) => { item.done = true; return acc; }, null);
+}
+export function viaImportedNamed() { items.forEach(markItem); }
+export function viaImportedNsNamed() { items.forEach(helpers.markItem); }
+export function viaImportedReduce() { items.reduce(markAccItem, null); }
+export function viaObjMethodNamed() { items.forEach(callbacks.mark); }
+export function viaProcessNamed() { processItems(items); }
+export function viaUnknownNamed() { items.forEach(externalCallback); }
+export function readViaInspectNamed() { items.forEach(inspectOnly); return items.length; }
+export function readViaImportedInspect() { items.forEach(inspectItem); return items.length; }
+export function readViaObjInspect() { items.forEach(callbacks.inspect); return items.length; }
+export function readItems() { return items[0].done; }
+`,
+      );
+
+      const rawFs = captureRawFs();
+      const astMapper = createRepoPathMapper({ gitRoot: astDir, rawFs });
+      const astCache = createModuleAnalysisCache(astMapper, rawFs);
+      const meta = astCache.getModuleAst("routes.mjs");
+      assert.ok(meta);
+
+      const mutatingRoutes = [
+        "viaForEachNamed",
+        "viaMapNamed",
+        "viaFilterNamed",
+        "viaSomeNamed",
+        "viaEveryNamed",
+        "viaFindNamed",
+        "viaFindIndexNamed",
+        "viaFlatMapNamed",
+        "viaReduceNamed",
+        "viaReduceRightNamed",
+        "viaInlineReduce",
+        "viaImportedNamed",
+        "viaImportedNsNamed",
+        "viaImportedReduce",
+        "viaObjMethodNamed",
+        "viaProcessNamed",
+        "viaUnknownNamed",
+      ];
+      for (const fnName of mutatingRoutes) {
+        assert.ok(
+          meta.mutatorStateKeys.get(fnName)?.has("routes.mjs::items"),
+          `${fnName} must record a mutation of routes.mjs::items through its iteration callback`,
+        );
+      }
+      for (const fnName of ["readViaInspectNamed", "readViaImportedInspect", "readViaObjInspect"]) {
+        assert.equal(
+          meta.mutatorStateKeys.get(fnName)?.has("routes.mjs::items") ?? false,
+          false,
+          `${fnName} uses a proven read-only callback and must not record a mutation`,
+        );
+      }
+      assert.ok(meta.readerStateKeys.get("readItems")?.has("routes.mjs::items"));
+
+      // End-to-end propagation: a reader of the collection must inherit the
+      // writer that mutates items through a named callback, and only that writer.
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "server.mjs"),
+        `
+import * as http from "node:http";
+const items = [{ id: 1, done: false }];
+function mark(it) { it.done = true; }
+function writeViaNamed() { items.forEach(mark); }
+function readItems() { return items[0].done; }
+function unrelated() { return "ok"; }
+const server = http.createServer((req, res) => {
+  if (req.url === "/w") { writeViaNamed(); res.writeHead(200); res.end("ok"); return; }
+  if (req.url === "/r") { res.writeHead(200); res.end(String(readItems())); return; }
+  if (req.url === "/u") { res.writeHead(200); res.end(unrelated()); return; }
+  res.writeHead(404); res.end();
+});
+server.listen(0, "127.0.0.1", () => console.log("READY:" + server.address().port));
+`,
+      );
+      const srv = await startPreloadedServer(astDir, "server.mjs", collectorDir);
+      try {
+        for (const [tok, p] of [
+          ["t-f2w", "/w"],
+          ["t-f2r", "/r"],
+          ["t-f2u", "/u"],
+        ] as const) {
+          assert.equal(
+            (
+              await httpRequest(srv.port, {
+                path: p,
+                headers: { "x-sfci-test-id": tok, "x-sfci-req-id": `r-${tok}` },
+              })
+            ).status,
+            200,
+          );
+        }
+        await httpRequest(srv.port, { method: "HEAD", path: "/__sfci_flush" });
+      } finally {
+        await srv.killAndWait("SIGKILL");
+      }
+      const col = new NdjsonTraceCollector().load(collectorDir);
+      const reqs = col.spans.filter((s): s is ServerRequestSpan => s.kind === "server_request");
+      assert.ok(
+        reqs.find((s) => s.testToken === "t-f2r")?.functions?.includes("server.mjs::writeViaNamed"),
+        "reader must inherit the named-callback writer",
+      );
+      assert.equal(
+        reqs
+          .find((s) => s.testToken === "t-f2u")
+          ?.functions?.includes("server.mjs::writeViaNamed") ?? false,
+        false,
+        "unrelated route must not inherit the named-callback writer",
+      );
+    } finally {
+      NodeFS.rmSync(astDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Finding 3: barrel re-exports and CJS whole-object require resolve to canonical state keys", () => {
+    const astDir = makeTempDir("sfci-r2-f3-");
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "state.mjs"),
+        `
+export let count = 0;
+export const items = [];
+export function readDirect() { return count; }
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "reexport.mjs"),
+        `
+export * from "./state.mjs";
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "named-reexport.mjs"),
+        `
+export { count } from "./state.mjs";
+export { count as total } from "./state.mjs";
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "cycle1.mjs"),
+        `
+export * from "./cycle2.mjs";
+export { count } from "./state.mjs";
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "cycle2.mjs"),
+        `
+export * from "./cycle1.mjs";
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "writer.mjs"),
+        `
+import { count } from "./reexport.mjs";
+import { count as total } from "./named-reexport.mjs";
+import { count as directCount, items as directItems } from "./state.mjs";
+import { count as cycleCount, items as cycleItems } from "./cycle1.mjs";
+
+export function bumpViaWildcard() { count++; }
+export function bumpViaNamedAlias() { total++; }
+export function bumpDirect() { directCount++; }
+export function bumpViaCycleNamed() { cycleCount++; }
+export function pushViaCycleWildcard() { cycleItems.push(1); }
+export function pushDirect() { directItems.push(1); }
+export function readViaWildcard() { return count; }
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "reader.mjs"),
+        `
+import { count, items } from "./state.mjs";
+export function readCount() { return count; }
+export function readItems() { return items.length; }
+`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(astDir, "cjs-writer.cjs"),
+        `
+const state = require("./state.mjs");
+const { items: cjsItems } = require("./state.mjs");
+export function bumpViaRequire() { state.count++; }
+export function pushViaRequireDestructure() { cjsItems.push(1); }
+export function readViaRequire() { return state.count; }
+`,
+      );
+
+      const rawFs = captureRawFs();
+      const astMapper = createRepoPathMapper({ gitRoot: astDir, rawFs });
+      const astCache = createModuleAnalysisCache(astMapper, rawFs);
+      const writer = astCache.getModuleAst("writer.mjs");
+      const reader = astCache.getModuleAst("reader.mjs");
+      const cjsWriter = astCache.getModuleAst("cjs-writer.cjs");
+      assert.ok(writer);
+      assert.ok(reader);
+      assert.ok(cjsWriter);
+
+      // Barrel writers must canonicalize to the defining module binding so
+      // they link with direct readers of state.mjs.
+      for (const fnName of [
+        "bumpViaWildcard",
+        "bumpViaNamedAlias",
+        "bumpDirect",
+        "bumpViaCycleNamed",
+      ]) {
+        assert.ok(
+          writer.mutatorStateKeys.get(fnName)?.has("state.mjs::count"),
+          `${fnName} must canonicalize to state.mjs::count, got ${JSON.stringify([...(writer.mutatorStateKeys.get(fnName) ?? [])])}`,
+        );
+      }
+      assert.ok(writer.mutatorStateKeys.get("pushDirect")?.has("state.mjs::items"));
+      assert.ok(
+        writer.readerStateKeys.get("readViaWildcard")?.has("state.mjs::count"),
+        "wildcard barrel reader must canonicalize to state.mjs::count",
+      );
+      assert.ok(reader.readerStateKeys.get("readCount")?.has("state.mjs::count"));
+      assert.ok(reader.readerStateKeys.get("readItems")?.has("state.mjs::items"));
+
+      // Wildcard cycles must terminate with the unresolved barrel key rather than hang.
+      assert.ok(
+        writer.mutatorStateKeys.get("pushViaCycleWildcard")?.has("cycle1.mjs::items"),
+        `cycle wildcard must fall back to cycle1.mjs::items, got ${JSON.stringify([...(writer.mutatorStateKeys.get("pushViaCycleWildcard") ?? [])])}`,
+      );
+
+      // Whole-object CJS require must resolve property accesses to the
+      // defining module binding, matching ESM readers of the same property.
+      assert.ok(
+        cjsWriter.mutatorStateKeys.get("bumpViaRequire")?.has("state.mjs::count"),
+        `CJS require writer must canonicalize to state.mjs::count, got ${JSON.stringify([...(cjsWriter.mutatorStateKeys.get("bumpViaRequire") ?? [])])}`,
+      );
+      assert.ok(
+        cjsWriter.mutatorStateKeys.get("pushViaRequireDestructure")?.has("state.mjs::items"),
+      );
+      assert.ok(
+        cjsWriter.readerStateKeys.get("readViaRequire")?.has("state.mjs::count"),
+        "CJS require reader must canonicalize to state.mjs::count",
+      );
+    } finally {
+      NodeFS.rmSync(astDir, { recursive: true, force: true });
+    }
+  });
+});

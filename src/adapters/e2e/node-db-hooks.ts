@@ -77,10 +77,16 @@ interface SavepointEntry {
   readonly resetLen: number;
 }
 
+interface NestedTxMark {
+  readonly resetLen: number;
+  readonly savepointLen: number;
+}
+
 interface TxState {
   txDepth: number;
   pendingResets: Array<{ kind: SqlResetKind; tables: string[] }>;
   savepointStack: SavepointEntry[];
+  nestedTxMarks: NestedTxMark[];
 }
 
 const UNHOOKED_DB_PACKAGES = new Set([
@@ -138,7 +144,7 @@ function runOutsideConnect<T>(sink: DbHookSink, fn: () => T): T {
 function getTxState(conn: object): TxState {
   let state = connTxStates.get(conn);
   if (!state) {
-    state = { txDepth: 0, pendingResets: [], savepointStack: [] };
+    state = { txDepth: 0, pendingResets: [], savepointStack: [], nestedTxMarks: [] };
     connTxStates.set(conn, state);
   }
   return state;
@@ -359,6 +365,10 @@ function prepareBatchSqlExecution(
       const stmt = stmts[i];
       if (!stmt) continue;
       if (stmt.txControl === "begin") {
+        tx.nestedTxMarks.push({
+          resetLen: tx.pendingResets.length,
+          savepointLen: tx.savepointStack.length,
+        });
         tx.txDepth += 1;
         continue;
       }
@@ -422,16 +432,30 @@ function prepareBatchSqlExecution(
         continue;
       }
       if (stmt.txControl === "commit") {
+        const commitMark = tx.nestedTxMarks.pop();
         tx.txDepth = Math.max(0, tx.txDepth - 1);
         if (tx.txDepth === 0) {
+          tx.nestedTxMarks.length = 0;
           tx.savepointStack.length = 0;
           flushPendingResets();
+        } else if (commitMark !== undefined) {
+          // Inner commit merges into the outer transaction: keep buffered
+          // resets, but release savepoints created inside the inner scope.
+          tx.savepointStack.length = Math.min(tx.savepointStack.length, commitMark.savepointLen);
         }
         continue;
       }
       if (stmt.txControl === "rollback") {
+        const rollbackMark = tx.nestedTxMarks.pop();
+        if (rollbackMark !== undefined) {
+          // Discard only resets buffered inside this (possibly nested)
+          // transaction, preserving resets from outer scopes.
+          tx.pendingResets.length = Math.min(tx.pendingResets.length, rollbackMark.resetLen);
+          tx.savepointStack.length = Math.min(tx.savepointStack.length, rollbackMark.savepointLen);
+        }
         tx.txDepth = Math.max(0, tx.txDepth - 1);
         if (tx.txDepth === 0) {
+          tx.nestedTxMarks.length = 0;
           tx.pendingResets.length = 0;
           tx.savepointStack.length = 0;
         }
@@ -1532,44 +1556,61 @@ export function wrapPostgresExport(
       return instrumentQueryObject(queryObj, sqlText);
     });
 
-    patchMethod(handle, "begin", (orig) => (...args) => {
-      const cbIdx = args.findIndex((a) => typeof a === "function");
-      if (cbIdx === -1) return orig(...args);
-      const userCb = args[cbIdx];
-      if (typeof userCb !== "function") return orig(...args);
-      const nextArgs = [...args];
-      nextArgs[cbIdx] = async (txSql: unknown) => {
-        const txConn = isObject(txSql) ? txSql : handle;
-        const wrappedTx = isObject(txSql) ? wrapSqlHandle(txSql, info) : txSql;
-        prepareBatchSqlExecution(
-          txConn,
-          info.dbInstanceId,
-          parseSqlStatements("BEGIN"),
-          sink,
-        ).applySuccessEffects();
-        try {
-          const out = await Promise.resolve(
-            runOutsideConnect(sink, () => Reflect.apply(userCb, undefined, [wrappedTx])),
-          );
+    const wrapNestedTxCallback =
+      (orig: (...a: unknown[]) => unknown) =>
+      (...args: unknown[]) => {
+        const cbIdx = args.findIndex((a) => typeof a === "function");
+        if (cbIdx === -1) return orig(...args);
+        const userCb = args[cbIdx];
+        if (typeof userCb !== "function") return orig(...args);
+        const nextArgs = [...args];
+        nextArgs[cbIdx] = async (txSql: unknown) => {
+          const txConn = isObject(txSql) ? txSql : handle;
+          const parentState = getTxState(handle);
+          const parentActive =
+            parentState.txDepth > 0 ||
+            parentState.nestedTxMarks.length > 0 ||
+            parentState.savepointStack.length > 0;
+          if (parentActive && txConn !== handle) {
+            // Link the child transaction handle to the parent transaction
+            // state so its resets buffer into the outer transaction. The
+            // synthetic nested BEGIN mark truncates on inner rollback and
+            // merges on inner commit; only the outermost COMMIT flushes.
+            connTxStates.set(txConn, parentState);
+          }
+          const wrappedTx = isObject(txSql) ? wrapSqlHandle(txSql, info) : txSql;
           prepareBatchSqlExecution(
             txConn,
             info.dbInstanceId,
-            parseSqlStatements("COMMIT"),
+            parseSqlStatements("BEGIN"),
             sink,
           ).applySuccessEffects();
-          return out;
-        } catch (err) {
-          prepareBatchSqlExecution(
-            txConn,
-            info.dbInstanceId,
-            parseSqlStatements("ROLLBACK"),
-            sink,
-          ).applySuccessEffects();
-          throw err;
-        }
+          try {
+            const out = await Promise.resolve(
+              runOutsideConnect(sink, () => Reflect.apply(userCb, undefined, [wrappedTx])),
+            );
+            prepareBatchSqlExecution(
+              txConn,
+              info.dbInstanceId,
+              parseSqlStatements("COMMIT"),
+              sink,
+            ).applySuccessEffects();
+            return out;
+          } catch (err) {
+            prepareBatchSqlExecution(
+              txConn,
+              info.dbInstanceId,
+              parseSqlStatements("ROLLBACK"),
+              sink,
+            ).applySuccessEffects();
+            throw err;
+          }
+        };
+        return orig(...nextArgs);
       };
-      return orig(...nextArgs);
-    });
+
+    patchMethod(handle, "begin", wrapNestedTxCallback);
+    patchMethod(handle, "savepoint", wrapNestedTxCallback);
 
     patchMethod(handle, "reserve", (orig) => (...args) => {
       const res = orig(...args);

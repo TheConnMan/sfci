@@ -855,6 +855,24 @@ function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
+    // Bracket-quoted identifier (SQLite `SAVEPOINT [s]`, `ROLLBACK TO [s]`, `RELEASE [s]`).
+    // Only simple identifier contents become QUOTED tokens so Postgres array
+    // subscripts such as `arr[1]` keep tokenizing as operators.
+    if (ch === "[") {
+      const close = sql.indexOf("]", i + 1);
+      if (close !== -1) {
+        const inner = sql.slice(i + 1, close);
+        if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(inner)) {
+          tokens.push({ kind: "QUOTED", value: inner, lower: inner.toLowerCase() });
+          i = close + 1;
+          continue;
+        }
+      }
+      tokens.push({ kind: "OP", value: ch, lower: ch });
+      i += 1;
+      continue;
+    }
+
     if (PUNCT_CHARS.has(ch)) {
       tokens.push({ kind: "PUNCT", value: ch, lower: ch });
       i += 1;

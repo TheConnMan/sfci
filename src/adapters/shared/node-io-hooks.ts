@@ -109,10 +109,17 @@ export function copyOwnProps(target: object, source: object): void {
     if (propKey === "length" || propKey === "name" || propKey === "prototype") continue;
     const desc = Object.getOwnPropertyDescriptor(source, propKey);
     if (!desc) continue;
+    // Always keep copied properties configurable on our fresh wrapper function so
+    // follow-up hooks like `wrapCustomPromisify` (on exec/execFile/setTimeout) and
+    // `.native` wrappers can redefine them instead of silently failing.
+    const nextDesc: PropertyDescriptor =
+      "value" in desc
+        ? { ...desc, configurable: true, writable: true }
+        : { ...desc, configurable: true };
     try {
-      Object.defineProperty(target, propKey, desc);
+      Object.defineProperty(target, propKey, nextDesc);
     } catch {
-      // ignore non-configurable properties
+      // ignore non-configurable properties on target
     }
   }
 }

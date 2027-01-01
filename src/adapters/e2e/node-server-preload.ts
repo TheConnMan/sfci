@@ -92,6 +92,8 @@ interface EdgeBucket {
   dbReads: Set<string>;
   dbWrites: Set<string>;
   mutates: Set<string>;
+  mutatedStateKeys: Set<string>;
+  readStateKeys: Set<string>;
   mutatesState: boolean;
   unskippable: boolean;
   unskippableReason: UnskippableReason | undefined;
@@ -107,6 +109,7 @@ interface RequestContext extends EdgeBucket {
   startedAtMs: number;
   finished: boolean;
   isWebSocket: boolean;
+  lazyInitMods: Set<string>;
 }
 
 function readString(obj: Record<string, unknown>, key: string): string | undefined {
@@ -133,6 +136,8 @@ function createEmptyBucket(): EdgeBucket {
     dbReads: new Set(),
     dbWrites: new Set(),
     mutates: new Set(),
+    mutatedStateKeys: new Set(),
+    readStateKeys: new Set(),
     mutatesState: false,
     unskippable: false,
     unskippableReason: undefined,
@@ -144,7 +149,7 @@ function markBucketUnskippable(bucket: EdgeBucket, reason: UnskippableReason): v
   if (bucket.unskippableReason === undefined) bucket.unskippableReason = reason;
 }
 
-function mergeBucketInto(dest: EdgeBucket, src: EdgeBucket): void {
+function mergeBucketInto(dest: EdgeBucket, src: EdgeBucket, includeStateKeys = false): void {
   for (const m of src.modules) dest.modules.add(m);
   for (const f of src.functions) dest.functions.add(f);
   for (const a of src.assets) dest.assets.add(a);
@@ -153,6 +158,10 @@ function mergeBucketInto(dest: EdgeBucket, src: EdgeBucket): void {
   for (const r of src.dbReads) dest.dbReads.add(r);
   for (const w of src.dbWrites) dest.dbWrites.add(w);
   for (const mu of src.mutates) dest.mutates.add(mu);
+  if (includeStateKeys) {
+    for (const mk of src.mutatedStateKeys) dest.mutatedStateKeys.add(mk);
+    for (const rk of src.readStateKeys) dest.readStateKeys.add(rk);
+  }
   if (src.mutatesState) dest.mutatesState = true;
   if (src.unskippable) markBucketUnskippable(dest, src.unskippableReason ?? "unknown");
 }
@@ -345,9 +354,48 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
 
   const activeRequests = new Set<RequestContext>();
   const endpoints = new Map<string, ServerEndpoint>();
-  const moduleMutatorEdges = new Map<string, EdgeBucket>();
-  const lazyModuleInitDeps = new Map<string, Set<string>>();
+  const stateMutatorEdges = new Map<string, EdgeBucket>();
+  const lazyModuleInitEdges = new Map<string, EdgeBucket>();
+  const hookedDbEndpoints = new Map<string, string>();
   const staticProvenance = new Map<string, Set<string>>();
+
+  const normalizeEndpointHost = (host: string): string => {
+    const low = host.trim().toLowerCase();
+    return low === "localhost" ||
+      low === "::" ||
+      low === "0.0.0.0" ||
+      low === "::1" ||
+      low === "[::1]"
+      ? "127.0.0.1"
+      : low;
+  };
+
+  const HOOKED_DB_DRIVER_STACK_RE = /[\\/]node_modules[\\/](?:pg|pg-pool|postgres|mysql2)[\\/]/;
+  const isStackFromHookedDbDriver = (): boolean => {
+    const stack = new Error().stack ?? "";
+    return HOOKED_DB_DRIVER_STACK_RE.test(stack);
+  };
+
+  const getTransitiveStaticImportClosure = (
+    rootMod: string,
+    extraSeeds: ReadonlySet<string>,
+  ): Set<string> => {
+    const visited = new Set<string>([rootMod, ...extraSeeds]);
+    const queue = [rootMod, ...extraSeeds];
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      if (!cur) continue;
+      const meta = astCache.getModuleAst(cur);
+      if (!meta) continue;
+      for (const imp of meta.staticImports) {
+        if (!visited.has(imp)) {
+          visited.add(imp);
+          queue.push(imp);
+        }
+      }
+    }
+    return visited;
+  };
 
   let inCoverageDrain = false;
 
@@ -401,16 +449,19 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     deltaModules: ReadonlySet<string>,
     deltaFuncs: readonly string[],
     deltaMutatorTargets: ReadonlySet<string>,
+    deltaMutatorStateKeys: ReadonlySet<string>,
+    deltaReaderStateKeys: ReadonlySet<string>,
     deltaModuleInits: ReadonlySet<string>,
+    reqCtx?: RequestContext,
   ): void => {
     for (const m of deltaModules) {
       bucket.modules.add(m);
       for (const imp of astCache.getTransitiveTopLevelValueImports(m)) {
         bucket.modules.add(imp);
       }
-      const initDeps = lazyModuleInitDeps.get(m);
-      if (initDeps) {
-        for (const dep of initDeps) bucket.modules.add(dep);
+      if (!deltaModuleInits.has(m)) {
+        const initEdges = lazyModuleInitEdges.get(m);
+        if (initEdges) mergeBucketInto(bucket, initEdges, true);
       }
     }
     for (const f of deltaFuncs) {
@@ -424,22 +475,67 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
         }
       }
     }
-    // When multiple modules initialize together post-boot (e.g. `await import('./lazy.mjs')`
-    // loading `lazy.mjs` and `rate.mjs`), record their mutual init closure so subsequent
-    // requests executing `lazy.mjs` also inherit `rate.mjs`.
-    if (firstRequestSeen && deltaModuleInits.size > 1) {
-      for (const mod of deltaModuleInits) {
-        let deps = lazyModuleInitDeps.get(mod);
-        if (!deps) {
-          deps = new Set<string>();
-          lazyModuleInitDeps.set(mod, deps);
+    for (const mk of deltaMutatorStateKeys) bucket.mutatedStateKeys.add(mk);
+    for (const rk of deltaReaderStateKeys) bucket.readStateKeys.add(rk);
+
+    // When a module initializes lazily post-boot (e.g. `await import('./lib/lz.mjs')`),
+    // capture all executed modules AND functions within its static import closure (e.g.
+    // `lib/rep.mjs::repDep` called at lz.mjs top-level init) so every subsequent request
+    // touching `lz.mjs` replays those init edges cleanly.
+    if (firstRequestSeen && deltaModuleInits.size > 0) {
+      for (const initMod of deltaModuleInits) {
+        const closure = getTransitiveStaticImportClosure(initMod, deltaModuleInits);
+        let initBucket = lazyModuleInitEdges.get(initMod);
+        if (!initBucket) {
+          initBucket = createEmptyBucket();
+          lazyModuleInitEdges.set(initMod, initBucket);
         }
-        for (const other of deltaModuleInits) {
-          if (other !== mod) deps.add(other);
+        for (const m of deltaModules) {
+          if (closure.has(m)) {
+            initBucket.modules.add(m);
+            for (const imp of astCache.getTransitiveTopLevelValueImports(m)) {
+              initBucket.modules.add(imp);
+            }
+          }
         }
+        for (const f of deltaFuncs) {
+          const sep = f.lastIndexOf("::");
+          const rel = sep > 0 ? f.slice(0, sep) : f;
+          if (closure.has(rel)) {
+            initBucket.functions.add(f);
+            if (sep > 0) {
+              const sym = f.slice(sep + 2);
+              for (const imp of astCache.getReferencedValueImportsForSymbol(rel, sym)) {
+                initBucket.modules.add(imp);
+              }
+            }
+          }
+        }
+        for (const modRel of deltaMutatorTargets) {
+          if (closure.has(modRel)) {
+            initBucket.mutates.add(`node-mod:${modRel}`);
+            initBucket.mutatesState = true;
+          }
+        }
+        for (const mk of deltaMutatorStateKeys) {
+          const sep = mk.lastIndexOf("::");
+          const modPart = sep > 0 ? mk.slice(0, sep) : mk;
+          if (closure.has(modPart) || modPart === "__global__") {
+            initBucket.mutatedStateKeys.add(mk);
+          }
+        }
+        for (const rk of deltaReaderStateKeys) {
+          const sep = rk.lastIndexOf("::");
+          const modPart = sep > 0 ? rk.slice(0, sep) : rk;
+          if (closure.has(modPart) || modPart === "__global__") {
+            initBucket.readStateKeys.add(rk);
+          }
+        }
+        if (reqCtx) reqCtx.lazyInitMods.add(initMod);
       }
     }
-    if (deltaMutatorTargets.size > 0) {
+
+    if (deltaMutatorTargets.size > 0 || deltaMutatorStateKeys.size > 0) {
       bucket.mutatesState = true;
       for (const modRel of deltaMutatorTargets) {
         bucket.mutates.add(`node-mod:${modRel}`);
@@ -461,6 +557,8 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       const deltaModules = new Set<string>();
       const deltaFuncs: string[] = [];
       const deltaMutatorTargets = new Set<string>();
+      const deltaMutatorStateKeys = new Set<string>();
+      const deltaReaderStateKeys = new Set<string>();
       const deltaModuleInits = new Set<string>();
 
       for (const script of rawResult["result"]) {
@@ -508,10 +606,21 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
               if (targets) {
                 for (const t of targets) deltaMutatorTargets.add(t);
               }
+              const mKeys = meta.mutatorStateKeys.get(sym);
+              if (mKeys) {
+                for (const k of mKeys) deltaMutatorStateKeys.add(k);
+              }
+              const rKeys = meta.readerStateKeys.get(sym);
+              if (rKeys) {
+                for (const k of rKeys) deltaReaderStateKeys.add(k);
+              }
             }
-            // Catch anonymous top-level route/event callbacks mutating module state
-            for (const t of astCache.getMutatorTargetsForRange(meta, start, end, scriptLength)) {
-              deltaMutatorTargets.add(t);
+            // Catch anonymous top-level route/event callbacks mutating or reading module state
+            const anonMut = astCache.getAnonymousMutatorHits(meta, start, end, scriptLength);
+            for (const t of anonMut.moduleTargets) deltaMutatorTargets.add(t);
+            for (const k of anonMut.stateKeys) deltaMutatorStateKeys.add(k);
+            for (const rk of astCache.getAnonymousReaderStateKeys(meta, start, end, scriptLength)) {
+              deltaReaderStateKeys.add(rk);
             }
           } else if (
             v8Name &&
@@ -536,6 +645,8 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
           deltaModules,
           deltaFuncs,
           deltaMutatorTargets,
+          deltaMutatorStateKeys,
+          deltaReaderStateKeys,
           deltaModuleInits,
         );
       } else if (activeRequests.size > 0) {
@@ -545,7 +656,10 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
             deltaModules,
             deltaFuncs,
             deltaMutatorTargets,
+            deltaMutatorStateKeys,
+            deltaReaderStateKeys,
             deltaModuleInits,
+            req,
           );
         }
       } else if (!firstRequestSeen) {
@@ -555,6 +669,8 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
           deltaModules,
           deltaFuncs,
           deltaMutatorTargets,
+          deltaMutatorStateKeys,
+          deltaReaderStateKeys,
           deltaModuleInits,
         );
       } else {
@@ -566,6 +682,8 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
           deltaModules,
           deltaFuncs,
           deltaMutatorTargets,
+          deltaMutatorStateKeys,
+          deltaReaderStateKeys,
           deltaModuleInits,
         );
       }
@@ -636,6 +754,8 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     backgroundBucket.dbReads.clear();
     backgroundBucket.dbWrites.clear();
     backgroundBucket.mutates.clear();
+    backgroundBucket.mutatedStateKeys.clear();
+    backgroundBucket.readStateKeys.clear();
     backgroundBucket.mutatesState = false;
     backgroundBucket.unskippable = false;
     backgroundBucket.unskippableReason = undefined;
@@ -654,38 +774,84 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       }
     }
 
-    // Expand top-level value imports and lazy-init closures on touched modules so readers
-    // of imported mutable singletons inherit prior mutators without smearing unrelated routes.
-    for (const mod of [...req.modules]) {
-      for (const imp of astCache.getTransitiveTopLevelValueImports(mod)) {
-        req.modules.add(imp);
-      }
-      const initDeps = lazyModuleInitDeps.get(mod);
-      if (initDeps) {
-        for (const dep of initDeps) req.modules.add(dep);
+    // Preserve any assets/env/dirReads observed during the request that lazily initialized a module
+    // so subsequent requests hitting that lazy module inherit its top-level init IO as well.
+    if (req.lazyInitMods.size > 0) {
+      for (const initMod of req.lazyInitMods) {
+        const initBucket = lazyModuleInitEdges.get(initMod);
+        if (!initBucket) continue;
+        for (const a of req.assets) initBucket.assets.add(a);
+        for (const e of req.envKeys) initBucket.envKeys.add(e);
+        for (const d of req.dirReads) initBucket.dirReads.add(d);
+        if (req.unskippable) {
+          markBucketUnskippable(initBucket, req.unskippableReason ?? "unknown");
+        }
       }
     }
 
-    for (const mod of [...req.modules]) {
-      const prior = moduleMutatorEdges.get(mod);
-      if (prior) mergeBucketInto(req, prior);
+    // Expand top-level value imports and replay lazy-init closures (modules, functions, IO)
+    // to a fixed point so every user of a lazily imported module inherits its init edges.
+    const replayedLazy = new Set<string>(req.lazyInitMods);
+    let expandedLazy = true;
+    while (expandedLazy) {
+      expandedLazy = false;
+      for (const mod of [...req.modules]) {
+        for (const imp of astCache.getTransitiveTopLevelValueImports(mod)) {
+          if (!req.modules.has(imp)) {
+            req.modules.add(imp);
+            expandedLazy = true;
+          }
+        }
+        if (!replayedLazy.has(mod)) {
+          const initEdges = lazyModuleInitEdges.get(mod);
+          if (initEdges) {
+            replayedLazy.add(mod);
+            mergeBucketInto(req, initEdges, true);
+            expandedLazy = true;
+          }
+        }
+      }
     }
 
-    const mutatedMods = new Set<string>();
-    for (const m of req.mutates) {
-      if (m.startsWith("node-mod:")) mutatedMods.add(m.slice("node-mod:".length));
+    // Propagate prior mutator edges ONLY for state bindings actually read or mutated by this
+    // request (per-binding `<rel>::<binding>` keys), preventing single-file mutator smearing
+    // onto unrelated routes in the same module.
+    const relevantStateKeys = new Set<string>([...req.readStateKeys, ...req.mutatedStateKeys]);
+    if (relevantStateKeys.size > 0 && stateMutatorEdges.size > 0) {
+      const matchedMutatorBuckets = new Set<EdgeBucket>();
+      for (const key of relevantStateKeys) {
+        const exact = stateMutatorEdges.get(key);
+        if (exact) matchedMutatorBuckets.add(exact);
+        const sep = key.lastIndexOf("::");
+        if (sep > 0) {
+          const modPrefix = key.slice(0, sep);
+          const binding = key.slice(sep + 2);
+          if (binding === "*") {
+            for (const [mk, bucket] of stateMutatorEdges.entries()) {
+              if (mk.startsWith(`${modPrefix}::`)) matchedMutatorBuckets.add(bucket);
+            }
+          } else {
+            const wild = stateMutatorEdges.get(`${modPrefix}::*`);
+            if (wild) matchedMutatorBuckets.add(wild);
+          }
+        }
+      }
+      for (const prior of matchedMutatorBuckets) {
+        mergeBucketInto(req, prior, false);
+      }
     }
-    if (mutatedMods.size > 0) {
+
+    if (req.mutatedStateKeys.size > 0) {
       req.mutatesState = true;
       const snapshot = createEmptyBucket();
-      mergeBucketInto(snapshot, req);
-      for (const mod of mutatedMods) {
-        let bucket = moduleMutatorEdges.get(mod);
+      mergeBucketInto(snapshot, req, false);
+      for (const key of req.mutatedStateKeys) {
+        let bucket = stateMutatorEdges.get(key);
         if (!bucket) {
           bucket = createEmptyBucket();
-          moduleMutatorEdges.set(mod, bucket);
+          stateMutatorEdges.set(key, bucket);
         }
-        mergeBucketInto(bucket, snapshot);
+        mergeBucketInto(bucket, snapshot, false);
       }
     }
 
@@ -832,6 +998,10 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       function patchedConnect(this: unknown, ...args: unknown[]) {
         const hookedMeta = hookedDbConnectAls.getStore();
         const target = extractSocketTarget(args);
+        const registeredDbId =
+          !hookedMeta && target && isStackFromHookedDbDriver()
+            ? hookedDbEndpoints.get(`${normalizeEndpointHost(target.host)}:${target.port}`)
+            : undefined;
         if (hookedMeta) {
           emitSocketEvent(
             target?.host ?? hookedMeta.host,
@@ -839,6 +1009,8 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
             true,
             hookedMeta.dbInstanceId,
           );
+        } else if (registeredDbId && target) {
+          emitSocketEvent(target.host, target.port, true, registeredDbId);
         } else {
           markBucketUnskippable(currentTargetBucket().bucket, "external-socket");
           if (target) emitSocketEvent(target.host, target.port, false);
@@ -1088,6 +1260,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       startedAtMs: Date.now(),
       finished: false,
       isWebSocket: params.isWebSocket,
+      lazyInitMods: new Set(),
     };
     activeRequests.add(ctx);
 
@@ -1435,13 +1608,27 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
   const dbHookSink: DbHookSink = {
     recordDbEvent(dbInstanceId, operation, tables, resetKind) {
       const { bucket, mode, req } = currentTargetBucket();
+      // Boot SQL (e.g. CREATE TABLE / schema init before request #1) is already covered by
+      // server_boot's module/function/asset edges merged into every test contacting this server.
+      // Never place boot dbReads/dbWrites (especially DDL '*') on server_boot, or merge's
+      // Step 3 + Step 8 would copy them onto every contacted test and smear unrelated tables.
+      if (mode === "boot") return;
       if (operation === "read") {
         for (const t of tables) bucket.dbReads.add(`${dbInstanceId}::${t}`);
       } else if (operation === "write") {
         for (const t of tables) bucket.dbWrites.add(`${dbInstanceId}::${t}`);
         bucket.mutatesState = true;
+      } else if (operation === "reset") {
+        // Clear any prior writes in the same bucket covered by this reset barrier so
+        // server_request.dbWrites (emitted at sr.endedAtMs) never defeats the barrier.
+        if (tables.includes("*")) {
+          for (const w of [...bucket.dbWrites]) {
+            if (w.startsWith(`${dbInstanceId}::`)) bucket.dbWrites.delete(w);
+          }
+        } else {
+          for (const t of tables) bucket.dbWrites.delete(`${dbInstanceId}::${t}`);
+        }
       }
-      if (mode === "boot") return;
       const now = Date.now();
       const span: DbEventSpan = {
         kind: "db_event",
@@ -1459,6 +1646,11 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
       writeSpan(span);
     },
     recordSocketEvent: emitSocketEvent,
+    registerHookedDbEndpoint(host, port, dbInstanceId) {
+      if (host && port > 0) {
+        hookedDbEndpoints.set(`${normalizeEndpointHost(host)}:${port}`, dbInstanceId);
+      }
+    },
     runInHookedDbConnect(meta, fn) {
       return hookedDbConnectAls.run(meta, fn);
     },
@@ -1481,7 +1673,7 @@ if (collectorDirEnv && traceModeEnv !== "off" && Reflect.get(globalThis, INSTALL
     },
   };
 
-  installDbAndPackageHooks(dbHookSink, cjsRequire, rawFs);
+  installDbAndPackageHooks(dbHookSink, cjsRequire, rawFs, rawEnv);
   NodeModule.syncBuiltinESMExports();
 
   process.on("exit", () => {

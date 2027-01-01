@@ -1,10 +1,12 @@
 /**
  * Oxc AST analysis for Node E2E server preload:
  * - Reuses `collectSymbolSpans` from `src/adapters/ts/oxc-hasher.ts` (single source of truth).
- * - Detects module-level, imported-singleton, object-literal singleton method, class
- *   method / class arrow field, and top-level inline callback mutators.
- * - Extracts static repo import specifiers so transitive const-only and imported-state
- *   dependencies propagate across requests and lazy imports.
+ * - Tracks per-binding state mutations AND state reads (`<relPath>::<binding>` or
+ *   `__global__::*`) across module-level variables, imported singletons, object-literal
+ *   singletons, class methods/arrow fields, and top-level inline callbacks so mutators
+ *   propagate to every reader without smearing unrelated routes in the same file.
+ * - Tracks non-call value imports so imported mutable consts and lazy const modules link
+ *   cleanly without pulling in uncalled router branches.
  * - Resolves V8 coverage function ranges safely, detecting transpiled offset shifts
  *   (e.g. tsx/esbuild) instead of misattributing shifted offsets to the wrong function.
  */
@@ -49,17 +51,29 @@ const SKIP_AST_KEYS = new Set([
   "comments",
 ]);
 
-export interface MutatorSpanRange {
+export interface StateTarget {
+  readonly moduleSpec: string;
+  readonly binding: string;
+}
+
+export interface StateSpanRange {
   readonly start: number;
   readonly end: number;
-  readonly targets: ReadonlySet<string>;
+  readonly stateKeys: ReadonlySet<string>;
+  readonly moduleTargets: ReadonlySet<string>;
 }
 
 export interface AnalyzedModuleAst {
   readonly sourceLength: number;
   readonly spans: readonly IndexedSymbolSpan[];
+  /** Canonical symbol -> mutated module repo-relative paths (for `mutates: ["node-mod:<rel>"]`). */
   readonly mutators: ReadonlyMap<string, ReadonlySet<string>>;
-  readonly anonymousMutatorRanges: readonly MutatorSpanRange[];
+  /** Canonical symbol -> per-binding mutated state keys (`"<rel>::<binding>"` or `"__global__::*"`). */
+  readonly mutatorStateKeys: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Canonical symbol -> per-binding state keys READ by that symbol. */
+  readonly readerStateKeys: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly anonymousMutatorRanges: readonly StateSpanRange[];
+  readonly anonymousReaderRanges: readonly StateSpanRange[];
   /** Repo-local modules whose non-call value bindings are referenced at top level or per symbol. */
   readonly topLevelValueImports: readonly string[];
   readonly symbolValueImports: ReadonlyMap<string, readonly string[]>;
@@ -206,28 +220,43 @@ function readRequireSpecifier(init: unknown): string | undefined {
   return undefined;
 }
 
-function analyzeProgramInternal(
-  relPath: string,
-  code: string,
-): {
+interface RawStateRange {
+  start: number;
+  end: number;
+  targets: StateTarget[];
+}
+
+interface RawAnalysis {
   program: unknown;
   mutators: Map<string, Set<string>>;
-  anonymousMutatorRanges: MutatorSpanRange[];
+  mutatorTargets: Map<string, StateTarget[]>;
+  readerTargets: Map<string, StateTarget[]>;
+  anonymousMutatorRanges: RawStateRange[];
+  anonymousReaderRanges: RawStateRange[];
   topLevelValueImports: Set<string>;
   symbolValueImports: Map<string, Set<string>>;
   staticImports: string[];
-} {
+}
+
+function analyzeProgramInternal(relPath: string, code: string): RawAnalysis {
   const program = parseProgramForAnalysis(relPath, code);
   const mutators = new Map<string, Set<string>>();
-  const anonymousMutatorRanges: MutatorSpanRange[] = [];
+  const mutatorTargets = new Map<string, StateTarget[]>();
+  const readerTargets = new Map<string, StateTarget[]>();
+  const anonymousMutatorRanges: RawStateRange[] = [];
+  const anonymousReaderRanges: RawStateRange[] = [];
   const topLevelValueImports = new Set<string>();
   const symbolValueImports = new Map<string, Set<string>>();
   const staticImportSet = new Set<string>();
+
   if (!isRecord(program) || !Array.isArray(program["body"])) {
     return {
       program,
       mutators,
+      mutatorTargets,
+      readerTargets,
       anonymousMutatorRanges,
+      anonymousReaderRanges,
       topLevelValueImports,
       symbolValueImports,
       staticImports: [],
@@ -235,7 +264,18 @@ function analyzeProgramInternal(
   }
 
   const moduleBindings = new Set<string>();
-  const importBindings = new Map<string, string>();
+  const importBindings = new Map<string, { source: string; importedName: string }>();
+  const localExportAliases = new Map<string, Set<string>>();
+
+  const addExportAlias = (localName: string, exportedName: string): void => {
+    if (localName === exportedName) return;
+    let set = localExportAliases.get(localName);
+    if (!set) {
+      set = new Set<string>();
+      localExportAliases.set(localName, set);
+    }
+    set.add(exportedName);
+  };
 
   for (const rawItem of program["body"]) {
     if (!isRecord(rawItem)) continue;
@@ -247,7 +287,16 @@ function analyzeProgramInternal(
           for (const spec of rawItem["specifiers"]) {
             if (!isRecord(spec)) continue;
             const localName = getIdentifierName(spec["local"]);
-            if (localName) importBindings.set(localName, src);
+            if (!localName) continue;
+            let importedName = localName;
+            if (spec["type"] === "ImportDefaultSpecifier") {
+              importedName = "default";
+            } else if (spec["type"] === "ImportNamespaceSpecifier") {
+              importedName = "*";
+            } else if (spec["type"] === "ImportSpecifier") {
+              importedName = getPropertyKeyName(spec["imported"]) ?? localName;
+            }
+            importBindings.set(localName, { source: src, importedName });
           }
         }
       }
@@ -260,6 +309,20 @@ function analyzeProgramInternal(
     ) {
       const src = readString(rawItem["source"], "value");
       if (src) staticImportSet.add(src);
+    }
+    if (rawItem["type"] === "ExportDefaultDeclaration") {
+      const defId = getIdentifierName(rawItem["declaration"]);
+      if (defId) addExportAlias(defId, "default");
+    } else if (
+      rawItem["type"] === "ExportNamedDeclaration" &&
+      Array.isArray(rawItem["specifiers"])
+    ) {
+      for (const spec of rawItem["specifiers"]) {
+        if (!isRecord(spec)) continue;
+        const loc = getIdentifierName(spec["local"]);
+        const exp = getPropertyKeyName(spec["exported"]);
+        if (loc && exp) addExportAlias(loc, exp);
+      }
     }
     const decl =
       rawItem["type"] === "ExportNamedDeclaration" || rawItem["type"] === "ExportDefaultDeclaration"
@@ -274,7 +337,9 @@ function analyzeProgramInternal(
           staticImportSet.add(reqSpec);
           const reqIds = new Set<string>();
           collectPatternIdentifiers(d["id"], reqIds);
-          for (const id of reqIds) importBindings.set(id, reqSpec);
+          for (const id of reqIds) {
+            importBindings.set(id, { source: reqSpec, importedName: id });
+          }
         } else {
           collectPatternIdentifiers(d["id"], moduleBindings);
         }
@@ -285,30 +350,41 @@ function analyzeProgramInternal(
     }
   }
 
-  const recordMutation = (symbol: string, target: string): void => {
-    let set = mutators.get(symbol);
-    if (!set) {
-      set = new Set<string>();
-      mutators.set(symbol, set);
+  const expandTargetAliases = (target: StateTarget): StateTarget[] => {
+    if (target.moduleSpec !== relPath) return [target];
+    const aliases = localExportAliases.get(target.binding);
+    if (!aliases || aliases.size === 0) return [target];
+    const out: StateTarget[] = [target];
+    for (const alias of aliases) {
+      out.push({ moduleSpec: relPath, binding: alias });
     }
-    set.add(target);
+    return out;
   };
 
-  const resolveRootTarget = (
-    root: { kind: "id"; name: string } | { kind: "this" } | undefined,
-    locals: ReadonlySet<string>,
-    allowThisMutation: boolean,
-  ): string | undefined => {
-    if (!root) return undefined;
-    if (root.kind === "this") {
-      return allowThisMutation ? relPath : undefined;
+  const recordMutation = (symbol: string, target: StateTarget): void => {
+    const modKey = target.moduleSpec === "__global__" ? relPath : target.moduleSpec;
+    let modSet = mutators.get(symbol);
+    if (!modSet) {
+      modSet = new Set<string>();
+      mutators.set(symbol, modSet);
     }
-    if (locals.has(root.name)) return undefined;
-    if (root.name === "globalThis" || root.name === "global") return relPath;
-    if (moduleBindings.has(root.name)) return relPath;
-    const importedFrom = importBindings.get(root.name);
-    if (importedFrom !== undefined) return importedFrom;
-    return undefined;
+    modSet.add(modKey);
+
+    let list = mutatorTargets.get(symbol);
+    if (!list) {
+      list = [];
+      mutatorTargets.set(symbol, list);
+    }
+    for (const t of expandTargetAliases(target)) list.push(t);
+  };
+
+  const recordReadTarget = (symbol: string, target: StateTarget): void => {
+    let list = readerTargets.get(symbol);
+    if (!list) {
+      list = [];
+      readerTargets.set(symbol, list);
+    }
+    for (const t of expandTargetAliases(target)) list.push(t);
   };
 
   const recordSymbolValueImport = (symbols: readonly string[], spec: string): void => {
@@ -322,20 +398,47 @@ function analyzeProgramInternal(
     }
   };
 
+  const resolveRootTarget = (
+    root: { kind: "id"; name: string } | { kind: "this" } | undefined,
+    locals: ReadonlySet<string>,
+    thisBinding: string | undefined,
+  ): StateTarget | undefined => {
+    if (!root) return undefined;
+    if (root.kind === "this") {
+      return thisBinding !== undefined ? { moduleSpec: relPath, binding: thisBinding } : undefined;
+    }
+    if (locals.has(root.name)) return undefined;
+    if (root.name === "globalThis" || root.name === "global") {
+      return { moduleSpec: "__global__", binding: "*" };
+    }
+    if (moduleBindings.has(root.name)) {
+      return { moduleSpec: relPath, binding: root.name };
+    }
+    const imp = importBindings.get(root.name);
+    if (imp !== undefined) {
+      return { moduleSpec: imp.source, binding: imp.importedName };
+    }
+    return undefined;
+  };
+
   /**
-   * Collect imported specifiers referenced as non-call values (e.g. `RATE`, `state.items`,
-   * `store.inc()` where `store` is a member-expression base) while ignoring unexecuted
-   * direct function call references (`routeB()`) in router switchboards.
+   * Collect non-call value references to module bindings, imported bindings, `globalThis`,
+   * and singleton `this` while ignoring unexecuted direct function call references (`routeB()`)
+   * in router switchboards.
    */
-  const collectValueImportRefs = (
+  const collectValueAndStateReads = (
     node: unknown,
     locals: ReadonlySet<string>,
-    onSpec: (spec: string) => void,
+    thisBinding: string | undefined,
+    onImportSpec: (spec: string) => void,
+    onStateRead?: (target: StateTarget) => void,
     isDirectCallCallee = false,
   ): void => {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) collectValueImportRefs(item, locals, onSpec, false);
+      for (const item of node) {
+        collectValueAndStateReads(item, locals, thisBinding, onImportSpec, onStateRead, false);
+      }
       return;
     }
     if (!isRecord(node)) return;
@@ -343,58 +446,125 @@ function analyzeProgramInternal(
     if (isFunctionLike(node) || t === "ClassDeclaration" || t === "ClassExpression") {
       return;
     }
+    if (t === "ThisExpression") {
+      if (thisBinding !== undefined && onStateRead) {
+        onStateRead({ moduleSpec: relPath, binding: thisBinding });
+      }
+      return;
+    }
     if (t === "Identifier") {
       if (!isDirectCallCallee) {
         const name = readString(node, "name");
         if (name && !locals.has(name)) {
-          const spec = importBindings.get(name);
-          if (spec) onSpec(spec);
+          const imp = importBindings.get(name);
+          if (imp) {
+            onImportSpec(imp.source);
+            if (onStateRead) onStateRead({ moduleSpec: imp.source, binding: imp.importedName });
+          } else if (moduleBindings.has(name) && onStateRead) {
+            onStateRead({ moduleSpec: relPath, binding: name });
+          } else if ((name === "globalThis" || name === "global") && onStateRead) {
+            onStateRead({ moduleSpec: "__global__", binding: "*" });
+          }
         }
       }
       return;
     }
     if (t === "CallExpression") {
-      collectValueImportRefs(node["callee"], locals, onSpec, true);
-      collectValueImportRefs(node["arguments"], locals, onSpec, false);
+      collectValueAndStateReads(
+        node["callee"],
+        locals,
+        thisBinding,
+        onImportSpec,
+        onStateRead,
+        true,
+      );
+      collectValueAndStateReads(
+        node["arguments"],
+        locals,
+        thisBinding,
+        onImportSpec,
+        onStateRead,
+        false,
+      );
       return;
     }
     if (t === "MemberExpression") {
-      collectValueImportRefs(node["object"], locals, onSpec, false);
+      collectValueAndStateReads(
+        node["object"],
+        locals,
+        thisBinding,
+        onImportSpec,
+        onStateRead,
+        false,
+      );
       if (node["computed"] === true) {
-        collectValueImportRefs(node["property"], locals, onSpec, false);
+        collectValueAndStateReads(
+          node["property"],
+          locals,
+          thisBinding,
+          onImportSpec,
+          onStateRead,
+          false,
+        );
       }
       return;
     }
     if (t === "Property") {
-      if (node["computed"] === true) collectValueImportRefs(node["key"], locals, onSpec, false);
-      collectValueImportRefs(node["value"], locals, onSpec, false);
+      if (node["computed"] === true) {
+        collectValueAndStateReads(
+          node["key"],
+          locals,
+          thisBinding,
+          onImportSpec,
+          onStateRead,
+          false,
+        );
+      }
+      collectValueAndStateReads(
+        node["value"],
+        locals,
+        thisBinding,
+        onImportSpec,
+        onStateRead,
+        false,
+      );
       return;
     }
     for (const [k, v] of Object.entries(node)) {
       if (SKIP_AST_KEYS.has(k)) continue;
-      if (v && typeof v === "object") collectValueImportRefs(v, locals, onSpec, false);
+      if (v && typeof v === "object") {
+        collectValueAndStateReads(v, locals, thisBinding, onImportSpec, onStateRead, false);
+      }
     }
   };
 
   const inspectFnBody = (
     symbols: readonly string[],
     fnNode: Record<string, unknown>,
-    allowThisMutation: boolean,
+    thisBinding: string | undefined,
     inheritedLocals: ReadonlySet<string>,
-    rangeCollector?: Set<string>,
+    mutRangeCollector?: StateTarget[],
+    readRangeCollector?: StateTarget[],
   ): void => {
     const locals = new Set<string>(inheritedLocals);
     if (Array.isArray(fnNode["params"])) {
       for (const p of fnNode["params"]) collectPatternIdentifiers(p, locals);
     }
     collectLocalDecls(fnNode["body"], locals);
-    collectValueImportRefs(fnNode["body"], locals, (spec) =>
-      recordSymbolValueImport(symbols, spec),
+    collectValueAndStateReads(
+      fnNode["body"],
+      locals,
+      thisBinding,
+      (spec) => recordSymbolValueImport(symbols, spec),
+      (target) => {
+        for (const sym of symbols) recordReadTarget(sym, target);
+        if (readRangeCollector) readRangeCollector.push(target);
+      },
     );
 
-    const hitTarget = (target: string): void => {
+    const hitTarget = (target: StateTarget): void => {
       for (const sym of symbols) recordMutation(sym, target);
-      if (rangeCollector) rangeCollector.add(target);
+      if (mutRangeCollector) mutRangeCollector.push(target);
     };
 
     const walk = (node: unknown): void => {
@@ -413,14 +583,14 @@ function analyzeProgramInternal(
       if (t === "FunctionDeclaration") {
         const innerName = getIdentifierName(node["id"]);
         if (innerName) {
-          inspectFnBody([innerName], node, false, locals);
+          inspectFnBody([innerName], node, undefined, locals);
           return;
         }
       }
       if (t === "VariableDeclarator" && isRecord(node["init"]) && isFunctionLike(node["init"])) {
         const innerName = getIdentifierName(node["id"]);
         if (innerName) {
-          inspectFnBody([innerName], node["init"], false, locals);
+          inspectFnBody([innerName], node["init"], undefined, locals);
           return;
         }
       }
@@ -430,7 +600,7 @@ function analyzeProgramInternal(
           for (const p of node["params"]) collectPatternIdentifiers(p, cbLocals);
         }
         collectLocalDecls(node["body"], cbLocals);
-        inspectFnBody(symbols, node, allowThisMutation, cbLocals, rangeCollector);
+        inspectFnBody(symbols, node, thisBinding, cbLocals, mutRangeCollector, readRangeCollector);
         return;
       }
 
@@ -440,11 +610,11 @@ function analyzeProgramInternal(
           const target = resolveRootTarget(
             { kind: "id", name: readString(left, "name") ?? "" },
             locals,
-            allowThisMutation,
+            thisBinding,
           );
           if (target) hitTarget(target);
         } else if (isRecord(left) && left["type"] === "MemberExpression") {
-          const target = resolveRootTarget(rootIdentifierOfExpr(left), locals, allowThisMutation);
+          const target = resolveRootTarget(rootIdentifierOfExpr(left), locals, thisBinding);
           if (target) hitTarget(target);
         } else if (
           isRecord(left) &&
@@ -453,7 +623,7 @@ function analyzeProgramInternal(
           const ids = new Set<string>();
           collectPatternIdentifiers(left, ids);
           for (const id of ids) {
-            const target = resolveRootTarget({ kind: "id", name: id }, locals, allowThisMutation);
+            const target = resolveRootTarget({ kind: "id", name: id }, locals, thisBinding);
             if (target) hitTarget(target);
           }
         }
@@ -461,13 +631,13 @@ function analyzeProgramInternal(
         const target = resolveRootTarget(
           rootIdentifierOfExpr(node["argument"]),
           locals,
-          allowThisMutation,
+          thisBinding,
         );
         if (target) hitTarget(target);
       } else if (t === "UnaryExpression" && node["operator"] === "delete") {
         const arg = node["argument"];
         if (isRecord(arg) && arg["type"] === "MemberExpression") {
-          const target = resolveRootTarget(rootIdentifierOfExpr(arg), locals, allowThisMutation);
+          const target = resolveRootTarget(rootIdentifierOfExpr(arg), locals, thisBinding);
           if (target) hitTarget(target);
         }
       } else if (t === "CallExpression") {
@@ -486,7 +656,7 @@ function analyzeProgramInternal(
             const target = resolveRootTarget(
               rootIdentifierOfExpr(argsList[0]),
               locals,
-              allowThisMutation,
+              thisBinding,
             );
             if (target) hitTarget(target);
           } else if (
@@ -498,11 +668,11 @@ function analyzeProgramInternal(
             const target = resolveRootTarget(
               rootIdentifierOfExpr(argsList[0]),
               locals,
-              allowThisMutation,
+              thisBinding,
             );
             if (target) hitTarget(target);
           } else if (propName && MUTATOR_METHOD_NAMES.has(propName)) {
-            const target = resolveRootTarget(rootIdentifierOfExpr(obj), locals, allowThisMutation);
+            const target = resolveRootTarget(rootIdentifierOfExpr(obj), locals, thisBinding);
             if (target) hitTarget(target);
           }
         }
@@ -519,6 +689,7 @@ function analyzeProgramInternal(
 
   const analyzeClass = (clsNode: Record<string, unknown>, isDefault: boolean): void => {
     const className = getIdentifierName(clsNode["id"]) ?? (isDefault ? "default" : undefined);
+    const thisKey = className ?? "*";
     const bodyNode = clsNode["body"];
     const members = isRecord(bodyNode) && Array.isArray(bodyNode["body"]) ? bodyNode["body"] : [];
     for (const member of members) {
@@ -531,17 +702,21 @@ function analyzeProgramInternal(
         const mname = getPropertyKeyName(member["key"]);
         if (!mname) continue;
         const syms = className ? [`${className}.${mname}`, mname] : [mname];
-        inspectFnBody(syms, member["value"], mname !== "constructor", new Set());
+        inspectFnBody(
+          syms,
+          member["value"],
+          mname !== "constructor" ? thisKey : undefined,
+          new Set(),
+        );
       } else if (
         member["type"] === "PropertyDefinition" &&
         isRecord(member["value"]) &&
         isFunctionLike(member["value"])
       ) {
-        // Class arrow / function fields: `add = (x) => { this.items.push(x); }`
         const fname = getPropertyKeyName(member["key"]);
         if (!fname) continue;
         const syms = className ? [`${className}.${fname}`, fname] : [fname];
-        inspectFnBody(syms, member["value"], true, new Set());
+        inspectFnBody(syms, member["value"], thisKey, new Set());
       }
     }
   };
@@ -551,18 +726,17 @@ function analyzeProgramInternal(
     objNode: Record<string, unknown>,
   ): void => {
     if (!Array.isArray(objNode["properties"])) return;
+    const thisKey = objName ?? "*";
     for (const prop of objNode["properties"]) {
       if (!isRecord(prop) || prop["type"] !== "Property") continue;
       if (!isRecord(prop["value"]) || !isFunctionLike(prop["value"])) continue;
       const mname = getPropertyKeyName(prop["key"]);
       if (!mname) continue;
       const syms = objName ? [`${objName}.${mname}`, mname] : [mname];
-      inspectFnBody(syms, prop["value"], true, new Set());
+      inspectFnBody(syms, prop["value"], thisKey, new Set());
     }
   };
 
-  // Walk top-level expressions (e.g. `app.post('/add', (req, res) => { items.push(1); })`,
-  // `server.on('request', ...)`) to catch inline route/event callbacks mutating module state.
   const walkTopLevelExprForCallbacks = (node: unknown): void => {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
@@ -573,12 +747,18 @@ function analyzeProgramInternal(
     if (isFunctionLike(node)) {
       const explicitName = getIdentifierName(node["id"]);
       const syms = explicitName ? [explicitName, "<module>"] : ["<module>"];
-      const rangeTargets = new Set<string>();
-      inspectFnBody(syms, node, false, new Set(), rangeTargets);
+      const mutTargets: StateTarget[] = [];
+      const readTargets: StateTarget[] = [];
+      inspectFnBody(syms, node, undefined, new Set(), mutTargets, readTargets);
       const start = readNumber(node, "start");
       const end = readNumber(node, "end");
-      if (rangeTargets.size > 0 && start !== undefined && end !== undefined) {
-        anonymousMutatorRanges.push({ start, end, targets: rangeTargets });
+      if (start !== undefined && end !== undefined) {
+        if (mutTargets.length > 0) {
+          anonymousMutatorRanges.push({ start, end, targets: mutTargets });
+        }
+        if (readTargets.length > 0) {
+          anonymousReaderRanges.push({ start, end, targets: readTargets });
+        }
       }
       return;
     }
@@ -608,7 +788,7 @@ function analyzeProgramInternal(
       const explicitName = getIdentifierName(stmt["id"]);
       const syms =
         explicitName && explicitName !== "default" ? ["default", explicitName] : ["default"];
-      inspectFnBody(syms, stmt, false, new Set());
+      inspectFnBody(syms, stmt, undefined, new Set());
       continue;
     }
     if (isDefault && stmt["type"] === "ObjectExpression") {
@@ -617,7 +797,7 @@ function analyzeProgramInternal(
     }
     if (stmt["type"] === "FunctionDeclaration") {
       const name = getIdentifierName(stmt["id"]) ?? "default";
-      inspectFnBody([name], stmt, false, new Set());
+      inspectFnBody([name], stmt, undefined, new Set());
       continue;
     }
     if (stmt["type"] === "ClassDeclaration" || (isDefault && stmt["type"] === "ClassExpression")) {
@@ -630,36 +810,38 @@ function analyzeProgramInternal(
         const name = getIdentifierName(d["id"]);
         const init = d["init"];
         if (name && isRecord(init) && isFunctionLike(init)) {
-          inspectFnBody([name], init, false, new Set());
+          inspectFnBody([name], init, undefined, new Set());
         } else if (isRecord(init) && init["type"] === "ObjectExpression") {
           analyzeObjectSingleton(name, init);
-          collectValueImportRefs(init, new Set(), (spec) => topLevelValueImports.add(spec));
+          collectValueAndStateReads(init, new Set(), undefined, (spec) =>
+            topLevelValueImports.add(spec),
+          );
         } else if (isRecord(init)) {
-          collectValueImportRefs(init, new Set(), (spec) => topLevelValueImports.add(spec));
+          collectValueAndStateReads(init, new Set(), undefined, (spec) =>
+            topLevelValueImports.add(spec),
+          );
           walkTopLevelExprForCallbacks(init);
         }
       }
       continue;
     }
-    collectValueImportRefs(stmt, new Set(), (spec) => topLevelValueImports.add(spec));
+    collectValueAndStateReads(stmt, new Set(), undefined, (spec) => topLevelValueImports.add(spec));
     walkTopLevelExprForCallbacks(stmt);
   }
 
   return {
     program,
     mutators,
+    mutatorTargets,
+    readerTargets,
     anonymousMutatorRanges,
+    anonymousReaderRanges,
     topLevelValueImports,
     symbolValueImports,
     staticImports: [...staticImportSet],
   };
 }
 
-/**
- * Detect functions, class methods, class arrow fields, object-literal singleton methods,
- * and top-level inline callbacks in `code` that mutate module-level, imported, `globalThis`,
- * or singleton `this.*` state.
- */
 export function findModuleMutators(relPath: string, code: string): Map<string, Set<string>> {
   return analyzeProgramInternal(relPath, code).mutators;
 }
@@ -697,15 +879,6 @@ function nameMatchesSymbol(symbol: string, v8Name: string): boolean {
   return symbol === v8Name || symbol.endsWith(`.${v8Name}`);
 }
 
-/**
- * Resolve an executed V8 function range against the parsed original-source AST.
- *
- * When the runtime executed transpiled code (detected by `scriptLength !== meta.sourceLength`
- * or when the resolved AST span disagrees with V8's explicit `v8FunctionName`), never
- * attribute a shifted offset to an unrelated function in disk source: resolve by exact
- * AST symbol name when present, or fail open with `"<unmapped>"` so any change in the
- * module triggers the test.
- */
 export function resolveV8FunctionSymbols(
   meta: AnalyzedModuleAst,
   start: number,
@@ -734,7 +907,6 @@ export function resolveV8FunctionSymbols(
     }
   }
 
-  // Offsets shifted (e.g. tsx/esbuild) or offset span disagreed with V8's explicit name.
   if (isNamedV8) {
     const matches = new Set<string>();
     for (const s of meta.spans) {
@@ -744,11 +916,9 @@ export function resolveV8FunctionSymbols(
       }
     }
     if (matches.size > 0) return [...matches];
-    // Preserve V8 name so selector triggers unmapped-symbol fail-open if absent from hashes.
     return [v8FunctionName];
   }
 
-  // Anonymous function in transpiled code cannot be safely mapped by raw offset: fail open.
   return ["<unmapped>"];
 }
 
@@ -756,7 +926,13 @@ export interface ModuleAnalysisCache {
   getModuleAst: (rel: string) => AnalyzedModuleAst | null;
   getTransitiveTopLevelValueImports: (rel: string) => readonly string[];
   getReferencedValueImportsForSymbol: (rel: string, symbol: string) => readonly string[];
-  getMutatorTargetsForRange: (
+  getAnonymousMutatorHits: (
+    meta: AnalyzedModuleAst,
+    start: number,
+    end: number,
+    scriptLength?: number,
+  ) => { stateKeys: readonly string[]; moduleTargets: readonly string[] };
+  getAnonymousReaderStateKeys: (
     meta: AnalyzedModuleAst,
     start: number,
     end: number,
@@ -810,28 +986,69 @@ export function createModuleAnalysisCache(
         return null;
       }
       const spans = collectSymbolSpans(analyzed.program);
-      const resolveTargets = (rawTargets: ReadonlySet<string>): Set<string> => {
-        const out = new Set<string>();
-        for (const t of rawTargets) {
-          if (t === rel) {
-            out.add(rel);
-          } else {
-            const imp = resolveLocalImportRel(rel, t);
-            out.add(imp ?? rel);
+
+      const resolveStateTarget = (
+        t: StateTarget,
+      ): { stateKey: string; modTarget: string } | undefined => {
+        if (t.moduleSpec === "__global__") {
+          return { stateKey: "__global__::*", modTarget: rel };
+        }
+        if (t.moduleSpec === rel) {
+          return { stateKey: `${rel}::${t.binding}`, modTarget: rel };
+        }
+        if (t.moduleSpec.startsWith(".")) {
+          const resolvedMod = resolveLocalImportRel(rel, t.moduleSpec);
+          if (!resolvedMod) return undefined;
+          return { stateKey: `${resolvedMod}::${t.binding}`, modTarget: resolvedMod };
+        }
+        // Node builtins (`import * as net from "node:net"`) are not repo module state.
+        if (t.moduleSpec.startsWith("node:")) return undefined;
+        return { stateKey: `pkg:${t.moduleSpec}::${t.binding}`, modTarget: rel };
+      };
+
+      const resolvedMutators = new Map<string, Set<string>>();
+      const resolvedMutatorKeys = new Map<string, Set<string>>();
+      for (const [sym, targets] of analyzed.mutatorTargets.entries()) {
+        const modSet = new Set<string>();
+        const keySet = new Set<string>();
+        for (const t of targets) {
+          const r = resolveStateTarget(t);
+          if (!r) continue;
+          modSet.add(r.modTarget);
+          keySet.add(r.stateKey);
+        }
+        if (modSet.size > 0) resolvedMutators.set(sym, modSet);
+        if (keySet.size > 0) resolvedMutatorKeys.set(sym, keySet);
+      }
+
+      const resolvedReaderKeys = new Map<string, Set<string>>();
+      for (const [sym, targets] of analyzed.readerTargets.entries()) {
+        const keySet = new Set<string>();
+        for (const t of targets) {
+          const r = resolveStateTarget(t);
+          if (r) keySet.add(r.stateKey);
+        }
+        if (keySet.size > 0) resolvedReaderKeys.set(sym, keySet);
+      }
+
+      const mapRanges = (rawRanges: readonly RawStateRange[]): StateSpanRange[] => {
+        const out: StateSpanRange[] = [];
+        for (const r of rawRanges) {
+          const stateKeys = new Set<string>();
+          const moduleTargets = new Set<string>();
+          for (const t of r.targets) {
+            const res = resolveStateTarget(t);
+            if (!res) continue;
+            stateKeys.add(res.stateKey);
+            moduleTargets.add(res.modTarget);
+          }
+          if (stateKeys.size > 0) {
+            out.push({ start: r.start, end: r.end, stateKeys, moduleTargets });
           }
         }
         return out;
       };
 
-      const resolvedMutators = new Map<string, Set<string>>();
-      for (const [sym, targets] of analyzed.mutators.entries()) {
-        resolvedMutators.set(sym, resolveTargets(targets));
-      }
-      const resolvedRanges: MutatorSpanRange[] = analyzed.anonymousMutatorRanges.map((r) => ({
-        start: r.start,
-        end: r.end,
-        targets: resolveTargets(r.targets),
-      }));
       const resolveSpecList = (specs: Iterable<string>): string[] => {
         const out = new Set<string>();
         for (const spec of specs) {
@@ -851,7 +1068,10 @@ export function createModuleAnalysisCache(
         sourceLength: code.length,
         spans,
         mutators: resolvedMutators,
-        anonymousMutatorRanges: resolvedRanges,
+        mutatorStateKeys: resolvedMutatorKeys,
+        readerStateKeys: resolvedReaderKeys,
+        anonymousMutatorRanges: mapRanges(analyzed.anonymousMutatorRanges),
+        anonymousReaderRanges: mapRanges(analyzed.anonymousReaderRanges),
         topLevelValueImports: resolveSpecList(analyzed.topLevelValueImports),
         symbolValueImports: resolvedSymbolValImports,
         staticImports: resolveSpecList(analyzed.staticImports),
@@ -900,18 +1120,39 @@ export function createModuleAnalysisCache(
     return [...out];
   };
 
-  const getMutatorTargetsForRange = (
+  const getAnonymousMutatorHits = (
+    meta: AnalyzedModuleAst,
+    start: number,
+    end: number,
+    scriptLength?: number,
+  ): { stateKeys: readonly string[]; moduleTargets: readonly string[] } => {
+    if (meta.anonymousMutatorRanges.length === 0) {
+      return { stateKeys: [], moduleTargets: [] };
+    }
+    const offsetsShifted = scriptLength !== undefined && scriptLength !== meta.sourceLength;
+    const stateKeys = new Set<string>();
+    const moduleTargets = new Set<string>();
+    for (const r of meta.anonymousMutatorRanges) {
+      if (offsetsShifted || (r.start <= start && end <= r.end)) {
+        for (const k of r.stateKeys) stateKeys.add(k);
+        for (const m of r.moduleTargets) moduleTargets.add(m);
+      }
+    }
+    return { stateKeys: [...stateKeys], moduleTargets: [...moduleTargets] };
+  };
+
+  const getAnonymousReaderStateKeys = (
     meta: AnalyzedModuleAst,
     start: number,
     end: number,
     scriptLength?: number,
   ): readonly string[] => {
-    if (meta.anonymousMutatorRanges.length === 0) return [];
+    if (meta.anonymousReaderRanges.length === 0) return [];
     const offsetsShifted = scriptLength !== undefined && scriptLength !== meta.sourceLength;
     const out = new Set<string>();
-    for (const r of meta.anonymousMutatorRanges) {
+    for (const r of meta.anonymousReaderRanges) {
       if (offsetsShifted || (r.start <= start && end <= r.end)) {
-        for (const t of r.targets) out.add(t);
+        for (const k of r.stateKeys) out.add(k);
       }
     }
     return [...out];
@@ -921,6 +1162,7 @@ export function createModuleAnalysisCache(
     getModuleAst,
     getTransitiveTopLevelValueImports,
     getReferencedValueImportsForSymbol,
-    getMutatorTargetsForRange,
+    getAnonymousMutatorHits,
+    getAnonymousReaderStateKeys,
   };
 }

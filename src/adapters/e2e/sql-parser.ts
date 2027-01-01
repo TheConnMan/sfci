@@ -289,11 +289,62 @@ const SAFE_BUILTIN_FUNCS = new Set([
   "jsonb_strip_nulls",
   "json_strip_nulls",
   "json_extract",
+  "json",
   "json_object",
   "json_array",
   "json_type",
   "json_valid",
   "json_contains",
+  "json_quote",
+  "json_patch",
+  "json_group_array",
+  "json_group_object",
+  "json_keys",
+  "json_value",
+  "json_pretty",
+  "json_merge_patch",
+  "json_merge_preserve",
+  "json_array_append",
+  "json_array_insert",
+  "jsonb",
+  "jsonb_object",
+  "jsonb_array",
+  "jsonb_extract",
+  "jsonb_replace",
+  "jsonb_remove",
+  "jsonb_type",
+  "jsonb_valid",
+  "jsonb_patch",
+  "jsonb_group_array",
+  "jsonb_group_object",
+  "jsonb_pretty",
+  "quote",
+  "randomblob",
+  "timediff",
+  "date_bin",
+  "timezone",
+  "adddate",
+  "subdate",
+  "dayname",
+  "monthname",
+  "dayofweek",
+  "dayofmonth",
+  "dayofyear",
+  "week",
+  "quarter",
+  "last_day",
+  "sha256",
+  "sha512",
+  "to_base64",
+  "from_base64",
+  "uuid_to_bin",
+  "bin_to_uuid",
+  "any_value",
+  "num_nonnulls",
+  "num_nulls",
+  "likely",
+  "unlikely",
+  "likelihood",
   "array_length",
   "array_upper",
   "array_lower",
@@ -464,6 +515,19 @@ const NON_FUNC_KEYWORDS = new Set([
   "varbit",
   "unsigned",
   "signed",
+  "insert",
+  "update",
+  "delete",
+  "replace",
+  "varying",
+  "grouping",
+  "sets",
+  "rollup",
+  "cube",
+  "nvarchar",
+  "nchar",
+  "varbinary",
+  "mediumint",
 ]);
 
 const CLAUSE_STOP_KEYWORDS = new Set([
@@ -581,8 +645,9 @@ function isAlnum(ch: string): boolean {
 }
 
 function normalizeTableName(parts: readonly string[]): string {
-  const cleaned = parts.map((p) => p.trim().toLowerCase()).filter((p) => p.length > 0);
-  if (cleaned.length === 2 && (cleaned[0] === "public" || cleaned[0] === "main")) {
+  const cleaned = parts.map((p) => p.trim()).filter((p) => p.length > 0);
+  const firstLower = cleaned[0]?.toLowerCase();
+  if (cleaned.length === 2 && (firstLower === "public" || firstLower === "main")) {
     return cleaned[1] ?? "";
   }
   return cleaned.join(".");
@@ -934,12 +999,13 @@ class SqlParser {
     const tok = this.peek();
     if (!this.isIdent(tok)) return undefined;
     if (tok.kind === "WORD" && CLAUSE_STOP_KEYWORDS.has(tok.lower)) return undefined;
-    const parts: string[] = [tok.lower];
+    // Preserve exact case for quoted identifiers ("MixedCase" / `MixedCase`); fold unquoted words.
+    const parts: string[] = [tok.kind === "QUOTED" ? tok.value : tok.lower];
     this.pos += 1;
     while (this.atPunct(".") && this.isIdent(this.peek(1))) {
       this.pos += 1;
       const nxt = this.next();
-      if (nxt) parts.push(nxt.lower);
+      if (nxt) parts.push(nxt.kind === "QUOTED" ? nxt.value : nxt.lower);
     }
     return normalizeTableName(parts);
   }
@@ -1192,7 +1258,7 @@ class SqlParser {
         this.markWildcard();
         return;
       }
-      const cteName = cteTok.lower;
+      const cteName = cteTok.kind === "QUOTED" ? cteTok.value : cteTok.lower;
       this.pos += 1;
       if (this.atPunct("(")) {
         this.extractBalancedParens();
@@ -1260,6 +1326,9 @@ class SqlParser {
           }
         }
         const intoTarget = this.readTableName();
+        // SELECT ... INTO creates a new table (DDL): widen write to '*' and invalidate catalog.
+        this.result.isDdl = true;
+        this.result.wildcardWrite = true;
         if (intoTarget !== undefined) {
           this.recordWrite(intoTarget);
         } else {
@@ -1692,7 +1761,6 @@ class SqlParser {
       const name = this.readTableName();
       if (name !== undefined) {
         tables.push(name);
-        this.recordWrite(name);
         this.matchPunct(",");
       } else {
         this.next();
@@ -1703,6 +1771,8 @@ class SqlParser {
     }
     if (tables.length > 0) {
       // Scope reset barrier strictly to explicitly named tables (never '*' on CASCADE).
+      // Non-CASCADE TRUNCATE is a pure reset barrier (do not emit a write on the truncated
+      // table itself, which would otherwise defeat the barrier in causal timeline merging).
       this.result.resets.push({
         kind: "truncate",
         tables: [...new Set(tables)].sort(),

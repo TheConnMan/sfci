@@ -16,6 +16,7 @@
  * Processes multi-statement batches in exact statement order and emits transaction
  * control / reset barriers strictly after successful driver execution.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
@@ -57,6 +58,9 @@ export interface DbHookSink {
     hookedDbDriver: boolean,
     dbInstanceId?: string,
   ) => void;
+  registerHookedDbEndpoint?:
+    | ((host: string, port: number, dbInstanceId: string) => void)
+    | undefined;
   runInHookedDbConnect: <T>(
     meta: { dbInstanceId: string; host: string; port: number },
     fn: () => T,
@@ -97,7 +101,11 @@ const connTxStates = new WeakMap<object, TxState>();
 const catalogCache = new Map<string, PgCatalogMetadata>();
 const catalogInFlight = new Map<string, Promise<PgCatalogMetadata>>();
 const wrappedExports = new WeakSet<object>();
+const wrappedByOrig = new WeakMap<object, unknown>();
 const postgresFragmentSql = new WeakMap<object, string>();
+const seenMysqlCommands = new WeakSet<object>();
+const inPgPoolQueryAls = new AsyncLocalStorage<boolean>();
+const inMysqlPoolQueryAls = new AsyncLocalStorage<boolean>();
 let sqliteMemSeq = 0;
 
 function readString(obj: Record<string, unknown>, key: string): string | undefined {
@@ -115,7 +123,10 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 }
 
 function runOutsideConnect<T>(sink: DbHookSink, fn: () => T): T {
-  return sink.runOutsideHookedDbConnect ? sink.runOutsideHookedDbConnect(fn) : fn();
+  const run = (): T => (sink.runOutsideHookedDbConnect ? sink.runOutsideHookedDbConnect(fn) : fn());
+  const runNoMysql = (): T =>
+    inMysqlPoolQueryAls.getStore() ? inMysqlPoolQueryAls.run(false, run) : run();
+  return inPgPoolQueryAls.getStore() ? inPgPoolQueryAls.run(false, runNoMysql) : runNoMysql();
 }
 
 function getTxState(conn: object): TxState {
@@ -164,10 +175,11 @@ function computeSqliteDbInstanceId(
 function parsePgConnectionInfo(
   arg0: unknown,
   arg1?: unknown,
+  rawEnv?: NodeJS.ProcessEnv,
 ): { host: string; port: number; database: string; dbInstanceId: string } {
-  let host = process.env["PGHOST"] || "127.0.0.1";
-  let port = Number(process.env["PGPORT"] || "5432") || 5432;
-  let database = process.env["PGDATABASE"] || "postgres";
+  let host: string | undefined;
+  let port: number | undefined;
+  let database: string | undefined;
 
   const applyUrl = (connStr: string): void => {
     try {
@@ -196,11 +208,24 @@ function parsePgConnectionInfo(
   else if (isRecord(arg0)) applyOpts(arg0);
   if (isRecord(arg1)) applyOpts(arg1);
 
+  const envSource = rawEnv ?? process.env;
+  const resolvedHost = host ?? (envSource["PGHOST"] || "127.0.0.1");
+  const resolvedPort = port ?? (Number(envSource["PGPORT"] || "5432") || 5432);
+  const resolvedDb = database ?? (envSource["PGDATABASE"] || "postgres");
+
   const normHost =
-    host === "localhost" || host === "::1" || host === "[::1]" || host === "0.0.0.0"
+    resolvedHost === "localhost" ||
+    resolvedHost === "::1" ||
+    resolvedHost === "[::1]" ||
+    resolvedHost === "0.0.0.0"
       ? "127.0.0.1"
-      : host.toLowerCase();
-  return { host: normHost, port, database, dbInstanceId: `pg:${normHost}:${port}/${database}` };
+      : resolvedHost.toLowerCase();
+  return {
+    host: normHost,
+    port: resolvedPort,
+    database: resolvedDb,
+    dbInstanceId: `pg:${normHost}:${resolvedPort}/${resolvedDb}`,
+  };
 }
 
 function parseMysqlConnectionInfo(arg0: unknown): {
@@ -345,11 +370,15 @@ async function runSqlCatalogIntrospection(
   queries: { views: string; triggers: string; fks: string },
   execQuery: (sql: string) => Promise<unknown>,
   sink: DbHookSink,
+  defaultSchema?: string,
 ): Promise<PgCatalogMetadata> {
   const cached = catalogCache.get(dbInstanceId);
   if (cached) return cached;
   const inflight = catalogInFlight.get(dbInstanceId);
   if (inflight !== undefined) return inflight;
+
+  const stripDefaultSchema = (sch: string): string =>
+    defaultSchema && sch.toLowerCase() === defaultSchema.toLowerCase() ? "public" : sch;
 
   const promise = (async () => {
     const meta = new PgCatalogMetadata();
@@ -358,9 +387,13 @@ async function runSqlCatalogIntrospection(
         await sink.runInIntrospection(() => execQuery(queries.views)),
       );
       for (const row of viewRows) {
-        const sch = readString(row, "schemaname") ?? "";
+        const sch = stripDefaultSchema(readString(row, "schemaname") ?? "");
         const vname = readString(row, "viewname") ?? "";
-        const def = readString(row, "definition") ?? "";
+        const rawDef = readString(row, "definition") ?? "";
+        const def =
+          defaultSchema && rawDef
+            ? rawDef.replaceAll(`\`${defaultSchema}\`.`, "").replaceAll(`${defaultSchema}.`, "")
+            : rawDef;
         if (vname) meta.addViewRow(sch, vname, def);
       }
     } catch {
@@ -371,7 +404,7 @@ async function runSqlCatalogIntrospection(
         await sink.runInIntrospection(() => execQuery(queries.triggers)),
       );
       for (const row of trigRows) {
-        const sch = readString(row, "nspname") ?? "";
+        const sch = stripDefaultSchema(readString(row, "nspname") ?? "");
         const rel = readString(row, "relname") ?? "";
         const src = readString(row, "prosrc") ?? "";
         if (rel) meta.addTriggerRow(sch, rel, src);
@@ -384,9 +417,9 @@ async function runSqlCatalogIntrospection(
         await sink.runInIntrospection(() => execQuery(queries.fks)),
       );
       for (const row of fkRows) {
-        const cSch = readString(row, "child_schema") ?? "";
+        const cSch = stripDefaultSchema(readString(row, "child_schema") ?? "");
         const cTbl = readString(row, "child_table") ?? "";
-        const pSch = readString(row, "parent_schema") ?? "";
+        const pSch = stripDefaultSchema(readString(row, "parent_schema") ?? "");
         const pTbl = readString(row, "parent_table") ?? "";
         const upd = readString(row, "update_rule") ?? "";
         const del = readString(row, "delete_rule") ?? "";
@@ -447,9 +480,14 @@ function introspectSqliteCatalogSync(
         const tblName = readString(row, "tbl_name") ?? "";
         const sqlText = readString(row, "sql") ?? "";
         if (type === "view" && name) {
-          meta.addViewRow("main", name, extractSqliteViewSelectSql(sqlText));
+          const def = extractSqliteViewSelectSql(sqlText);
+          meta.addViewRow("main", name, def);
+          if (name.toLowerCase() !== name) meta.addViewRow("main", name.toLowerCase(), def);
         } else if (type === "trigger" && tblName) {
           meta.addTriggerRow("main", tblName, sqlText || name);
+          if (tblName.toLowerCase() !== tblName) {
+            meta.addTriggerRow("main", tblName.toLowerCase(), sqlText || name);
+          }
         } else if (type === "table" && name && !name.startsWith("sqlite_")) {
           tableNames.push(name);
         }
@@ -467,7 +505,19 @@ function introspectSqliteCatalogSync(
           const parent = readString(fk, "table") ?? "";
           const onUpdate = readString(fk, "on_update") ?? "";
           const onDelete = readString(fk, "on_delete") ?? "";
-          if (parent) meta.addFkRow("main", tbl, "main", parent, onUpdate, onDelete);
+          if (parent) {
+            meta.addFkRow("main", tbl, "main", parent, onUpdate, onDelete);
+            if (tbl.toLowerCase() !== tbl || parent.toLowerCase() !== parent) {
+              meta.addFkRow(
+                "main",
+                tbl.toLowerCase(),
+                "main",
+                parent.toLowerCase(),
+                onUpdate,
+                onDelete,
+              );
+            }
+          }
         }
       }
     } catch {
@@ -491,6 +541,8 @@ export function wrapBetterSqlite3Export(
 ): unknown {
   if (typeof exported !== "function") return exported;
   if (wrappedExports.has(exported)) return exported;
+  const cached = wrappedByOrig.get(exported);
+  if (cached !== undefined) return cached;
 
   const dbIds = new WeakMap<object, string>();
   const rawPrepareMap = new WeakMap<object, (sql: string) => unknown>();
@@ -653,6 +705,7 @@ export function wrapBetterSqlite3Export(
     },
   });
   wrappedExports.add(proxy);
+  wrappedByOrig.set(exported, proxy);
   return proxy;
 }
 
@@ -866,7 +919,11 @@ function wrapUserCallbackArgs(
   return { wrappedArgs: args, hasCallback: false };
 }
 
-export function wrapPgExport(exported: unknown, sink: DbHookSink): unknown {
+export function wrapPgExport(
+  exported: unknown,
+  sink: DbHookSink,
+  rawEnv?: NodeJS.ProcessEnv,
+): unknown {
   if (!isObject(exported)) return exported;
   if (wrappedExports.has(exported)) return exported;
 
@@ -882,12 +939,12 @@ export function wrapPgExport(exported: unknown, sink: DbHookSink): unknown {
     if (existing) return existing;
     const rawOpts =
       Reflect.get(inst, "connectionParameters") ?? Reflect.get(inst, "options") ?? inst;
-    const parsed = parsePgConnectionInfo(rawOpts);
+    const parsed = parsePgConnectionInfo(rawOpts, undefined, rawEnv);
     clientInfoMap.set(inst, parsed);
     return parsed;
   };
 
-  const patchQueryCarrier = (proto: object): void => {
+  const patchQueryCarrier = (proto: object, isPoolProto: boolean): void => {
     if (wrappedExports.has(proto)) return;
     wrappedExports.add(proto);
 
@@ -977,7 +1034,11 @@ export function wrapPgExport(exported: unknown, sink: DbHookSink): unknown {
       "query",
       (orig) =>
         function patchedQuery(this: unknown, ...args: unknown[]) {
-          if (!isObject(this) || sink.isInIntrospection()) {
+          if (
+            !isObject(this) ||
+            sink.isInIntrospection() ||
+            (!isPoolProto && inPgPoolQueryAls.getStore() === true)
+          ) {
             return orig.apply(this, args);
           }
           const info = getClientInfo(this);
@@ -1005,10 +1066,12 @@ export function wrapPgExport(exported: unknown, sink: DbHookSink): unknown {
               applySuccessEffects,
               invalidateIfDdl,
             );
-            const res = sink.runInHookedDbConnect(
-              { dbInstanceId: info.dbInstanceId, host: info.host, port: info.port },
-              () => orig.apply(this, wrappedArgs),
-            );
+            const invokeOrig = (): unknown =>
+              sink.runInHookedDbConnect(
+                { dbInstanceId: info.dbInstanceId, host: info.host, port: info.port },
+                () => orig.apply(this, wrappedArgs),
+              );
+            const res = isPoolProto ? inPgPoolQueryAls.run(true, invokeOrig) : invokeOrig();
             if (!hasCallback && isThenable(res)) {
               return Promise.resolve(res).then(
                 (val) => {
@@ -1035,9 +1098,56 @@ export function wrapPgExport(exported: unknown, sink: DbHookSink): unknown {
             args.some((a) => typeof a === "function") ||
             (isRecord(args[0]) && typeof args[0]["callback"] === "function");
 
-          if (cachedMeta || hasCallback) {
-            const meta = cachedMeta ?? Object.assign(new PgCatalogMetadata(), { incomplete: true });
-            return executeWithMeta(meta);
+          if (cachedMeta) {
+            return executeWithMeta(cachedMeta);
+          }
+
+          const execCatalogQuery = (q: string): Promise<unknown> =>
+            new Promise((resolve, reject) => {
+              let settled = false;
+              const ret = sink.runInHookedDbConnect(
+                { dbInstanceId: info.dbInstanceId, host: info.host, port: info.port },
+                () =>
+                  orig.call(this, q, (err: unknown, res: unknown) => {
+                    if (settled) return;
+                    settled = true;
+                    if (err) reject(err);
+                    else resolve(res);
+                  }),
+              );
+              if (isThenable(ret)) {
+                Promise.resolve(ret).then(
+                  (v) => {
+                    if (!settled) {
+                      settled = true;
+                      resolve(v);
+                    }
+                  },
+                  (e: unknown) => {
+                    if (!settled) {
+                      settled = true;
+                      reject(e);
+                    }
+                  },
+                );
+              }
+            });
+
+          if (hasCallback) {
+            void runSqlCatalogIntrospection(
+              info.dbInstanceId,
+              PG_CATALOG_QUERIES,
+              execCatalogQuery,
+              sink,
+            ).then(
+              (freshMeta) => {
+                executeWithMeta(freshMeta);
+              },
+              () => {
+                executeWithMeta(Object.assign(new PgCatalogMetadata(), { incomplete: true }));
+              },
+            );
+            return undefined;
           }
 
           return runSqlCatalogIntrospection(
@@ -1058,12 +1168,16 @@ export function wrapPgExport(exported: unknown, sink: DbHookSink): unknown {
     const ctor: unknown = Reflect.get(exported, key);
     if (typeof ctor === "function") {
       const proto: unknown = Reflect.get(ctor, "prototype");
-      if (isObject(proto)) patchQueryCarrier(proto);
+      if (isObject(proto)) patchQueryCarrier(proto, key === "Pool");
       const wrappedCtor = new Proxy(ctor, {
         construct(target, argArray, newTarget) {
           const inst: unknown = Reflect.construct(target, argArray, newTarget);
           if (isObject(inst)) {
-            clientInfoMap.set(inst, parsePgConnectionInfo(argArray[0]));
+            const info = parsePgConnectionInfo(argArray[0], undefined, rawEnv);
+            clientInfoMap.set(inst, info);
+            if (sink.registerHookedDbEndpoint) {
+              sink.registerHookedDbEndpoint(info.host, info.port, info.dbInstanceId);
+            }
             return inst;
           }
           return {};
@@ -1077,7 +1191,7 @@ export function wrapPgExport(exported: unknown, sink: DbHookSink): unknown {
   if (typeof exported === "function") {
     const proto: unknown = Reflect.get(exported, "prototype");
     if (isObject(proto) && typeof Reflect.get(proto, "query") === "function") {
-      patchQueryCarrier(proto);
+      patchQueryCarrier(proto, exported.name === "Pool");
     }
   }
 
@@ -1115,9 +1229,15 @@ function reconstructPostgresTemplateSql(
   return sql;
 }
 
-export function wrapPostgresExport(exported: unknown, sink: DbHookSink): unknown {
+export function wrapPostgresExport(
+  exported: unknown,
+  sink: DbHookSink,
+  rawEnv?: NodeJS.ProcessEnv,
+): unknown {
   if (typeof exported !== "function") return exported;
   if (wrappedExports.has(exported)) return exported;
+  const cached = wrappedByOrig.get(exported);
+  if (cached !== undefined) return cached;
 
   const wrapSqlHandle = (
     handle: object,
@@ -1382,7 +1502,10 @@ export function wrapPostgresExport(exported: unknown, sink: DbHookSink): unknown
 
   const factoryProxy = new Proxy(exported, {
     apply(target, thisArg, argArray) {
-      const info = parsePgConnectionInfo(argArray[0], argArray[1]);
+      const info = parsePgConnectionInfo(argArray[0], argArray[1], rawEnv);
+      if (sink.registerHookedDbEndpoint) {
+        sink.registerHookedDbEndpoint(info.host, info.port, info.dbInstanceId);
+      }
       sink.recordSocketEvent(info.host, info.port, true, info.dbInstanceId);
       const handle = sink.runInHookedDbConnect(
         { dbInstanceId: info.dbInstanceId, host: info.host, port: info.port },
@@ -1392,6 +1515,7 @@ export function wrapPostgresExport(exported: unknown, sink: DbHookSink): unknown
     },
   });
   wrappedExports.add(factoryProxy);
+  wrappedByOrig.set(exported, factoryProxy);
   return factoryProxy;
 }
 
@@ -1411,28 +1535,88 @@ function extractMysqlSqlText(arg0: unknown): string | undefined {
   return undefined;
 }
 
-export function wrapMysql2Export(exported: unknown, sink: DbHookSink): unknown {
+export function wrapMysql2Export(
+  exported: unknown,
+  sink: DbHookSink,
+  isPromiseModule = false,
+): unknown {
   if (!isObject(exported)) return exported;
   if (wrappedExports.has(exported)) return exported;
 
   const wrapConn = (
     conn: object,
     info: { host: string; port: number; database: string; dbInstanceId: string },
+    isPromiseConn: boolean,
+    isPool = false,
   ): object => {
     if (wrappedExports.has(conn)) return conn;
     const rawQueryFn: unknown = Reflect.get(conn, "query");
 
+    // For callback mysql2 connections/pools, kick off non-blocking FIFO catalog warmup so
+    // catalogCache is populated without ever turning query() return values into Promises.
+    const triggerCallbackWarmup = (): void => {
+      if (isPromiseConn || typeof rawQueryFn !== "function") return;
+      if (catalogCache.has(info.dbInstanceId) || catalogInFlight.has(info.dbInstanceId)) return;
+      const runCbQuery = (q: string): Promise<unknown> =>
+        new Promise((resolve, reject) => {
+          try {
+            const emitter = sink.runInHookedDbConnect(
+              { dbInstanceId: info.dbInstanceId, host: info.host, port: info.port },
+              () =>
+                Reflect.apply(rawQueryFn, conn, [
+                  q,
+                  (err: unknown, rows: unknown) => {
+                    if (err) reject(err);
+                    else resolve(rows);
+                  },
+                ]),
+            );
+            if (isObject(emitter)) {
+              const onFn = Reflect.get(emitter, "on");
+              if (typeof onFn === "function") {
+                Reflect.apply(onFn, emitter, ["error", () => {}]);
+              }
+            }
+          } catch (err) {
+            reject(err);
+          }
+        });
+      void runSqlCatalogIntrospection(
+        info.dbInstanceId,
+        MYSQL_CATALOG_QUERIES,
+        runCbQuery,
+        sink,
+        info.database,
+      ).catch(() => {});
+    };
+
     for (const m of ["query", "execute"]) {
       patchMethod(conn, m, (orig) => (...args) => {
         if (sink.isInIntrospection()) return orig(...args);
-        const sqlText = extractMysqlSqlText(args[0]);
+
+        // Pool.query(sql, cb) in callback mysql2 delegates to conn.query(Command) on the
+        // checked-out connection (either synchronously from idle pool or async on connect);
+        // pass straight through without double-recording or widening.
+        const firstArg = args[0];
+        if (
+          (!isPool && inMysqlPoolQueryAls.getStore() === true) ||
+          (isObject(firstArg) && seenMysqlCommands.has(firstArg))
+        ) {
+          return sink.runInHookedDbConnect(
+            { dbInstanceId: info.dbInstanceId, host: info.host, port: info.port },
+            () => orig(...args),
+          );
+        }
+
+        const sqlText = extractMysqlSqlText(firstArg);
         const stmts =
           sqlText !== undefined
             ? parseSqlStatements(sqlText)
             : parseSqlStatements("UNPARSEABLE_WILDCARD");
         const isDdlBatch = stmts.some((s) => s.isDdl);
 
-        const executeWithMeta = (meta: PgCatalogMetadata | undefined): unknown => {
+        const executeSyncOrAsync = (meta: PgCatalogMetadata | undefined): unknown => {
+          if (isObject(firstArg)) seenMysqlCommands.add(firstArg);
           const { applySuccessEffects } = prepareBatchSqlExecution(
             conn,
             info.dbInstanceId,
@@ -1441,18 +1625,44 @@ export function wrapMysql2Export(exported: unknown, sink: DbHookSink): unknown {
             meta,
           );
           const invalidateIfDdl = (): void => {
-            if (isDdlBatch) catalogCache.delete(info.dbInstanceId);
+            if (isDdlBatch) {
+              catalogCache.delete(info.dbInstanceId);
+              if (!isPromiseConn) triggerCallbackWarmup();
+            }
           };
-          const { wrappedArgs, hasCallback } = wrapUserCallbackArgs(
+
+          // Wrap function callbacks AND mysql2 Command.onResult callbacks.
+          let { wrappedArgs, hasCallback } = wrapUserCallbackArgs(
             args,
             sink,
             applySuccessEffects,
             invalidateIfDdl,
           );
-          const res = sink.runInHookedDbConnect(
-            { dbInstanceId: info.dbInstanceId, host: info.host, port: info.port },
-            () => orig(...wrappedArgs),
-          );
+          if (!hasCallback && isRecord(firstArg) && typeof firstArg["onResult"] === "function") {
+            const origOnResult = firstArg["onResult"];
+            firstArg["onResult"] = function wrappedMysqlOnResult(
+              this: unknown,
+              err: unknown,
+              ...rest: unknown[]
+            ) {
+              if (!err) applySuccessEffects();
+              invalidateIfDdl();
+              return runOutsideConnect(sink, () =>
+                Reflect.apply(origOnResult, this, [err, ...rest]),
+              );
+            };
+            hasCallback = true;
+            wrappedArgs = args;
+          }
+
+          const invokeOrig = (): unknown =>
+            sink.runInHookedDbConnect(
+              { dbInstanceId: info.dbInstanceId, host: info.host, port: info.port },
+              () => orig(...wrappedArgs),
+            );
+          const res = isPool ? inMysqlPoolQueryAls.run(true, invokeOrig) : invokeOrig();
+          if (isObject(res)) seenMysqlCommands.add(res);
+
           if (!hasCallback && isThenable(res)) {
             return Promise.resolve(res).then(
               (val) => {
@@ -1466,16 +1676,96 @@ export function wrapMysql2Export(exported: unknown, sink: DbHookSink): unknown {
               },
             );
           }
+
+          // Callback mysql2 Query EventEmitter with no callback: apply effects on 'end' without error.
+          if (!hasCallback && isObject(res)) {
+            const onceFn = Reflect.get(res, "once");
+            if (typeof onceFn === "function") {
+              let hadError = false;
+              Reflect.apply(onceFn, res, [
+                "error",
+                () => {
+                  hadError = true;
+                  invalidateIfDdl();
+                },
+              ]);
+              Reflect.apply(onceFn, res, [
+                "end",
+                () => {
+                  if (!hadError) applySuccessEffects();
+                  invalidateIfDdl();
+                },
+              ]);
+            }
+          }
           return res;
         };
 
-        if (isDdlBatch) return executeWithMeta(undefined);
+        if (isDdlBatch) return executeSyncOrAsync(undefined);
 
         const cachedMeta = catalogCache.get(info.dbInstanceId);
-        const hasCallback = args.some((a) => typeof a === "function");
-        if (cachedMeta || hasCallback || typeof rawQueryFn !== "function") {
+        // CRITICAL: Callback mysql2 MUST return the synchronous Query EventEmitter (never a Promise),
+        // because mysql2 Pool.query() chains `conn.query(cmd).once('end', ...)`.
+        if (!isPromiseConn) {
+          if (cachedMeta) {
+            return executeSyncOrAsync(cachedMeta);
+          }
+          triggerCallbackWarmup();
+          const cbIdx = args.findIndex((a) => typeof a === "function");
+          const inflightCatalog = catalogInFlight.get(info.dbInstanceId);
+          // When a user callback is provided on a cold callback pool/conn, start the native
+          // query synchronously (returning its Query EventEmitter immediately), and await
+          // the in-flight catalog warmup before recording events and invoking userCb so
+          // cold writes are never spuriously widened to '*'.
+          if (cbIdx !== -1 && inflightCatalog !== undefined) {
+            if (isObject(firstArg)) seenMysqlCommands.add(firstArg);
+            const userCb = args[cbIdx];
+            if (typeof userCb === "function") {
+              const nextArgs = [...args];
+              nextArgs[cbIdx] = function wrappedColdMysqlCb(
+                this: unknown,
+                err: unknown,
+                ...rest: unknown[]
+              ) {
+                const finishWithMeta = (meta: PgCatalogMetadata): void => {
+                  const { applySuccessEffects } = prepareBatchSqlExecution(
+                    conn,
+                    info.dbInstanceId,
+                    stmts,
+                    sink,
+                    meta,
+                  );
+                  if (!err) applySuccessEffects();
+                  runOutsideConnect(sink, () => Reflect.apply(userCb, this, [err, ...rest]));
+                };
+                const ready = catalogCache.get(info.dbInstanceId);
+                if (ready) {
+                  finishWithMeta(ready);
+                  return;
+                }
+                void inflightCatalog.then(
+                  (meta) => finishWithMeta(meta),
+                  () =>
+                    finishWithMeta(Object.assign(new PgCatalogMetadata(), { incomplete: true })),
+                );
+              };
+              const invokeOrig = (): unknown =>
+                sink.runInHookedDbConnect(
+                  { dbInstanceId: info.dbInstanceId, host: info.host, port: info.port },
+                  () => orig(...nextArgs),
+                );
+              const res = isPool ? inMysqlPoolQueryAls.run(true, invokeOrig) : invokeOrig();
+              if (isObject(res)) seenMysqlCommands.add(res);
+              return res;
+            }
+          }
+          const meta = Object.assign(new PgCatalogMetadata(), { incomplete: true });
+          return executeSyncOrAsync(meta);
+        }
+
+        if (cachedMeta || typeof rawQueryFn !== "function") {
           const meta = cachedMeta ?? Object.assign(new PgCatalogMetadata(), { incomplete: true });
-          return executeWithMeta(meta);
+          return executeSyncOrAsync(meta);
         }
 
         return runSqlCatalogIntrospection(
@@ -1487,7 +1777,16 @@ export function wrapMysql2Export(exported: unknown, sink: DbHookSink): unknown {
               () => Promise.resolve(Reflect.apply(rawQueryFn, conn, [q])),
             ),
           sink,
-        ).then((freshMeta) => executeWithMeta(freshMeta));
+          info.database,
+        ).then((freshMeta) => executeSyncOrAsync(freshMeta));
+      });
+    }
+
+    // Wrap callback conn.promise() so promise-mode wrapper stays instrumented too.
+    if (!isPromiseConn && typeof Reflect.get(conn, "promise") === "function") {
+      patchMethod(conn, "promise", (orig) => (...args) => {
+        const pConn = orig(...args);
+        return isObject(pConn) ? wrapConn(pConn, info, true, isPool) : pConn;
       });
     }
 
@@ -1524,7 +1823,7 @@ export function wrapMysql2Export(exported: unknown, sink: DbHookSink): unknown {
         if (typeof userCb === "function") {
           const nextArgs = [...args];
           nextArgs[cbIdx] = (err: unknown, c: unknown, ...rest: unknown[]) => {
-            const wrappedC = isObject(c) ? wrapConn(c, info) : c;
+            const wrappedC = isObject(c) ? wrapConn(c, info, isPromiseConn) : c;
             return runOutsideConnect(sink, () =>
               Reflect.apply(userCb, undefined, [err, wrappedC, ...rest]),
             );
@@ -1540,27 +1839,38 @@ export function wrapMysql2Export(exported: unknown, sink: DbHookSink): unknown {
         () => orig(...args),
       );
       if (isThenable(res)) {
-        return Promise.resolve(res).then((c) => (isObject(c) ? wrapConn(c, info) : c));
+        return Promise.resolve(res).then((c) => (isObject(c) ? wrapConn(c, info, true) : c));
       }
       return res;
     });
 
     wrappedExports.add(conn);
+    if (!isPromiseConn) triggerCallbackWarmup();
     return conn;
   };
 
   for (const factoryName of ["createConnection", "createPool"]) {
     patchMethod(exported, factoryName, (orig) => (...args) => {
       const info = parseMysqlConnectionInfo(args[0]);
+      if (sink.registerHookedDbEndpoint) {
+        sink.registerHookedDbEndpoint(info.host, info.port, info.dbInstanceId);
+      }
       sink.recordSocketEvent(info.host, info.port, true, info.dbInstanceId);
       const res = sink.runInHookedDbConnect(
         { dbInstanceId: info.dbInstanceId, host: info.host, port: info.port },
         () => orig(...args),
       );
       if (isThenable(res)) {
-        return Promise.resolve(res).then((c) => (isObject(c) ? wrapConn(c, info) : c));
+        return Promise.resolve(res).then((c) =>
+          isObject(c) ? wrapConn(c, info, true, factoryName === "createPool") : c,
+        );
       }
-      return isObject(res) ? wrapConn(res, info) : res;
+      if (isObject(res)) {
+        const detectedPromise =
+          isPromiseModule || typeof Reflect.get(res, "promise") !== "function";
+        return wrapConn(res, info, detectedPromise, factoryName === "createPool");
+      }
+      return res;
     });
   }
 
@@ -1621,7 +1931,8 @@ function matchPackageKindFromRequest(reqName: string): string | undefined {
     return "pg";
   }
   if (reqName === "postgres") return "postgres";
-  if (reqName === "mysql2" || reqName === "mysql2/promise") return "mysql2";
+  if (reqName === "mysql2") return "mysql2";
+  if (reqName === "mysql2/promise" || reqName === "mysql2/promise.js") return "mysql2-promise";
   if (reqName === "undici") return "undici";
 
   // Match resolved absolute paths (used when ESM imports CJS packages via Module._load).
@@ -1635,8 +1946,11 @@ function matchPackageKindFromRequest(reqName: string): string | undefined {
   if (/\/node_modules\/postgres\/(?:cjs\/)?src\/index\.[cm]?js$/.test(norm)) {
     return "postgres";
   }
-  if (/\/node_modules\/mysql2\/(?:index|promise)\.[cm]?js$/.test(norm)) {
+  if (/\/node_modules\/mysql2\/index\.[cm]?js$/.test(norm)) {
     return "mysql2";
+  }
+  if (/\/node_modules\/mysql2\/promise\.[cm]?js$/.test(norm)) {
+    return "mysql2-promise";
   }
   if (/\/node_modules\/undici\/index\.[cm]?js$/.test(norm)) {
     return "undici";
@@ -1648,6 +1962,7 @@ export function installDbAndPackageHooks(
   sink: DbHookSink,
   cjsRequire: NodeRequire,
   rawFs: Pick<RawFsSnapshot, "existsSync" | "realpathSync" | "statSync">,
+  rawEnv?: NodeJS.ProcessEnv,
 ): void {
   try {
     const nodeSqliteMod: unknown = cjsRequire("node:sqlite");
@@ -1659,9 +1974,10 @@ export function installDbAndPackageHooks(
   const wrapLoadedPackage = (reqName: string, loaded: unknown): unknown => {
     const kind = matchPackageKindFromRequest(reqName);
     if (kind === "better-sqlite3") return wrapBetterSqlite3Export(loaded, sink, rawFs);
-    if (kind === "pg") return wrapPgExport(loaded, sink);
-    if (kind === "postgres") return wrapPostgresExport(loaded, sink);
-    if (kind === "mysql2") return wrapMysql2Export(loaded, sink);
+    if (kind === "pg") return wrapPgExport(loaded, sink, rawEnv);
+    if (kind === "postgres") return wrapPostgresExport(loaded, sink, rawEnv);
+    if (kind === "mysql2") return wrapMysql2Export(loaded, sink, false);
+    if (kind === "mysql2-promise") return wrapMysql2Export(loaded, sink, true);
     if (kind === "undici") return wrapUndiciExport(loaded, sink);
     if (isUnhookedDbRequest(reqName) && sink.onUnhookedDb) {
       sink.onUnhookedDb();
@@ -1687,9 +2003,10 @@ export function installDbAndPackageHooks(
   const WRAP_FN_SYM = Symbol.for("sfci.nodePreload.wrapEsmDriver");
   Reflect.set(globalThis, WRAP_FN_SYM, (kind: string, mod: unknown) => {
     if (kind === "better-sqlite3") return wrapBetterSqlite3Export(mod, sink, rawFs);
-    if (kind === "pg") return wrapPgExport(mod, sink);
-    if (kind === "postgres") return wrapPostgresExport(mod, sink);
-    if (kind === "mysql2") return wrapMysql2Export(mod, sink);
+    if (kind === "pg") return wrapPgExport(mod, sink, rawEnv);
+    if (kind === "postgres") return wrapPostgresExport(mod, sink, rawEnv);
+    if (kind === "mysql2") return wrapMysql2Export(mod, sink, false);
+    if (kind === "mysql2-promise") return wrapMysql2Export(mod, sink, true);
     if (kind === "undici") return wrapUndiciExport(mod, sink);
     return mod;
   });
@@ -1699,8 +2016,8 @@ export function installDbAndPackageHooks(
     ["pg", "pg"],
     ["postgres", "postgres"],
     ["mysql2", "mysql2"],
-    ["mysql2/promise", "mysql2"],
-    ["mysql2/promise.js", "mysql2"],
+    ["mysql2/promise", "mysql2-promise"],
+    ["mysql2/promise.js", "mysql2-promise"],
     ["undici", "undici"],
   ]);
 
@@ -1714,12 +2031,16 @@ export function installDbAndPackageHooks(
             context: Record<string, unknown>,
             nextResolve: (s: string, c: Record<string, unknown>) => Record<string, unknown>,
           ) {
-            if (isUnhookedDbRequest(specifier) && sink.onUnhookedDb) {
-              sink.onUnhookedDb();
-            }
             const parentUrl = readString(context, "parentURL") ?? "";
+            const conditions = context["conditions"];
+            const isEsmImport = Array.isArray(conditions) && conditions.includes("import");
             const wrapKind = ESM_WRAP_SPECIFIERS.get(specifier);
-            if (wrapKind && !parentUrl.startsWith("sfci-wrap:")) {
+
+            // CRITICAL: Only redirect ESM `import` (conditions includes "import") to virtual
+            // `sfci-wrap:` ESM modules. CJS `require()` has condition "require" and MUST stay
+            // on Module._load so `require('better-sqlite3')` returns the constructor directly
+            // rather than an ESM `{ __esModule, default }` namespace.
+            if (isEsmImport && wrapKind && !parentUrl.startsWith("sfci-wrap:")) {
               const resolved = nextResolve(specifier, context);
               const resolvedUrl = readString(resolved, "url");
               if (resolvedUrl) {
@@ -1730,7 +2051,14 @@ export function installDbAndPackageHooks(
               }
               return resolved;
             }
-            return nextResolve(specifier, context);
+
+            // Resolve FIRST so optional probes (like pg probing optional `pg-native` in try/catch)
+            // do not taint boot as unhooked-db when the package is not installed.
+            const resolved = nextResolve(specifier, context);
+            if (isUnhookedDbRequest(specifier) && sink.onUnhookedDb) {
+              sink.onUnhookedDb();
+            }
+            return resolved;
           },
           load(
             url: string,
@@ -1755,9 +2083,10 @@ export function installDbAndPackageHooks(
                 return {
                   format: "module",
                   shortCircuit: true,
+                  // Never spread origNs on pg (would evaluate pg's lazy `.native` getter).
                   source:
                     `import * as origNs from ${JSON.stringify(origUrl)};\n` +
-                    `const base = origNs.default ?? { ...origNs };\n` +
+                    `const base = origNs.default ?? { Client: origNs.Client, Pool: origNs.Pool, Connection: origNs.Connection, types: origNs.types, defaults: origNs.defaults };\n` +
                     `const wrapped = globalThis[Symbol.for("sfci.nodePreload.wrapEsmDriver")]("pg", base);\n` +
                     `export const Client = wrapped.Client;\n` +
                     `export const Pool = wrapped.Pool;\n` +
@@ -1767,14 +2096,14 @@ export function installDbAndPackageHooks(
                     `export default wrapped;\n`,
                 };
               }
-              if (kind === "mysql2") {
+              if (kind === "mysql2" || kind === "mysql2-promise") {
                 return {
                   format: "module",
                   shortCircuit: true,
                   source:
                     `import * as origNs from ${JSON.stringify(origUrl)};\n` +
                     `const base = origNs.default ?? { ...origNs };\n` +
-                    `const wrapped = globalThis[Symbol.for("sfci.nodePreload.wrapEsmDriver")]("mysql2", base);\n` +
+                    `const wrapped = globalThis[Symbol.for("sfci.nodePreload.wrapEsmDriver")](${JSON.stringify(kind)}, base);\n` +
                     `export const createConnection = wrapped.createConnection;\n` +
                     `export const createPool = wrapped.createPool;\n` +
                     `export const createPoolCluster = wrapped.createPoolCluster;\n` +

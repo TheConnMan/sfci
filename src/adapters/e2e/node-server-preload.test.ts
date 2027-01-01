@@ -192,12 +192,24 @@ describe("sql-parser: table extraction, wildcards, resets, and PG catalog expans
     assert.equal(r1.wildcardRead, false);
     assert.equal(r1.wildcardWrite, false);
     assert.deepEqual(getAllReadTables(r1), [
+      "Users",
       "analytics.orgs",
       "legacy_users",
       "permissions",
-      "users",
     ]);
     assert.deepEqual(getAllWriteTables(r1), []);
+
+    // Quoted identifiers preserve exact case while unquoted identifiers fold to lowercase
+    const caseMix = parseSql('SELECT * FROM "MixedCase" JOIN UnquotedTable ON 1 = 1');
+    assert.equal(caseMix.wildcardRead, false);
+    assert.deepEqual(getAllReadTables(caseMix), ["MixedCase", "unquotedtable"]);
+
+    // SELECT ... INTO is DDL and widens writes to '*'
+    const selInto = parseSql("SELECT id INTO temp_copy FROM users");
+    assert.equal(selInto.isDdl, true);
+    assert.equal(selInto.wildcardWrite, true);
+    assert.deepEqual(getAllWriteTables(selInto), ["*"]);
+    assert.deepEqual(getAllReadTables(selInto), ["users"]);
 
     // Recursive CTE must not emit the self-referenced CTE name as a base table
     const rec = parseSql(`
@@ -243,8 +255,9 @@ describe("sql-parser: table extraction, wildcards, resets, and PG catalog expans
     assert.deepEqual(getAllReadTables(cteWrite), []);
 
     const merge = parseSql(
-      "MERGE INTO targets t USING staging s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v",
+      "MERGE INTO targets t USING staging s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)",
     );
+    assert.equal(merge.wildcardWrite, false);
     assert.deepEqual(getAllWriteTables(merge), ["targets"]);
     assert.deepEqual(getAllReadTables(merge), ["staging", "targets"]);
   });
@@ -277,6 +290,7 @@ describe("sql-parser: table extraction, wildcards, resets, and PG catalog expans
   it("emits properly scoped TRUNCATE and DROP SCHEMA CASCADE reset barriers and transaction control", () => {
     const trunc = parseSql("TRUNCATE TABLE public.orders, items RESTART IDENTITY");
     assert.equal(trunc.wildcardWrite, false);
+    assert.deepEqual(getAllWriteTables(trunc), []);
     assert.deepEqual(trunc.resets, [{ kind: "truncate", tables: ["items", "orders"] }]);
 
     const truncCascade = parseSql("TRUNCATE users CASCADE");
@@ -2546,6 +2560,599 @@ server.listen(0, "127.0.0.1", () => {
       );
     } finally {
       await srv.killAndWait("SIGKILL");
+      NodeFS.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies independent acceptance regressions: CJS better-sqlite3, callback mysql2 Pool.query.once, promisify(execFile), lazy init function closure, pg-native probe, postgres pooled socket, single-file mutator isolation, and TRUNCATE barrier", async () => {
+    const repoDir = makeTempDir("sfci-node-e2e-accept-");
+    const collectorDir = NodePath.join(repoDir, ".collector");
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "better-sqlite3"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "mysql2"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "pg", "lib"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "node_modules", "postgres", "src"), {
+      recursive: true,
+    });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "lib"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(repoDir, "data"), { recursive: true });
+    NodeFS.mkdirSync(collectorDir, { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(repoDir, "data", "x.json"), '{"ok":true}\n');
+
+    // Fake local TCP server simulating a DB server port for postgres pooled socket + raw socket check
+    const fakeDbServer = NodeNet.createServer((sock) => {
+      sock.on("data", () => {});
+      sock.end();
+    });
+    await new Promise<void>((resolve) => fakeDbServer.listen(0, "127.0.0.1", () => resolve()));
+    const dbAddr = fakeDbServer.address();
+    const fakeDbPort = typeof dbAddr === "object" && dbAddr ? dbAddr.port : 0;
+
+    // 1. Fake CJS better-sqlite3 (constructor export)
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "better-sqlite3", "package.json"),
+      JSON.stringify({ name: "better-sqlite3", main: "index.cjs" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "better-sqlite3", "index.cjs"),
+      `
+class FakeBetterSqlite {
+  constructor(filename) { this.name = filename; }
+  exec() { return this; }
+  prepare() { return { run() { return { changes: 1 }; }, all() { return []; }, get() { return undefined; } }; }
+  transaction(fn) { return fn; }
+}
+module.exports = FakeBetterSqlite;
+`,
+    );
+
+    // 2. Fake callback mysql2 whose Pool.query delegates to conn.query(cmd).once('end', ...)
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "mysql2", "package.json"),
+      JSON.stringify({ name: "mysql2", main: "index.js" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "mysql2", "index.js"),
+      `
+const { EventEmitter } = require("node:events");
+function makeConn() {
+  return {
+    query(sqlOrCmd, cb) {
+      const cmd = typeof sqlOrCmd === "string"
+        ? Object.assign(new EventEmitter(), { sql: sqlOrCmd, onResult: cb })
+        : sqlOrCmd;
+      setImmediate(() => {
+        if (typeof cmd.onResult === "function") cmd.onResult(null, [], []);
+        cmd.emit("end");
+      });
+      return cmd;
+    },
+    release() {},
+  };
+}
+module.exports = {
+  createPool() {
+    const idle = makeConn();
+    const pool = {
+      promise() { return { async query() { return [[], []]; } }; },
+      getConnection(cb) { cb(null, idle); },
+      query(sql, cb) {
+        const cmd = Object.assign(new EventEmitter(), { sql, onResult: cb });
+        this.getConnection((err, conn) => {
+          if (err) return cb && cb(err);
+          conn.query(cmd).once("end", () => conn.release());
+        });
+        return cmd;
+      },
+    };
+    return pool;
+  },
+};
+`,
+    );
+
+    // 3. Fake pg that probes optional missing `pg-native` in a try/catch at boot
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "pg", "package.json"),
+      JSON.stringify({ name: "pg", main: "lib/index.js" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "pg", "lib", "index.js"),
+      `
+let nativeDriver = null;
+try { nativeDriver = require("pg-native"); } catch {}
+class Client {
+  async connect() {}
+  async query() { return { rows: [] }; }
+}
+class Pool extends Client {}
+module.exports = { Client, Pool, get native() { return nativeDriver; } };
+`,
+    );
+
+    // 4. Fake pure-ESM postgres that opens a pooled TCP socket asynchronously from node_modules/postgres/src/connection.js
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "postgres", "package.json"),
+      JSON.stringify({ name: "postgres", type: "module", main: "src/index.js" }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "postgres", "src", "connection.js"),
+      `
+import * as net from "node:net";
+export function openPoolSocket(host, port) {
+  return new Promise((resolve) => {
+    const s = net.connect(port, host, () => { s.end(); resolve(); });
+    s.on("error", () => resolve());
+  });
+}
+`,
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "node_modules", "postgres", "src", "index.js"),
+      `
+import { openPoolSocket } from "./connection.js";
+export default function postgres(url) {
+  const parsed = new URL(url);
+  const host = parsed.hostname || "127.0.0.1";
+  const port = Number(parsed.port) || 5432;
+  let pendingSocket;
+  // Simulate an internal pool timer/queue opening the TCP socket outside the caller's ALS
+  const triggerPoolConnect = () => {
+    if (!pendingSocket) {
+      pendingSocket = new Promise((resolve) => {
+        setTimeout(() => { openPoolSocket(host, port).then(resolve); }, 5);
+      });
+    }
+    return pendingSocket;
+  };
+  const handle = function sql(strings) {
+    const p = triggerPoolConnect().then(() => []);
+    p.values = () => p;
+    p.raw = () => p;
+    return p;
+  };
+  handle.unsafe = () => Promise.resolve([]);
+  return handle;
+}
+`,
+    );
+
+    // 5. Lazy dynamic import where lz.mjs calls repDep() from lib/rep.mjs at top-level init
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "lib", "rep.mjs"),
+      `export function repDep() { return "dep-v1"; }\n`,
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "lib", "lz.mjs"),
+      `import { repDep } from "./rep.mjs";\nconst INIT_VAL = repDep();\nexport function get() { return INIT_VAL; }\n`,
+    );
+
+    // 6. CJS server verifying require('better-sqlite3') and callback mysql2 pool.query().once
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "cjs-server.cjs"),
+      `
+const http = require("node:http");
+const BetterSqlite = require("better-sqlite3");
+const mysql2 = require("mysql2");
+
+const bdb = new BetterSqlite(":memory:");
+const pool = mysql2.createPool({ host: "127.0.0.1", port: 3306, database: "cb_mysql" });
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/cjs-bsqlite") {
+    bdb.exec("INSERT INTO cjs_items (id) VALUES (1)");
+    res.writeHead(200);
+    res.end("ok");
+    return;
+  }
+  if (req.url === "/cjs-mysql") {
+    pool.query("INSERT INTO cb_orders (id) VALUES (1)", (err) => {
+      if (err) {
+        res.writeHead(500);
+        res.end(String(err));
+        return;
+      }
+      res.writeHead(200);
+      res.end("mysql-ok");
+    });
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+server.listen(0, "127.0.0.1", () => {
+  console.log("READY:" + server.address().port);
+});
+`,
+    );
+
+    // 7. ESM server verifying promisify(execFile), lazy init function closure, pg-native probe,
+    //    postgres pooled socket, single-file writeMap isolation, and TRUNCATE barrier
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, "esm-server.mjs"),
+      `
+import * as http from "node:http";
+import * as net from "node:net";
+import * as util from "node:util";
+import { execFile } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import pg from "pg";
+import postgres from "postgres";
+
+const execFileAsync = util.promisify(execFile);
+const pgClient = new pg.Client({ host: "127.0.0.1", port: ${fakeDbPort}, database: "pg_clean" });
+const pSql = postgres("postgres://127.0.0.1:${fakeDbPort}/pg_pool_sock");
+const sqDb = new DatabaseSync(":memory:");
+sqDb.exec("CREATE TABLE items (id INT); CREATE TABLE other_tbl (id INT);");
+
+const stateMap = new Map();
+function writeMap(k, v) { stateMap.set(k, v); }
+function readMap(k) { return stateMap.get(k) || "none"; }
+function unrelatedRoute() { return "pure"; }
+
+function writeItems() {
+  sqDb.prepare("INSERT INTO items (id) VALUES (?)").run(1);
+}
+function readItems() {
+  return sqDb.prepare("SELECT * FROM items").all();
+}
+function readOtherTbl() {
+  return sqDb.prepare("SELECT * FROM other_tbl").all();
+}
+async function pgWriteItems() {
+  await pgClient.query("INSERT INTO items (id) VALUES (1)");
+}
+async function pgReadItems() {
+  await pgClient.query("SELECT * FROM items");
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.url === "/execfile") {
+    const { stdout } = await execFileAsync("cat", ["data/x.json"]);
+    res.writeHead(200);
+    res.end(stdout);
+    return;
+  }
+  if (req.url === "/lazy") {
+    const mod = await import("./lib/lz.mjs");
+    res.writeHead(200);
+    res.end(mod.get());
+    return;
+  }
+  if (req.url === "/postgres-sock") {
+    await pSql\`SELECT * FROM widgets\`;
+    res.writeHead(200);
+    res.end("ok");
+    return;
+  }
+  if (req.url === "/raw-sock") {
+    await new Promise((resolve) => {
+      const s = net.connect(${fakeDbPort}, "127.0.0.1", () => { s.end(); resolve(); });
+      s.on("error", () => resolve());
+    });
+    res.writeHead(200);
+    res.end("raw");
+    return;
+  }
+  if (req.url === "/write-map") {
+    writeMap("k", "v");
+    res.writeHead(200);
+    res.end("w");
+    return;
+  }
+  if (req.url === "/read-map") {
+    res.writeHead(200);
+    res.end(readMap("k"));
+    return;
+  }
+  if (req.url === "/unrelated") {
+    res.writeHead(200);
+    res.end(unrelatedRoute());
+    return;
+  }
+  if (req.url === "/db-write") {
+    writeItems();
+    res.writeHead(200);
+    res.end("dbw");
+    return;
+  }
+  if (req.url === "/db-truncate") {
+    await pgClient.query("TRUNCATE TABLE items");
+    res.writeHead(200);
+    res.end("trunc");
+    return;
+  }
+  if (req.url === "/db-pg-write") {
+    await pgWriteItems();
+    res.writeHead(200);
+    res.end("pgw");
+    return;
+  }
+  if (req.url === "/db-pg-read") {
+    await pgReadItems();
+    res.writeHead(200);
+    res.end("pgr");
+    return;
+  }
+  if (req.url === "/db-read-other") {
+    res.writeHead(200);
+    res.end(JSON.stringify(readOtherTbl()));
+    return;
+  }
+  if (req.url === "/db-read-items") {
+    res.writeHead(200);
+    res.end(JSON.stringify(readItems()));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+server.listen(0, "127.0.0.1", () => {
+  console.log("READY:" + server.address().port);
+});
+`,
+    );
+
+    const cjsCollector = NodePath.join(collectorDir, "cjs");
+    const esmCollector = NodePath.join(collectorDir, "esm");
+    NodeFS.mkdirSync(cjsCollector, { recursive: true });
+    NodeFS.mkdirSync(esmCollector, { recursive: true });
+
+    const cjsSrv = await startPreloadedServer(repoDir, "cjs-server.cjs", cjsCollector);
+    const esmSrv = await startPreloadedServer(repoDir, "esm-server.mjs", esmCollector);
+    try {
+      // CJS checks: better-sqlite3 constructor + callback mysql2 pool.query().once
+      const bRes = await httpRequest(cjsSrv.port, {
+        path: "/cjs-bsqlite",
+        headers: { "x-sfci-test-id": "t-cjs-bsq", "x-sfci-req-id": "r-cjs-bsq" },
+      });
+      assert.equal(bRes.status, 200);
+      const mRes = await httpRequest(cjsSrv.port, {
+        path: "/cjs-mysql",
+        headers: { "x-sfci-test-id": "t-cjs-my", "x-sfci-req-id": "r-cjs-my" },
+      });
+      assert.equal(mRes.status, 200);
+      assert.equal(mRes.body, "mysql-ok");
+      assert.equal(
+        (await httpRequest(cjsSrv.port, { method: "HEAD", path: "/__sfci_flush" })).status,
+        204,
+      );
+      await cjsSrv.killAndWait("SIGKILL");
+
+      const cjsCol = new NdjsonTraceCollector().load(cjsCollector);
+      const cjsReqs = cjsCol.spans.filter(
+        (s): s is ServerRequestSpan => s.kind === "server_request",
+      );
+      const bsqSpan = cjsReqs.find((s) => s.testToken === "t-cjs-bsq");
+      assert.ok(
+        bsqSpan?.dbWrites?.some((w) => w.endsWith("::cjs_items")),
+        `CJS better-sqlite3 must record cjs_items write: ${JSON.stringify(bsqSpan)}`,
+      );
+      const mySpan = cjsReqs.find((s) => s.testToken === "t-cjs-my");
+      assert.ok(
+        mySpan?.dbWrites?.some((w) => w.endsWith("::cb_orders")),
+        `callback mysql2 pool.query must record exact cb_orders write (not *): ${JSON.stringify(mySpan)}`,
+      );
+
+      // ESM checks
+      const efRes = await httpRequest(esmSrv.port, {
+        path: "/execfile",
+        headers: { "x-sfci-test-id": "t-execfile", "x-sfci-req-id": "r-execfile" },
+      });
+      assert.equal(efRes.status, 200);
+      assert.equal(efRes.body.trim(), '{"ok":true}');
+
+      // Hit /lazy twice across two separate tests
+      await httpRequest(esmSrv.port, {
+        path: "/lazy",
+        headers: { "x-sfci-test-id": "t-lz1", "x-sfci-req-id": "r-lz1" },
+      });
+      await httpRequest(esmSrv.port, {
+        path: "/lazy",
+        headers: { "x-sfci-test-id": "t-lz2", "x-sfci-req-id": "r-lz2" },
+      });
+
+      // postgres pooled socket vs raw socket to same port
+      await httpRequest(esmSrv.port, {
+        path: "/postgres-sock",
+        headers: { "x-sfci-test-id": "t-pgsock", "x-sfci-req-id": "r-pgsock" },
+      });
+      await httpRequest(esmSrv.port, {
+        path: "/raw-sock",
+        headers: { "x-sfci-test-id": "t-rawsock", "x-sfci-req-id": "r-rawsock" },
+      });
+
+      // Single-file mutator isolation: writeMap -> readMap (inherits) vs unrelated (not smeared)
+      await httpRequest(esmSrv.port, {
+        path: "/write-map",
+        headers: { "x-sfci-test-id": "t-wmap", "x-sfci-req-id": "r-wmap" },
+      });
+      await httpRequest(esmSrv.port, {
+        path: "/read-map",
+        headers: { "x-sfci-test-id": "t-rmap", "x-sfci-req-id": "r-rmap" },
+      });
+      await httpRequest(esmSrv.port, {
+        path: "/unrelated",
+        headers: { "x-sfci-test-id": "t-unrel", "x-sfci-req-id": "r-unrel" },
+      });
+
+      // Unrelated table isolation: write items -> read other_tbl (no inheritance)
+      await httpRequest(esmSrv.port, {
+        path: "/db-write",
+        headers: { "x-sfci-test-id": "t-dbw", "x-sfci-req-id": "r-dbw" },
+      });
+      await httpRequest(esmSrv.port, {
+        path: "/db-read-other",
+        headers: { "x-sfci-test-id": "t-dbother", "x-sfci-req-id": "r-dbother" },
+      });
+
+      // TRUNCATE barrier on pgClient: insert -> truncate -> select
+      await httpRequest(esmSrv.port, {
+        path: "/db-pg-write",
+        headers: { "x-sfci-test-id": "t-pgw", "x-sfci-req-id": "r-pgw" },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      await httpRequest(esmSrv.port, {
+        path: "/db-truncate",
+        headers: { "x-sfci-test-id": "t-trunc", "x-sfci-req-id": "r-trunc" },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      await httpRequest(esmSrv.port, {
+        path: "/db-pg-read",
+        headers: { "x-sfci-test-id": "t-pgr", "x-sfci-req-id": "r-pgr" },
+      });
+
+      assert.equal(
+        (await httpRequest(esmSrv.port, { method: "HEAD", path: "/__sfci_flush" })).status,
+        204,
+      );
+      await esmSrv.killAndWait("SIGKILL");
+
+      const esmCol = new NdjsonTraceCollector().load(esmCollector);
+      const bootSpans = esmCol.spans.filter((s) => s.kind === "server_boot");
+      const reqSpans = esmCol.spans.filter(
+        (s): s is ServerRequestSpan => s.kind === "server_request",
+      );
+      const sockSpans = esmCol.spans.filter((s) => s.kind === "socket_event");
+
+      // Defect 5a: optional missing pg-native probe must NOT taint boot unhooked-db
+      for (const b of bootSpans) {
+        assert.notEqual(
+          b.unskippableReason,
+          "unhooked-db",
+          `pg optional pg-native probe must not taint boot unhooked-db: ${JSON.stringify(b)}`,
+        );
+      }
+
+      // Defect 3: promisify(execFile) must taint subprocess
+      const efSpan = reqSpans.find((s) => s.testToken === "t-execfile");
+      assert.equal(efSpan?.unskippable, true);
+      assert.equal(efSpan?.unskippableReason, "subprocess");
+
+      // Defect 4: second request to lazily imported module must include lib/rep.mjs::repDep
+      const lz1Span = reqSpans.find((s) => s.testToken === "t-lz1");
+      const lz2Span = reqSpans.find((s) => s.testToken === "t-lz2");
+      assert.ok(
+        lz1Span?.functions?.includes("lib/rep.mjs::repDep"),
+        `first /lazy request missing lib/rep.mjs::repDep: ${JSON.stringify(lz1Span?.functions)}`,
+      );
+      assert.ok(
+        lz2Span?.functions?.includes("lib/rep.mjs::repDep"),
+        `second /lazy request missing lib/rep.mjs::repDep: ${JSON.stringify(lz2Span?.functions)}`,
+      );
+
+      // Defect 5b: postgres pooled socket emits hookedDbDriver: true (no external-socket),
+      // while raw user socket to same port still emits hookedDbDriver: false + external-socket
+      const pgSockSpan = reqSpans.find((s) => s.testToken === "t-pgsock");
+      assert.notEqual(
+        pgSockSpan?.unskippableReason,
+        "external-socket",
+        `postgres pooled socket must not mark external-socket: ${JSON.stringify(pgSockSpan)}`,
+      );
+      const rawSockSpan = reqSpans.find((s) => s.testToken === "t-rawsock");
+      assert.equal(rawSockSpan?.unskippable, true);
+      assert.equal(rawSockSpan?.unskippableReason, "external-socket");
+      assert.ok(
+        sockSpans.some((s) => s.port === fakeDbPort && s.hookedDbDriver === true),
+        `expected hookedDbDriver:true socket_event for postgres pool: ${JSON.stringify(sockSpans)}`,
+      );
+      assert.ok(
+        sockSpans.some((s) => s.port === fakeDbPort && s.hookedDbDriver === false),
+        `expected hookedDbDriver:false socket_event for raw socket: ${JSON.stringify(sockSpans)}`,
+      );
+
+      // Defect 6a: single-file writeMap propagates to readMap, NOT to unrelated
+      const rmapSpan = reqSpans.find((s) => s.testToken === "t-rmap");
+      const unrelSpan = reqSpans.find((s) => s.testToken === "t-unrel");
+      assert.ok(
+        rmapSpan?.functions?.includes("esm-server.mjs::writeMap"),
+        `/read-map must inherit writeMap: ${JSON.stringify(rmapSpan?.functions)}`,
+      );
+      assert.equal(
+        unrelSpan?.functions?.includes("esm-server.mjs::writeMap") ?? false,
+        false,
+        `/unrelated must not be smeared with writeMap: ${JSON.stringify(unrelSpan?.functions)}`,
+      );
+
+      // Defect 6b: mergeDistributedTraces honors TRUNCATE barrier and unrelated table isolation
+      const baseRecord = (id: string) => ({
+        id,
+        file: "e2e.spec.ts",
+        name: id,
+        durationMs: 10,
+        modules: [],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+      });
+      const merged = mergeDistributedTraces(
+        [
+          baseRecord("test-execfile"),
+          baseRecord("test-lz1"),
+          baseRecord("test-lz2"),
+          baseRecord("test-pgsock"),
+          baseRecord("test-rawsock"),
+          baseRecord("test-wmap"),
+          baseRecord("test-rmap"),
+          baseRecord("test-unrel"),
+          baseRecord("test-dbw"),
+          baseRecord("test-dbother"),
+          baseRecord("test-pgw"),
+          baseRecord("test-trunc"),
+          baseRecord("test-pgr"),
+        ],
+        // Filter out socket_event for the unrelated raw-sock test so we test DB closure cleanly
+        esmCol.spans.filter((s) => s.kind !== "socket_event"),
+        [],
+        {
+          "t-execfile": { testId: "test-execfile", workerId: "w0", order: 0 },
+          "t-lz1": { testId: "test-lz1", workerId: "w0", order: 1 },
+          "t-lz2": { testId: "test-lz2", workerId: "w0", order: 2 },
+          "t-pgsock": { testId: "test-pgsock", workerId: "w0", order: 3 },
+          "t-rawsock": { testId: "test-rawsock", workerId: "w0", order: 4 },
+          "t-wmap": { testId: "test-wmap", workerId: "w0", order: 5 },
+          "t-rmap": { testId: "test-rmap", workerId: "w0", order: 6 },
+          "t-unrel": { testId: "test-unrel", workerId: "w0", order: 7 },
+          "t-dbw": { testId: "test-dbw", workerId: "w0", order: 8 },
+          "t-dbother": { testId: "test-dbother", workerId: "w0", order: 9 },
+          "t-pgw": { testId: "test-pgw", workerId: "w0", order: 10 },
+          "t-trunc": { testId: "test-trunc", workerId: "w0", order: 11 },
+          "t-pgr": { testId: "test-pgr", workerId: "w0", order: 12 },
+        },
+      );
+      const dbOtherRec = merged.find((t) => t.id === "test-dbother");
+      assert.equal(
+        dbOtherRec?.functions.includes("esm-server.mjs::writeItems") ?? false,
+        false,
+        `reader of other_tbl must not inherit writeItems: ${JSON.stringify(dbOtherRec?.functions)}`,
+      );
+      assert.equal(
+        dbOtherRec?.dbWrites?.some((w) => w.endsWith("::*")) ?? false,
+        false,
+        `boot CREATE TABLE must not inject wildcard dbWrites onto tests: ${JSON.stringify(dbOtherRec?.dbWrites)}`,
+      );
+      const pgReadRec = merged.find((t) => t.id === "test-pgr");
+      assert.equal(
+        pgReadRec?.functions.includes("esm-server.mjs::pgWriteItems") ?? false,
+        false,
+        `post-TRUNCATE reader must not inherit pre-TRUNCATE pgWriteItems: ${JSON.stringify(pgReadRec?.functions)}`,
+      );
+      const execRec = merged.find((t) => t.id === "test-execfile");
+      assert.equal(execRec?.unskippable, true);
+      assert.equal(execRec?.unskippableReason, "subprocess");
+      const truncSpan = reqSpans.find((s) => s.testToken === "t-trunc");
+      assert.equal(
+        truncSpan?.dbWrites?.length ?? 0,
+        0,
+        `non-CASCADE TRUNCATE must not emit dbWrites on server_request: ${JSON.stringify(truncSpan?.dbWrites)}`,
+      );
+    } finally {
+      fakeDbServer.close();
+      await cjsSrv.killAndWait("SIGKILL");
+      await esmSrv.killAndWait("SIGKILL");
       NodeFS.rmSync(repoDir, { recursive: true, force: true });
     }
   });

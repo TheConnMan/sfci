@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import importlib
 import importlib.machinery
+import importlib.util
 import json
 import os
 import platform
@@ -94,11 +95,15 @@ IGNORED_ENV_KEYS = {
     "SFCI_SCOPE_ROOT",
     "SFCI_DISABLE_STRACE",
     "SFCI_DEFAULT_BRANCH",
+    "SFCI_E2E",
+    "SFCI_PW_WS_ENDPOINT",
+    "UV_USE_IO_URING",
 }
 
 IGNORED_ENV_PREFIXES = (
     "SFCI_INPUT_",
     "SFCI_STRACE_",
+    "SFCI_TRACE_",
     "SFCI_VITEST_",
     "SFCI_NODE_",
 )
@@ -262,25 +267,26 @@ AMBIENT_ENV_SENTINEL = "__SFCI_AMBIENT_ENV__"
 _AMBIENT_NOISE = json.loads(AMBIENT_NOISE_PATH.read_text(encoding="utf-8"))
 
 
-def ambient_env_material() -> tuple[str, list[str]]:
+def ambient_env_material(env: dict[str, str] | None = None) -> tuple[str, list[str]]:
     """Return (canonical non-secret ambient env, ambient secret-like key names).
 
     Mirrors ambientEnvMaterial in shared/crypto.ts byte for byte. Secret-like variables contribute
     only their names, so a secret that first appears at select time still reruns the test.
     """
+    source = _AMBIENT_ENV if env is None else env
     exact = set(_AMBIENT_NOISE["exact"])
     harness = tuple(_AMBIENT_NOISE["harnessPrefixes"])
     volatile = tuple(_AMBIENT_NOISE["volatilePrefixes"])
     parts: list[str] = []
     secret_keys: list[str] = []
-    for key in sorted(_AMBIENT_ENV):
+    for key in sorted(source):
         if key in exact or key.startswith(harness):
             continue
         if is_secret_env_key(key):
             secret_keys.append(key)
             parts.append(f"{key}\0")
         elif not key.startswith(volatile):
-            parts.append(f"{key}={_AMBIENT_ENV[key]}\0")
+            parts.append(f"{key}={source[key]}\0")
     return "".join(parts), secret_keys
 
 
@@ -904,6 +910,7 @@ class PythonTracer:
         self._cached_prop_dep_cache: dict[tuple[int, int], dict[str, Any]] = {}
         self._dep_frame_stack: list[dict[str, Any]] = []
         self.repo_package_names: set[str] = self._discover_repo_packages()
+        self._non_repo_prefixes: tuple[str, ...] = self._build_non_repo_prefixes()
         self._mod_strace_idx = 0
         self._mod_strace_markers: dict[str, str] = {}
         self._conftest_strace_markers: list[str] = []
@@ -1224,8 +1231,36 @@ class PythonTracer:
             return False
         return False
 
+    def _build_non_repo_prefixes(self) -> tuple[str, ...]:
+        raw_cands = {
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/etc",
+            "/proc",
+            "/sys",
+            sys.prefix,
+            sys.base_prefix,
+        }
+        prefixes: set[str] = set()
+        root_sep = self.root_str + os.sep
+        for c in raw_cands:
+            if not c:
+                continue
+            for variant in (c, os.path.realpath(c)):
+                if not variant or not variant.startswith(os.sep):
+                    continue
+                p = variant.rstrip(os.sep) + os.sep
+                if self.root_str == variant.rstrip(os.sep) or self.root_str.startswith(p) or p.startswith(root_sep):
+                    continue
+                prefixes.add(p)
+        return tuple(sorted(prefixes))
+
     def _rel(self, p: Path, *, resolve_symlinks: bool = True) -> str | None:
         try:
+            raw_s = os.fspath(p)
+            if raw_s.startswith(self._non_repo_prefixes) and ".." not in raw_s:
+                return None
             if resolve_symlinks:
                 target = p.resolve()
             else:
@@ -2255,6 +2290,178 @@ class PythonTracer:
             "tests": recorded_tests,
         }
         return scrub_secret_values_in_graph(graph)
+
+
+_STRACE_USABLE_CACHE: bool | None = None
+_STRACE_SECCOMP_CACHE: bool | None = None
+
+
+def _is_strace_usable(disable_flag: str | None) -> bool:
+    global _STRACE_USABLE_CACHE
+    if sys.platform != "linux" or disable_flag == "1":
+        return False
+    if _STRACE_USABLE_CACHE is None:
+        import shutil
+
+        _STRACE_USABLE_CACHE = (
+            shutil.which("strace") is not None
+            and subprocess.run(["strace", "-e", "trace=none", "--", "true"], capture_output=True).returncode == 0
+        )
+    return _STRACE_USABLE_CACHE
+
+
+def _is_strace_seccomp_usable() -> bool:
+    global _STRACE_SECCOMP_CACHE
+    if _STRACE_SECCOMP_CACHE is None:
+        _STRACE_SECCOMP_CACHE = (
+            subprocess.run(
+                ["strace", "-f", "--seccomp-bpf", "-e", "trace=none", "--", "true"],
+                capture_output=True,
+            ).returncode
+            == 0
+        )
+    return _STRACE_SECCOMP_CACHE
+
+
+def run_pytest_with_strace(
+    scope_root: Path,
+    graph_path: Path,
+    pytest_args: list[str] | None = None,
+    *,
+    git_root: Path | None = None,
+    python_bin: str | None = None,
+    env: dict[str, str] | None = None,
+    use_run_server: bool | None = None,
+    e2e_mode: str = "auto",
+    timeout: float = 120.0,
+) -> subprocess.CompletedProcess[str]:
+    """
+    Run pytest under strace + pytest_sfci and merge strace IO into graph_path.
+
+    When E2E Playwright tracing is active under strace (and `use_run_server` is not False),
+    starts `PlaywrightRunServerManager` outside strace so Chromium avoids ptrace overhead,
+    passes its single exact `(host, port)` driver address into `strace_tracer`'s
+    `exempt_driver_addrs`, and terminates its entire process group on exit.
+    """
+    import shutil
+
+    from .browser_tracer import PlaywrightRunServerManager
+    from .strace_tracer import SYSCALL_SPEC, merge_strace_into_graph
+
+    scope_abs = scope_root.resolve()
+    git_abs = (git_root or get_git_root(scope_abs)).resolve()
+    py_exe = python_bin or sys.executable
+    py_adapter_dir = str(Path(__file__).resolve().parents[1])
+
+    run_env = dict(os.environ if env is None else env)
+    cur_pp = run_env.get("PYTHONPATH", "")
+    pp_parts = [p for p in cur_pp.split(os.pathsep) if p]
+    for needed in (py_adapter_dir, str(scope_abs)):
+        if needed not in pp_parts:
+            pp_parts.insert(0, needed)
+    run_env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+    run_env["SFCI_GIT_ROOT"] = str(git_abs)
+    run_env["SFCI_SCOPE_ROOT"] = str(scope_abs)
+    run_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
+    strace_usable = _is_strace_usable(run_env.get("SFCI_DISABLE_STRACE"))
+
+    with tempfile.TemporaryDirectory(prefix="sfci-runner-") as td:
+        td_path = Path(td)
+        tmp_graph = td_path / "graph.json"
+        trace_log = td_path / "trace.log"
+        marker_map = td_path / "markers.json"
+        collector_dir = td_path / "e2e-spans"
+        collector_dir.mkdir(parents=True, exist_ok=True)
+
+        extra_args = list(pytest_args or ())
+        cmd_pytest = [
+            py_exe,
+            "-m",
+            "pytest",
+            "-p",
+            "sfci_py.pytest_sfci",
+            f"--sfci-record={tmp_graph}",
+            *([] if e2e_mode == "auto" else [f"--sfci-e2e={e2e_mode}"]),
+            *extra_args,
+        ]
+
+        mgr: PlaywrightRunServerManager | None = None
+        exempt_addrs: set[tuple[str, int]] = set()
+        want_run_server = use_run_server
+        if want_run_server is None:
+            want_run_server = (
+                strace_usable
+                and e2e_mode != "false"
+                and not run_env.get("SFCI_PW_WS_ENDPOINT")
+                and (
+                    e2e_mode == "true"
+                    or importlib.util.find_spec("playwright") is not None
+                )
+            )
+
+        try:
+            if want_run_server and strace_usable:
+                pw_bin: list[str] | None = None
+                if Path(py_exe).resolve() != Path(sys.executable).resolve():
+                    pw_sibling = Path(py_exe).parent / "playwright"
+                    if pw_sibling.is_file():
+                        pw_bin = [str(pw_sibling)]
+                mgr = PlaywrightRunServerManager(playwright_bin=pw_bin)
+                mgr.start()
+                run_env["SFCI_PW_WS_ENDPOINT"] = mgr.ws_endpoint
+                exempt_addrs.add(mgr.driver_addr)
+
+            if strace_usable:
+                run_env["SFCI_STRACE_MARKERS"] = "1"
+                run_env["SFCI_STRACE_MARKER_MAP"] = str(marker_map)
+                run_env.setdefault("SFCI_STRACE_E2E_COLLECTOR_DIR", str(collector_dir))
+                strace_cmd = ["strace", "-f"]
+                if _is_strace_seccomp_usable():
+                    strace_cmd.append("--seccomp-bpf")
+                strace_cmd.extend(["-y", "-e", f"trace={SYSCALL_SPEC}", "-s", "256", "-o", str(trace_log), "--"])
+                proc = subprocess.run(
+                    [*strace_cmd, *cmd_pytest],
+                    cwd=scope_abs,
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+                if mgr is not None:
+                    mgr.stop()
+                    mgr = None
+                if proc.returncode == 0 and tmp_graph.is_file() and marker_map.is_file():
+                    try:
+                        merge_strace_into_graph(
+                            trace_log,
+                            marker_map,
+                            tmp_graph,
+                            git_abs,
+                            scope_abs,
+                            trace_collector_dir=collector_dir,
+                            exempt_driver_addrs=exempt_addrs or None,
+                            env=run_env,
+                        )
+                    except Exception:
+                        tmp_graph.unlink(missing_ok=True)
+            else:
+                proc = subprocess.run(
+                    cmd_pytest,
+                    cwd=scope_abs,
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+
+            if proc.returncode == 0 and tmp_graph.is_file():
+                graph_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(tmp_graph, graph_path)
+            return proc
+        finally:
+            if mgr is not None:
+                mgr.stop()
 
 
 def select_via_cli(

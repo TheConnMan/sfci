@@ -891,7 +891,9 @@ class TestServerTracerCore:
             fake_httpx.Client = FakeHttpxClient  # type: ignore[attr-defined]
             old_httpx = sys.modules.get("httpx")
             sys.modules["httpx"] = fake_httpx
+            saved_httpx_hook = tracer._orig_hooks.pop("httpx.Client.send", None)
             try:
+                tracer._hooked_frameworks.discard("httpx")
                 tracer._try_hook_framework("httpx")
                 st_out, tok_out = tracer.begin_request("T-out", "r-out")
                 try:
@@ -906,6 +908,8 @@ class TestServerTracerCore:
                 assert seen_outbound_hdrs.get("X-SFCI-Req-Id")
                 assert any(c["testToken"] == "T-out" and c["port"] == 9001 for c in tracer.client_requests)
             finally:
+                if saved_httpx_hook is not None:
+                    tracer._orig_hooks["httpx.Client.send"] = saved_httpx_hook
                 if old_httpx is None:
                     sys.modules.pop("httpx", None)
                 else:

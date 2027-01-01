@@ -19,14 +19,22 @@ import json
 import math
 import os
 import random
+import secrets
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from .browser_tracer import (
+    POLYGLOT_JS_EXTS,
+    BrowserTracer,
+    hash_polyglot_files,
+    merge_e2e_via_cli,
+)
 from .runner import (
     PythonTracer,
     _emit_strace_scope,
@@ -82,6 +90,52 @@ def pytest_addoption(parser: Any) -> None:
         default=None,
         help="Optional path to write JSON selection/execution stats.",
     )
+    group.addoption(
+        "--sfci-e2e",
+        action="store",
+        default=None,
+        help="Enable E2E distributed tracing mode: auto (default), true, or false.",
+    )
+
+
+def _normalize_e2e_mode(raw: str | None) -> str:
+    val = (raw or os.environ.get("SFCI_INPUT_E2E") or os.environ.get("SFCI_E2E") or "auto").strip().lower()
+    if val in ("true", "1", "yes", "on"):
+        return "true"
+    if val in ("false", "0", "no", "off"):
+        return "false"
+    return "auto"
+
+
+def _collector_has_spans(collector_dir: Path | None) -> bool:
+    if collector_dir is None or not collector_dir.is_dir():
+        return False
+    for p in collector_dir.iterdir():
+        if p.is_file() and p.suffix in (".ndjson", ".jsonl") and p.stat().st_size > 0:
+            return True
+    return False
+
+
+def _collect_server_assets(collector_dir: Path | None) -> set[str]:
+    assets: set[str] = set()
+    if collector_dir is None or not collector_dir.is_dir():
+        return assets
+    for p in sorted(collector_dir.iterdir()):
+        if not p.is_file() or p.suffix not in (".ndjson", ".jsonl"):
+            continue
+        try:
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    for a in obj.get("assets") or ():
+                        if isinstance(a, str):
+                            assets.add(a)
+        except (OSError, json.JSONDecodeError):
+            continue
+    return assets
 
 
 def _validate_graph_shape(raw: Any) -> bool:
@@ -179,6 +233,14 @@ def merge_xdist_shards(
     merged_mod_markers: dict[str, str] = {}
     merged_conftest_markers: list[str] = []
     merged_test_fixtures: dict[str, set[str]] = {}
+    merged_exempt_addrs: set[tuple[str, int]] = set()
+
+    e2e_active = False
+    all_client_requests: list[dict[str, Any]] = []
+    all_token_meta: dict[str, dict[str, Any]] = {}
+    all_promoted_js_files: set[str] = set()
+    all_js_file_hashes: dict[str, Any] = {}
+    extra_collector_dirs: set[Path] = set()
 
     if shard_dir.is_dir():
         for shard_file in sorted(shard_dir.glob("worker-*.json")):
@@ -196,6 +258,22 @@ def merge_xdist_shards(
             ref_runtime_env.update(shard.get("refRuntimeEnv", []))
             ref_test_files.update(shard.get("refTestFiles", []))
 
+            if shard.get("e2eActive"):
+                e2e_active = True
+            if isinstance(shard.get("clientRequests"), list):
+                all_client_requests.extend(shard["clientRequests"])
+            if isinstance(shard.get("tokenMeta"), dict):
+                all_token_meta.update(shard["tokenMeta"])
+            if isinstance(shard.get("promotedJsFiles"), list):
+                all_promoted_js_files.update(shard["promotedJsFiles"])
+            if isinstance(shard.get("jsFileHashes"), dict):
+                all_js_file_hashes.update(shard["jsFileHashes"])
+            cdir_raw = shard.get("collectorDir")
+            if isinstance(cdir_raw, str) and cdir_raw:
+                p = Path(cdir_raw)
+                if p.is_dir():
+                    extra_collector_dirs.add(p)
+
             sm = shard.get("straceMarkers")
             if isinstance(sm, dict):
                 if isinstance(sm.get("tests"), dict):
@@ -210,8 +288,75 @@ def merge_xdist_shards(
                     for nid, fkeys in sm["testFixtures"].items():
                         if isinstance(fkeys, list):
                             merged_test_fixtures.setdefault(nid, set()).update(fkeys)
+                if isinstance(sm.get("exemptDriverAddrs"), list):
+                    for pair in sm["exemptDriverAddrs"]:
+                        if isinstance(pair, list) and len(pair) == 2:
+                            merged_exempt_addrs.add((str(pair[0]), int(pair[1])))
 
     recorded_tests.sort(key=lambda t: str(t.get("id", "")))
+
+    e2e_spans_dir = shard_dir / "e2e-spans"
+    env_cdir = os.environ.get("SFCI_TRACE_COLLECTOR_DIR")
+    if env_cdir and Path(env_cdir).is_dir():
+        extra_collector_dirs.add(Path(env_cdir))
+    if not e2e_active and (
+        _collector_has_spans(e2e_spans_dir) or any(_collector_has_spans(d) for d in extra_collector_dirs)
+    ):
+        e2e_active = True
+
+    if e2e_active and recorded_tests:
+        with tempfile.TemporaryDirectory(prefix="sfci-xdist-e2e-") as td:
+            combined_dir = Path(td)
+            seen_names: set[str] = set()
+            for src_dir in [e2e_spans_dir, *sorted(extra_collector_dirs)]:
+                if not src_dir.is_dir():
+                    continue
+                for sf in sorted(src_dir.iterdir()):
+                    if not sf.is_file() or sf.suffix not in (".ndjson", ".jsonl"):
+                        continue
+                    dest_name = sf.name
+                    if dest_name in seen_names:
+                        dest_name = f"{len(seen_names)}-{sf.name}"
+                    seen_names.add(dest_name)
+                    shutil.copy2(sf, combined_dir / dest_name)
+
+            mutator_by_id = {
+                t["id"]: t["mutatorEdges"]
+                for t in recorded_tests
+                if "mutatorEdges" in t
+            }
+            merge_res = merge_e2e_via_cli(
+                recorded_tests,
+                combined_dir,
+                all_client_requests,
+                all_token_meta,
+            )
+            merged_tests = merge_res.get("tests")
+            if isinstance(merged_tests, list):
+                for mt in merged_tests:
+                    if mt["id"] in mutator_by_id:
+                        mt["mutatorEdges"] = mutator_by_id[mt["id"]]
+                    if all_promoted_js_files:
+                        mod_set = set(mt.get("modules", ()))
+                        mt["assets"] = [
+                            a for a in mt.get("assets", ()) if not (a in all_promoted_js_files and a in mod_set)
+                        ]
+                    mt["envKeys"] = [
+                        k for k in mt.get("envKeys", ()) if not str(k).startswith("SFCI_TRACE_")
+                    ]
+                recorded_tests = merged_tests
+                ref_sources = {
+                    m
+                    for t in recorded_tests
+                    for m in (
+                        *t.get("modules", ()),
+                        *(fn.rsplit("::", 1)[0] for fn in t.get("functions", ())),
+                    )
+                }
+                ref_assets = {a for t in recorded_tests for a in t.get("assets", ())}
+                ref_dirs = {d for t in recorded_tests for d in t.get("dirReads", ())}
+                ref_env = {e for t in recorded_tests for e in t.get("envKeys", ())}
+
     builder = PythonTracer(scope_root, git_root=git_root)
     builder._runtime_env_keys.update(ref_runtime_env)
     graph = builder.build_graph(
@@ -222,25 +367,93 @@ def merge_xdist_shards(
         referenced_env=ref_env,
         referenced_test_files=ref_test_files,
     )
+    polyglot_mods = sorted(m for m in ref_sources if m.endswith(POLYGLOT_JS_EXTS))
+    if polyglot_mods:
+        missing = [m for m in polyglot_mods if m not in all_js_file_hashes]
+        if missing:
+            all_js_file_hashes.update(hash_polyglot_files(git_root, missing))
+        for rel, fh_val in all_js_file_hashes.items():
+            graph["fileHashes"][rel] = fh_val
+    if all_promoted_js_files:
+        still_assets = {a for t in graph.get("tests", ()) for a in t.get("assets", ())}
+        for rel in all_promoted_js_files:
+            if rel not in still_assets:
+                graph["assetHashes"].pop(rel, None)
+    if e2e_active:
+        graph["meta"]["e2eMode"] = True
+
     if marker_map_path is not None:
         marker_map_path.parent.mkdir(parents=True, exist_ok=True)
-        marker_map_path.write_text(
-            json.dumps(
-                {
-                    "tests": merged_tests_markers,
-                    "files": merged_file_markers,
-                    "modules": merged_mod_markers,
-                    "conftestMarkers": merged_conftest_markers,
-                    "testFixtures": {
-                        nid: sorted(fkeys) for nid, fkeys in merged_test_fixtures.items() if fkeys
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
+        marker_payload: dict[str, Any] = {
+            "tests": merged_tests_markers,
+            "files": merged_file_markers,
+            "modules": merged_mod_markers,
+            "conftestMarkers": merged_conftest_markers,
+            "testFixtures": {
+                nid: sorted(fkeys) for nid, fkeys in merged_test_fixtures.items() if fkeys
+            },
+        }
+        if merged_exempt_addrs:
+            marker_payload["exemptDriverAddrs"] = [[h, p] for h, p in sorted(merged_exempt_addrs)]
+        marker_map_path.write_text(json.dumps(marker_payload), encoding="utf-8")
     safe_write_graph_json(record_path, graph)
     shutil.rmtree(shard_dir, ignore_errors=True)
     return graph
+
+
+class _LazyE2eImportHook:
+    """Lightweight sys.meta_path hook that activates E2E tracing only when playwright or server_tracer loads."""
+
+    def __init__(self, plugin: Any) -> None:
+        self._plugin = plugin
+        self._triggered = False
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if self._triggered or not (
+            fullname == "playwright"
+            or fullname.startswith("playwright.")
+            or fullname == "sfci_py.server_tracer"
+        ):
+            return None
+        self._triggered = True
+        try:
+            sys.meta_path.remove(self)
+        except ValueError:
+            pass
+        # Delegate to the real finder and install the Playwright patch right after the
+        # triggering module finishes executing, so sys.modules["playwright"] is never
+        # clobbered by a re-entrant import and in-test lazy imports are patched immediately.
+        spec = None
+        for finder in list(sys.meta_path):
+            find_spec_fn = getattr(finder, "find_spec", None)
+            if find_spec_fn is None:
+                continue
+            try:
+                spec = find_spec_fn(fullname, path, target)
+            except Exception:
+                continue
+            if spec is not None:
+                break
+        if spec is not None and spec.loader is not None and hasattr(spec.loader, "exec_module"):
+            orig_loader = spec.loader
+            plugin = self._plugin
+
+            class _PostExecLoader:
+                def create_module(self, s: Any) -> Any:
+                    fn = getattr(orig_loader, "create_module", None)
+                    return fn(s) if fn is not None else None
+
+                def exec_module(self, module: Any) -> None:
+                    orig_loader.exec_module(module)
+                    plugin._on_e2e_module_import()
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(orig_loader, name)
+
+            spec.loader = _PostExecLoader()  # type: ignore[assignment]
+            return spec
+        self._plugin._on_e2e_module_import()
+        return None
 
 
 class SfciPytestPlugin:
@@ -255,6 +468,7 @@ class SfciPytestPlugin:
         is_xdist_controller: bool = False,
         incremental_ids_path: str | None = None,
         collect_out: str | None = None,
+        e2e_mode: str | None = None,
     ):
         self.scope_root = scope_root.resolve()
         env_git = os.environ.get("SFCI_GIT_ROOT")
@@ -265,10 +479,25 @@ class SfciPytestPlugin:
         self.collect_out = Path(collect_out) if collect_out else None
         self.canary_rate = max(0.0, min(1.0, canary_rate))
         self.stats_out = Path(stats_out) if stats_out else None
+        self.e2e_mode = _normalize_e2e_mode(e2e_mode)
         self._xdist_worker_id = xdist_worker_id
         self._is_xdist_worker = xdist_worker_id is not None
         self._is_xdist_controller = is_xdist_controller
         self._marker_prefix = f"{xdist_worker_id}:" if xdist_worker_id else ""
+
+        self.browser_tracer: BrowserTracer | None = None
+        self._collector_dir: Path | None = None
+        self._owns_collector_dir = False
+        self._saved_e2e_env: dict[str, str | None] = {}
+        self._lazy_e2e_hook: _LazyE2eImportHook | None = None
+        self._pending_pw_patch = False
+        self._token_seq = 0
+        self._item_tokens: dict[str, str] = {}
+        self._token_meta: dict[str, dict[str, Any]] = {}
+        self._session_setup_spans: dict[str, dict[str, Any]] = {}
+        self._fixture_setup_id: dict[tuple[int, str], str] = {}
+        self._session_setup_dependents: dict[str, set[str]] = {}
+        self._active_session_setup_id: str | None = None
 
         if self._is_xdist_controller:
             if self.record_path is not None:
@@ -329,9 +558,127 @@ class SfciPytestPlugin:
         if self.tracer is not None:
             self.tracer.install()
             self._install_getfixturevalue_hook()
+            st_mod = sys.modules.get("sfci_py.server_tracer")
+            server_tracer_active = st_mod is not None and getattr(st_mod, "_ACTIVE_SERVER_TRACER", None) is not None
+            if self.e2e_mode == "true" or (
+                self.e2e_mode == "auto"
+                and (
+                    "playwright" in sys.modules
+                    or server_tracer_active
+                    or os.environ.get("SFCI_TRACE_MODE") == "record"
+                    or bool(os.environ.get("SFCI_TRACE_COLLECTOR_DIR"))
+                )
+            ):
+                self._setup_e2e_recording(defer_pw_patch=False)
+            elif self.e2e_mode == "auto":
+                self._lazy_e2e_hook = _LazyE2eImportHook(self)
+                sys.meta_path.insert(0, self._lazy_e2e_hook)
             self.tracer._in_collection = True
             self.tracer.reset_current()
             self.tracer.start_capture()
+
+    def _bind_active_test_token(self, nid: str) -> str:
+        tok = self._item_tokens.get(nid)
+        if tok is None:
+            self._token_seq += 1
+            worker_tag = self._xdist_worker_id or "w0"
+            tok = f"t-{worker_tag}-{self._token_seq}"
+            self._item_tokens[nid] = tok
+            self._token_meta[tok] = {
+                "testId": nid,
+                "workerId": worker_tag,
+                "order": self._token_seq,
+                "startedAtMs": int(time.time() * 1000),
+            }
+        if self.browser_tracer is not None:
+            self.browser_tracer.begin_test(tok)
+        return tok
+
+    def _on_e2e_module_import(self) -> None:
+        if self._lazy_e2e_hook is not None:
+            try:
+                sys.meta_path.remove(self._lazy_e2e_hook)
+            except ValueError:
+                pass
+            self._lazy_e2e_hook = None
+        if self.browser_tracer is None:
+            # Patch Playwright immediately inside the meta_path hook so a test that
+            # lazily imports `sync_playwright` inside its body is traced on its very first run.
+            self._setup_e2e_recording(defer_pw_patch=False)
+            if self.browser_tracer is not None and not self.browser_tracer._pw_patched:
+                self._pending_pw_patch = True
+        if self.browser_tracer is not None:
+            if self._active_session_setup_id is not None:
+                self.browser_tracer.begin_test(self._active_session_setup_id)
+            elif self._current_nid is not None:
+                self._bind_active_test_token(self._current_nid)
+
+    def _ensure_pw_patched(self) -> None:
+        if self._pending_pw_patch and self.browser_tracer is not None:
+            if self.browser_tracer.try_patch_playwright():
+                self._pending_pw_patch = False
+
+    def _setup_e2e_recording(self, *, defer_pw_patch: bool = False) -> None:
+        """Prepare E2E trace collector dir, server bootstrap PYTHONPATH, and BrowserTracer."""
+        if self.browser_tracer is not None:
+            return
+        existing_cdir = os.environ.get("SFCI_TRACE_COLLECTOR_DIR")
+        strace_cdir = os.environ.get("SFCI_STRACE_E2E_COLLECTOR_DIR")
+        if existing_cdir:
+            self._collector_dir = Path(existing_cdir)
+            self._collector_dir.mkdir(parents=True, exist_ok=True)
+        elif strace_cdir:
+            self._collector_dir = Path(strace_cdir)
+            self._collector_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            self._collector_dir = Path(tempfile.mkdtemp(prefix="sfci-e2e-spans-"))
+            self._owns_collector_dir = True
+
+        bootstrap_dir = str(Path(__file__).resolve().parent / "bootstrap")
+        for key in ("SFCI_TRACE_COLLECTOR_DIR", "SFCI_TRACE_NONCE", "SFCI_TRACE_MODE", "PYTHONPATH"):
+            self._saved_e2e_env[key] = os.environ.get(key)
+
+        os.environ["SFCI_TRACE_COLLECTOR_DIR"] = str(self._collector_dir)
+        if not os.environ.get("SFCI_TRACE_NONCE"):
+            os.environ["SFCI_TRACE_NONCE"] = secrets.token_hex(12)
+        os.environ["SFCI_TRACE_MODE"] = "record"
+
+        cur_pp = os.environ.get("PYTHONPATH", "")
+        pp_parts = [p for p in cur_pp.split(os.pathsep) if p]
+        if bootstrap_dir not in pp_parts:
+            os.environ["PYTHONPATH"] = os.pathsep.join([bootstrap_dir, *pp_parts])
+
+        self.browser_tracer = BrowserTracer(self.git_root)
+        if defer_pw_patch:
+            self.browser_tracer._installed = True
+            self.browser_tracer._install_http_client_hooks()
+            self._pending_pw_patch = True
+        else:
+            self.browser_tracer.install()
+
+    def _teardown_e2e_recording(self) -> None:
+        if self._lazy_e2e_hook is not None:
+            try:
+                sys.meta_path.remove(self._lazy_e2e_hook)
+            except ValueError:
+                pass
+            self._lazy_e2e_hook = None
+        self._pending_pw_patch = False
+        if self.browser_tracer is not None:
+            try:
+                self.browser_tracer.uninstall()
+            finally:
+                self.browser_tracer = None
+        for key, prev in self._saved_e2e_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+        self._saved_e2e_env.clear()
+        if self._owns_collector_dir and self._collector_dir is not None:
+            shutil.rmtree(self._collector_dir, ignore_errors=True)
+            self._collector_dir = None
+            self._owns_collector_dir = False
 
     def _install_getfixturevalue_hook(self) -> None:
         plugin = self
@@ -452,6 +799,7 @@ class SfciPytestPlugin:
             self.tracer.reset_current()
 
     def pytest_collection_finish(self, session: Any) -> None:
+        self._ensure_pw_patched()
         if self.tracer is not None:
             self.tracer.stop_capture()
             self._flush_current_to_conftest()
@@ -540,6 +888,7 @@ class SfciPytestPlugin:
         if self.tracer is None:
             yield
             return
+        self._ensure_pw_patched()
         param = getattr(request, "param", _NO_PARAM)
         fkey = (id(fixturedef), repr(param))
         fix_mkey = f"{self._marker_prefix}fix:{self._fix_marker_idx}"
@@ -547,9 +896,62 @@ class SfciPytestPlugin:
         frame = self.tracer.push_dep_frame()
         _emit_strace_scope("push", fix_mkey)
         self.tracer.start_capture()
+
+        is_session_fixture = getattr(fixturedef, "scope", None) == "session"
+        setup_id: str | None = None
+        prev_bt_token: str | None = None
+        prev_setup_id = self._active_session_setup_id
+        if is_session_fixture:
+            setup_id = f"__suite_setup__:{getattr(fixturedef, 'argname', 'session')}:{self._fix_marker_idx}"
+            self._active_session_setup_id = setup_id
+            if self.browser_tracer is not None:
+                prev_bt_token = self.browser_tracer.active_token
+                self.browser_tracer.begin_test(setup_id)
+
         try:
             yield
         finally:
+            self._active_session_setup_id = prev_setup_id
+            if is_session_fixture and self.browser_tracer is not None and setup_id is not None:
+                bucket = self.browser_tracer.end_test(setup_id)
+                if prev_bt_token is not None:
+                    self.browser_tracer.begin_test(prev_bt_token)
+                elif self._current_nid is not None:
+                    self._bind_active_test_token(self._current_nid)
+                self._fixture_setup_id[fkey] = setup_id
+                if (
+                    bucket.assets
+                    or bucket.storage_state_assets
+                    or bucket.scripts
+                    or bucket.unskippable
+                    or self.browser_tracer.used
+                ):
+                    self._session_setup_spans[setup_id] = {
+                        "kind": "suite_setup",
+                        "setupId": setup_id,
+                        "assets": sorted(bucket.assets | set(frame["assets"])),
+                        "dirReads": sorted(frame["dirs"]),
+                        "envKeys": sorted(frame["env"]),
+                        "modules": sorted({f for f, _ in frame["funcs"]}),
+                        "functions": sorted(f"{f}::{q}" for f, q in frame["funcs"]),
+                        **(
+                            {"storageStateAssets": sorted(bucket.storage_state_assets)}
+                            if bucket.storage_state_assets
+                            else {}
+                        ),
+                        **(
+                            {
+                                "unskippable": True,
+                                **(
+                                    {"unskippableReason": bucket.unskippable_reason}
+                                    if bucket.unskippable_reason
+                                    else {}
+                                ),
+                            }
+                            if (bucket.unskippable or frame["unskippable"])
+                            else {}
+                        ),
+                    }
             _emit_strace_scope("pop", fix_mkey)
             self.tracer.pop_dep_frame()
             self._fixture_deps[fkey] = frame
@@ -560,6 +962,7 @@ class SfciPytestPlugin:
     def pytest_runtest_setup(self, item: Any) -> None:
         if self.tracer is None:
             return
+        self._ensure_pw_patched()
         nid = self._canonical_id(item)
         self._current_nid = nid
         self._item_start[nid] = time.perf_counter()
@@ -568,6 +971,9 @@ class SfciPytestPlugin:
         self._item_strace_fixtures.setdefault(nid, set())
         self.tracer.reset_current()
         self._item_own_frames[nid] = self.tracer.push_dep_frame()
+
+        if self.browser_tracer is not None:
+            self._bind_active_test_token(nid)
 
         tmkey = f"{self._marker_prefix}test:{self._test_marker_idx}"
         self._test_marker_idx += 1
@@ -579,6 +985,12 @@ class SfciPytestPlugin:
     def pytest_runtest_call(self, item: Any) -> None:
         if self.tracer is None:
             return
+        if (
+            self.browser_tracer is not None
+            and self._current_nid is not None
+            and self.browser_tracer.active_token is None
+        ):
+            self._bind_active_test_token(self._current_nid)
         self.tracer.start_capture()
 
     def pytest_runtest_teardown(self, item: Any) -> None:
@@ -594,6 +1006,13 @@ class SfciPytestPlugin:
         nid = self._canonical_id(item)
         if call.when == "teardown":
             self.tracer.stop_capture()
+            if self.browser_tracer is not None:
+                tok = self._item_tokens.get(nid)
+                if tok is not None:
+                    self.browser_tracer.end_test(tok)
+                    meta = self._token_meta.get(tok)
+                    if meta is not None:
+                        meta["endedAtMs"] = int(time.time() * 1000)
             tmkey = self._active_test_marker.pop(nid, None)
             if tmkey is not None:
                 _emit_strace_scope("pop", tmkey)
@@ -646,6 +1065,9 @@ class SfciPytestPlugin:
                     fix_mkey = self._fixture_strace_key.get(fkey)
                     if fix_mkey is not None:
                         self._item_strace_fixtures.setdefault(nid, set()).add(fix_mkey)
+                    setup_id = self._fixture_setup_id.get(fkey)
+                    if setup_id is not None:
+                        self._session_setup_dependents.setdefault(setup_id, set()).add(nid)
 
             merged["own"] = own_frame or merged
             self._item_edges[nid] = merged
@@ -814,23 +1236,154 @@ class SfciPytestPlugin:
                         nid: sorted(fkeys) for nid, fkeys in self._item_strace_fixtures.items() if fkeys
                     },
                 }
+                e2e_active = (
+                    self.e2e_mode == "true"
+                    or (self.browser_tracer is not None and self.browser_tracer.used)
+                    or _collector_has_spans(self._collector_dir)
+                )
                 if self._is_xdist_worker:
+                    shard_dir = _xdist_shard_dir(self.record_path)
+                    shard_payload: dict[str, Any] = {
+                        "workerId": self._xdist_worker_id,
+                        "recordedTests": self._recorded_tests,
+                        "refSources": sorted(self._ref_sources),
+                        "refAssets": sorted(self._ref_assets),
+                        "refDirs": sorted(self._ref_dirs),
+                        "refEnv": sorted(self._ref_env),
+                        "refRuntimeEnv": sorted(self.tracer._runtime_env_keys),
+                        "refTestFiles": sorted(self._ref_test_files),
+                        "straceMarkers": strace_markers,
+                    }
+                    if e2e_active:
+                        if self.browser_tracer is not None:
+                            self.browser_tracer.flush_contacted_servers()
+                        browser_spans: list[dict[str, Any]] = []
+                        client_requests: list[dict[str, Any]] = []
+                        js_file_hashes: dict[str, Any] = {}
+                        promoted_js_files: set[str] = set()
+                        if self.browser_tracer is not None:
+                            known_server_assets = _collect_server_assets(self._collector_dir)
+                            browser_spans, js_file_hashes, promoted_js_files = (
+                                self.browser_tracer.resolve_and_build_browser_spans(
+                                    self._token_meta,
+                                    known_server_assets=known_server_assets,
+                                    setup_spans=self._session_setup_spans,
+                                )
+                            )
+                            client_requests = self.browser_tracer.get_client_requests()
+                            exempt = sorted(self.browser_tracer.get_exempt_driver_addrs())
+                            if exempt:
+                                strace_markers["exemptDriverAddrs"] = [[h, p] for h, p in exempt]
+
+                        setup_spans: list[dict[str, Any]] = []
+                        for sid, sspan in self._session_setup_spans.items():
+                            deps = sorted(self._session_setup_dependents.get(sid, ()))
+                            entry = dict(sspan)
+                            if deps:
+                                entry["dependentTestIds"] = deps
+                            setup_spans.append(entry)
+
+                        e2e_spans_dir = shard_dir / "e2e-spans"
+                        e2e_spans_dir.mkdir(parents=True, exist_ok=True)
+                        extra_spans = [*browser_spans, *setup_spans]
+                        if extra_spans:
+                            extra_path = e2e_spans_dir / f"browser-{self._xdist_worker_id}-{os.getpid()}.ndjson"
+                            with open(extra_path, "a", encoding="utf-8") as fh:
+                                for sp in extra_spans:
+                                    fh.write(json.dumps(sp) + "\n")
+                        if self._collector_dir is not None and self._collector_dir.is_dir():
+                            if self._owns_collector_dir:
+                                for sf in sorted(self._collector_dir.iterdir()):
+                                    if sf.is_file() and sf.suffix in (".ndjson", ".jsonl"):
+                                        dest = e2e_spans_dir / sf.name
+                                        if dest.exists():
+                                            dest = e2e_spans_dir / f"{self._xdist_worker_id}-{sf.name}"
+                                        shutil.copy2(sf, dest)
+                            else:
+                                shard_payload["collectorDir"] = str(self._collector_dir)
+
+                        shard_payload["e2eActive"] = True
+                        shard_payload["clientRequests"] = client_requests
+                        shard_payload["tokenMeta"] = self._token_meta
+                        shard_payload["promotedJsFiles"] = sorted(promoted_js_files)
+                        shard_payload["jsFileHashes"] = js_file_hashes
+
                     _write_worker_shard(
-                        _xdist_shard_dir(self.record_path),
+                        shard_dir,
                         str(self._xdist_worker_id),
-                        {
-                            "workerId": self._xdist_worker_id,
-                            "recordedTests": self._recorded_tests,
-                            "refSources": sorted(self._ref_sources),
-                            "refAssets": sorted(self._ref_assets),
-                            "refDirs": sorted(self._ref_dirs),
-                            "refEnv": sorted(self._ref_env),
-                            "refRuntimeEnv": sorted(self.tracer._runtime_env_keys),
-                            "refTestFiles": sorted(self._ref_test_files),
-                            "straceMarkers": strace_markers,
-                        },
+                        shard_payload,
                     )
                     return
+
+                js_file_hashes: dict[str, Any] = {}
+                promoted_js_files: set[str] = set()
+                if e2e_active and self._collector_dir is not None and self._recorded_tests:
+                    if self.browser_tracer is not None:
+                        self.browser_tracer.flush_contacted_servers()
+                    browser_spans: list[dict[str, Any]] = []
+                    client_requests: list[dict[str, Any]] = []
+                    if self.browser_tracer is not None:
+                        known_server_assets = _collect_server_assets(self._collector_dir)
+                        browser_spans, js_file_hashes, promoted_js_files = (
+                            self.browser_tracer.resolve_and_build_browser_spans(
+                                self._token_meta,
+                                known_server_assets=known_server_assets,
+                                setup_spans=self._session_setup_spans,
+                            )
+                        )
+                        client_requests = self.browser_tracer.get_client_requests()
+
+                    setup_spans: list[dict[str, Any]] = []
+                    for sid, sspan in self._session_setup_spans.items():
+                        deps = sorted(self._session_setup_dependents.get(sid, ()))
+                        entry = dict(sspan)
+                        if deps:
+                            entry["dependentTestIds"] = deps
+                        setup_spans.append(entry)
+
+                    extra_spans = [*browser_spans, *setup_spans]
+                    if extra_spans:
+                        extra_path = self._collector_dir / f"browser-{os.getpid()}.ndjson"
+                        with open(extra_path, "a", encoding="utf-8") as fh:
+                            for sp in extra_spans:
+                                fh.write(json.dumps(sp) + "\n")
+
+                    mutator_by_id = {
+                        t["id"]: t["mutatorEdges"]
+                        for t in self._recorded_tests
+                        if "mutatorEdges" in t
+                    }
+                    merge_res = merge_e2e_via_cli(
+                        self._recorded_tests,
+                        self._collector_dir,
+                        client_requests,
+                        self._token_meta,
+                    )
+                    merged_tests = merge_res.get("tests")
+                    if isinstance(merged_tests, list):
+                        for mt in merged_tests:
+                            if mt["id"] in mutator_by_id:
+                                mt["mutatorEdges"] = mutator_by_id[mt["id"]]
+                            if promoted_js_files:
+                                mod_set = set(mt.get("modules", ()))
+                                mt["assets"] = [
+                                    a for a in mt.get("assets", ()) if not (a in promoted_js_files and a in mod_set)
+                                ]
+                            mt["envKeys"] = [
+                                k for k in mt.get("envKeys", ()) if not str(k).startswith("SFCI_TRACE_")
+                            ]
+                        self._recorded_tests = merged_tests
+                        self._ref_sources = {
+                            m
+                            for t in self._recorded_tests
+                            for m in (
+                                *t.get("modules", ()),
+                                *(fn.rsplit("::", 1)[0] for fn in t.get("functions", ())),
+                            )
+                        }
+                        self._ref_assets = {a for t in self._recorded_tests for a in t.get("assets", ())}
+                        self._ref_dirs = {d for t in self._recorded_tests for d in t.get("dirReads", ())}
+                        self._ref_env = {e for t in self._recorded_tests for e in t.get("envKeys", ())}
 
                 graph = self.tracer.build_graph(
                     recorded_tests=self._recorded_tests,
@@ -840,6 +1393,31 @@ class SfciPytestPlugin:
                     referenced_env=self._ref_env,
                     referenced_test_files=self._ref_test_files,
                 )
+                polyglot_mods = sorted(
+                    m for m in self._ref_sources if m.endswith(POLYGLOT_JS_EXTS)
+                )
+                if polyglot_mods:
+                    missing = [m for m in polyglot_mods if m not in js_file_hashes]
+                    if missing:
+                        js_file_hashes.update(hash_polyglot_files(self.git_root, missing))
+                    for rel, fh_val in js_file_hashes.items():
+                        graph["fileHashes"][rel] = fh_val
+                if promoted_js_files:
+                    still_assets = {a for t in graph.get("tests", ()) for a in t.get("assets", ())}
+                    for rel in promoted_js_files:
+                        if rel not in still_assets:
+                            graph["assetHashes"].pop(rel, None)
+                if e2e_active:
+                    graph["meta"]["e2eMode"] = True
+                    if self._collector_dir is not None and not self._owns_collector_dir:
+                        strace_markers["traceCollectorDir"] = str(self._collector_dir)
+                    nonce = os.environ.get("SFCI_TRACE_NONCE")
+                    if nonce:
+                        strace_markers["traceNonce"] = nonce
+                    if self.browser_tracer is not None:
+                        exempt = sorted(self.browser_tracer.get_exempt_driver_addrs())
+                        if exempt:
+                            strace_markers["exemptDriverAddrs"] = [[h, p] for h, p in exempt]
                 marker_map_path = os.environ.get("SFCI_STRACE_MARKER_MAP")
                 if marker_map_path:
                     Path(marker_map_path).write_text(
@@ -847,6 +1425,7 @@ class SfciPytestPlugin:
                     )
                 safe_write_graph_json(self.record_path, graph)
         finally:
+            self._teardown_e2e_recording()
             self._uninstall_getfixturevalue_hook()
             self.tracer.uninstall()
 
@@ -870,12 +1449,14 @@ def _register_plugin_once(config: Any, raw_args: list[str] | None = None) -> Non
     stats_out = config.getoption("--sfci-stats-out", default=None)
     incremental_ids = config.getoption("--sfci-incremental-select", default=None)
     collect_out = config.getoption("--sfci-collect-out", default=None)
+    e2e_mode = config.getoption("--sfci-e2e", default=None)
     if raw_args is not None:
         record_path = record_path or _parse_arg_value(raw_args, "--sfci-record")
         select_path = select_path or _parse_arg_value(raw_args, "--sfci-select")
         stats_out = stats_out or _parse_arg_value(raw_args, "--sfci-stats-out")
         incremental_ids = incremental_ids or _parse_arg_value(raw_args, "--sfci-incremental-select")
         collect_out = collect_out or _parse_arg_value(raw_args, "--sfci-collect-out")
+        e2e_mode = e2e_mode or _parse_arg_value(raw_args, "--sfci-e2e")
         raw_canary = _parse_arg_value(raw_args, "--sfci-canary-rate")
         if raw_canary is not None:
             try:
@@ -904,6 +1485,7 @@ def _register_plugin_once(config: Any, raw_args: list[str] | None = None) -> Non
             is_xdist_controller=is_xdist_controller,
             incremental_ids_path=incremental_ids,
             collect_out=collect_out,
+            e2e_mode=e2e_mode,
         )
         config.pluginmanager.register(plugin, name="sfci_plugin")
 

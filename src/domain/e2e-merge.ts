@@ -486,7 +486,9 @@ export function mergeDistributedTraces(
   }
 
   // 1. Suite setup / globalSetup / setup-project closure + storageState assets
+  const setupSpanById = new Map<string, SuiteSetupSpan>();
   for (const setup of suiteSetupSpans) {
+    setupSpanById.set(setup.setupId, setup);
     const targets = setup.dependentTestIds ?? testOrder;
     for (const tid of targets) {
       const mt = working.get(tid);
@@ -615,6 +617,49 @@ export function mergeDistributedTraces(
   const unresolvableClientReqs: ClientRequestRecord[] = [];
 
   for (const cr of clientRequests) {
+    const setupForCr = setupSpanById.get(cr.testToken);
+    if (setupForCr) {
+      const targets = setupForCr.dependentTestIds ?? testOrder;
+      const epKey = normalizeEndpointKey(cr.host, cr.port);
+      const knownServerId = cr.serverId ?? endpointToServerId.get(epKey);
+      const rawMatches = serverReqByReqId.get(cr.reqId) ?? [];
+      const matches = rawMatches.filter((sr) =>
+        serverRequestMatchesClientEndpoint(sr, cr, epKey, knownServerId),
+      );
+      if (matches.length === 0) {
+        const isInstrumented = knownServerId !== undefined && knownServerIds.has(knownServerId);
+        for (const tid of targets) {
+          const mt = working.get(tid);
+          if (mt) {
+            if (knownServerId) linkTestToServer(tid, knownServerId);
+            markUnskippable(
+              mt,
+              isInstrumented ? "incomplete-server-trace" : "uninstrumented-server",
+            );
+          }
+        }
+        continue;
+      }
+      let allCompleted = cr.finished !== false;
+      for (const sr of matches) {
+        attributedServerSpans.add(sr);
+        if (!sr.completed) allCompleted = false;
+        for (const tid of targets) {
+          const mt = working.get(tid);
+          if (!mt) continue;
+          linkTestToServer(tid, sr.serverId);
+          mergeSpanEdges(mt, sr);
+        }
+      }
+      if (!allCompleted) {
+        for (const tid of targets) {
+          const mt = working.get(tid);
+          if (mt) markUnskippable(mt, "incomplete-server-trace");
+        }
+      }
+      continue;
+    }
+
     const testId = tokenToTestId.get(cr.testToken);
     if (!testId) {
       unresolvableClientReqs.push(cr);
@@ -709,6 +754,21 @@ export function mergeDistributedTraces(
   // Also merge any validly-tokenized server_request spans not already matched via clientRequests
   for (const sr of requestSpans) {
     if (attributedServerSpans.has(sr)) continue;
+    if (sr.testToken && setupSpanById.has(sr.testToken)) {
+      const setup = setupSpanById.get(sr.testToken);
+      if (setup) {
+        attributedServerSpans.add(sr);
+        const targets = setup.dependentTestIds ?? testOrder;
+        for (const tid of targets) {
+          const mt = working.get(tid);
+          if (!mt) continue;
+          linkTestToServer(tid, sr.serverId);
+          mergeSpanEdges(mt, sr);
+          if (!sr.completed) markUnskippable(mt, "incomplete-server-trace");
+        }
+        continue;
+      }
+    }
     if (!sr.testToken || !tokenToTestId.has(sr.testToken)) continue;
     const testId = tokenToTestId.get(sr.testToken);
     if (!testId) continue;

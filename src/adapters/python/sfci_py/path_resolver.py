@@ -18,10 +18,12 @@ class PathResolver:
         self._created_links: dict[str, str] = {}
         self._disk_links: dict[str, str | None] = {}
         self._cache: dict[str, tuple[str, tuple[str, ...]]] = {}
+        self._spellings_cache: dict[str, list[str]] = {}
 
     def add_link(self, link: str, target: str) -> None:
         self._created_links[link] = target
         self._cache.clear()
+        self._spellings_cache.clear()
 
     def move_link(self, old: str, new: str) -> None:
         """Follow a rename, so an atomically swapped symlink resolves from its final name."""
@@ -30,6 +32,7 @@ class PathResolver:
             self.add_link(new, target)
         elif self._created_links.pop(new, None) is not None:
             self._cache.clear()
+            self._spellings_cache.clear()
 
     def _link_target(self, path: str) -> str | None:
         created = self._created_links.get(path)
@@ -74,6 +77,9 @@ class PathResolver:
 
     def spellings(self, path: str) -> list[str]:
         """Every location whose state decides what `path` opens: its own name, crossed links, real path."""
+        cached = self._spellings_cache.get(path)
+        if cached is not None:
+            return cached
         real, crossed = self.resolve(path)
         parent, _, name = path.rstrip("/").rpartition("/")
         if ".." in path.split("/"):
@@ -81,4 +87,6 @@ class PathResolver:
             named = real if name in ("", ".", "..") else os.path.join(self.resolve(parent or "/")[0], name)
         else:
             named = os.path.normpath(path)
-        return list(dict.fromkeys((named, *crossed, real)))
+        result = list(dict.fromkeys((named, *crossed, real)))
+        self._spellings_cache[path] = result
+        return result

@@ -7,7 +7,7 @@
  * fails open on missing/corrupt/stale caches, enforces executed-count invariants, supports
  * optional canary audits across all languages, and writes a clear GitHub Step Summary.
  */
-import { spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -478,6 +478,110 @@ function pythonAdapterEnv(
   };
 }
 
+function scopeUsesPlaywright(scopeRoot: string): boolean {
+  const e2eEnv = (process.env["SFCI_INPUT_E2E"] ?? process.env["SFCI_E2E"] ?? "auto")
+    .trim()
+    .toLowerCase();
+  if (e2eEnv === "false" || e2eEnv === "0" || e2eEnv === "no" || e2eEnv === "off") return false;
+  if (e2eEnv === "true" || e2eEnv === "1" || e2eEnv === "yes" || e2eEnv === "on") return true;
+  let found = false;
+  const walk = (dir: string, depth: number) => {
+    if (found || depth > 6 || !NodeFS.existsSync(dir)) return;
+    let entries: NodeFS.Dirent[];
+    try {
+      entries = NodeFS.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (found || DETECT_SKIP_DIRS.has(ent.name)) continue;
+      const full = NodePath.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (ent.name.endsWith(".py")) {
+        try {
+          const text = NodeFS.readFileSync(full, "utf-8");
+          if (text.includes("playwright")) {
+            found = true;
+            return;
+          }
+        } catch {
+          // ignore unreadable file
+        }
+      }
+    }
+  };
+  walk(scopeRoot, 0);
+  return found;
+}
+
+interface StartedRunServer {
+  proc: ChildProcess;
+  endpoint: string;
+  host: string;
+  port: number;
+}
+
+function startPlaywrightRunServer(
+  pythonBin: string,
+  tmpDir: string,
+  env: Record<string, string | undefined>,
+): StartedRunServer | undefined {
+  const readyFile = NodePath.join(tmpDir, "pw-run-server.json");
+  const proc = spawn(pythonBin, ["-m", "sfci_py.browser_tracer", "--run-server", readyFile], {
+    env,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      return undefined;
+    }
+    if (NodeFS.existsSync(readyFile)) {
+      try {
+        const parsed: unknown = JSON.parse(NodeFS.readFileSync(readyFile, "utf-8"));
+        if (
+          isRecord(parsed) &&
+          typeof parsed["endpoint"] === "string" &&
+          typeof parsed["host"] === "string" &&
+          typeof parsed["port"] === "number"
+        ) {
+          return {
+            proc,
+            endpoint: parsed["endpoint"],
+            host: parsed["host"],
+            port: parsed["port"],
+          };
+        }
+      } catch {
+        // retry briefly
+      }
+    }
+    Atomics.wait(sleepBuf, 0, 0, 25);
+  }
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+function stopPlaywrightRunServer(srv: StartedRunServer | undefined): void {
+  if (!srv) return;
+  try {
+    srv.proc.stdin?.end();
+  } catch {
+    // ignore
+  }
+  try {
+    srv.proc.kill("SIGTERM");
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Run pytest under the sfci recorder (and strace when usable) and move the finished graph to
  * `graphPath`. The graph stays in a temp dir until strace IO is merged, because before that
@@ -516,11 +620,16 @@ function runInstrumentedPytest(
     ...(ownStatsPath ? [`--sfci-stats-out=${ownStatsPath}`] : []),
     ...pytestArgs,
   ];
+  let runServer: StartedRunServer | undefined;
   try {
     let exitCode: number;
     if (isStraceUsable()) {
       const traceLog = NodePath.join(tmpDir, "trace.log");
       const markerMap = NodePath.join(tmpDir, "markers.json");
+      const e2eCollectorDir = NodePath.join(tmpDir, "e2e-spans");
+      if (!process.env["SFCI_PW_WS_ENDPOINT"] && scopeUsesPlaywright(scopeRoot)) {
+        runServer = startPlaywrightRunServer(pythonBin, tmpDir, baseEnv);
+      }
       const straceArgs = ["-f"];
       if (isStraceSeccompUsable()) straceArgs.push("--seccomp-bpf");
       straceArgs.push(
@@ -539,6 +648,8 @@ function runInstrumentedPytest(
           ...baseEnv,
           SFCI_STRACE_MARKERS: "1",
           SFCI_STRACE_MARKER_MAP: markerMap,
+          SFCI_STRACE_E2E_COLLECTOR_DIR: e2eCollectorDir,
+          ...(runServer ? { SFCI_PW_WS_ENDPOINT: runServer.endpoint } : {}),
         },
         stdio: "inherit",
       });
@@ -556,7 +667,20 @@ function runInstrumentedPytest(
             gitRoot,
             scopeRoot,
           ],
-          { cwd: scopeRoot, env: baseEnv, stdio: "inherit" },
+          {
+            cwd: scopeRoot,
+            env: {
+              ...baseEnv,
+              ...(runServer
+                ? {
+                    SFCI_STRACE_EXEMPT_DRIVER_ADDRS: JSON.stringify([
+                      [runServer.host, runServer.port],
+                    ]),
+                  }
+                : {}),
+            },
+            stdio: "inherit",
+          },
         );
         if (mergeProc.status !== 0) {
           process.stderr.write(
@@ -580,6 +704,7 @@ function runInstrumentedPytest(
     NodeFS.copyFileSync(tmpGraph, graphPath);
     return { exitCode, graphSaved: true, stats };
   } finally {
+    stopPlaywrightRunServer(runServer);
     NodeFS.rmSync(tmpDir, { recursive: true, force: true });
   }
 }

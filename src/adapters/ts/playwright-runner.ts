@@ -434,10 +434,32 @@ export function parsePlaywrightJsonReport(
   };
 }
 
-function forwardFilterFlags(extraArgs: readonly string[]): string[] {
+const PW_NON_FILTER_VALUE_FLAGS = new Set([
+  "-j",
+  "--workers",
+  "--reporter",
+  "--output",
+  "--retries",
+  "--timeout",
+  "--global-timeout",
+  "--max-failures",
+  "--shard",
+  "--repeat-each",
+  "--trace",
+  "--tsconfig",
+  "--update-source-method",
+  "--ui-port",
+  "--ui-host",
+]);
+
+export function forwardFilterFlags(extraArgs: readonly string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < extraArgs.length; i++) {
     const a = extraArgs[i] ?? "";
+    if (a === "--") {
+      out.push(...extraArgs.slice(i));
+      break;
+    }
     if (
       a === "--project" ||
       a === "-c" ||
@@ -460,7 +482,17 @@ function forwardFilterFlags(extraArgs: readonly string[]): string[] {
       a.startsWith("--grep-invert=")
     ) {
       out.push(a);
+      continue;
     }
+    if (PW_NON_FILTER_VALUE_FLAGS.has(a)) {
+      if (i + 1 < extraArgs.length) i += 1;
+      continue;
+    }
+    if (a.startsWith("-")) continue;
+    // Positional test file / directory / regex filters passed via playwright-args
+    // scope the configured suite and MUST be forwarded to `--list` so unselected
+    // specs elsewhere in the repo are not treated as newly added tests.
+    out.push(a);
   }
   return out;
 }

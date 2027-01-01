@@ -33,6 +33,7 @@ import {
   escapePlaywrightFileArg,
   findPlaywrightConfig,
   formatUnskippableSummaryLines,
+  forwardFilterFlags,
   hasPlaywrightConfig,
   parsePlaywrightJsonReport,
   resolveBrowserScriptCoverage,
@@ -1525,6 +1526,34 @@ describe("Step Summary unskippableReason diagnostics and action.yml wiring", () 
     assert.match(text, /http:\/\/127\.0\.0\.1:4173\/assets\/index\.js/);
 
     assert.deepEqual(formatUnskippableSummaryLines([tests[0] as TestRecord]), []);
+  });
+
+  it("forwards positional spec filters in playwright-args during --list discovery while dropping non-filter flags", () => {
+    assert.deepEqual(
+      forwardFilterFlags([
+        "--project=chromium",
+        "--workers",
+        "4",
+        "--retries=2",
+        "--headed",
+        "e2e/alpha.spec.ts",
+        "e2e/beta.spec.ts",
+      ]),
+      ["--project=chromium", "e2e/alpha.spec.ts", "e2e/beta.spec.ts"],
+    );
+    assert.deepEqual(
+      forwardFilterFlags([
+        "--project",
+        "chromium",
+        "-g",
+        "smoke",
+        "--reporter",
+        "dot",
+        "--",
+        "e2e/-weird.spec.ts",
+      ]),
+      ["--project", "chromium", "-g", "smoke", "--", "e2e/-weird.spec.ts"],
+    );
   });
 
   it("exposes playwright language, record-workers, playwright-config, and playwright-args in action.yml", () => {

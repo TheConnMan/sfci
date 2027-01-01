@@ -102,6 +102,7 @@ IGNORED_ENV_KEYS = {
     # Ephemeral per-job GitHub Actions file-command paths probed internally by
     # Playwright/tools; never ignore repo-facing CI metadata like GITHUB_BASE_REF.
     "GITHUB_ARTIFACTS",
+    "GITHUB_ARTIFACTS_LIST",
     "GITHUB_OUTPUT",
     "GITHUB_ENV",
     "GITHUB_PATH",
@@ -115,6 +116,7 @@ IGNORED_ENV_PREFIXES = (
     "SFCI_TRACE_",
     "SFCI_VITEST_",
     "SFCI_NODE_",
+    "GITHUB_ARTIFACTS_",
 )
 
 # Benign interpreter/process/library runtime keys. Reads of these never become

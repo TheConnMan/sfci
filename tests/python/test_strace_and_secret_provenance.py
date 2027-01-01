@@ -429,6 +429,7 @@ class TestAmbientNoiseAlignment:
     def test_only_ephemeral_github_file_command_keys_ignored(self, tmp_path: Path) -> None:
         ephemeral_gh_keys = {
             "GITHUB_ARTIFACTS",
+            "GITHUB_ARTIFACTS_LIST",
             "GITHUB_OUTPUT",
             "GITHUB_ENV",
             "GITHUB_PATH",

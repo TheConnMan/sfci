@@ -1592,22 +1592,25 @@ class BrowserTracer:
         self._in_internal_http.active = True
         try:
             for host, port in servers:
-                conn: http.client.HTTPConnection | None = None
-                try:
-                    conn = http.client.HTTPConnection(host, port, timeout=2.0)
-                    conn.connect()
-                    _register_hermetic_socket(conn.sock)
-                    conn.request("HEAD", SFCI_FLUSH_PATH)
-                    resp = conn.getresponse()
-                    resp.read()
-                except Exception:
-                    pass
-                finally:
-                    if conn is not None:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
+                hosts_to_try = ("127.0.0.1", "::1") if host.strip().lower() == "localhost" else (host,)
+                for try_host in hosts_to_try:
+                    conn: http.client.HTTPConnection | None = None
+                    try:
+                        conn = http.client.HTTPConnection(try_host, port, timeout=2.0)
+                        conn.connect()
+                        _register_hermetic_socket(conn.sock)
+                        conn.request("HEAD", SFCI_FLUSH_PATH)
+                        resp = conn.getresponse()
+                        resp.read()
+                        break
+                    except Exception:
+                        pass
+                    finally:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
         finally:
             self._in_internal_http.active = False
 

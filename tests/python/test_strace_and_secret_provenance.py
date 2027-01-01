@@ -891,3 +891,30 @@ class TestSfciCliIoUringExemption:
         )
         assert res5["test:0"]["unskippable"] is False
         assert uring5[0] is False
+
+    def test_dualstack_localhost_refused_probe_does_not_taint(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        # Server binds 127.0.0.1:45123; client resolving "localhost" probes ::1:45123 (ECONNREFUSED)
+        # before succeeding on 127.0.0.1:45123 -> MUST stay skippable.
+        log_ok = "\n".join(
+            [
+                '100 lstat("/__sfci_scope_push__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+                '100 bind(3, {sa_family=AF_INET, sin_port=htons(45123), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '100 connect(4, {sa_family=AF_INET6, sin6_port=htons(45123), sin6_addr=inet_pton(AF_INET6, "::1")}, 28) = -1 ECONNREFUSED (Connection refused)',
+                '100 connect(5, {sa_family=AF_INET, sin_port=htons(45123), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
+                '100 lstat("/__sfci_scope_pop__/test:0", 0x0) = -1 ENOENT (No such file or directory)',
+            ]
+        )
+        res_ok = parse_strace_per_scope(log_ok, repo, repo)
+        assert res_ok["test:0"]["unskippable"] is False
+
+        # Successful connect to unbound ::1:45123 MUST still taint!
+        log_succ = log_ok.replace("= -1 ECONNREFUSED (Connection refused)", "= 0")
+        res_succ = parse_strace_per_scope(log_succ, repo, repo)
+        assert res_succ["test:0"]["unskippable"] is True
+
+        # Refused connect to an unbound port MUST still taint!
+        log_other_port = log_ok.replace("htons(45123), sin6_addr", "htons(45999), sin6_addr")
+        res_other = parse_strace_per_scope(log_other_port, repo, repo)
+        assert res_other["test:0"]["unskippable"] is True

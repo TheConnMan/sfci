@@ -563,6 +563,23 @@ def _update_cwd_and_fds(
                     fd_to_abs[(pid, fd)] = Path(resolver.resolve(_join(eff_cwd, quoted[0]))[0])
 
 
+def _is_dualstack_localhost_refused(addr: tuple | None, ret_str: str, bound_addrs: set[tuple]) -> bool:
+    """True when `connect` to loopback got ECONNREFUSED/EADDRNOTAVAIL/ENETUNREACH while the
+    sibling loopback family (127.0.0.1 <-> ::1) on the exact same port is bound in the traced tree."""
+    if addr is None or not ret_str.startswith("-1"):
+        return False
+    if not any(err in ret_str for err in ("ECONNREFUSED", "ENETUNREACH", "EADDRNOTAVAIL")):
+        return False
+    fam, host, port = addr[0], addr[1], addr[2] if len(addr) >= 3 else 0
+    if not port:
+        return False
+    if fam == "inet6" and host == "::1":
+        return _bound_match(("inet", "127.0.0.1", port), bound_addrs) is not None
+    if fam == "inet" and isinstance(host, str) and host.startswith("127."):
+        return _bound_match(("inet6", "::1", port), bound_addrs) is not None
+    return False
+
+
 def _apply_syscall_line(
     pid: str,
     syscall: str,
@@ -613,6 +630,11 @@ def _apply_syscall_line(
                 # as the managed playwright run-server driver socket.
                 sock_state["fd_hermetic"].add((pid, fd))
                 sock_state["fd_external"].discard((pid, fd))
+            elif _is_dualstack_localhost_refused(addr, ret_str, sock_state["bound_addrs"]):
+                # Standard dual-stack getaddrinfo("localhost", port) probe: the refused
+                # address family never connected, and the sibling loopback family on the
+                # exact same port is bound inside the traced tree.
+                pass
             elif (
                 sock_state.get("defer_loopback_sockets")
                 and addr is not None

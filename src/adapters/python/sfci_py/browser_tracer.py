@@ -33,7 +33,10 @@ from pathlib import Path
 from typing import Any
 
 from .runner import CLI_SCRIPT, _is_excluded_rel, get_git_root
-from .server_tracer import SFCI_FLUSH_PATH, SFCI_REQ_ID_HEADER, SFCI_TEST_ID_HEADER
+
+SFCI_TEST_ID_HEADER = "x-sfci-test-id"
+SFCI_REQ_ID_HEADER = "x-sfci-req-id"
+SFCI_FLUSH_PATH = "/__sfci_flush"
 
 POLYGLOT_JS_EXTS = (".js", ".ts", ".tsx", ".mjs", ".jsx")
 

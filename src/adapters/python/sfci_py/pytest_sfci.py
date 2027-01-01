@@ -297,6 +297,24 @@ def merge_xdist_shards(
     return graph
 
 
+class _LazyE2eImportHook:
+    """Lightweight sys.meta_path hook that activates E2E tracing only when playwright or server_tracer loads."""
+
+    def __init__(self, plugin: Any) -> None:
+        self._plugin = plugin
+        self._triggered = False
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if not self._triggered and (
+            fullname == "playwright"
+            or fullname.startswith("playwright.")
+            or fullname == "sfci_py.server_tracer"
+        ):
+            self._triggered = True
+            self._plugin._on_e2e_module_import()
+        return None
+
+
 class SfciPytestPlugin:
     def __init__(
         self,
@@ -330,6 +348,8 @@ class SfciPytestPlugin:
         self._collector_dir: Path | None = None
         self._owns_collector_dir = False
         self._saved_e2e_env: dict[str, str | None] = {}
+        self._lazy_e2e_hook: _LazyE2eImportHook | None = None
+        self._pending_pw_patch = False
         self._token_seq = 0
         self._item_tokens: dict[str, str] = {}
         self._token_meta: dict[str, dict[str, Any]] = {}
@@ -396,14 +416,44 @@ class SfciPytestPlugin:
         if self.tracer is not None:
             self.tracer.install()
             self._install_getfixturevalue_hook()
-            if self.e2e_mode != "false":
-                self._setup_e2e_recording()
+            st_mod = sys.modules.get("sfci_py.server_tracer")
+            server_tracer_active = st_mod is not None and getattr(st_mod, "_ACTIVE_SERVER_TRACER", None) is not None
+            if self.e2e_mode == "true" or (
+                self.e2e_mode == "auto"
+                and (
+                    "playwright" in sys.modules
+                    or server_tracer_active
+                    or os.environ.get("SFCI_TRACE_MODE") == "record"
+                    or bool(os.environ.get("SFCI_TRACE_COLLECTOR_DIR"))
+                )
+            ):
+                self._setup_e2e_recording(defer_pw_patch=False)
+            elif self.e2e_mode == "auto":
+                self._lazy_e2e_hook = _LazyE2eImportHook(self)
+                sys.meta_path.insert(0, self._lazy_e2e_hook)
             self.tracer._in_collection = True
             self.tracer.reset_current()
             self.tracer.start_capture()
 
-    def _setup_e2e_recording(self) -> None:
+    def _on_e2e_module_import(self) -> None:
+        if self._lazy_e2e_hook is not None:
+            try:
+                sys.meta_path.remove(self._lazy_e2e_hook)
+            except ValueError:
+                pass
+            self._lazy_e2e_hook = None
+        if self.browser_tracer is None:
+            self._setup_e2e_recording(defer_pw_patch=True)
+
+    def _ensure_pw_patched(self) -> None:
+        if self._pending_pw_patch and self.browser_tracer is not None:
+            if self.browser_tracer.try_patch_playwright():
+                self._pending_pw_patch = False
+
+    def _setup_e2e_recording(self, *, defer_pw_patch: bool = False) -> None:
         """Prepare E2E trace collector dir, server bootstrap PYTHONPATH, and BrowserTracer."""
+        if self.browser_tracer is not None:
+            return
         existing_cdir = os.environ.get("SFCI_TRACE_COLLECTOR_DIR")
         if existing_cdir:
             self._collector_dir = Path(existing_cdir)
@@ -427,9 +477,21 @@ class SfciPytestPlugin:
             os.environ["PYTHONPATH"] = os.pathsep.join([bootstrap_dir, *pp_parts])
 
         self.browser_tracer = BrowserTracer(self.git_root)
-        self.browser_tracer.install()
+        if defer_pw_patch:
+            self.browser_tracer._installed = True
+            self.browser_tracer._install_http_client_hooks()
+            self._pending_pw_patch = True
+        else:
+            self.browser_tracer.install()
 
     def _teardown_e2e_recording(self) -> None:
+        if self._lazy_e2e_hook is not None:
+            try:
+                sys.meta_path.remove(self._lazy_e2e_hook)
+            except ValueError:
+                pass
+            self._lazy_e2e_hook = None
+        self._pending_pw_patch = False
         if self.browser_tracer is not None:
             try:
                 self.browser_tracer.uninstall()
@@ -565,6 +627,7 @@ class SfciPytestPlugin:
             self.tracer.reset_current()
 
     def pytest_collection_finish(self, session: Any) -> None:
+        self._ensure_pw_patched()
         if self.tracer is not None:
             self.tracer.stop_capture()
             self._flush_current_to_conftest()
@@ -653,6 +716,7 @@ class SfciPytestPlugin:
         if self.tracer is None:
             yield
             return
+        self._ensure_pw_patched()
         param = getattr(request, "param", _NO_PARAM)
         fkey = (id(fixturedef), repr(param))
         fix_mkey = f"{self._marker_prefix}fix:{self._fix_marker_idx}"
@@ -720,6 +784,7 @@ class SfciPytestPlugin:
     def pytest_runtest_setup(self, item: Any) -> None:
         if self.tracer is None:
             return
+        self._ensure_pw_patched()
         nid = self._canonical_id(item)
         self._current_nid = nid
         self._item_start[nid] = time.perf_counter()

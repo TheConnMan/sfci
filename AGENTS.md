@@ -4,7 +4,7 @@ Stupid fast and simple CI. Test only what changed.
 
 ## Architecture
 
-Hexagonal layout. Keep `src/domain/` pure TypeScript with zero framework, filesystem, process, or network imports. Every driven port (`AstHasherPort`, `GraphStorePort`, `VcsPort`) lives under `src/adapters/` and has an in-memory fake or per-port contract test suite under `tests/contracts/`.
+Hexagonal layout. Keep `src/domain/` pure TypeScript with zero framework, filesystem, process, or network imports. Every driven port (`AstHasherPort`, `GraphStorePort`, `VcsPort`, `TraceCollectorPort`, `SourceMapResolverPort`) lives under `src/adapters/` and has an in-memory fake or per-port contract test suite under `tests/contracts/`.
 
 There is ONE canonical selection engine (`src/domain/selector.ts`) invoked by a single CLI for every language. Never duplicate selection logic in language adapters.
 

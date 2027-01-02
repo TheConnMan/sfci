@@ -920,3 +920,121 @@ class TestSfciCliIoUringExemption:
         log_other_port = log_ok.replace("sin6_port=htons(45123)", "sin6_port=htons(45999)")
         res_other = parse_strace_per_scope(log_other_port, repo, repo)
         assert res_other["test:0"]["unskippable"] is True
+
+
+def test_incremental_merge_preserves_e2e_mode_and_drops_stale_bodies(tmp_path: Path) -> None:
+    from sfci_py.incremental import merge_incremental
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "test_a.py").write_text("STATE = []\ndef test_a():\n    STATE.append(1)\n", encoding="utf-8")
+
+    prior = {
+        "version": 3,
+        "language": "python",
+        "baseCommit": "aaa",
+        "hmacKeyFingerprint": "",
+        "meta": {"os": "linux", "runtimeVersion": "python-3.12.0", "adapterVersion": "0.7.0"},
+        "globalHashes": {"runtime:python": "3.12.0"},
+        "envSnapshot": {},
+        "dirHashes": {},
+        "fileHashes": {},
+        "assetHashes": {},
+        "testFileHashes": {"test_a.py": "old_raw_hash"},
+        "testFileBodies": {"test_a.py": {"skeleton": "old_skel", "bodies": {"test_a": "old_body"}}},
+        "tests": [
+            {
+                "id": "test_a.py::test_a",
+                "file": "test_a.py",
+                "name": "test_a",
+                "durationMs": 1.0,
+                "modules": [],
+                "functions": [],
+                "assets": [],
+                "envKeys": [],
+                "dirReads": [],
+                "unskippable": False,
+            }
+        ],
+    }
+    subset = {
+        "version": 3,
+        "language": "python",
+        "baseCommit": "bbb",
+        "hmacKeyFingerprint": "",
+        "meta": {
+            "os": "linux",
+            "runtimeVersion": "python-3.12.0",
+            "adapterVersion": "0.7.0",
+            "e2eMode": True,
+        },
+        "globalHashes": {"runtime:python": "3.12.0"},
+        "envSnapshot": {},
+        "dirHashes": {},
+        "fileHashes": {},
+        "assetHashes": {},
+        "testFileHashes": {"test_a.py": "new_raw_hash"},
+        "tests": [
+            {
+                "id": "test_a.py::test_a",
+                "file": "test_a.py",
+                "name": "test_a",
+                "durationMs": 1.0,
+                "modules": [],
+                "functions": [],
+                "assets": [],
+                "envKeys": [],
+                "dirReads": [],
+                "unskippable": False,
+            }
+        ],
+    }
+    merged = merge_incremental(
+        prior, subset, ["test_a.py::test_a"], ["test_a.py::test_a"], repo
+    )
+    assert merged["meta"].get("e2eMode") is True
+    assert "testFileBodies" not in merged
+
+
+def test_python_hasher_bails_on_non_function_and_external_fixtures() -> None:
+    from sfci_py.hasher import hash_python_test_file
+
+    mod_fixture = (
+        "import pytest\n"
+        "@pytest.fixture(scope='module')\n"
+        "def buf():\n"
+        "    return []\n"
+        "def test_write(buf):\n"
+        "    buf.append(1)\n"
+        "def test_read(buf):\n"
+        "    assert buf == [1]\n"
+    )
+    assert hash_python_test_file(mod_fixture, "test_mod.py") is None
+
+    conftest_fixture = (
+        "def test_write(shared_buf):\n"
+        "    shared_buf.append(1)\n"
+        "def test_read(shared_buf):\n"
+        "    assert shared_buf == [1]\n"
+    )
+    assert hash_python_test_file(conftest_fixture, "test_ext.py") is None
+
+
+def test_short_five_char_secret_is_scrubbed_from_python_graph(monkeypatch) -> None:
+    from sfci_py.runner import scrub_secret_values_in_graph
+
+    monkeypatch.setenv("API_SECRET_TOKEN", "s3cr5")
+    g = {
+        "tests": [
+            {
+                "id": "test_auth.py::test_tok[s3cr5]",
+                "name": "test_tok[s3cr5]",
+                "envKeys": [],
+                "unskippable": False,
+            }
+        ]
+    }
+    scrub_secret_values_in_graph(g)
+    assert "s3cr5" not in g["tests"][0]["id"]
+    assert g["tests"][0]["unskippable"] is True
+    assert g["tests"][0]["unskippableReason"] == "redacted-secret"

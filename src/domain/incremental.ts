@@ -168,12 +168,13 @@ export async function mergeIncrementalGraph(
     }
 
     if (freshHash === undefined || freshHash === priorHash) {
-      // No fresh raw change for `tf`: preserve the prior snapshot atomically.
+      // No fresh raw change for `tf`: preserve the prior snapshot atomically, unless `subset`
+      // re-recorded `tf` and proved body decomposition is no longer supported (`freshBody === undefined`).
       if (priorHash !== undefined) testFileHashes[tf] = priorHash;
-      if (priorBody) {
+      if (freshHash !== undefined) {
+        if (freshBody) mergedBodies[tf] = freshBody;
+      } else if (priorBody) {
         mergedBodies[tf] = priorBody;
-      } else if (freshHash === priorHash && freshBody) {
-        mergedBodies[tf] = freshBody;
       }
       continue;
     }
@@ -227,12 +228,17 @@ export async function mergeIncrementalGraph(
       ? [...new Set([...prior.observedRepoPaths, ...(subset?.observedRepoPaths ?? [])])].sort()
       : undefined;
 
+  const mergedMeta = {
+    ...(subset?.meta ?? prior.meta),
+    ...(prior.meta.e2eMode === true || subset?.meta.e2eMode === true ? { e2eMode: true } : {}),
+  };
+
   return {
     version: 3,
     language: prior.language,
     baseCommit: headCommit,
     hmacKeyFingerprint,
-    meta: subset?.meta ?? prior.meta,
+    meta: mergedMeta,
     globalHashes,
     envSnapshot,
     dirHashes,

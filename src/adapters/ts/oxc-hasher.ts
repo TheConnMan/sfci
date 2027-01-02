@@ -453,6 +453,285 @@ function postTransformFilename(relPath: string): string {
     .replace(/\.jsx$/i, ".js");
 }
 
+function isProvablyImmutableJsInit(node: unknown): boolean {
+  if (!isRecord(node)) return false;
+  const t = node["type"];
+  if (t === "Literal") {
+    return node["regex"] === undefined;
+  }
+  if (t === "TemplateLiteral") {
+    return Array.isArray(node["expressions"]) && node["expressions"].length === 0;
+  }
+  if (t === "Identifier") {
+    return node["name"] === "undefined";
+  }
+  if (t === "UnaryExpression") {
+    const op = node["operator"];
+    return (
+      (op === "-" || op === "+" || op === "!" || op === "~" || op === "void") &&
+      isProvablyImmutableJsInit(node["argument"])
+    );
+  }
+  if (isFunctionLike(node)) return true;
+  return false;
+}
+
+const UNSAFE_STATELESS_GLOBALS = new Set([
+  "globalThis",
+  "global",
+  "window",
+  "self",
+  "process",
+  "document",
+  "localStorage",
+  "sessionStorage",
+  "eval",
+  "Function",
+  "require",
+]);
+
+function collectPatternNamesJs(pat: unknown, out: Set<string>): void {
+  if (!isRecord(pat)) return;
+  const t = pat["type"];
+  if (t === "Identifier" && typeof pat["name"] === "string") {
+    out.add(pat["name"]);
+  } else if (t === "AssignmentPattern") {
+    collectPatternNamesJs(pat["left"], out);
+  } else if (t === "RestElement") {
+    collectPatternNamesJs(pat["argument"], out);
+  } else if (t === "ArrayPattern" && Array.isArray(pat["elements"])) {
+    for (const el of pat["elements"]) collectPatternNamesJs(el, out);
+  } else if (t === "ObjectPattern" && Array.isArray(pat["properties"])) {
+    for (const prop of pat["properties"]) {
+      if (!isRecord(prop)) continue;
+      if (prop["type"] === "RestElement") collectPatternNamesJs(prop["argument"], out);
+      else collectPatternNamesJs(prop["value"], out);
+    }
+  }
+}
+
+function getMemberRootNameJs(node: unknown): string | undefined {
+  let cur = node;
+  while (isRecord(cur) && cur["type"] === "MemberExpression") {
+    cur = cur["object"];
+  }
+  if (isRecord(cur) && cur["type"] === "Identifier" && typeof cur["name"] === "string") {
+    return cur["name"];
+  }
+  return undefined;
+}
+
+function jsFnHasStatefulOp(fnNode: Record<string, unknown>, strictGlobals: boolean): boolean {
+  const locals = new Set<string>();
+  if (Array.isArray(fnNode["params"])) {
+    for (const p of fnNode["params"]) collectPatternNamesJs(p, locals);
+  }
+  const collectDecls = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectDecls(item);
+      return;
+    }
+    if (!isRecord(node)) return;
+    const t = node["type"];
+    if (t === "VariableDeclarator") {
+      collectPatternNamesJs(node["id"], locals);
+    } else if (
+      (t === "FunctionDeclaration" || t === "ClassDeclaration") &&
+      isRecord(node["id"]) &&
+      typeof node["id"]["name"] === "string"
+    ) {
+      locals.add(node["id"]["name"]);
+    } else if (t === "CatchClause") {
+      collectPatternNamesJs(node["param"], locals);
+    }
+    if (isFunctionLike(node) && node !== fnNode) {
+      if (Array.isArray(node["params"])) {
+        for (const p of node["params"]) collectPatternNamesJs(p, locals);
+      }
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "start" || k === "end" || k === "loc") continue;
+      collectDecls(v);
+    }
+  };
+  collectDecls(fnNode["body"]);
+
+  let unsafe = false;
+  const scan = (node: unknown, parentKey?: string, parentType?: string): void => {
+    if (unsafe || !node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) scan(item, parentKey, parentType);
+      return;
+    }
+    if (!isRecord(node)) return;
+    const t = node["type"];
+    if (strictGlobals && t === "ImportExpression") {
+      unsafe = true;
+      return;
+    }
+    if (
+      strictGlobals &&
+      t === "Identifier" &&
+      typeof node["name"] === "string" &&
+      UNSAFE_STATELESS_GLOBALS.has(node["name"]) &&
+      !locals.has(node["name"]) &&
+      !(parentKey === "property" && parentType === "MemberExpression") &&
+      !(parentKey === "key" && (parentType === "Property" || parentType === "MethodDefinition"))
+    ) {
+      unsafe = true;
+      return;
+    }
+    if (t === "AssignmentExpression") {
+      const left = node["left"];
+      if (isRecord(left)) {
+        if (left["type"] === "MemberExpression") {
+          const root = getMemberRootNameJs(left);
+          if (!root || !locals.has(root)) {
+            unsafe = true;
+            return;
+          }
+        } else if (left["type"] === "Identifier") {
+          const nm = typeof left["name"] === "string" ? left["name"] : "";
+          if (!nm || !locals.has(nm)) {
+            unsafe = true;
+            return;
+          }
+        } else {
+          unsafe = true;
+          return;
+        }
+      }
+    } else if (t === "UpdateExpression") {
+      const arg = node["argument"];
+      if (isRecord(arg)) {
+        const root =
+          arg["type"] === "MemberExpression"
+            ? getMemberRootNameJs(arg)
+            : arg["type"] === "Identifier" && typeof arg["name"] === "string"
+              ? arg["name"]
+              : undefined;
+        if (!root || !locals.has(root)) {
+          unsafe = true;
+          return;
+        }
+      }
+    } else if (t === "UnaryExpression" && node["operator"] === "delete") {
+      const arg = node["argument"];
+      const root = isRecord(arg) ? getMemberRootNameJs(arg) : undefined;
+      if (!root || !locals.has(root)) {
+        unsafe = true;
+        return;
+      }
+    } else if (t === "CallExpression" && isRecord(node["callee"])) {
+      const callee = node["callee"];
+      if (
+        callee["type"] === "MemberExpression" &&
+        isRecord(callee["object"]) &&
+        callee["object"]["type"] === "Identifier" &&
+        isRecord(callee["property"]) &&
+        callee["property"]["type"] === "Identifier"
+      ) {
+        const obj = callee["object"]["name"];
+        const prop = callee["property"]["name"];
+        if (
+          (obj === "Reflect" &&
+            (prop === "set" || prop === "defineProperty" || prop === "deleteProperty")) ||
+          (obj === "Object" &&
+            (prop === "assign" ||
+              prop === "defineProperty" ||
+              prop === "defineProperties" ||
+              prop === "setPrototypeOf"))
+        ) {
+          const firstArg = Array.isArray(node["arguments"]) ? node["arguments"][0] : undefined;
+          const root =
+            isRecord(firstArg) &&
+            firstArg["type"] === "Identifier" &&
+            typeof firstArg["name"] === "string"
+              ? firstArg["name"]
+              : undefined;
+          if (!root || !locals.has(root)) {
+            unsafe = true;
+            return;
+          }
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "start" || k === "end" || k === "loc") continue;
+      scan(v, k, typeof t === "string" ? t : undefined);
+    }
+  };
+  scan(fnNode["body"]);
+  return unsafe;
+}
+
+function isJsModuleLocallyStateless(program: unknown): boolean {
+  if (!isRecord(program) || !Array.isArray(program["body"])) return false;
+  for (const rawStmt of program["body"]) {
+    if (!isRecord(rawStmt) || rawStmt["type"] === "EmptyStatement") continue;
+    let stmt = rawStmt;
+    if (rawStmt["type"] === "ExportNamedDeclaration") {
+      if (isRecord(rawStmt["declaration"])) {
+        stmt = rawStmt["declaration"];
+      } else if (rawStmt["source"] === null || rawStmt["source"] === undefined) {
+        continue;
+      } else {
+        const src = isRecord(rawStmt["source"]) ? rawStmt["source"]["value"] : undefined;
+        if (typeof src === "string" && (src.startsWith("./") || src.startsWith("../"))) {
+          if (/\.[cm]?[jt]sx?$/i.test(src) || !/\.[a-z0-9]+$/i.test(src)) continue;
+        }
+        return false;
+      }
+    } else if (rawStmt["type"] === "ExportDefaultDeclaration") {
+      const decl = rawStmt["declaration"];
+      if (isFunctionLike(decl) || isProvablyImmutableJsInit(decl)) {
+        if (isRecord(decl) && isFunctionLike(decl) && jsFnHasStatefulOp(decl, true)) return false;
+        continue;
+      }
+      return false;
+    }
+
+    if (stmt["type"] === "ImportDeclaration") {
+      const specs = stmt["specifiers"];
+      if (!Array.isArray(specs) || specs.length === 0) return false;
+      const src = isRecord(stmt["source"]) ? stmt["source"]["value"] : undefined;
+      if (
+        typeof src === "string" &&
+        (src.startsWith("./") || src.startsWith("../")) &&
+        (/\.[cm]?[jt]sx?$/i.test(src) || !/\.[a-z0-9]+$/i.test(src))
+      ) {
+        continue;
+      }
+      return false;
+    }
+    if (
+      stmt["type"] === "ExpressionStatement" &&
+      isRecord(stmt["expression"]) &&
+      stmt["expression"]["type"] === "Literal" &&
+      stmt["expression"]["value"] === "use strict"
+    ) {
+      continue;
+    }
+    if (stmt["type"] === "FunctionDeclaration") {
+      if (jsFnHasStatefulOp(stmt, true)) return false;
+      continue;
+    }
+    if (stmt["type"] === "VariableDeclaration") {
+      if (stmt["kind"] !== "const" || !Array.isArray(stmt["declarations"])) return false;
+      for (const decl of stmt["declarations"]) {
+        if (!isRecord(decl) || !isProvablyImmutableJsInit(decl["init"])) return false;
+        if (isRecord(decl["init"]) && isFunctionLike(decl["init"])) {
+          if (jsFnHasStatefulOp(decl["init"], true)) return false;
+        }
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 /**
  * TypeScript / JavaScript AST hasher backed by oxc-transform + oxc-parser.
  *
@@ -521,6 +800,10 @@ export class OxcAstHasher implements AstHasherPort {
   }
 
   async hashSource(relPath: string, code: string): Promise<FileHashes> {
+    return this.hashSourceSync(relPath, code);
+  }
+
+  hashSourceSync(relPath: string, code: string): FileHashes {
     const emitted = this.emitRuntimeJs(relPath, code);
     const parsed = parseSync(emitted.filename, emitted.code);
     if (parsed.errors && parsed.errors.length > 0) {
@@ -710,6 +993,7 @@ export class OxcAstHasher implements AstHasherPort {
       module: sha16(JSON.stringify(moduleSkeleton)),
       full: sha16(JSON.stringify(canonicalize(program))),
       functions,
+      stateless: isJsModuleLocallyStateless(program),
     };
   }
 

@@ -523,17 +523,19 @@ _URL_CRED_RE = re.compile(r"://[^/\s@\"'\\]+:[^/\s@\"'\\]+@")
 def _collect_secret_needles() -> list[tuple[str, set[str]]]:
     """Return (needle, env_key_names) pairs for all active secret-like env vars, longest first."""
     needles: dict[str, set[str]] = {}
+    tracked_keys = parse_hmac_tracked_env_keys()
     for k, v in os.environ.items():
         if not v:
             continue
         if k in ("SFCI_HMAC_TRACKED_ENV_KEYS", "SFCI_INPUT_HMAC_TRACKED_ENV_KEYS"):
             continue
         is_hmac = k == "SFCI_HMAC_KEY"
-        if not is_hmac and not is_secret_env_key(k):
+        is_tracked = k in tracked_keys
+        if not is_hmac and not is_tracked and not is_secret_env_key(k):
             continue
-        # The HMAC key must never leak at any length. Other values need a floor, or a secret-like
-        # variable set to "1" or "ok" would redact ordinary text.
-        min_len = 1 if is_hmac else 6
+        # The HMAC key must never leak at any length. Secret-named and tracked keys scrub any
+        # value of length >= 3 so short synthetic tokens never survive graph or cache storage.
+        min_len = 1 if is_hmac else (3 if is_tracked else 4)
         if len(v) < min_len:
             continue
 
@@ -822,8 +824,14 @@ def _find_state_mutator_qualnames(path: Path) -> set[str]:
                     root = _root_name(node.target.value)
                     if root in state_roots:
                         return True
+            if isinstance(node, ast.Delete):
+                for t in node.targets:
+                    if isinstance(t, (ast.Subscript, ast.Attribute)):
+                        root = _root_name(t.value)
+                        if root in state_roots:
+                            return True
             if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id == "setattr":
+                if isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr"):
                     return True
                 if (
                     isinstance(node.func, ast.Attribute)

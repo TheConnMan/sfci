@@ -963,6 +963,54 @@ export function extractRustStaticSignals(relPath: string, code: string): RustSta
   };
 }
 
+const RUST_STATEFUL_IDENTS = new Set([
+  "static",
+  "unsafe",
+  "thread_local",
+  "OnceLock",
+  "OnceCell",
+  "LazyLock",
+  "Lazy",
+  "Mutex",
+  "RwLock",
+  "RefCell",
+  "Cell",
+  "UnsafeCell",
+  "AtomicBool",
+  "AtomicI8",
+  "AtomicI16",
+  "AtomicI32",
+  "AtomicI64",
+  "AtomicIsize",
+  "AtomicU8",
+  "AtomicU16",
+  "AtomicU32",
+  "AtomicU64",
+  "AtomicUsize",
+  "AtomicPtr",
+]);
+
+const RUST_IO_MODULES = new Set(["fs", "env", "net", "process"]);
+
+function isRustModuleStateless(tokens: readonly Token[]): boolean {
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t?.kind !== "ident") continue;
+    if (RUST_STATEFUL_IDENTS.has(t.value)) return false;
+    if (RUST_IO_MODULES.has(t.value)) {
+      const prev = tokens[i - 1];
+      const next = tokens[i + 1];
+      if (
+        (prev?.kind === "punct" && prev.value === "::") ||
+        (next?.kind === "punct" && next.value === "::")
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /**
  * Zero-dependency Rust AST hasher implementing AstHasherPort.
  *
@@ -999,6 +1047,7 @@ export class RustAstHasher implements AstHasherPort {
       module: sha16(ctx.moduleSkeleton.join("\x1e")),
       full: sha16(serializeTokens(tokens)),
       functions,
+      stateless: isRustModuleStateless(tokens),
     };
   }
 
@@ -1011,6 +1060,14 @@ export class RustAstHasher implements AstHasherPort {
     if (!this.canHash(relPath)) return undefined;
     const tokens = tokenizeRust(relPath, code);
     validateTokenStructure(relPath, tokens);
+    for (const t of tokens) {
+      if (
+        t.kind === "ident" &&
+        (t.value === "static" || t.value === "unsafe" || t.value === "thread_local")
+      ) {
+        return undefined;
+      }
+    }
 
     const skeleton: string[] = [];
     const bodies: Record<string, string> = {};

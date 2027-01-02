@@ -682,4 +682,85 @@ describe("selectAffectedTests soundness invariants", () => {
     assert.equal(rec.unskippable, true);
     assert.equal(rec.unskippableReason, "incomplete-server-trace");
   });
+
+  it("only isolates sibling test-body edits when all referenced modules are proven stateless", async () => {
+    const makeBodyHasher = (bodies: Record<string, string>) => ({
+      canHash: () => true,
+      hashSource: async () => ({ module: "m1", full: "f1", functions: {}, stateless: true }),
+      hashTestFile: async () => ({ skeleton: "skel1", bodies }),
+    });
+
+    const mkGraph = (stateless: boolean): DependencyGraph => ({
+      ...baseGraph(),
+      fileHashes: {
+        "src/store.ts": {
+          module: "m1",
+          full: "f1",
+          functions: { put: "h_put", get: "h_get" },
+          stateless,
+        },
+      },
+      assetHashes: {},
+      dirHashes: {},
+      envSnapshot: {},
+      testFileHashes: { "tests/store.test.ts": "tf_old" },
+      testFileBodies: {
+        "tests/store.test.ts": { skeleton: "skel1", bodies: { a: "ba_old", b: "bb_same" } },
+      },
+      tests: [
+        {
+          id: "tests/store.test.ts::a",
+          file: "tests/store.test.ts",
+          name: "a",
+          durationMs: 1,
+          modules: ["src/store.ts"],
+          functions: ["src/store.ts::put"],
+          assets: [],
+          envKeys: [],
+          dirReads: [],
+          unskippable: false,
+        },
+        {
+          id: "tests/store.test.ts::b",
+          file: "tests/store.test.ts",
+          name: "b",
+          durationMs: 1,
+          modules: ["src/store.ts"],
+          functions: ["src/store.ts::get"],
+          assets: [],
+          envKeys: [],
+          dirReads: [],
+          unskippable: false,
+        },
+      ],
+    });
+
+    const snap = baseSnapshot({
+      changedFiles: ["tests/store.test.ts"],
+      hashRawFile: () => "tf_new",
+      readText: () => "edited test file",
+    });
+
+    // Stateful module (stateless: false): editing test a MUST select BOTH a and b
+    const statefulPlan = await selectAffectedTests(
+      mkGraph(false),
+      snap,
+      makeBodyHasher({ a: "ba_new", b: "bb_same" }),
+    );
+    assert.deepEqual(statefulPlan.selected.map((s) => s.testId).sort(), [
+      "tests/store.test.ts::a",
+      "tests/store.test.ts::b",
+    ]);
+
+    // Pure stateless module (stateless: true): editing test a skips unchanged sibling b
+    const purePlan = await selectAffectedTests(
+      mkGraph(true),
+      snap,
+      makeBodyHasher({ a: "ba_new", b: "bb_same" }),
+    );
+    assert.deepEqual(
+      purePlan.selected.map((s) => s.testId),
+      ["tests/store.test.ts::a"],
+    );
+  });
 });

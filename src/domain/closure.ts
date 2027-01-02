@@ -20,14 +20,24 @@ export interface ClosureWorkspaceAccess {
   hmacKeyFingerprint: string;
   /** Resolve current AST FileHashes for a source file (undefined on missing or parse error). */
   getFileHashes: (relPath: string) => Promise<FileHashes | undefined>;
-  /** Resolve current raw file hash (content SHA-256 or "MISSING"). */
-  getRawFileHash: (relPath: string) => string;
+  /** Resolve current raw file hash (content SHA-256, "MISSING", or undefined). */
+  getRawFileHash: (relPath: string) => string | undefined;
   /** Optional per-test body decomposition for test files. */
   getTestFileBodies?: (relPath: string) => Promise<TestFileBodyHashes | undefined>;
-  /** Resolve current directory listing hash. */
-  getDirHash: (relPath: string) => string;
+  /** Resolve current directory listing hash (or "MISSING" / undefined). */
+  getDirHash: (relPath: string) => string | undefined;
   /** Resolve current keyed HMAC digest (or explicit null when unset) for a non-secret env key. */
   getEnvDigest: (key: string) => string | null | undefined;
+}
+
+export function isRecordCacheIneligible(record: TestRecord): boolean {
+  return Boolean(
+    record.unskippable ||
+      record.skipped ||
+      (record.dbReads !== undefined && record.dbReads.length > 0) ||
+      (record.dbWrites !== undefined && record.dbWrites.length > 0) ||
+      (record.mutates !== undefined && record.mutates.length > 0),
+  );
 }
 
 export function splitFunctionEdge(
@@ -106,14 +116,7 @@ export async function computeClosureDigest(
   ws: ClosureWorkspaceAccess,
   hashString: HashStringFn,
 ): Promise<string | undefined> {
-  if (
-    record.unskippable ||
-    record.skipped ||
-    ws.meta.e2eMode === true ||
-    (record.dbReads !== undefined && record.dbReads.length > 0) ||
-    (record.dbWrites !== undefined && record.dbWrites.length > 0) ||
-    (record.mutates !== undefined && record.mutates.length > 0)
-  ) {
+  if (isRecordCacheIneligible(record) || ws.meta.e2eMode === true) {
     return undefined;
   }
 
@@ -122,7 +125,7 @@ export async function computeClosureDigest(
   }
 
   const rawTestFileHash = ws.getRawFileHash(record.file);
-  if (rawTestFileHash === "MISSING" || rawTestFileHash === "NOT_A_FILE") {
+  if (!rawTestFileHash || rawTestFileHash === "MISSING" || rawTestFileHash === "NOT_A_FILE") {
     return undefined;
   }
 
@@ -157,7 +160,7 @@ export async function computeClosureDigest(
       moduleDigests.push([modRel, `ast:${fh.module}`]);
     } else {
       const raw = ws.getRawFileHash(modRel);
-      if (raw === "MISSING" || raw === "NOT_A_FILE") return undefined;
+      if (!raw || raw === "MISSING" || raw === "NOT_A_FILE") return undefined;
       moduleDigests.push([modRel, `raw:${raw}`]);
     }
   }
@@ -196,12 +199,20 @@ export async function computeClosureDigest(
 
   const assetDigests: Array<[string, string]> = [];
   for (const assetRel of [...new Set(record.assets)].sort()) {
-    assetDigests.push([assetRel, ws.getRawFileHash(assetRel)]);
+    const assetHash = ws.getRawFileHash(assetRel);
+    if (!assetHash || assetHash === "NOT_A_FILE") {
+      return undefined;
+    }
+    assetDigests.push([assetRel, assetHash]);
   }
 
   const dirDigests: Array<[string, string]> = [];
   for (const dirRel of [...new Set(record.dirReads)].sort()) {
-    dirDigests.push([dirRel, ws.getDirHash(dirRel)]);
+    const dirHash = ws.getDirHash(dirRel);
+    if (!dirHash || dirHash === "NOT_A_DIR") {
+      return undefined;
+    }
+    dirDigests.push([dirRel, dirHash]);
   }
 
   const envDigests: Array<[string, string | null]> = [];
@@ -265,8 +276,9 @@ export async function partitionByResultCache(
   candidatesByTestId: ReadonlyMap<string, readonly ResultCacheEntry[]>,
   ws: ClosureWorkspaceAccess,
   hashString: HashStringFn,
+  currentRecordsByTestId: ReadonlyMap<string, TestRecord>,
 ): Promise<ResultCachePartition> {
-  if (plan.runAll || plan.selected.length === 0) {
+  if (plan.runAll || plan.selected.length === 0 || ws.meta.e2eMode === true) {
     return { cacheHits: [], toExecute: [...plan.selected] };
   }
 
@@ -274,6 +286,16 @@ export async function partitionByResultCache(
   const toExecute: SelectionReason[] = [];
 
   for (const sel of plan.selected) {
+    const currentRec = currentRecordsByTestId.get(sel.testId);
+    if (
+      (currentRec !== undefined && isRecordCacheIneligible(currentRec)) ||
+      sel.testId === sel.file ||
+      sel.testId.endsWith("::<file>") ||
+      sel.testId.endsWith("::<new-file>")
+    ) {
+      toExecute.push(sel);
+      continue;
+    }
     const candidates = candidatesByTestId.get(sel.testId);
     if (!candidates || candidates.length === 0) {
       toExecute.push(sel);
@@ -282,7 +304,7 @@ export async function partitionByResultCache(
 
     let matched: CacheHitReason | undefined;
     for (const entry of candidates) {
-      if (entry.record.unskippable || entry.record.skipped) continue;
+      if (isRecordCacheIneligible(entry.record) || entry.meta.e2eMode === true) continue;
       if (entry.language !== ws.language) continue;
       if (!metadataMatches(entry.meta, ws.meta)) continue;
       if (

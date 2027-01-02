@@ -1330,4 +1330,15 @@ describe("mergeDistributedTraces", () => {
       assert.equal(rec.unskippableReason, "incomplete-server-trace");
     }
   });
+
+  it("preserves skipped: true through mergeDistributedTraces", () => {
+    const merged = mergeDistributedTraces(
+      [makeTest("t-pass"), makeTest("t-skip", { skipped: true })],
+      [],
+      [],
+      {},
+    );
+    assert.equal(merged.find((t) => t.id === "t-pass")?.skipped, undefined);
+    assert.equal(merged.find((t) => t.id === "t-skip")?.skipped, true);
+  });
 });

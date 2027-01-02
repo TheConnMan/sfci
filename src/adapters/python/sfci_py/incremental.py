@@ -162,10 +162,11 @@ def merge_incremental(
         if fresh_h is None or fresh_h == prior_h:
             if prior_h is not None:
                 test_file_hashes[tf] = prior_h
-            if isinstance(prior_b, dict):
+            if fresh_h is not None:
+                if isinstance(fresh_b, dict):
+                    merged_bodies[tf] = fresh_b
+            elif isinstance(prior_b, dict):
                 merged_bodies[tf] = prior_b
-            elif fresh_h == prior_h and isinstance(fresh_b, dict):
-                merged_bodies[tf] = fresh_b
             continue
 
         # Mixed file with changed raw hash: adopt fresh (hash, bodies) ONLY when skeleton and
@@ -189,12 +190,18 @@ def merge_incremental(
             merged_bodies[tf] = fresh_b
         # Else: omit both `test_file_hashes[tf]` and `merged_bodies[tf]` so graph integrity
         # validation refuses mixed-revision edges and falls back to a full record.
+    prior_meta = prior.get("meta") if isinstance(prior.get("meta"), dict) else {}
+    fresh_meta = fresh.get("meta") if isinstance(fresh.get("meta"), dict) else {}
+    merged_meta = {**prior_meta, **fresh_meta}
+    if prior_meta.get("e2eMode") is True or fresh_meta.get("e2eMode") is True:
+        merged_meta["e2eMode"] = True
     merged_graph: dict[str, Any] = {
         **prior,
         "baseCommit": get_git_head(git_root),
         "hmacKeyFingerprint": (
             (fresh.get("hmacKeyFingerprint") or prior["hmacKeyFingerprint"]) if env_snapshot else ""
         ),
+        "meta": merged_meta,
         # Selection fell back to a full run unless every prior global still matched
         "globalHashes": {**prior["globalHashes"], **fresh.get("globalHashes", {})},
         "envSnapshot": env_snapshot,
@@ -202,9 +209,12 @@ def merge_incremental(
         "assetHashes": asset_hashes,
         "dirHashes": carry("dirHashes", kept_dirs),
         "testFileHashes": test_file_hashes,
-        **({"testFileBodies": merged_bodies} if merged_bodies else {}),
         "tests": tests,
     }
+    if merged_bodies:
+        merged_graph["testFileBodies"] = merged_bodies
+    else:
+        merged_graph.pop("testFileBodies", None)
     if "observedRepoPaths" in prior and (subset is None or "observedRepoPaths" in fresh):
         # Never prune observedRepoPaths: keeping the full union guarantees a path dropped by
         # one re-recorded test remains observed for any other kept test that touched it.

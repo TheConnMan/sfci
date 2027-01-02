@@ -76,13 +76,48 @@ function redactHash(needle: string): string {
  * forms and trimmed lines of multi-line values. Only lengths are ever handled in
  * memory here; needles are never written to diagnostics or output.
  */
+function parseTrackedEnvKeys(env: Readonly<Record<string, string | undefined>>): Set<string> {
+  const raw = (
+    env["SFCI_HMAC_TRACKED_ENV_KEYS"] ||
+    env["SFCI_INPUT_HMAC_TRACKED_ENV_KEYS"] ||
+    ""
+  ).trim();
+  if (!raw) return new Set();
+  if (raw.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set(
+          parsed
+            .filter((item): item is string => typeof item === "string")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        );
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return new Set(
+    raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
+
 export function collectSecretNeedles(env: Readonly<Record<string, string | undefined>>): string[] {
   const map = new Map<string, true>();
+  const trackedKeys = parseTrackedEnvKeys(env);
   for (const [key, value] of Object.entries(env)) {
     if (!value) continue;
+    if (key === "SFCI_HMAC_TRACKED_ENV_KEYS" || key === "SFCI_INPUT_HMAC_TRACKED_ENV_KEYS") {
+      continue;
+    }
     const isHmac = key === "SFCI_HMAC_KEY";
-    if (!isHmac && !isSecretEnvKey(key)) continue;
-    const minLen = isHmac ? 1 : 6;
+    const isTracked = trackedKeys.has(key);
+    if (!isHmac && !isTracked && !isSecretEnvKey(key)) continue;
+    const minLen = isHmac ? 1 : isTracked ? 3 : 4;
     if (value.length < minLen) continue;
     const addVariants = (raw: string): void => {
       const jsonEsc = JSON.stringify(raw).slice(1, -1);

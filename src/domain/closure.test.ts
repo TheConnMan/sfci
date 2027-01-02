@@ -129,6 +129,39 @@ describe("closureDigest & partitionByResultCache soundness", () => {
       undefined,
     );
 
+    // Missing asset or directory hash entries (undefined/empty/type-mismatch) must fail open
+    assert.equal(
+      await computeClosureDigest(
+        rec,
+        makeWs({ getRawFileHash: (rel) => (rel === "data/rates.json" ? undefined : "tf1") }),
+        sha256,
+      ),
+      undefined,
+    );
+    assert.equal(
+      await computeClosureDigest(
+        rec,
+        makeWs({ getRawFileHash: (rel) => (rel === "data/rates.json" ? "NOT_A_FILE" : "tf1") }),
+        sha256,
+      ),
+      undefined,
+    );
+    assert.equal(
+      await computeClosureDigest(rec, makeWs({ getDirHash: () => undefined }), sha256),
+      undefined,
+    );
+    assert.equal(
+      await computeClosureDigest(rec, makeWs({ getDirHash: () => "NOT_A_DIR" }), sha256),
+      undefined,
+    );
+    // Negative dependency sentinel ("MISSING") changes digest when file appears on disk
+    const missingAssetDigest = await computeClosureDigest(
+      rec,
+      makeWs({ getRawFileHash: (rel) => (rel === "data/rates.json" ? "MISSING" : "tf1") }),
+      sha256,
+    );
+    assert.ok(missingAssetDigest && missingAssetDigest !== d0);
+
     // Unmapped runtime symbol pins to full normalized AST
     const unmappedRec = makeRecord({ functions: ["src/math.ts::<anonymous>"] });
     const u0 = await computeClosureDigest(unmappedRec, baseWs, sha256);
@@ -166,7 +199,14 @@ describe("closureDigest & partitionByResultCache soundness", () => {
       totalCount: 1,
       fileLevelWouldRunCount: 1,
     };
-    const runAllPart = await partitionByResultCache(runAllPlan, candidates, ws, sha256);
+    const currentRecords = new Map([[rec.id, rec]]);
+    const runAllPart = await partitionByResultCache(
+      runAllPlan,
+      candidates,
+      ws,
+      sha256,
+      currentRecords,
+    );
     assert.equal(runAllPart.cacheHits.length, 0);
     assert.equal(runAllPart.toExecute.length, 1);
 
@@ -178,9 +218,45 @@ describe("closureDigest & partitionByResultCache soundness", () => {
       totalCount: 1,
       fileLevelWouldRunCount: 1,
     };
-    const hitPart = await partitionByResultCache(selectPlan, candidates, ws, sha256);
+    const hitPart = await partitionByResultCache(
+      selectPlan,
+      candidates,
+      ws,
+      sha256,
+      currentRecords,
+    );
     assert.equal(hitPart.cacheHits.length, 1);
     assert.equal(hitPart.toExecute.length, 0);
+
+    // Current graph record marked unskippable, skipped, or DB/mutating MUST NEVER be overridden by a cached pass
+    for (const badCurrent of [
+      makeRecord({ unskippable: true }),
+      makeRecord({ skipped: true }),
+      makeRecord({ dbReads: ["pg::users"] }),
+      makeRecord({ dbWrites: ["pg::orders"] }),
+      makeRecord({ mutates: ["cache::global"] }),
+    ]) {
+      const blocked = await partitionByResultCache(
+        selectPlan,
+        candidates,
+        ws,
+        sha256,
+        new Map([[rec.id, badCurrent]]),
+      );
+      assert.equal(blocked.cacheHits.length, 0);
+      assert.equal(blocked.toExecute.length, 1);
+    }
+
+    // E2E mode workspace MUST NEVER cache-hit
+    const e2eBlocked = await partitionByResultCache(
+      selectPlan,
+      candidates,
+      makeWs({ meta: { ...ws.meta, e2eMode: true } }),
+      sha256,
+      currentRecords,
+    );
+    assert.equal(e2eBlocked.cacheHits.length, 0);
+    assert.equal(e2eBlocked.toExecute.length, 1);
 
     // Skipped/ignored records must never produce a closure digest or cache hit
     const skippedRec: TestRecord = { ...rec, skipped: true };
@@ -191,6 +267,7 @@ describe("closureDigest & partitionByResultCache soundness", () => {
       new Map([[rec.id, [skippedEntry]]]),
       ws,
       sha256,
+      currentRecords,
     );
     assert.equal(skippedPart.cacheHits.length, 0);
     assert.equal(skippedPart.toExecute.length, 1);
@@ -205,6 +282,7 @@ describe("closureDigest & partitionByResultCache soundness", () => {
       new Map([[rec.id, [forgedEntry]]]),
       ws,
       sha256,
+      currentRecords,
     );
     assert.equal(forgedPart.cacheHits.length, 0);
     assert.equal(forgedPart.toExecute.length, 1);
@@ -286,5 +364,20 @@ describe("mergeIncrementalGraph invariants", () => {
       ["src/a.test.ts::t_keep"],
     );
     assert.equal(merged.fileHashes["src/a.ts"]?.functions["b"], "h2_new");
+
+    // Preserve e2eMode when set on either prior or subset
+    const mergedFromPriorE2e = await mergeIncrementalGraph({
+      prior: { ...prior, meta: { ...prior.meta, e2eMode: true } },
+      subset: { ...prior, meta: { ...prior.meta, e2eMode: undefined }, tests: [] },
+      discoveredIds: ["src/a.test.ts::t_keep"],
+      selectedIds: [],
+      headCommit: "ccc",
+      hashSourceFile: async () => ({
+        module: "m1",
+        full: "f2",
+        functions: { a: "h1", b: "h2_new" },
+      }),
+    });
+    assert.equal(mergedFromPriorE2e.meta.e2eMode, true);
   });
 });

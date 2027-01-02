@@ -140,6 +140,7 @@ interface MutableTest {
   mutates: Set<string>;
   unskippable: boolean;
   unskippableReason: UnskippableReason | undefined;
+  skipped: boolean;
   workerId: string | undefined;
   order: number;
   startedAtMs: number | undefined;
@@ -372,6 +373,7 @@ export function mergeDistributedTraces(
       if (t.unskippable) {
         markUnskippable(existing, t.unskippableReason ?? "unknown");
       }
+      existing.skipped = existing.skipped && t.skipped === true;
       continue;
     }
     testOrder.push(t.id);
@@ -390,6 +392,7 @@ export function mergeDistributedTraces(
       mutates: new Set(t.mutates ?? []),
       unskippable: t.unskippable,
       unskippableReason: t.unskippableReason,
+      skipped: t.skipped === true,
       workerId: undefined,
       order: testOrder.length - 1,
       startedAtMs: undefined,
@@ -1308,6 +1311,7 @@ export function mergeDistributedTraces(
       ...(mt.unskippable && mt.unskippableReason !== undefined
         ? { unskippableReason: mt.unskippableReason }
         : {}),
+      ...(mt.skipped ? { skipped: true } : {}),
     };
   });
 }

@@ -169,6 +169,8 @@ describe("action-entry merge_group behavior", () => {
       yml,
       /github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \|\| github\.sha/,
     );
+    assert.match(yml, /steps\.meta\.outputs\.branch_key/);
+    assert.doesNotMatch(yml, /-results-.*github\.head_ref \|\| github\.ref_name/);
   });
 
   it("action.yml checks existing Node before restoring private Node cache with actions/cache/restore@v4", () => {

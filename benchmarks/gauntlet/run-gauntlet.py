@@ -7,7 +7,7 @@ Drives the Python, TypeScript, and Rust gauntlets through the REAL shipping path
   - TypeScript: `node src/action-entry.ts` -> Vitest V8 setupFile -> whole-file execution (no `-t`)
   - Rust: `node src/action-entry.ts` -> Cargo workspace execution (`benchmarks/gauntlet/run-rust-gauntlet.ts`)
 
-Run everything (254 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
+Run everything (261 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
 Pass `--skip-rust` only for local Python/TypeScript-only iteration; CI never skips Rust.
 
 Every bug case:
@@ -45,8 +45,8 @@ from sfci_py.runner import is_secret_env_key  # noqa: E402
 ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
 RUST_GAUNTLET = Path(__file__).resolve().parent / "run-rust-gauntlet.ts"
-EXPECTED_PY_CASES = 114
-EXPECTED_TS_CASES = 63
+EXPECTED_PY_CASES = 117
+EXPECTED_TS_CASES = 67
 EXPECTED_RUST_CASES = 26
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
 
@@ -3394,12 +3394,180 @@ def run_standalone_python_split_job_cases() -> int:
             srv.shutdown()
             srv.server_close()
 
+    # Case 115: Python module-scoped fixture & imported mutable store both catch broken sibling test
+    with tempfile.TemporaryDirectory(prefix="sfci-py-shared-115-") as td:
+        r = Path(td)
+        (r / "store.py").write_text(
+            "_val = 0\n"
+            "def put(v):\n    global _val\n    _val = v\n"
+            "def get():\n    return _val\n"
+        )
+        (r / "test_store.py").write_text(
+            "import store\n"
+            "def test_a():\n    store.put(1)\n    assert store.get() == 1\n"
+            "def test_b():\n    assert store.get() == 1\n"
+        )
+        (r / "test_modfix.py").write_text(
+            "import pytest\n"
+            "@pytest.fixture(scope='module')\n"
+            "def buf():\n    return []\n"
+            "def test_write(buf):\n    buf.append(1)\n    assert buf == [1]\n"
+            "def test_read(buf):\n    assert buf == [1]\n"
+        )
+        _init_git(r)
+        rc0, _, log0 = run_action_entry(r, "record", env_overrides={"SFCI_INPUT_RESULT_CACHE": "false"})
+        checks115: list[tuple[str, bool, str]] = [("record", rc0 == 0, log0)]
+        for rel, old, new, expect_id in (
+            ("test_store.py", "store.put(1)\n    assert store.get() == 1", "store.put(5)\n    assert store.get() == 5", "test_store.py::test_b"),
+            ("test_modfix.py", "buf.append(1)\n    assert buf == [1]", "buf.append(2)\n    assert buf == [2]", "test_modfix.py::test_read"),
+        ):
+            subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+            p = r / rel
+            p.write_text(p.read_text().replace(old, new, 1))
+            gt_rc, gt = gt_pytest(r)
+            rc_s, out_s, log_s = run_action_entry(r, "select", env_overrides={"SFCI_INPUT_RESULT_CACHE": "false"})
+            sf = parse_pytest_failed(log_s)
+            checks115.append(
+                (
+                    f"catches {rel}",
+                    gt_rc != 0 and expect_id in gt and rc_s != 0 and expect_id in sf,
+                    f"gt={gt} sel={sf} out={out_s}\n{log_s}",
+                )
+            )
+        finish(
+            "115. Python module-scoped fixture and imported mutable store mutations catch broken sibling tests",
+            checks115,
+        )
+
+    # Case 116: Short 5-character secret token is scrubbed from graph JSON, SQLite, and HTTP payloads
+    with tempfile.TemporaryDirectory(prefix="sfci-py-shortsec-116-") as td:
+        r = Path(td)
+        short_tok = "s3cr5"
+        (r / "mod.py").write_text("def echo(x):\n    return x\n")
+        (r / "test_short.py").write_text(
+            "import os, pytest\n"
+            "from mod import echo\n"
+            "@pytest.mark.parametrize('tok', [os.environ.get('API_SECRET_TOKEN', 'none')])\n"
+            "def test_short_env_tok(tok):\n"
+            "    assert echo(tok) == tok\n"
+        )
+        (r / "test_short_lit.py").write_text(
+            "import pytest\n"
+            "from mod import echo\n"
+            "@pytest.mark.parametrize('tok', ['s3cr5'])\n"
+            "def test_short_lit_tok(tok):\n"
+            "    assert echo(tok) == tok\n"
+        )
+        _init_git(r)
+        seen_http: list[str] = []
+
+        class CaptureShortHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                seen_http.append(self.rfile.read(n).decode("utf-8", errors="replace"))
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"entries":[]}')
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CaptureShortHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            env116 = {
+                "API_SECRET_TOKEN": short_tok,
+                "SFCI_INPUT_RESULT_CACHE_URL": f"http://127.0.0.1:{srv.server_address[1]}",
+            }
+            rc0, _, log0 = run_action_entry(r, "record", env_overrides=env116)
+            graph_txt = (r / ".sfci" / "graph.json").read_text(encoding="utf-8")
+            graph_obj = json.loads(graph_txt)
+            by_prefix = {t["id"].split("[")[0]: t for t in graph_obj["tests"]}
+            t_env = by_prefix.get("test_short.py::test_short_env_tok", {})
+            t_lit = by_prefix.get("test_short_lit.py::test_short_lit_tok", {})
+            sqlite_path = r / ".sfci" / "results.sqlite"
+            sqlite_leaked = sqlite_path.exists() and short_tok.encode() in sqlite_path.read_bytes()
+            (r / "mod.py").write_text("def echo(x):\n    return 'broken'\n")
+            gt_proc = subprocess.run(
+                [PY_BIN, "-m", "pytest", "-q", "--tb=no"],
+                cwd=r,
+                env={**os.environ, "API_SECRET_TOKEN": short_tok},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            rc1, out1, log1 = run_action_entry(r, "select", env_overrides=env116)
+            http_leaked = any(short_tok in b for b in seen_http)
+            finish(
+                "116. Short 5-character secret token is scrubbed from graph, SQLite, and HTTP payloads and marked redacted-secret",
+                [
+                    ("record", rc0 == 0, log0),
+                    (
+                        "graph scrubbed + redacted-secret",
+                        short_tok not in graph_txt
+                        and "<redacted:" in t_env.get("id", "")
+                        and t_env.get("unskippable") is True
+                        and "<redacted:" in t_lit.get("id", "")
+                        and t_lit.get("unskippable") is True
+                        and t_lit.get("unskippableReason") == "redacted-secret",
+                        graph_txt,
+                    ),
+                    ("sqlite clean", not sqlite_leaked, "short token found in results.sqlite"),
+                    ("gt fails", gt_proc.returncode != 0, gt_proc.stdout + gt_proc.stderr),
+                    ("select catches locally", rc1 != 0, f"{out1}\n{log1}"),
+                    ("http clean", not http_leaked, f"seen_http={seen_http}"),
+                ],
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # Case 117: Incremental Python record deletes stale testFileBodies when a file becomes undecomposable
+    with tempfile.TemporaryDirectory(prefix="sfci-py-stalebody-117-") as td:
+        r = Path(td)
+        (r / "test_state.py").write_text(
+            "def test_a():\n    assert 1 == 1\n"
+            "def test_b():\n    assert 2 == 2\n"
+        )
+        _init_git(r)
+        push_main = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+        rc0, _, log0 = run_action_entry(r, "auto", env_overrides=push_main)
+        g0 = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+        # Commit 2: add module-level mutable STATE -> file is no longer body-decomposable
+        (r / "test_state.py").write_text(
+            "STATE = [0]\n"
+            "def test_a():\n    STATE[0] = 1\n    assert STATE[0] == 1\n"
+            "def test_b():\n    assert STATE[0] == 1\n"
+        )
+        subprocess.run(["git", "add", "-A"], cwd=r, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add shared STATE"], cwd=r, check=True)
+        rc1, _, log1 = run_action_entry(r, "auto", env_overrides=push_main)
+        g1 = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+        # Now edit test_a to break test_b: because stale testFileBodies was removed, both MUST run!
+        (r / "test_state.py").write_text(
+            "STATE = [0]\n"
+            "def test_a():\n    STATE[0] = 9\n    assert STATE[0] == 9\n"
+            "def test_b():\n    assert STATE[0] == 1\n"
+        )
+        gt_rc, gt = gt_pytest(r)
+        rc2, out2, log2 = run_action_entry(r, "select")
+        sf = parse_pytest_failed(log2)
+        finish(
+            "117. Incremental Python merge drops stale testFileBodies when a test file becomes undecomposable",
+            [
+                ("base record has testFileBodies", rc0 == 0 and "test_state.py" in g0.get("testFileBodies", {}), log0),
+                ("incremental record drops testFileBodies", rc1 == 0 and "test_state.py" not in g1.get("testFileBodies", {}), f"{g1.get('testFileBodies')}\n{log1}"),
+                ("sibling breakage caught", gt_rc != 0 and "test_state.py::test_b" in gt and rc2 != 0 and "test_state.py::test_b" in sf, f"gt={gt} sel={sf} out={out2}\n{log2}"),
+            ],
+        )
+
     return failures
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the full sfci adversarial gauntlet (Python 111 + Python+Playwright E2E 24 + TS/Node+Playwright E2E 27 + TypeScript 54 + Rust 17 = 233 cases)."
+        description="Run the full sfci adversarial gauntlet (Python 117 + Python+Playwright E2E 24 + TS/Node+Playwright E2E 27 + TypeScript 67 + Rust 26 = 261 cases)."
     )
     parser.add_argument(
         "--skip-rust",
@@ -3663,7 +3831,7 @@ def main(argv: list[str] | None = None) -> int:
                 failed_cases += run_standalone_python_review2_cases()
                 failed_cases += run_standalone_python_split_job_cases()
 
-            total_py = len(cases) + 7 + 27 + 6 + 5 + 7 + 12
+            total_py = len(cases) + 7 + 27 + 6 + 5 + 7 + 15
             print(
                 f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "

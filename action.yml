@@ -263,6 +263,7 @@ runs:
         SFCI_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
         SFCI_INPUT_E2E: ${{ inputs.e2e }}
         SFCI_NODE_BIN: ${{ steps.node-check.outputs.node_bin }}
+        SFCI_BRANCH_REF: ${{ github.head_ref || github.ref_name }}
       run: |
         NODE_BIN="${SFCI_NODE_BIN}"
         NODE_VER="$("$NODE_BIN" -v 2>/dev/null || echo none)"
@@ -373,18 +374,21 @@ runs:
           const resultCacheAbs = path.resolve(scopeRoot, resultCacheRel);
           checkBounds(resultCacheAbs, scopeRoot, gitRoot);
           const resultCachePath = path.relative(cwd, resultCacheAbs) || resultCacheAbs;
-          console.log(JSON.stringify({ pyVer, scopeHash, configHash, cachePath, resultCachePath }));
+          const branchKey = (process.env.SFCI_BRANCH_REF || "default").replace(/[,\r\n\s]+/g, "-");
+          console.log(JSON.stringify({ pyVer, scopeHash, configHash, cachePath, resultCachePath, branchKey }));
         ')"
         PY_VER="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).pyVer)')"
         SCOPE_HASH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).scopeHash)')"
         CONFIG_HASH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).configHash)')"
         CACHE_PATH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).cachePath)')"
         RESULT_CACHE_PATH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).resultCachePath)')"
+        BRANCH_KEY="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).branchKey)')"
         ADAPTER_VER="v0.7.0"
         echo "runtime=${NODE_VER}-py${PY_VER}-${ADAPTER_VER}" >> "$GITHUB_OUTPUT"
         echo "scope_hash=${SCOPE_HASH}-${CONFIG_HASH}" >> "$GITHUB_OUTPUT"
         echo "cache_path=${CACHE_PATH}" >> "$GITHUB_OUTPUT"
         echo "result_cache_path=${RESULT_CACHE_PATH}" >> "$GITHUB_OUTPUT"
+        echo "branch_key=${BRANCH_KEY}" >> "$GITHUB_OUTPUT"
         DEPS_HASH="$("$NODE_BIN" -e '
           const fs = require("node:fs");
           const crypto = require("node:crypto");
@@ -427,9 +431,9 @@ runs:
       uses: actions/cache/restore@v4
       with:
         path: ${{ steps.meta.outputs.result_cache_path }}
-        key: ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ github.head_ref || github.ref_name }}-${{ github.sha }}
+        key: ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ steps.meta.outputs.branch_key }}-${{ github.sha }}
         restore-keys: |
-          ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ github.head_ref || github.ref_name }}-
+          ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ steps.meta.outputs.branch_key }}-
           ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-
 
     - name: Run sfci
@@ -474,4 +478,4 @@ runs:
       uses: actions/cache/save@v4
       with:
         path: ${{ steps.meta.outputs.result_cache_path }}
-        key: ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ github.head_ref || github.ref_name }}-${{ github.sha }}
+        key: ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ steps.meta.outputs.branch_key }}-${{ github.sha }}

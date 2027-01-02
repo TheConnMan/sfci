@@ -239,4 +239,54 @@ describe("OxcAstHasher post-transform JS soundness", () => {
     );
     assert.ok(clean && Object.keys(clean.bodies).length === 2);
   });
+
+  it("proves pure modules stateless and fails closed on mutable bindings, IO imports, or global mutations", async () => {
+    const repo = makeTempRepo();
+    const hasher = new OxcAstHasher(repo);
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "pure.ts",
+          "export const K = 2;\nexport function add(a: number, b: number) { return a + b + K; }\n",
+        )
+      ).stateless,
+      true,
+    );
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "letmod.ts",
+          "let x = 0;\nexport function put(v: number) { x = v; }\nexport function get() { return x; }\n",
+        )
+      ).stateless,
+      false,
+    );
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "objmod.ts",
+          "const box = { v: 0 };\nexport function set(v: number) { box.v = v; }\n",
+        )
+      ).stateless,
+      false,
+    );
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "fsmod.ts",
+          'import fs from "node:fs";\nexport function read() { return fs.readFileSync("a.json", "utf-8"); }\n',
+        )
+      ).stateless,
+      false,
+    );
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "globmod.ts",
+          "export function bump() { (globalThis as Record<string, number>).x = 1; }\n",
+        )
+      ).stateless,
+      false,
+    );
+  });
 });

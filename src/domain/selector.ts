@@ -267,6 +267,100 @@ function mergeOptionalSorted(
   return [...new Set([...(a ?? []), ...(b ?? [])])].sort();
 }
 
+function isMissingSnapshotProbe(relPath: string, hash: string | undefined): boolean {
+  if (hash !== "MISSING") return false;
+  return (
+    relPath === "__snapshots__" ||
+    relPath.endsWith("/__snapshots__") ||
+    relPath.includes("__snapshots__/")
+  );
+}
+
+export function isTestRecordStatelessIsolated(
+  t: TestRecord,
+  fileHashes: Readonly<Record<string, FileHashes>>,
+  assetHashes?: Readonly<Record<string, string>>,
+  dirHashes?: Readonly<Record<string, string>>,
+): boolean {
+  if (
+    t.unskippable ||
+    t.assets.some((a) => !isMissingSnapshotProbe(a, assetHashes?.[a])) ||
+    t.dirReads.some((d) => !isMissingSnapshotProbe(d, dirHashes?.[d])) ||
+    (t.dbReads !== undefined && t.dbReads.length > 0) ||
+    (t.dbWrites !== undefined && t.dbWrites.length > 0) ||
+    (t.mutates !== undefined && t.mutates.length > 0)
+  ) {
+    return false;
+  }
+  for (const mod of t.modules) {
+    if (fileHashes[mod]?.stateless !== true) return false;
+  }
+  for (const edge of t.functions) {
+    const split = splitFunctionEdge(edge, (r) => Object.hasOwn(fileHashes, r));
+    if (!split || fileHashes[split.fileRel]?.stateless !== true) return false;
+  }
+  return true;
+}
+
+export function propagateNonStatelessSiblingEdges(
+  testsInExecutionOrder: readonly TestRecord[],
+  fileHashes: Readonly<Record<string, FileHashes>>,
+  assetHashes?: Readonly<Record<string, string>>,
+  dirHashes?: Readonly<Record<string, string>>,
+): void {
+  const accumByFile = new Map<
+    string,
+    {
+      modules: Set<string>;
+      functions: Set<string>;
+      assets: Set<string>;
+      dirReads: Set<string>;
+      envKeys: Set<string>;
+      unskippable: boolean;
+    }
+  >();
+
+  for (const t of testsInExecutionOrder) {
+    const prior = accumByFile.get(t.file);
+    if (prior) {
+      const mods = new Set(t.modules);
+      for (const m of prior.modules) {
+        if (m !== t.file) mods.add(m);
+      }
+      t.modules = [...mods].sort();
+      t.functions = [...new Set([...t.functions, ...prior.functions])].sort();
+      t.assets = [...new Set([...t.assets, ...prior.assets])].sort();
+      t.dirReads = [...new Set([...t.dirReads, ...prior.dirReads])].sort();
+      t.envKeys = [...new Set([...t.envKeys, ...prior.envKeys])].sort();
+      if (prior.unskippable) t.unskippable = true;
+    }
+
+    const touchesNonStateless =
+      t.envKeys.length > 0 || !isTestRecordStatelessIsolated(t, fileHashes, assetHashes, dirHashes);
+
+    if (touchesNonStateless) {
+      let bucket = accumByFile.get(t.file);
+      if (!bucket) {
+        bucket = {
+          modules: new Set(),
+          functions: new Set(),
+          assets: new Set(),
+          dirReads: new Set(),
+          envKeys: new Set(),
+          unskippable: false,
+        };
+        accumByFile.set(t.file, bucket);
+      }
+      for (const m of t.modules) bucket.modules.add(m);
+      for (const f of t.functions) bucket.functions.add(f);
+      for (const a of t.assets) bucket.assets.add(a);
+      for (const d of t.dirReads) bucket.dirReads.add(d);
+      for (const e of t.envKeys) bucket.envKeys.add(e);
+      if (t.unskippable) bucket.unskippable = true;
+    }
+  }
+}
+
 export function mergeDuplicateTestRecords(tests: TestRecord[]): Map<string, TestRecord> {
   const byId = new Map<string, TestRecord>();
   for (const t of tests) {
@@ -369,7 +463,9 @@ export async function selectAffectedTests(
   }
 
   // When a recorded test file changed and the graph recorded per-test body hashes,
-  // re-hash its test bodies so editing one test does not re-run unchanged sibling tests.
+  // re-hash its test bodies so editing one test does not re-run unchanged sibling tests —
+  // ONLY when the skeleton is unchanged, no new test bodies appeared, and every recorded test
+  // in that file touches only proven-stateless modules (with zero assets/dirReads/DB/mutates).
   if (hasher.hashTestFile && graph.testFileBodies) {
     for (const rel of changedTestFiles) {
       const oldBodies = Object.hasOwn(graph.testFileBodies, rel)
@@ -380,7 +476,17 @@ export async function selectAffectedTests(
       if (code === undefined) continue;
       try {
         const newBodies = await hasher.hashTestFile(rel, code);
-        if (newBodies && newBodies.skeleton === oldBodies.skeleton) {
+        if (!newBodies || newBodies.skeleton !== oldBodies.skeleton) continue;
+        const hasNewBodyKey = Object.keys(newBodies.bodies).some(
+          (k) => !Object.hasOwn(oldBodies.bodies, k),
+        );
+        if (hasNewBodyKey) continue;
+        const fileTests = graph.tests.filter((t) => t.file === rel);
+        if (fileTests.length === 0) continue;
+        const allIsolatedAndStateless = fileTests.every((t) =>
+          isTestRecordStatelessIsolated(t, graph.fileHashes, graph.assetHashes, graph.dirHashes),
+        );
+        if (allIsolatedAndStateless) {
           testFileBodyDiffs.set(rel, { oldBodies, newBodies });
         }
       } catch {

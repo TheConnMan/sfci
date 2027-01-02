@@ -4,9 +4,11 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { mergeIncrementalGraph } from "../../domain/incremental.ts";
+import { propagateNonStatelessSiblingEdges } from "../../domain/selector.ts";
 import type {
   DependencyGraph,
   DiscoveredTest,
+  FileHashes,
   SelectionReason,
   TestFileBodyHashes,
   TestRecord,
@@ -215,6 +217,30 @@ interface TracedNodeFileResult {
   executedNames: Set<string>;
 }
 
+function parseTapSkippedTestNames(tapOutput: string): Set<string> {
+  const skipped = new Set<string>();
+  const suiteStack: string[] = [];
+  for (const rawLine of tapOutput.split(/\r?\n/)) {
+    const indentMatch = /^( *)/.exec(rawLine);
+    const depth = Math.floor((indentMatch?.[1]?.length ?? 0) / 4);
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("# Subtest: ")) {
+      const name = trimmed.slice("# Subtest: ".length).trim();
+      suiteStack.length = depth;
+      suiteStack[depth] = name;
+      continue;
+    }
+    const okSkip = /^ok\s+\d+\s+-\s+(.+?)\s+#\s+(?:SKIP|TODO)\b/i.exec(trimmed);
+    if (okSkip?.[1]) {
+      const leaf = okSkip[1].trim();
+      const ancestors = suiteStack.slice(0, depth).filter(Boolean);
+      const fullName = ancestors.length > 0 ? [...ancestors, leaf].join(" > ") : leaf;
+      skipped.add(fullName);
+    }
+  }
+  return skipped;
+}
+
 function traceSingleNodeTestFile(
   absScope: string,
   gitRoot: string,
@@ -231,7 +257,15 @@ function traceSingleNodeTestFile(
   NodeFS.mkdirSync(covDir, { recursive: true });
   const fileFull = NodePath.join(gitRoot, fileRel);
 
-  const args = ["--import", preloadUrl, "--test", "--test-concurrency=1", ...extraFlags];
+  const hasCustomReporter = extraFlags.some((f) => f.startsWith("--test-reporter"));
+  const args = [
+    "--import",
+    preloadUrl,
+    "--test",
+    "--test-concurrency=1",
+    ...(hasCustomReporter ? [] : ["--test-reporter=tap"]),
+    ...extraFlags,
+  ];
   if (pattern) {
     args.push(`--test-name-pattern=${pattern}`);
   }
@@ -315,6 +349,8 @@ function traceSingleNodeTestFile(
     }
   }
 
+  const tapSkippedNames = parseTapSkippedTestNames(proc.stdout ?? "");
+
   let executedNames = new Set<string>();
   if (NodeFS.existsSync(traceOut)) {
     try {
@@ -325,7 +361,45 @@ function traceSingleNodeTestFile(
         }
         const hasDupes = traceData["hasDuplicateNames"] === true;
         const perTests = parseTestRecordsFromPreload(traceData["tests"]);
-        if (!hasDupes && perTests.length > 0) {
+        const summaryRaw = isRecord(traceData["fileSummary"])
+          ? traceData["fileSummary"]
+          : undefined;
+        const summaryMods = isStringArray(summaryRaw?.["modules"])
+          ? summaryRaw["modules"]
+          : [...v8Modules].sort();
+        const summaryFuncs = isStringArray(summaryRaw?.["functions"])
+          ? summaryRaw["functions"]
+          : [...v8Funcs].sort();
+        const summaryAssets = isStringArray(summaryRaw?.["assets"]) ? summaryRaw["assets"] : [];
+        const summaryEnv = isStringArray(summaryRaw?.["envKeys"]) ? summaryRaw["envKeys"] : [];
+        const summaryDirs = isStringArray(summaryRaw?.["dirReads"]) ? summaryRaw["dirReads"] : [];
+        const summaryUnskip = summaryRaw?.["unskippable"] === true;
+
+        if (!hasDupes && (perTests.length > 0 || tapSkippedNames.size > 0)) {
+          const byName = new Map<string, TestRecord>();
+          for (const rec of perTests) {
+            if (tapSkippedNames.has(rec.name)) {
+              rec.skipped = true;
+            }
+            byName.set(rec.name, rec);
+          }
+          for (const skipName of tapSkippedNames) {
+            if (!byName.has(skipName)) {
+              perTests.push({
+                id: `${fileRel}::${skipName}`,
+                file: fileRel,
+                name: skipName,
+                durationMs: 0,
+                modules: [...summaryMods],
+                functions: [...summaryFuncs],
+                assets: [...summaryAssets],
+                envKeys: [...summaryEnv],
+                dirReads: [...summaryDirs],
+                unskippable: summaryUnskip,
+                skipped: true,
+              });
+            }
+          }
           return { tests: perTests, executedNames };
         }
       }
@@ -417,6 +491,10 @@ export async function recordNodeTestGraph(
         fileHashes[rel] = await hasher.hashSource(rel, NodeFS.readFileSync(full, "utf-8"));
       }
     }
+
+    // Propagate edges from earlier tests touching non-stateless modules / IO into later sibling
+    // tests in the same file BEFORE sorting by ID (preserves execution order).
+    propagateNonStatelessSiblingEdges(tests, fileHashes);
 
     const assetHashes: Record<string, string> = {};
     for (const rel of [...refAssets].sort()) {
@@ -698,6 +776,24 @@ export function runSelectedNodeTestItems(
         totalExecuted += counts.executedCount;
         totalSkipped += counts.skippedCount;
       }
+    }
+
+    if (options.trace && overallExit === 0 && tracedRecords.length > 0) {
+      const hasher = new OxcAstHasher(absScope);
+      const tracedFileHashes: Record<string, FileHashes> = {};
+      for (const t of tracedRecords) {
+        for (const m of t.modules) {
+          if (Object.hasOwn(tracedFileHashes, m) || !hasher.canHash(m)) continue;
+          const full = NodePath.join(absGit, m);
+          if (!NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) continue;
+          try {
+            tracedFileHashes[m] = hasher.hashSourceSync(m, NodeFS.readFileSync(full, "utf-8"));
+          } catch {
+            // fail closed (omitted => non-stateless)
+          }
+        }
+      }
+      propagateNonStatelessSiblingEdges(tracedRecords, tracedFileHashes);
     }
 
     return {

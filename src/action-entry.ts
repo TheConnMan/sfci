@@ -16,6 +16,7 @@ import { CompositeResultCache } from "./adapters/cache/composite-result-cache.ts
 import { HttpResultCache } from "./adapters/cache/http-result-cache.ts";
 import {
   filterPlanWithResultCache,
+  findStructurallyChangedTestFiles,
   storeTracedPassingResults,
   type WorkspaceClosureOptions,
 } from "./adapters/cache/result-cache-runtime.ts";
@@ -2333,7 +2334,12 @@ async function main(): Promise<void> {
             : undefined;
         const hasher = new CompositeAstHasher(scopeRoot, pyBatch, pyBodiesBatch);
         const closureOpts = makeClosureOptions(gitRoot, graph, snapshot.globalHashes, hasher);
-        const part = await filterPlanWithResultCache(plan, resultCacheHandle.cache, closureOpts);
+        const part = await filterPlanWithResultCache(
+          plan,
+          graph,
+          resultCacheHandle.cache,
+          closureOpts,
+        );
         cacheHitTests = part.cacheHits.length;
         const toExecute = part.toExecute;
         selectedTests = toExecute.length;
@@ -2352,13 +2358,18 @@ async function main(): Promise<void> {
             extraPytestArgs,
           );
           exitCode = subsetRes.exitCode;
-          if (exitCode === 0 && subsetRes.tracedGraph) {
+          if (
+            exitCode === 0 &&
+            subsetRes.tracedGraph &&
+            subsetRes.tracedGraph.meta.e2eMode !== true
+          ) {
             try {
               const stored = await storeTracedPassingResults(
                 subsetRes.tracedGraph.tests,
                 resultCacheHandle.cache,
                 {
                   ...closureOpts,
+                  meta: subsetRes.tracedGraph.meta,
                   precomputedFileHashes: new Map(Object.entries(subsetRes.tracedGraph.fileHashes)),
                   precomputedTestBodies: subsetRes.tracedGraph.testFileBodies
                     ? new Map(Object.entries(subsetRes.tracedGraph.testFileBodies))
@@ -2502,7 +2513,17 @@ async function main(): Promise<void> {
     graph.meta.e2eMode !== true
   ) {
     closureOpts = makeClosureOptions(gitRoot, graph, snapshotGlobalHashes, hasher);
-    const part = await filterPlanWithResultCache(plan, resultCacheHandle.cache, closureOpts);
+    const bypassFiles =
+      lang === "vitest" || lang === "node-test"
+        ? await findStructurallyChangedTestFiles(gitRoot, graph, hasher)
+        : undefined;
+    const part = await filterPlanWithResultCache(
+      plan,
+      graph,
+      resultCacheHandle.cache,
+      closureOpts,
+      bypassFiles,
+    );
     cacheHitTests = part.cacheHits.length;
     toExecute = part.toExecute;
   }
@@ -2682,18 +2703,21 @@ async function main(): Promise<void> {
             new Set(selectedIds),
           );
           rc = 0;
-          const stored = await storeTracedPassingResults(
-            tracedGraph.tests,
-            resultCacheHandle.cache,
-            {
-              ...closureOpts,
-              precomputedFileHashes: new Map(Object.entries(tracedGraph.fileHashes)),
-              precomputedTestBodies: tracedGraph.testFileBodies
-                ? new Map(Object.entries(tracedGraph.testFileBodies))
-                : undefined,
-            },
-          );
-          savedResultCache = stored > 0;
+          if (tracedGraph.meta.e2eMode !== true) {
+            const stored = await storeTracedPassingResults(
+              tracedGraph.tests,
+              resultCacheHandle.cache,
+              {
+                ...closureOpts,
+                meta: tracedGraph.meta,
+                precomputedFileHashes: new Map(Object.entries(tracedGraph.fileHashes)),
+                precomputedTestBodies: tracedGraph.testFileBodies
+                  ? new Map(Object.entries(tracedGraph.testFileBodies))
+                  : undefined,
+              },
+            );
+            savedResultCache = stored > 0;
+          }
         } catch (err) {
           if (err instanceof RustTestFailureError) {
             process.stderr.write(`${err.message}\n`);

@@ -36,6 +36,9 @@ function parseTestRecord(raw: unknown): TestRecord | undefined {
   const assets = raw["assets"];
   const envKeys = raw["envKeys"];
   const dirReads = raw["dirReads"];
+  const dbReads = raw["dbReads"];
+  const dbWrites = raw["dbWrites"];
+  const mutates = raw["mutates"];
   const unskippable = raw["unskippable"];
   const skipped = raw["skipped"];
   if (
@@ -48,6 +51,9 @@ function parseTestRecord(raw: unknown): TestRecord | undefined {
     !isStringArray(assets) ||
     !isStringArray(envKeys) ||
     !isStringArray(dirReads) ||
+    (dbReads !== undefined && !isStringArray(dbReads)) ||
+    (dbWrites !== undefined && !isStringArray(dbWrites)) ||
+    (mutates !== undefined && !isStringArray(mutates)) ||
     typeof unskippable !== "boolean" ||
     (skipped !== undefined && typeof skipped !== "boolean")
   ) {
@@ -63,6 +69,9 @@ function parseTestRecord(raw: unknown): TestRecord | undefined {
     assets,
     envKeys,
     dirReads,
+    ...(dbReads !== undefined ? { dbReads } : {}),
+    ...(dbWrites !== undefined ? { dbWrites } : {}),
+    ...(mutates !== undefined ? { mutates } : {}),
     unskippable,
     ...(skipped ? { skipped: true } : {}),
   };
@@ -129,10 +138,14 @@ export function validateResultCacheEntry(raw: unknown): ResultCacheEntry | undef
   ) {
     return undefined;
   }
-  // Never admit unskippable, skipped/ignored, or identity-mismatched entries into or out of the cache
+  // Never admit unskippable, skipped/ignored, E2E, DB/state-mutating, or identity-mismatched entries
   if (
+    meta.e2eMode === true ||
     record.unskippable ||
     record.skipped ||
+    (record.dbReads !== undefined && record.dbReads.length > 0) ||
+    (record.dbWrites !== undefined && record.dbWrites.length > 0) ||
+    (record.mutates !== undefined && record.mutates.length > 0) ||
     record.id !== testId ||
     record.file !== file ||
     record.name !== name

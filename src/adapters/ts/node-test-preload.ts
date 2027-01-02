@@ -249,11 +249,39 @@ if (ioOutPath || traceOutPath) {
   };
 
   let beforeExitCompleted = false;
+  let protoSkipPatched = false;
+  const ensureProtoSkipPatched = (ctxObj: object): void => {
+    if (protoSkipPatched) return;
+    const proto: unknown = Object.getPrototypeOf(ctxObj);
+    if (!proto || typeof proto !== "object") return;
+    protoSkipPatched = true;
+    for (const method of ["skip", "todo"] as const) {
+      patchProtoMethod(
+        proto,
+        method,
+        (orig) =>
+          function patchedTestContextSkip(this: unknown, ...args: unknown[]) {
+            const store = testStorage.getStore();
+            if (store) {
+              store.skipped = true;
+            } else if (typeof this === "object" && this !== null) {
+              const fn = Reflect.get(this, "fullName");
+              if (typeof fn === "string") {
+                const st = activeTests.get(fn);
+                if (st) st.skipped = true;
+              }
+            }
+            return orig.apply(this, args);
+          },
+      );
+    }
+  };
 
   if (traceOutPath) {
     await ensureProfiler();
 
     beforeEach(async (ctx) => {
+      ensureProtoSkipPatched(ctx);
       const cov = await takeCoverageDelta();
       const parent = testStorage.getStore();
       const state: ActiveTestState = {
@@ -326,7 +354,9 @@ if (ioOutPath || traceOutPath) {
       }
 
       const passed = "passed" in ctx ? Boolean(ctx.passed) : false;
-      if (!passed) return;
+      const errVal = "error" in ctx ? Reflect.get(ctx, "error") : null;
+      const hasError = errVal !== null && errVal !== undefined;
+      if (!passed && !(state.skipped && !hasError)) return;
       if (seenRecordedNames.has(fullName)) {
         hasDuplicateNames = true;
       }
@@ -381,6 +411,26 @@ if (ioOutPath || traceOutPath) {
   const flushOutputs = (): void => {
     if (flushed) return;
     flushed = true;
+
+    // If a test called runtime t.skip() and Node's runner bypassed afterEach, record it as skipped.
+    for (const state of activeTests.values()) {
+      if (state.skipped && !state.parent && !seenRecordedNames.has(state.fullName)) {
+        seenRecordedNames.add(state.fullName);
+        recordedTests.push({
+          id: `${testFileRelEnv}::${state.fullName}`,
+          file: testFileRelEnv,
+          name: state.fullName,
+          durationMs: Math.round((performance.now() - state.startMs) * 100) / 100,
+          modules: [...state.modules].sort(),
+          functions: [...state.funcs].sort(),
+          assets: [...state.assets].sort(),
+          envKeys: [...state.env].sort(),
+          dirReads: [...state.dirs].sort(),
+          unskippable: state.unskippable,
+          skipped: true,
+        });
+      }
+    }
 
     const unionAssets = new Set(fileAssets);
     const unionDirs = new Set(fileDirs);

@@ -5,6 +5,8 @@ export interface FileHashes {
   full: string;
   /** Map of canonical function or method name to its normalized runtime AST SHA-256 hash. */
   functions: Record<string, string>;
+  /** True only when static analysis proved this module cannot retain or mutate shared state across tests. */
+  stateless?: boolean | undefined;
 }
 
 export interface TestFileBodyHashes {

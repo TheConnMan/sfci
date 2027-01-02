@@ -96,7 +96,101 @@ def hash_python_source(source: str, filename: str = "<string>") -> dict:
         "module": sha16("\n".join(top_skeleton)),
         "full": sha16(_dump(tree)),
         "functions": functions,
+        "stateless": _is_python_module_stateless(tree),
     }
+
+
+_PURE_PY_STDLIB_MODULES = frozenset(
+    {
+        "__future__",
+        "math",
+        "typing",
+        "typing_extensions",
+        "decimal",
+        "fractions",
+        "string",
+        "itertools",
+        "operator",
+        "numbers",
+    }
+)
+
+_UNSAFE_STATELESS_CALLS = frozenset(
+    {"setattr", "delattr", "globals", "vars", "exec", "eval", "__import__", "open", "input", "compile", "breakpoint"}
+)
+
+
+def _is_python_module_stateless(tree: ast.Module) -> bool:
+    """Fail-closed static check proving a Python module cannot retain or mutate shared state."""
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            continue
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                root_mod = alias.name.split(".")[0]
+                if root_mod not in _PURE_PY_STDLIB_MODULES:
+                    return False
+            continue
+        if isinstance(stmt, ast.ImportFrom):
+            if stmt.level != 0 or not stmt.module:
+                return False
+            root_mod = stmt.module.split(".")[0]
+            if root_mod not in _PURE_PY_STDLIB_MODULES:
+                return False
+            continue
+        if isinstance(stmt, ast.Assign):
+            if not all(isinstance(t, ast.Name) for t in stmt.targets):
+                return False
+            if not _is_immutable_py_expr(stmt.value):
+                return False
+            continue
+        if isinstance(stmt, ast.AnnAssign):
+            if not isinstance(stmt.target, ast.Name):
+                return False
+            if stmt.value is not None and not _is_immutable_py_expr(stmt.value):
+                return False
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.decorator_list:
+                return False
+            for d in stmt.args.defaults:
+                if not _is_immutable_py_expr(d):
+                    return False
+            for d in stmt.args.kw_defaults:
+                if d is not None and not _is_immutable_py_expr(d):
+                    return False
+            locals_set = _collect_local_names(stmt)
+            for sub in ast.walk(stmt):
+                if sub is stmt:
+                    continue
+                if isinstance(sub, (ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom, ast.ClassDef)):
+                    return False
+                if isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                    root = _root_name(sub.value)
+                    if root is None or root not in locals_set:
+                        return False
+                if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                    root = _root_name(sub.value)
+                    if root is None or root not in locals_set:
+                        return False
+                if isinstance(sub, ast.Call):
+                    if isinstance(sub.func, ast.Name) and sub.func.id in _UNSAFE_STATELESS_CALLS:
+                        return False
+                    if isinstance(sub.func, ast.Attribute):
+                        if sub.func.attr in _UNSAFE_STATELESS_CALLS:
+                            return False
+                        root = _root_name(sub.func.value)
+                        if root is not None and root not in locals_set and root not in _PURE_PY_STDLIB_MODULES:
+                            return False
+            continue
+        return False
+    return True
 
 
 def _is_immutable_py_expr(node: ast.AST | None) -> bool:
@@ -256,6 +350,87 @@ def _file_has_unsafe_shared_state(tree: ast.Module) -> bool:
     return False
 
 
+def _fixture_decorator_scope(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    """Return None if not a fixture, 'function' if proven function-scoped, else 'unsafe'."""
+    is_fix = False
+    for dec in node.decorator_list:
+        dec_is_fix = False
+        for sub in ast.walk(dec):
+            if isinstance(sub, ast.Name) and "fixture" in sub.id.lower():
+                dec_is_fix = True
+                break
+            if isinstance(sub, ast.Attribute) and "fixture" in sub.attr.lower():
+                dec_is_fix = True
+                break
+        if not dec_is_fix:
+            continue
+        is_fix = True
+        if isinstance(dec, (ast.Name, ast.Attribute)):
+            continue
+        if isinstance(dec, ast.Call):
+            if dec.args:
+                if (
+                    len(dec.args) == 1
+                    and isinstance(dec.args[0], ast.Constant)
+                    and dec.args[0].value == "function"
+                ):
+                    pass
+                else:
+                    return "unsafe"
+            for kw in dec.keywords:
+                if kw.arg is None:
+                    return "unsafe"
+                if kw.arg == "scope":
+                    if not (isinstance(kw.value, ast.Constant) and kw.value.value == "function"):
+                        return "unsafe"
+                elif kw.arg == "autouse":
+                    if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                        return "unsafe"
+        else:
+            return "unsafe"
+    return "function" if is_fix else None
+
+
+def _extract_parametrize_argnames(decorators: list[ast.expr]) -> set[str] | None:
+    """Extract parameter names supplied by @pytest.mark.parametrize; return None on usefixtures."""
+    names: set[str] = set()
+    for dec in decorators:
+        call = dec if isinstance(dec, ast.Call) else None
+        func_target = call.func if call is not None else dec
+        attr_name = (
+            func_target.attr
+            if isinstance(func_target, ast.Attribute)
+            else func_target.id if isinstance(func_target, ast.Name) else ""
+        )
+        if attr_name == "usefixtures":
+            return None
+        if attr_name == "parametrize" and call is not None:
+            argnames_node = call.args[0] if call.args else None
+            if argnames_node is None:
+                for kw in call.keywords:
+                    if kw.arg == "argnames":
+                        argnames_node = kw.value
+                        break
+            if isinstance(argnames_node, ast.Constant) and isinstance(argnames_node.value, str):
+                for part in argnames_node.value.split(","):
+                    stripped = part.strip()
+                    if stripped:
+                        names.add(stripped)
+            elif isinstance(argnames_node, (ast.List, ast.Tuple)):
+                for elt in argnames_node.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        names.add(elt.value.strip())
+    return names
+
+
+def _fn_param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef, *, drop_self: bool = False) -> list[str]:
+    all_args = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
+    names = [a.arg for a in all_args]
+    if drop_self and names and names[0] in ("self", "cls"):
+        names = names[1:]
+    return names
+
+
 def hash_python_test_file(source: str, filename: str = "<string>") -> dict | None:
     """Decompose a Python test file into a shared skeleton plus per-test normalized AST bodies.
 
@@ -264,13 +439,52 @@ def hash_python_test_file(source: str, filename: str = "<string>") -> dict | Non
        attribute write, `setattr`/`delattr`/`globals` call, non-`Test*` class, control-flow block
        (`if`/`try`/`for`) at top-level/class-level, class attribute assignment on `Test*`, or
        non-literal module binding.
-    2. Keeps any `test*` function in `skeleton` when it carries a fixture decorator OR its name is
+    2. Bails out on ANY non-function-scoped fixture (module/class/package/session/dynamic),
+       `usefixtures`/`pytestmark`, or test/fixture parameter not proven to be a local pure
+       function-scoped fixture or `@pytest.mark.parametrize` parameter.
+    3. Keeps any `test*` function in `skeleton` when it carries a fixture decorator OR its name is
        referenced anywhere outside its own body (fixture injection, helper call `test_a()`, etc.).
-    3. Returns None on duplicate test names or when zero isolated test bodies remain.
+    4. Returns None on duplicate test names or when zero isolated test bodies remain.
     """
     tree = ast.parse(source, filename=filename)
     if _file_has_unsafe_shared_state(tree):
         return None
+
+    # First pass: validate all fixtures in the file and collect proven local function-scoped fixtures.
+    local_func_fixtures: set[str] = set()
+    fixture_nodes: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, bool]] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                if isinstance(t, ast.Name) and t.id == "pytestmark":
+                    return None
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "pytestmark":
+            return None
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = _fixture_decorator_scope(stmt)
+            if scope == "unsafe":
+                return None
+            if scope == "function":
+                local_func_fixtures.add(stmt.name)
+                fixture_nodes.append((stmt, False))
+        elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            if _extract_parametrize_argnames(stmt.decorator_list) is None:
+                return None
+            for member in stmt.body:
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    scope = _fixture_decorator_scope(member)
+                    if scope == "unsafe":
+                        return None
+                    if scope == "function":
+                        local_func_fixtures.add(member.name)
+                        fixture_nodes.append((member, True))
+
+    # Every local fixture may only request other local function-scoped fixtures (no conftest/shared fixtures)
+    for fnode, is_method in fixture_nodes:
+        for pname in _fn_param_names(fnode, drop_self=is_method):
+            if pname not in local_func_fixtures:
+                return None
+
     total_refs = _collect_external_name_refs(tree)
     skeleton: list[str] = []
     bodies: dict[str, str] = {}
@@ -307,12 +521,21 @@ def hash_python_test_file(source: str, filename: str = "<string>") -> dict | Non
             if _has_fixture_decorator(stmt) or is_referenced_elsewhere(stmt):
                 skeleton.append(_dump(stmt))
                 continue
+            param_names = _extract_parametrize_argnames(stmt.decorator_list)
+            if param_names is None:
+                return None
+            for pname in _fn_param_names(stmt, drop_self=False):
+                if pname not in local_func_fixtures and pname not in param_names:
+                    return None
             if stmt.name in bodies:
                 return None
             skeleton.append(f"test_hdr:{_fn_header(stmt)}")
             bodies[stmt.name] = sha16(_dump(stmt))
             continue
         if isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            cls_params = _extract_parametrize_argnames(stmt.decorator_list)
+            if cls_params is None:
+                return None
             bases = [_dump(b) for b in stmt.bases]
             keywords = [_dump(kw) for kw in stmt.keywords]
             decs = [_dump(d) for d in stmt.decorator_list]
@@ -330,6 +553,13 @@ def hash_python_test_file(source: str, filename: str = "<string>") -> dict | Non
                     if _has_fixture_decorator(member) or is_referenced_elsewhere(member):
                         member_skel.append(_dump(member))
                         continue
+                    m_params = _extract_parametrize_argnames(member.decorator_list)
+                    if m_params is None:
+                        return None
+                    allowed_params = local_func_fixtures | cls_params | m_params
+                    for pname in _fn_param_names(member, drop_self=True):
+                        if pname not in allowed_params:
+                            return None
                     key = f"{stmt.name}.{member.name}"
                     if key in bodies:
                         return None

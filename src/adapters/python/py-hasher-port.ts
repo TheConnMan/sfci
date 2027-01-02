@@ -22,7 +22,13 @@ function parseFileHashes(raw: unknown, label: string): FileHashes {
   for (const [k, v] of Object.entries(fnsRaw)) {
     if (typeof v === "string") functions[k] = v;
   }
-  return { module: mod, full, functions };
+  const stateless = raw["stateless"];
+  return {
+    module: mod,
+    full,
+    functions,
+    ...(typeof stateless === "boolean" ? { stateless } : {}),
+  };
 }
 
 function parseTestFileBodies(raw: unknown): TestFileBodyHashes | undefined {

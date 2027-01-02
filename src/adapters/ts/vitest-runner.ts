@@ -4,9 +4,11 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { mergeIncrementalGraph } from "../../domain/incremental.ts";
+import { propagateNonStatelessSiblingEdges } from "../../domain/selector.ts";
 import type {
   DependencyGraph,
   DiscoveredTest,
+  FileHashes,
   SelectionReason,
   TestFileBodyHashes,
   TestRecord,
@@ -961,7 +963,6 @@ export async function recordVitestGraph(
         t.unskippable = true;
       }
     }
-    tests.sort((a, b) => a.id.localeCompare(b.id));
 
     const refSources = new Set<string>();
     const refAssets = new Set<string>();
@@ -1022,6 +1023,11 @@ export async function recordVitestGraph(
     for (const rel of [...refDirs].sort()) {
       dirHashes[rel] = hashDirListing(NodePath.join(gitRoot, rel));
     }
+
+    // Propagate edges from earlier tests touching any non-stateless module / asset / env / dir
+    // into later sibling tests in the same file BEFORE sorting by ID (preserves execution order).
+    propagateNonStatelessSiblingEdges(tests, fileHashes, assetHashes, dirHashes);
+    tests.sort((a, b) => a.id.localeCompare(b.id));
 
     const testFileHashes: Record<string, string> = {};
     const testFileBodies: Record<string, TestFileBodyHashes> = {};
@@ -1258,6 +1264,32 @@ function collectVitestTracedShards(
       return hasher.canHash(fileRel) && NodeFS.existsSync(full) && NodeFS.statSync(full).isFile();
     });
   }
+  const tracedFileHashes: Record<string, FileHashes> = {};
+  const tracedAssetHashes: Record<string, string> = {};
+  const tracedDirHashes: Record<string, string> = {};
+  for (const t of tests) {
+    for (const m of t.modules) {
+      if (Object.hasOwn(tracedFileHashes, m) || !hasher.canHash(m)) continue;
+      const full = NodePath.join(gitRoot, m);
+      if (!NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) continue;
+      try {
+        tracedFileHashes[m] = hasher.hashSourceSync(m, NodeFS.readFileSync(full, "utf-8"));
+      } catch {
+        // fail closed (omitted => non-stateless)
+      }
+    }
+    for (const a of t.assets) {
+      if (!Object.hasOwn(tracedAssetHashes, a)) {
+        tracedAssetHashes[a] = hashRawFile(NodePath.join(gitRoot, a));
+      }
+    }
+    for (const d of t.dirReads) {
+      if (!Object.hasOwn(tracedDirHashes, d)) {
+        tracedDirHashes[d] = hashDirListing(NodePath.join(gitRoot, d));
+      }
+    }
+  }
+  propagateNonStatelessSiblingEdges(tests, tracedFileHashes, tracedAssetHashes, tracedDirHashes);
   return tests.sort((a, b) => a.id.localeCompare(b.id));
 }
 

@@ -4,11 +4,14 @@ import * as NodePath from "node:path";
 import {
   type ClosureWorkspaceAccess,
   computeClosureDigest,
+  isRecordCacheIneligible,
   partitionByResultCache,
   type ResultCachePartition,
 } from "../../domain/closure.ts";
+import { isTestRecordStatelessIsolated, mergeDuplicateTestRecords } from "../../domain/selector.ts";
 import type {
   AstHasherPort,
+  DependencyGraph,
   FileHashes,
   GraphMetadata,
   ResultCacheEntry,
@@ -137,20 +140,34 @@ export function createWorkspaceClosureAccess(
 
 export async function filterPlanWithResultCache(
   plan: SelectionPlan,
+  currentGraph: DependencyGraph,
   cache: ResultCachePort,
   opts: WorkspaceClosureOptions,
+  bypassFiles?: ReadonlySet<string>,
 ): Promise<ResultCachePartition> {
-  if (plan.runAll || plan.selected.length === 0) {
+  if (
+    plan.runAll ||
+    plan.selected.length === 0 ||
+    opts.meta.e2eMode === true ||
+    currentGraph.meta.e2eMode === true
+  ) {
     return { cacheHits: [], toExecute: [...plan.selected] };
   }
   const scope = opts.meta.scope ?? ".";
-  // Never pass secret-bearing test IDs (for example pytest parametrized IDs derived from a secret
-  // env var) into any cache lookup; force them to execute locally instead.
+  const currentRecordsByTestId = mergeDuplicateTestRecords(currentGraph.tests);
+  // Never pass secret-bearing test IDs, cache-ineligible current records, or structurally changed
+  // test files into any cache lookup; force them to execute locally instead.
   const needles = collectSecretNeedles();
   const safeSelected: SelectionReason[] = [];
   const forcedLocal: SelectionReason[] = [];
   for (const sel of plan.selected) {
+    const currentRec = currentRecordsByTestId.get(sel.testId);
     if (
+      bypassFiles?.has(sel.file) ||
+      (currentRec !== undefined && isRecordCacheIneligible(currentRec)) ||
+      sel.testId === sel.file ||
+      sel.testId.endsWith("::<file>") ||
+      sel.testId.endsWith("::<new-file>") ||
       redactTextWithNeedles(sel.testId, needles).changed ||
       redactTextWithNeedles(sel.name, needles).changed
     ) {
@@ -173,6 +190,7 @@ export async function filterPlanWithResultCache(
     candidates,
     ws,
     sha256Hex,
+    currentRecordsByTestId,
   );
   if (forcedLocal.length > 0) {
     part.toExecute.push(...forcedLocal);
@@ -189,7 +207,7 @@ export async function storeTracedPassingResults(
   cache: ResultCachePort,
   opts: WorkspaceClosureOptions,
 ): Promise<number> {
-  if (records.length === 0) return 0;
+  if (records.length === 0 || opts.meta.e2eMode === true) return 0;
   // Duplicate test IDs in the same run (e.g. duplicate describe/it names) are ambiguous
   // for per-test content-addressed caching: never cache any duplicate ID.
   const idCounts = new Map<string, number>();
@@ -203,7 +221,7 @@ export async function storeTracedPassingResults(
   const entries: ResultCacheEntry[] = [];
 
   for (const record of records) {
-    if (record.unskippable || record.skipped) continue;
+    if (isRecordCacheIneligible(record)) continue;
     if ((idCounts.get(record.id) ?? 0) > 1) continue;
     const digest = await computeClosureDigest(record, ws, sha256Hex);
     if (!digest) continue;
@@ -226,4 +244,71 @@ export async function storeTracedPassingResults(
     await cache.store(entries);
   }
   return entries.length;
+}
+
+/**
+ * Identify known test files whose raw hash changed on disk and cannot be proven to be a pure
+ * body-only edit of already-recorded isolated tests (for example, a newly added test, edited
+ * skeleton/helper, undecomposable file, or a file touching non-stateless modules).
+ *
+ * Result-cache hits MUST be bypassed for these files so newly added tests always execute.
+ */
+export async function findStructurallyChangedTestFiles(
+  gitRoot: string,
+  graph: DependencyGraph,
+  hasher: AstHasherPort,
+): Promise<Set<string>> {
+  const bypass = new Set<string>();
+  const testsByFile = new Map<string, TestRecord[]>();
+  for (const t of graph.tests) {
+    const list = testsByFile.get(t.file) ?? [];
+    list.push(t);
+    testsByFile.set(t.file, list);
+  }
+
+  for (const [rel, oldRawHash] of Object.entries(graph.testFileHashes)) {
+    const abs = resolveRecordedPath(gitRoot, rel);
+    const curRawHash = hashRawFile(abs);
+    if (curRawHash === oldRawHash) continue;
+
+    const oldBodies =
+      graph.testFileBodies && Object.hasOwn(graph.testFileBodies, rel)
+        ? graph.testFileBodies[rel]
+        : undefined;
+    if (!oldBodies || !hasher.hashTestFile) {
+      bypass.add(rel);
+      continue;
+    }
+
+    let newBodies: TestFileBodyHashes | undefined;
+    try {
+      if (NodeFS.existsSync(abs) && NodeFS.statSync(abs).isFile()) {
+        newBodies = await hasher.hashTestFile(rel, NodeFS.readFileSync(abs, "utf-8"));
+      }
+    } catch {
+      newBodies = undefined;
+    }
+    if (!newBodies || newBodies.skeleton !== oldBodies.skeleton) {
+      bypass.add(rel);
+      continue;
+    }
+    const hasNewTestKey = Object.keys(newBodies.bodies).some(
+      (k) => !Object.hasOwn(oldBodies.bodies, k),
+    );
+    if (hasNewTestKey) {
+      bypass.add(rel);
+      continue;
+    }
+    const fileTests = testsByFile.get(rel) ?? [];
+    const allStateless =
+      fileTests.length > 0 &&
+      fileTests.every((t) =>
+        isTestRecordStatelessIsolated(t, graph.fileHashes, graph.assetHashes, graph.dirHashes),
+      );
+    if (!allStateless) {
+      bypass.add(rel);
+    }
+  }
+
+  return bypass;
 }

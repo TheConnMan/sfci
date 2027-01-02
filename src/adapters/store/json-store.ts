@@ -56,10 +56,15 @@ function parseFileHashesRecord(value: unknown): Record<string, FileHashes> {
       throw new Error(`Invalid fileHashes[${rel}]: missing module or full hash`);
     }
     const functions = parseStringRecord(entry["functions"], `fileHashes[${rel}].functions`);
+    const stateless = entry["stateless"];
+    if (stateless !== undefined && typeof stateless !== "boolean") {
+      throw new Error(`Invalid fileHashes[${rel}].stateless: expected boolean`);
+    }
     out[rel] = {
       module: entry["module"],
       full: entry["full"],
       functions,
+      ...(stateless !== undefined ? { stateless } : {}),
     };
   }
   return out;
@@ -392,6 +397,7 @@ function scrubSecretValues(graph: DependencyGraph): {
       ...(rDbWrites.value !== undefined ? { dbWrites: rDbWrites.value } : {}),
       ...(rMutates.value !== undefined ? { mutates: rMutates.value } : {}),
       unskippable: true,
+      unskippableReason: t.unskippableReason ?? "redacted-secret",
     };
   });
 

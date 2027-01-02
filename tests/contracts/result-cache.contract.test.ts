@@ -104,6 +104,114 @@ describe("ResultCachePort contract: SqliteResultCache", () => {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects records with dbReads, dbWrites, mutates, skipped, or e2eMode and scrubs 5-char secrets", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-rc-guard-"));
+    const prevSecret = process.env["API_SECRET_TOKEN"];
+    const prevTracked = process.env["SFCI_HMAC_TRACKED_ENV_KEYS"];
+    const prevCustom = process.env["CUSTOM_KEY"];
+    try {
+      process.env["API_SECRET_TOKEN"] = "s3cr5";
+      process.env["SFCI_HMAC_TRACKED_ENV_KEYS"] = "CUSTOM_KEY";
+      process.env["CUSTOM_KEY"] = "tk9x1";
+      const dbPath = NodePath.join(dir, ".sfci/results.sqlite");
+      const cache = new SqliteResultCache(dbPath);
+      const base = makeEntry();
+      const badEntries: ResultCacheEntry[] = [
+        makeEntry({
+          testId: "src/db.test.ts::reads",
+          file: "src/db.test.ts",
+          name: "reads",
+          closureDigest: "3".repeat(64),
+          record: {
+            ...base.record,
+            id: "src/db.test.ts::reads",
+            file: "src/db.test.ts",
+            name: "reads",
+            dbReads: ["pg::users"],
+          },
+        }),
+        makeEntry({
+          testId: "src/db.test.ts::writes",
+          file: "src/db.test.ts",
+          name: "writes",
+          closureDigest: "4".repeat(64),
+          record: {
+            ...base.record,
+            id: "src/db.test.ts::writes",
+            file: "src/db.test.ts",
+            name: "writes",
+            dbWrites: ["pg::orders"],
+          },
+        }),
+        makeEntry({
+          testId: "src/db.test.ts::mut",
+          file: "src/db.test.ts",
+          name: "mut",
+          closureDigest: "5".repeat(64),
+          record: {
+            ...base.record,
+            id: "src/db.test.ts::mut",
+            file: "src/db.test.ts",
+            name: "mut",
+            mutates: ["cache::global"],
+          },
+        }),
+        makeEntry({
+          testId: "src/e2e.test.ts::e2e",
+          file: "src/e2e.test.ts",
+          name: "e2e",
+          closureDigest: "6".repeat(64),
+          meta: { ...base.meta, e2eMode: true },
+          record: {
+            ...base.record,
+            id: "src/e2e.test.ts::e2e",
+            file: "src/e2e.test.ts",
+            name: "e2e",
+          },
+        }),
+        makeEntry({
+          testId: "src/auth.test.ts::short[s3cr5]",
+          file: "src/auth.test.ts",
+          name: "short[s3cr5]",
+          closureDigest: "7".repeat(64),
+          record: {
+            ...base.record,
+            id: "src/auth.test.ts::short[s3cr5]",
+            file: "src/auth.test.ts",
+            name: "short[s3cr5]",
+          },
+        }),
+        makeEntry({
+          testId: "src/auth.test.ts::tracked[tk9x1]",
+          file: "src/auth.test.ts",
+          name: "tracked[tk9x1]",
+          closureDigest: "8".repeat(64),
+          record: {
+            ...base.record,
+            id: "src/auth.test.ts::tracked[tk9x1]",
+            file: "src/auth.test.ts",
+            name: "tracked[tk9x1]",
+          },
+        }),
+      ];
+      await cache.store(badEntries);
+      const found = await cache.lookup(
+        "ts",
+        ".",
+        badEntries.map((e) => e.testId),
+      );
+      assert.equal(found.size, 0, `unexpectedly cached entries: ${[...found.keys()].join(", ")}`);
+    } finally {
+      if (prevSecret === undefined) delete process.env["API_SECRET_TOKEN"];
+      else process.env["API_SECRET_TOKEN"] = prevSecret;
+      if (prevTracked === undefined) delete process.env["SFCI_HMAC_TRACKED_ENV_KEYS"];
+      else process.env["SFCI_HMAC_TRACKED_ENV_KEYS"] = prevTracked;
+      if (prevCustom === undefined) delete process.env["CUSTOM_KEY"];
+      else process.env["CUSTOM_KEY"] = prevCustom;
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("ResultCachePort contract: HttpResultCache + CompositeResultCache", () => {

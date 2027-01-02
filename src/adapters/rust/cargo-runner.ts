@@ -2,7 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { mergeIncrementalGraph } from "../../domain/incremental.ts";
+import { mergeIncrementalGraph, propagateMergedSiblingEdges } from "../../domain/incremental.ts";
 import { isSecretEnvKey, propagateNonStatelessSiblingEdges } from "../../domain/selector.ts";
 import type {
   DependencyGraph,
@@ -2031,6 +2031,7 @@ export async function recordRustIncremental(
       discoveredIds: [...allDiscoveredIds].sort(),
       selectedIds: [...expandedSelectedIds].sort(),
       headCommit: vcs.getHeadCommit(absGit) ?? "",
+      siblingPropagation: false,
       hashSourceFile: async (rel) => {
         const full = NodePath.join(absGit, rel);
         if (!hasher.canHash(rel) || !NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) {
@@ -2053,6 +2054,10 @@ export async function recordRustIncremental(
           return undefined;
         }
       },
+    });
+    propagateMergedSiblingEdges(merged, {
+      groupKey: (test) => parseRustTestId(test.id)?.targetId ?? test.file,
+      bidirectional: true,
     });
     new JsonGraphStore().save(NodePath.resolve(graphPath), merged);
     return {

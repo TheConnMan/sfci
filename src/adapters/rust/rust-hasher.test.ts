@@ -217,6 +217,22 @@ describe("RustAstHasher soundness", () => {
           "struct colored;\npub fn put(v: bool) { ::colored::control::set_override(v); }\n",
         ],
         [
+          "colored_attr_before_leading_colon",
+          "pub fn put(v: bool) { #[allow(unused_must_use)] ::colored::control::set_override(v); }\n",
+        ],
+        [
+          "colored_comparison_before_leading_colon",
+          "pub fn put(v: bool) { let _ = 2 > ::colored::control::swap(v && false); }\n",
+        ],
+        [
+          "colored_paren_before_leading_colon",
+          "pub fn put(v: bool) { (v)::colored::control::set_override(v); }\n",
+        ],
+        [
+          "colored_whitespace_after_generic_close",
+          "pub fn f() { let _ = Vec::<u8> ::colored::control::swap(false); }\n",
+        ],
+        [
           "use_grouped_std_env",
           'use std::{collections::HashMap, env::var};\npub fn f() { let _ = (HashMap::<i32, i32>::new(), var("X")); }\n',
         ],
@@ -252,6 +268,20 @@ describe("RustAstHasher soundness", () => {
         await wsHasher.hashTestFile(
           "tests/t_lead.rs",
           "#[test] fn a() { ::colored::control::set_override(true); }\n#[test] fn b() { assert_eq!(1, 1); }\n",
+        ),
+        undefined,
+      );
+      assert.equal(
+        await wsHasher.hashTestFile(
+          "tests/t_attr_lead.rs",
+          "#[test] fn a() { #[allow(unused_must_use)] ::colored::control::set_override(false); }\n#[test] fn b() { assert_eq!(1, 1); }\n",
+        ),
+        undefined,
+      );
+      assert.equal(
+        await wsHasher.hashTestFile(
+          "tests/t_cmp_lead.rs",
+          "#[test] fn a() { assert!(2 > ::colored::control::swap(false)); }\n#[test] fn b() { assert_eq!(1, 1); }\n",
         ),
         undefined,
       );
@@ -292,6 +322,28 @@ describe("RustAstHasher soundness", () => {
               "  let n = s.parse::<usize>()?;",
               "  Result::Ok(n + _sz)",
               "}",
+            ].join("\n"),
+          )
+        ).stateless,
+        true,
+      );
+
+      // Generic/qualified `>::` continuations stay stateless: true
+      assert.equal(
+        (
+          await wsHasher.hashSource(
+            "src/pure_generics.rs",
+            [
+              "pub trait Tag { fn tag() -> u8; }",
+              "pub struct Marker;",
+              "impl Tag for Marker { fn tag() -> u8 { 7 } }",
+              "pub fn f() -> u8 {",
+              "  let _v = Vec::<u8>::new();",
+              "  let _nested = Vec::<Vec<u8>>::new();",
+              "  let _cmp = 2 > 1;",
+              "  <Marker as Tag>::tag()",
+              "}",
+              "",
             ].join("\n"),
           )
         ).stateless,

@@ -1,5 +1,15 @@
 import { resolveTestBodyKey, splitFunctionEdge } from "./closure.ts";
+import { propagateNonStatelessSiblingEdges } from "./selector.ts";
 import type { DependencyGraph, FileHashes, TestFileBodyHashes, TestRecord } from "./types.ts";
+
+export interface MergedSiblingPropagationOptions {
+  /** Group tests into isolated propagation units. Defaults to the test file. */
+  groupKey?: (test: TestRecord) => string;
+  /** When true, union sibling edges across every test in a group (Rust tests run in any order). */
+  bidirectional?: boolean;
+  /** Optional execution-order rank within a group for non-bidirectional propagation. */
+  orderOf?: (test: TestRecord) => number | undefined;
+}
 
 export interface IncrementalMergeInput {
   prior: DependencyGraph;
@@ -15,6 +25,105 @@ export interface IncrementalMergeInput {
   hashSourceFile: (relPath: string) => Promise<FileHashes | undefined>;
   /** Optional re-hash of test file bodies for kept/fresh test files. */
   hashTestFileBodies?: (relPath: string) => Promise<TestFileBodyHashes | undefined>;
+  /**
+   * Sibling-edge propagation applied to the full merged graph. Defaults to per-file ordered
+   * propagation (falling back to bidirectional when order is unknown); pass `false` to let the
+   * caller run it explicitly right after the merge (e.g. Rust per-target grouping).
+   */
+  siblingPropagation?: MergedSiblingPropagationOptions | false;
+}
+
+/**
+ * Re-apply non-stateless sibling propagation across the FULL merged graph (not just the freshly
+ * recorded subset). Prevents an incremental record where one previously stateless module/test
+ * becomes non-stateless from losing the sibling edges that connect the kept and fresh records.
+ */
+export function propagateMergedSiblingEdges(
+  graph: DependencyGraph,
+  options: MergedSiblingPropagationOptions = {},
+): void {
+  const groups = new Map<string, TestRecord[]>();
+  for (const test of graph.tests) {
+    const key = options.groupKey ? options.groupKey(test) : test.file;
+    const list = groups.get(key);
+    if (list) list.push(test);
+    else groups.set(key, [test]);
+  }
+
+  for (const [key, group] of groups.entries()) {
+    if (options.bidirectional) {
+      propagateNonStatelessSiblingEdges(
+        group,
+        graph.fileHashes,
+        graph.assetHashes,
+        graph.dirHashes,
+        { bidirectional: true },
+      );
+      continue;
+    }
+
+    let ordered: TestRecord[] | undefined;
+    if (options.orderOf) {
+      const ranked: Array<{ test: TestRecord; idx: number; rank: number }> = [];
+      let allRanked = true;
+      for (let idx = 0; idx < group.length; idx++) {
+        const test = group[idx];
+        if (!test) continue;
+        const rank = options.orderOf(test);
+        if (rank === undefined) {
+          allRanked = false;
+          break;
+        }
+        ranked.push({ test, idx, rank });
+      }
+      if (allRanked) {
+        ranked.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+        ordered = ranked.map((entry) => entry.test);
+      }
+    } else if (options.groupKey === undefined) {
+      const bodies = graph.testFileBodies?.[key]?.bodies;
+      if (bodies) {
+        const rankByKey = new Map<string, number>();
+        let idx = 0;
+        for (const bodyKey of Object.keys(bodies)) rankByKey.set(bodyKey, idx++);
+        const ranked: Array<{ test: TestRecord; idx: number; rank: number }> = [];
+        let allRanked = true;
+        for (let i = 0; i < group.length; i++) {
+          const test = group[i];
+          if (!test) continue;
+          const rank = rankByKey.get(test.name);
+          if (rank === undefined) {
+            allRanked = false;
+            break;
+          }
+          ranked.push({ test, idx: i, rank });
+        }
+        if (allRanked) {
+          ranked.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+          ordered = ranked.map((entry) => entry.test);
+        }
+      }
+    }
+
+    if (ordered) {
+      propagateNonStatelessSiblingEdges(
+        ordered,
+        graph.fileHashes,
+        graph.assetHashes,
+        graph.dirHashes,
+      );
+    } else {
+      // Execution order cannot be reconstructed from the merged graph: use the bidirectional
+      // superset so an incremental merge never drops a sibling edge.
+      propagateNonStatelessSiblingEdges(
+        group,
+        graph.fileHashes,
+        graph.assetHashes,
+        graph.dirHashes,
+        { bidirectional: true },
+      );
+    }
+  }
 }
 
 /**
@@ -233,7 +342,7 @@ export async function mergeIncrementalGraph(
     ...(prior.meta.e2eMode === true || subset?.meta.e2eMode === true ? { e2eMode: true } : {}),
   };
 
-  return {
+  const merged: DependencyGraph = {
     version: 3,
     language: prior.language,
     baseCommit: headCommit,
@@ -249,4 +358,10 @@ export async function mergeIncrementalGraph(
     ...(testFileBodies ? { testFileBodies } : {}),
     tests,
   };
+
+  if (input.siblingPropagation !== false) {
+    propagateMergedSiblingEdges(merged, input.siblingPropagation ?? {});
+  }
+
+  return merged;
 }

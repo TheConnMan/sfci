@@ -9,6 +9,8 @@ interface Token {
   kind: TokenKind;
   value: string;
   line: number;
+  start: number;
+  end: number;
 }
 
 export interface RustStaticSignals {
@@ -133,7 +135,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
       while (i < n && code[i] !== "\n") i++;
       if (isOuterDoc || isInnerDoc) {
         const text = code.slice(start, i).replace(/\r$/, "");
-        tokens.push({ kind: "doc", value: text, line });
+        tokens.push({ kind: "doc", value: text, line, start, end: i });
       }
       continue;
     }
@@ -164,7 +166,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
         throw new Error(`Rust parse error in ${relPath}:${startLine}: unclosed block comment`);
       }
       if (isOuterDoc || isInnerDoc) {
-        tokens.push({ kind: "doc", value: code.slice(start, i), line: startLine });
+        tokens.push({ kind: "doc", value: code.slice(start, i), line: startLine, start, end: i });
       }
       continue;
     }
@@ -199,7 +201,13 @@ function tokenizeRust(relPath: string, code: string): Token[] {
         if (!closed) {
           throw new Error(`Rust parse error in ${relPath}:${startLine}: unclosed raw string`);
         }
-        tokens.push({ kind: "string", value: code.slice(start, i), line: startLine });
+        tokens.push({
+          kind: "string",
+          value: code.slice(start, i),
+          line: startLine,
+          start,
+          end: i,
+        });
         continue;
       }
     }
@@ -228,7 +236,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
       if (!closed) {
         throw new Error(`Rust parse error in ${relPath}:${startLine}: unclosed string literal`);
       }
-      tokens.push({ kind: "string", value: code.slice(start, i), line: startLine });
+      tokens.push({ kind: "string", value: code.slice(start, i), line: startLine, start, end: i });
       continue;
     }
 
@@ -249,7 +257,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
         throw new Error(`Rust parse error in ${relPath}:${startLine}: unclosed byte char literal`);
       }
       i++;
-      tokens.push({ kind: "char", value: code.slice(start, i), line: startLine });
+      tokens.push({ kind: "char", value: code.slice(start, i), line: startLine, start, end: i });
       continue;
     }
 
@@ -277,7 +285,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
       if (!closed) {
         throw new Error(`Rust parse error in ${relPath}:${startLine}: unclosed string literal`);
       }
-      tokens.push({ kind: "string", value: code.slice(start, i), line: startLine });
+      tokens.push({ kind: "string", value: code.slice(start, i), line: startLine, start, end: i });
       continue;
     }
 
@@ -295,7 +303,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
           throw new Error(`Rust parse error in ${relPath}:${startLine}: unclosed char literal`);
         }
         i++;
-        tokens.push({ kind: "char", value: code.slice(start, i), line: startLine });
+        tokens.push({ kind: "char", value: code.slice(start, i), line: startLine, start, end: i });
         continue;
       }
       // Single-codepoint char literal: 'x'
@@ -304,7 +312,13 @@ function tokenizeRust(relPath: string, code: string): Token[] {
         const cpLen = cp > 0xffff ? 2 : 1;
         if (code[i + 1 + cpLen] === "'" && code[i + 1] !== "\n" && code[i + 1] !== "'") {
           i = i + 2 + cpLen;
-          tokens.push({ kind: "char", value: code.slice(start, i), line: startLine });
+          tokens.push({
+            kind: "char",
+            value: code.slice(start, i),
+            line: startLine,
+            start,
+            end: i,
+          });
           continue;
         }
       }
@@ -312,7 +326,13 @@ function tokenizeRust(relPath: string, code: string): Token[] {
       if (next !== undefined && isIdentStart(next)) {
         i++;
         while (i < n && isIdentContinue(code[i] ?? "")) i++;
-        tokens.push({ kind: "lifetime", value: code.slice(start, i), line: startLine });
+        tokens.push({
+          kind: "lifetime",
+          value: code.slice(start, i),
+          line: startLine,
+          start,
+          end: i,
+        });
         continue;
       }
       throw new Error(`Rust parse error in ${relPath}:${startLine}: invalid char or lifetime`);
@@ -323,7 +343,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
       const start = i;
       i += 2;
       while (i < n && isIdentContinue(code[i] ?? "")) i++;
-      tokens.push({ kind: "ident", value: code.slice(start, i), line });
+      tokens.push({ kind: "ident", value: code.slice(start, i), line, start, end: i });
       continue;
     }
 
@@ -332,7 +352,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
       const start = i;
       i++;
       while (i < n && isIdentContinue(code[i] ?? "")) i++;
-      tokens.push({ kind: "ident", value: code.slice(start, i), line });
+      tokens.push({ kind: "ident", value: code.slice(start, i), line, start, end: i });
       continue;
     }
 
@@ -352,14 +372,14 @@ function tokenizeRust(relPath: string, code: string): Token[] {
           break;
         }
       }
-      tokens.push({ kind: "number", value: code.slice(start, i), line });
+      tokens.push({ kind: "number", value: code.slice(start, i), line, start, end: i });
       continue;
     }
 
     // Delimiters with strict balance checking
     if (ch === "(" || ch === "[" || ch === "{") {
       delimStack.push({ ch, line });
-      tokens.push({ kind: "delim", value: ch, line });
+      tokens.push({ kind: "delim", value: ch, line, start: i, end: i + 1 });
       i++;
       continue;
     }
@@ -370,7 +390,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
           `Rust parse error in ${relPath}:${line}: mismatched closing delimiter "${ch}"`,
         );
       }
-      tokens.push({ kind: "delim", value: ch, line });
+      tokens.push({ kind: "delim", value: ch, line, start: i, end: i + 1 });
       i++;
       continue;
     }
@@ -379,7 +399,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
     let matchedMulti = false;
     for (const p of MULTI_CHAR_PUNCTS) {
       if (code.startsWith(p, i)) {
-        tokens.push({ kind: "punct", value: p, line });
+        tokens.push({ kind: "punct", value: p, line, start: i, end: i + p.length });
         i += p.length;
         matchedMulti = true;
         break;
@@ -389,7 +409,7 @@ function tokenizeRust(relPath: string, code: string): Token[] {
 
     // Single-character punctuation
     if (SINGLE_CHAR_PUNCTS.has(ch)) {
-      tokens.push({ kind: "punct", value: ch, line });
+      tokens.push({ kind: "punct", value: ch, line, start: i, end: i + 1 });
       i++;
       continue;
     }
@@ -423,6 +443,120 @@ function findMatchingDelim(tokens: readonly Token[], openIdx: number): number {
     }
   }
   return -1;
+}
+
+function findMatchingOpenDelim(tokens: readonly Token[], closeIdx: number): number {
+  const close = tokens[closeIdx]?.value;
+  const open = close === ")" ? "(" : close === "]" ? "[" : close === "}" ? "{" : undefined;
+  if (!open || !close) return -1;
+  let depth = 0;
+  for (let i = closeIdx; i >= 0; i--) {
+    const t = tokens[i];
+    if (t?.kind !== "delim") continue;
+    if (t.value === close) depth++;
+    else if (t.value === open) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * True ONLY when a `>` (or `>>`) token provably closes a balanced generic `<...>` parameter list
+ * or qualified `<T as Trait>` bracket, with no whitespace/comparison ambiguity.
+ *
+ * Used to decide whether `>::ident` is a path continuation (e.g. `Vec::<u8>::new()` or
+ * `<Foo as Bar>::baz()`) or a comparison followed by a leading absolute crate root
+ * (e.g. `2 > ::colored::control::set_override(false)`). When in doubt, returns false so the
+ * caller validates the identifier after `::` against the strict crate-root allowlist.
+ */
+function isGenericOrQualifiedClose(tokens: readonly Token[], closeIdx: number): boolean {
+  const closeTok = tokens[closeIdx];
+  if (closeTok?.kind !== "punct" || (closeTok.value !== ">" && closeTok.value !== ">>")) {
+    return false;
+  }
+  let depth = closeTok.value === ">>" ? 2 : 1;
+  let openIdx = -1;
+  for (let j = closeIdx - 1; j >= 0; j--) {
+    const t = tokens[j];
+    if (!t) return false;
+    if (t.kind === "punct") {
+      if (t.value === ">") {
+        depth++;
+        continue;
+      }
+      if (t.value === ">>") {
+        depth += 2;
+        continue;
+      }
+      if (t.value === "<") {
+        depth--;
+        if (depth === 0) {
+          openIdx = j;
+          break;
+        }
+        continue;
+      }
+      if (
+        t.value === ";" ||
+        t.value === "=>" ||
+        t.value === "==" ||
+        t.value === "!=" ||
+        t.value === "<=" ||
+        t.value === ">=" ||
+        t.value === "&&" ||
+        t.value === "||" ||
+        t.value === "="
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (t.kind === "delim") {
+      if (t.value === ")" || t.value === "]" || t.value === "}") {
+        const openDelim = findMatchingOpenDelim(tokens, j);
+        if (openDelim === -1) return false;
+        j = openDelim;
+        continue;
+      }
+      // Reached an opening delimiter without seeing its close: we crossed out of the angle list.
+      return false;
+    }
+  }
+  if (openIdx === -1) return false;
+  const openTok = tokens[openIdx];
+  const firstInside = tokens[openIdx + 1];
+  const beforeClose = tokens[closeIdx - 1];
+  if (!openTok || !firstInside || !beforeClose) return false;
+  if (openIdx + 1 >= closeIdx) return false;
+  // No whitespace directly inside the generic brackets (`<T>`), and none before the closing `>`.
+  if (openTok.end !== firstInside.start) return false;
+  if (beforeClose.end !== closeTok.start) return false;
+
+  // A space between an identifier/type/angle-close and `<` is ambiguous with comparison (`a < b`).
+  const beforeOpen = tokens[openIdx - 1];
+  if (
+    beforeOpen &&
+    (beforeOpen.kind === "ident" ||
+      beforeOpen.kind === "number" ||
+      beforeOpen.kind === "string" ||
+      beforeOpen.kind === "char" ||
+      beforeOpen.kind === "lifetime" ||
+      beforeOpen.kind === "delim" ||
+      (beforeOpen.kind === "punct" && (beforeOpen.value === ">" || beforeOpen.value === ">>")))
+  ) {
+    if (
+      beforeOpen.kind === "number" ||
+      beforeOpen.kind === "string" ||
+      beforeOpen.kind === "char"
+    ) {
+      return false;
+    }
+    if (beforeOpen.end !== openTok.start) return false;
+  }
+
+  return true;
 }
 
 function serializeTokens(tokens: readonly Token[], start = 0, end = tokens.length): string {
@@ -1662,11 +1796,20 @@ function isRustModuleStateless(
       let isLeadingColonColon = false;
       if (prev?.kind === "punct" && prev.value === "::") {
         const beforeColon = tokens[i - 2];
-        const isContinuation =
-          beforeColon?.kind === "ident" ||
-          (beforeColon?.kind === "punct" && beforeColon.value === ">") ||
-          (beforeColon?.kind === "delim" &&
-            (beforeColon.value === ")" || beforeColon.value === "]"));
+        let isContinuation = false;
+        if (beforeColon?.kind === "ident") {
+          isContinuation = true;
+        } else if (
+          beforeColon?.kind === "punct" &&
+          (beforeColon.value === ">" || beforeColon.value === ">>")
+        ) {
+          // `>::ident` is a continuation ONLY for a matched generic/qualified bracket with no
+          // whitespace between `>` and `::`; otherwise it is a comparison before `::crate::...`.
+          isContinuation =
+            beforeColon.end === prev.start && isGenericOrQualifiedClose(tokens, i - 2);
+        }
+        // `)` and `]` NEVER precede a `::` path continuation in Rust: `)::` / `]::` always starts
+        // an absolute crate root and must be validated against the allowlist below.
         if (isContinuation) continue;
         isLeadingColonColon = true;
       } else if (prev?.kind === "punct" && prev.value === ".") {

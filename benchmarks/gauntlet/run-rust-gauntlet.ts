@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * sfci End-to-End Adversarial Battle-Test Gauntlet (Rust + Cargo Workspace) - 17 cases.
+ * sfci End-to-End Adversarial Battle-Test Gauntlet (Rust + Cargo Workspace) - 33 cases.
  *
  * Drives EVERY case through the REAL `src/action-entry.ts` pipeline on a multi-crate
  * Cargo workspace (`core_lib`, `app` depending on `core_lib`, independent `cli`, and
@@ -1357,6 +1357,16 @@ function main(): void {
           "    static OVERRIDE: AtomicBool = AtomicBool::new(false);",
           "    pub fn set_override(v: bool) { OVERRIDE.store(v, Ordering::SeqCst); }",
           "    pub fn should_colorize() -> bool { OVERRIDE.load(Ordering::SeqCst) }",
+          "    pub fn swap(v: bool) -> i32 {",
+          "        OVERRIDE.store(v, Ordering::SeqCst);",
+          "        if OVERRIDE.load(Ordering::SeqCst) { 0 } else { 1 }",
+          "    }",
+          "    pub fn peek() -> i32 {",
+          "        if OVERRIDE.load(Ordering::SeqCst) { 1 } else { 0 }",
+          "    }",
+          "    pub fn assert_not_colorized() {",
+          '        assert!(!OVERRIDE.load(Ordering::SeqCst), "colored override leaked");',
+          "    }",
           "}",
           "",
         ].join("\n"),
@@ -1468,6 +1478,282 @@ function main(): void {
         misses++;
         process.stderr.write(
           `FAIL 29_rust_external_crate_full_path_lib_and_test_caught: lib=(rec=${rec29a.exitCode},gt=${gt29a.exitCode},off=${sel29aOff.exitCode},on=${sel29aOn.exitCode},failed=${JSON.stringify(sel29aFailed)}) test=(rec=${rec29b.exitCode},gt=${gt29b.exitCode},off=${sel29bOff.exitCode},on=${sel29bOn.exitCode},failed=${JSON.stringify(sel29bFailed)})\n`,
+        );
+      }
+
+      // Case 30: 3-step incremental record probe.
+      // v0 pure module; commit v1 makes get() call ext crate function (records b only -> merged
+      // graph must re-propagate sibling edges across full merged graph); commit v2 makes put()
+      // set the override. Editing put() must select b and exit 101 (cache off AND on).
+      extraTotal++;
+      const c30 = NodePath.join(advRoot, "c30_incremental_sibling");
+      write(
+        c30,
+        "Cargo.toml",
+        [
+          "[package]",
+          'name = "rs_ext_inc"',
+          'version = "0.1.0"',
+          'edition = "2021"',
+          "[dependencies]",
+          `colored = { path = ${JSON.stringify(extColored)} }`,
+          "",
+        ].join("\n"),
+      );
+      const lib30V0 = [
+        "pub fn put(v: bool) { let _ = v; }",
+        "pub fn get() -> bool { false }",
+        "",
+      ].join("\n");
+      const lib30V1 = [
+        "pub fn put(v: bool) { let _ = v; }",
+        "pub fn get() -> bool { colored::control::should_colorize() }",
+        "",
+      ].join("\n");
+      const lib30V2 = [
+        "pub fn put(v: bool) { colored::control::set_override(v); }",
+        "pub fn get() -> bool { colored::control::should_colorize() }",
+        "",
+      ].join("\n");
+      write(c30, "src/lib.rs", lib30V0);
+      write(
+        c30,
+        "tests/t.rs",
+        "#[test] fn a() { rs_ext_inc::put(true); }\n#[test] fn b() { assert!(!rs_ext_inc::get()); }\n",
+      );
+      write(c30, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c30, stdio: "ignore" });
+      git(c30, ["init", "-q"]);
+      git(c30, ["config", "user.email", "gauntlet@sfci.local"]);
+      git(c30, ["config", "user.name", "sfci"]);
+      git(c30, ["add", "."]);
+      git(c30, ["commit", "-q", "-m", "v0"]);
+      const rec30V0 = runAction(c30, "record", env28);
+      write(c30, "src/lib.rs", lib30V1);
+      git(c30, ["add", "-A"]);
+      git(c30, ["commit", "-q", "-m", "v1"]);
+      const rec30V1 = runAction(c30, "record", env28);
+      write(c30, "src/lib.rs", lib30V2);
+      git(c30, ["add", "-A"]);
+      git(c30, ["commit", "-q", "-m", "v2"]);
+      const gt30 = runGroundTruthCargo(c30, env28);
+      NodeFS.rmSync(NodePath.join(c30, ".sfci/results.sqlite"), { force: true });
+      const sel30Off = runAction(c30, "select", {
+        ...env28,
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      NodeFS.rmSync(NodePath.join(c30, ".sfci/results.sqlite"), { force: true });
+      const sel30On = runAction(c30, "select", env28);
+      const sel30OffFailed = parseCargoFailed(`${sel30Off.stdout}\n${sel30Off.stderr}`);
+      const sel30OnFailed = parseCargoFailed(`${sel30On.stdout}\n${sel30On.stderr}`);
+      const ok30 =
+        rec30V0.exitCode === 0 &&
+        rec30V1.exitCode === 0 &&
+        rec30V1.outputs["run-all"] === "false" &&
+        gt30.exitCode !== 0 &&
+        sel30Off.exitCode !== 0 &&
+        sel30OffFailed.includes("b") &&
+        sel30On.exitCode !== 0 &&
+        sel30OnFailed.includes("b");
+      if (ok30) {
+        passed++;
+        process.stdout.write(
+          `PASS 30_rust_incremental_record_repropagates_siblings (fail=true, off=${sel30Off.exitCode}, on=${sel30On.exitCode})\n`,
+        );
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 30_rust_incremental_record_repropagates_siblings: v0=${rec30V0.exitCode},v1=${rec30V1.exitCode}/runAll=${rec30V1.outputs["run-all"]},gt=${gt30.exitCode},off=${sel30Off.exitCode}/${JSON.stringify(sel30OffFailed)},on=${sel30On.exitCode}/${JSON.stringify(sel30OnFailed)}\n`,
+        );
+      }
+
+      // Case 31: Comparison before leading `::` in src/lib.rs (`2 > ::colored::...`) must fail
+      // closed, propagate sibling edges, and catch b when put() changes.
+      extraTotal++;
+      const c31 = NodePath.join(advRoot, "c31_cmp_lib");
+      write(
+        c31,
+        "Cargo.toml",
+        [
+          "[package]",
+          'name = "rs_ext_cmp"',
+          'version = "0.1.0"',
+          'edition = "2021"',
+          "[dependencies]",
+          `colored = { path = ${JSON.stringify(extColored)} }`,
+          "",
+        ].join("\n"),
+      );
+      const lib31V0 = [
+        "pub fn put(v: bool) { let _ = 2 > ::colored::control::swap(v && false); }",
+        "pub fn get() -> bool { 1 > ::colored::control::peek() }",
+        "",
+      ].join("\n");
+      write(c31, "src/lib.rs", lib31V0);
+      write(
+        c31,
+        "tests/t.rs",
+        "#[test] fn a() { rs_ext_cmp::put(true); }\n#[test] fn b() { assert!(rs_ext_cmp::get()); }\n",
+      );
+      write(c31, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c31, stdio: "ignore" });
+      git(c31, ["init", "-q"]);
+      git(c31, ["config", "user.email", "gauntlet@sfci.local"]);
+      git(c31, ["config", "user.name", "sfci"]);
+      git(c31, ["add", "."]);
+      git(c31, ["commit", "-q", "-m", "v0"]);
+      const rec31 = runAction(c31, "record", env28);
+      write(c31, "src/lib.rs", lib31V0.replace("v && false", "v"));
+      const gt31 = runGroundTruthCargo(c31, env28);
+      NodeFS.rmSync(NodePath.join(c31, ".sfci/results.sqlite"), { force: true });
+      const sel31Off = runAction(c31, "select", {
+        ...env28,
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      NodeFS.rmSync(NodePath.join(c31, ".sfci/results.sqlite"), { force: true });
+      const sel31On = runAction(c31, "select", env28);
+      const sel31OffFailed = parseCargoFailed(`${sel31Off.stdout}\n${sel31Off.stderr}`);
+      const sel31OnFailed = parseCargoFailed(`${sel31On.stdout}\n${sel31On.stderr}`);
+      const ok31 =
+        rec31.exitCode === 0 &&
+        gt31.exitCode !== 0 &&
+        sel31Off.exitCode !== 0 &&
+        sel31OffFailed.includes("b") &&
+        sel31On.exitCode !== 0 &&
+        sel31OnFailed.includes("b");
+      if (ok31) {
+        passed++;
+        process.stdout.write(
+          `PASS 31_rust_comparison_before_leading_colon_lib_caught (fail=true)\n`,
+        );
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 31_rust_comparison_before_leading_colon_lib_caught: rec=${rec31.exitCode},gt=${gt31.exitCode},off=${sel31Off.exitCode}/${JSON.stringify(sel31OffFailed)},on=${sel31On.exitCode}/${JSON.stringify(sel31OnFailed)}\n`,
+        );
+      }
+
+      // Case 32: Comparison before leading `::` directly in tests/t.rs must bail out of test-body
+      // isolation and catch b when sibling test a changes the external state.
+      extraTotal++;
+      const c32 = NodePath.join(advRoot, "c32_cmp_test");
+      write(
+        c32,
+        "Cargo.toml",
+        [
+          "[package]",
+          'name = "rs_ext_cmp_test"',
+          'version = "0.1.0"',
+          'edition = "2021"',
+          "[dependencies]",
+          `colored = { path = ${JSON.stringify(extColored)} }`,
+          "",
+        ].join("\n"),
+      );
+      write(c32, "src/lib.rs", "pub fn noop() -> bool { false }\n");
+      const test32V0 = [
+        "#[test] fn a() { let _ = 1 > ::colored::control::swap(false); }",
+        "#[test] fn b() { assert!(1 > ::colored::control::peek()); }",
+        "",
+      ].join("\n");
+      write(c32, "tests/t.rs", test32V0);
+      write(c32, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c32, stdio: "ignore" });
+      git(c32, ["init", "-q"]);
+      git(c32, ["config", "user.email", "gauntlet@sfci.local"]);
+      git(c32, ["config", "user.name", "sfci"]);
+      git(c32, ["add", "."]);
+      git(c32, ["commit", "-q", "-m", "v0"]);
+      const rec32 = runAction(c32, "record", env28);
+      write(c32, "tests/t.rs", test32V0.replace("swap(false)", "swap(true)"));
+      const gt32 = runGroundTruthCargo(c32, env28);
+      NodeFS.rmSync(NodePath.join(c32, ".sfci/results.sqlite"), { force: true });
+      const sel32Off = runAction(c32, "select", {
+        ...env28,
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      NodeFS.rmSync(NodePath.join(c32, ".sfci/results.sqlite"), { force: true });
+      const sel32On = runAction(c32, "select", env28);
+      const sel32OffFailed = parseCargoFailed(`${sel32Off.stdout}\n${sel32Off.stderr}`);
+      const sel32OnFailed = parseCargoFailed(`${sel32On.stdout}\n${sel32On.stderr}`);
+      const ok32 =
+        rec32.exitCode === 0 &&
+        gt32.exitCode !== 0 &&
+        sel32Off.exitCode !== 0 &&
+        sel32OffFailed.includes("b") &&
+        sel32On.exitCode !== 0 &&
+        sel32OnFailed.includes("b");
+      if (ok32) {
+        passed++;
+        process.stdout.write(
+          `PASS 32_rust_comparison_before_leading_colon_test_caught (fail=true)\n`,
+        );
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 32_rust_comparison_before_leading_colon_test_caught: rec=${rec32.exitCode},gt=${gt32.exitCode},off=${sel32Off.exitCode}/${JSON.stringify(sel32OffFailed)},on=${sel32On.exitCode}/${JSON.stringify(sel32OnFailed)}\n`,
+        );
+      }
+
+      // Case 33: Attribute before leading `::` (`#[allow(...)] ::colored::...`) in tests/t.rs must
+      // bail out of test-body isolation and catch b when sibling test a changes external state.
+      extraTotal++;
+      const c33 = NodePath.join(advRoot, "c33_attr_test");
+      write(
+        c33,
+        "Cargo.toml",
+        [
+          "[package]",
+          'name = "rs_ext_attr_test"',
+          'version = "0.1.0"',
+          'edition = "2021"',
+          "[dependencies]",
+          `colored = { path = ${JSON.stringify(extColored)} }`,
+          "",
+        ].join("\n"),
+      );
+      write(c33, "src/lib.rs", "pub fn noop() -> bool { false }\n");
+      const test33V0 = [
+        "#[test] fn a() { #[allow(unused_must_use)] ::colored::control::set_override(false); }",
+        "#[test] fn b() { #[allow(unused_must_use)] ::colored::control::assert_not_colorized(); }",
+        "",
+      ].join("\n");
+      write(c33, "tests/t.rs", test33V0);
+      write(c33, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c33, stdio: "ignore" });
+      git(c33, ["init", "-q"]);
+      git(c33, ["config", "user.email", "gauntlet@sfci.local"]);
+      git(c33, ["config", "user.name", "sfci"]);
+      git(c33, ["add", "."]);
+      git(c33, ["commit", "-q", "-m", "v0"]);
+      const rec33 = runAction(c33, "record", env28);
+      write(c33, "tests/t.rs", test33V0.replace("set_override(false)", "set_override(true)"));
+      const gt33 = runGroundTruthCargo(c33, env28);
+      NodeFS.rmSync(NodePath.join(c33, ".sfci/results.sqlite"), { force: true });
+      const sel33Off = runAction(c33, "select", {
+        ...env28,
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      NodeFS.rmSync(NodePath.join(c33, ".sfci/results.sqlite"), { force: true });
+      const sel33On = runAction(c33, "select", env28);
+      const sel33OffFailed = parseCargoFailed(`${sel33Off.stdout}\n${sel33Off.stderr}`);
+      const sel33OnFailed = parseCargoFailed(`${sel33On.stdout}\n${sel33On.stderr}`);
+      const ok33 =
+        rec33.exitCode === 0 &&
+        gt33.exitCode !== 0 &&
+        sel33Off.exitCode !== 0 &&
+        sel33OffFailed.includes("b") &&
+        sel33On.exitCode !== 0 &&
+        sel33OnFailed.includes("b");
+      if (ok33) {
+        passed++;
+        process.stdout.write(
+          `PASS 33_rust_attribute_before_leading_colon_test_caught (fail=true)\n`,
+        );
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 33_rust_attribute_before_leading_colon_test_caught: rec=${rec33.exitCode},gt=${gt33.exitCode},off=${sel33Off.exitCode}/${JSON.stringify(sel33OffFailed)},on=${sel33On.exitCode}/${JSON.stringify(sel33OnFailed)}\n`,
         );
       }
     } finally {

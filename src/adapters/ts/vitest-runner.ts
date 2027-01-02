@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import { mergeIncrementalGraph } from "../../domain/incremental.ts";
+import { mergeIncrementalGraph, propagateMergedSiblingEdges } from "../../domain/incremental.ts";
 import { propagateNonStatelessSiblingEdges } from "../../domain/selector.ts";
 import type {
   DependencyGraph,
@@ -1680,6 +1680,7 @@ export async function recordVitestIncremental(
       discoveredIds: discovered.map((d) => d.id),
       selectedIds: selected.map((s) => s.testId),
       headCommit: vcs.getHeadCommit(absGit) ?? "NO_GIT_HEAD",
+      siblingPropagation: false,
       hashSourceFile: async (rel) => {
         const full = NodePath.join(absGit, rel);
         if (!hasher.canHash(rel) || !NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) {
@@ -1703,6 +1704,7 @@ export async function recordVitestIncremental(
         }
       },
     });
+    propagateMergedSiblingEdges(merged);
     new JsonGraphStore().save(NodePath.resolve(graphPath), merged);
     return {
       exitCode: 0,

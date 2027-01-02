@@ -452,6 +452,18 @@ describe("OxcAstHasher post-transform JS soundness", () => {
         "destructured_object_assign.js",
         "function box() {}\nexport function put(v) { const { assign } = Object; assign(box, { v }); }\nexport function get() { return box.v; }\n",
       ],
+      [
+        "destructured_constructor_assign.js",
+        "function box() {}\nexport function put(v) { const { assign } = ({}).constructor; assign(box, { v }); }\nexport function get() { return box.v; }\n",
+      ],
+      [
+        "define_getter.js",
+        'function box() {}\nexport function put(v) { box.__defineGetter__("v", () => v); }\nexport function get() { return box.v; }\n',
+      ],
+      [
+        "define_setter.js",
+        'function box() {}\nexport function put(v) { box.__defineSetter__("v", () => v); }\nexport function get() { return box.v; }\n',
+      ],
       ["direct_object_assign.js", "export function merge(a) { return Object.assign({}, a); }\n"],
       ["bare_object_escape.js", "export function grab() { const o = Object; return o; }\n"],
       ["bare_array_escape.js", "export function grab() { const a = Array; return a; }\n"],

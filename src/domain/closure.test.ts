@@ -481,4 +481,65 @@ describe("mergeIncrementalGraph invariants", () => {
     });
     assert.equal(mergedFromPriorE2e.meta.e2eMode, true);
   });
+
+  it("re-propagates non-stateless sibling edges across the full merged graph in execution order", async () => {
+    const testRecord = (id: string, name: string, functions: string[]): TestRecord => ({
+      id,
+      file: "t.test.ts",
+      name,
+      durationMs: 1,
+      modules: ["src/lib.ts"],
+      functions,
+      assets: [],
+      envKeys: [],
+      dirReads: [],
+      unskippable: false,
+    });
+    const baseHashes: FileHashes = {
+      module: "m1",
+      full: "f1",
+      functions: { put: "h_put", get: "h_get" },
+      stateless: true,
+    };
+    const prior: DependencyGraph = {
+      version: 3,
+      language: "ts",
+      baseCommit: "aaa",
+      hmacKeyFingerprint: "",
+      meta: { os: "linux", runtimeVersion: "node-v24", adapterVersion: "0.7.0" },
+      globalHashes: {},
+      envSnapshot: {},
+      dirHashes: {},
+      fileHashes: { "src/lib.ts": baseHashes },
+      assetHashes: {},
+      testFileHashes: { "t.test.ts": "t1" },
+      testFileBodies: {
+        "t.test.ts": { skeleton: "s1", bodies: { a: "ha", b: "hb" } },
+      },
+      tests: [
+        testRecord("t.test.ts::a", "a", ["src/lib.ts::put"]),
+        testRecord("t.test.ts::b", "b", ["src/lib.ts::get"]),
+      ],
+    };
+    const merged = await mergeIncrementalGraph({
+      prior,
+      subset: {
+        ...prior,
+        tests: [testRecord("t.test.ts::b", "b", ["src/lib.ts::get"])],
+      },
+      discoveredIds: ["t.test.ts::a", "t.test.ts::b"],
+      selectedIds: ["t.test.ts::b"],
+      headCommit: "bbb",
+      hashSourceFile: async () => ({
+        module: "m1",
+        full: "f2",
+        functions: { put: "h_put", get: "h_get_new" },
+        stateless: false,
+      }),
+    });
+    const a = merged.tests.find((t) => t.id === "t.test.ts::a");
+    const b = merged.tests.find((t) => t.id === "t.test.ts::b");
+    assert.deepEqual(a?.functions, ["src/lib.ts::put"]);
+    assert.deepEqual(b?.functions, ["src/lib.ts::get", "src/lib.ts::put"]);
+  });
 });

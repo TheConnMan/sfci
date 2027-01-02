@@ -1059,7 +1059,13 @@ function jsFnHasStatefulOp(
           : isRecord(prop) && prop["type"] === "Literal" && typeof prop["value"] === "string"
             ? prop["value"]
             : undefined;
-      if (propName === "prototype" || propName === "__proto__") {
+      if (
+        propName === "prototype" ||
+        propName === "__proto__" ||
+        propName === "constructor" ||
+        propName === "__defineGetter__" ||
+        propName === "__defineSetter__"
+      ) {
         unsafe = true;
         return;
       }

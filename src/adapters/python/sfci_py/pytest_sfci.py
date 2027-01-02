@@ -1246,6 +1246,7 @@ class SfciPytestPlugin:
                             if edges.get("unskippable_reason")
                             else {}
                         ),
+                        **({"skipped": True} if not passed_full else {}),
                         **({"mutatorEdges": mutator_edges} if mutator_edges else {}),
                     }
                 )

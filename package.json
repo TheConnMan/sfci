@@ -9,7 +9,7 @@
     "lint": "biome check",
     "arch": "node scripts/check-arch.mjs",
     "check": "npm run typecheck && npm run lint && npm run arch",
-    "test": "node --test src/action-entry.test.ts src/domain/selector.test.ts src/domain/e2e-merge.test.ts src/domain/lint-selector.test.ts src/adapters/ts/oxc-hasher.test.ts src/adapters/ts/signature-hasher.test.ts src/adapters/ts/playwright-runner.test.ts src/adapters/rust/rust-hasher.test.ts src/adapters/e2e/node-server-preload.test.ts tests/contracts/*.contract.test.ts tests/contracts/trace-collector.test.ts tests/contracts/sourcemap-resolver.test.ts"
+    "test": "node --test src/action-entry.test.ts src/domain/selector.test.ts src/domain/closure.test.ts src/domain/e2e-merge.test.ts src/domain/lint-selector.test.ts src/adapters/ts/oxc-hasher.test.ts src/adapters/ts/signature-hasher.test.ts src/adapters/ts/playwright-runner.test.ts src/adapters/rust/rust-hasher.test.ts src/adapters/rust/llvm-profraw.test.ts src/adapters/e2e/node-server-preload.test.ts tests/contracts/*.contract.test.ts tests/contracts/trace-collector.test.ts tests/contracts/sourcemap-resolver.test.ts"
   },
   "dependencies": {
     "oxc-parser": "^0.61.0",

@@ -4,7 +4,7 @@ Stupid fast and simple CI. Test only what changed.
 
 ## Architecture
 
-Hexagonal layout. Keep `src/domain/` pure TypeScript with zero framework, filesystem, process, or network imports. Every driven port (`AstHasherPort`, `GraphStorePort`, `VcsPort`, `TraceCollectorPort`, `SourceMapResolverPort`) lives under `src/adapters/` and has an in-memory fake or per-port contract test suite under `tests/contracts/`.
+Hexagonal layout. Keep `src/domain/` pure TypeScript with zero framework, filesystem, process, or network imports. Every driven port (`AstHasherPort`, `GraphStorePort`, `VcsPort`, `TraceCollectorPort`, `SourceMapResolverPort`, `ResultCachePort`) lives under `src/adapters/` and has an in-memory fake or per-port contract test suite under `tests/contracts/`.
 
 There is ONE canonical selection engine (`src/domain/selector.ts`) invoked by a single CLI for every language. Never duplicate selection logic in language adapters.
 
@@ -21,4 +21,4 @@ Commit directly to feature branches (`task/<short-description>`) or `main` while
 
 ## Verification
 
-Run guardrails (`npm run check`), unit and port contract tests (`npm test`), Python hasher self-test (`python3 src/adapters/python/sfci_py/hasher.py --self-test`), and the 233-case end-to-end adversarial gauntlet (`python3 benchmarks/gauntlet/run-gauntlet.py`) before pushing.
+Run guardrails (`npm run check`), unit and port contract tests (`npm test`), Python hasher self-test (`python3 src/adapters/python/sfci_py/hasher.py --self-test`), and the 276-case end-to-end adversarial gauntlet (`python3 benchmarks/gauntlet/run-gauntlet.py`) before pushing.

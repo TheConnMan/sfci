@@ -111,6 +111,39 @@ describe("GraphStorePort contract: JsonGraphStore", () => {
     }
   });
 
+  it("saves graphs cleanly with 4-char API_KEY=test while scrubbing 5-char secret tokens", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-store-floor-"));
+    const prevApiKey = process.env["API_KEY"];
+    try {
+      const store = new JsonGraphStore();
+      const graphPath = NodePath.join(dir, ".sfci/graph.json");
+      const base = validGraph();
+
+      // 4-char placeholder API_KEY=test MUST NOT match "test" in src/a.test.ts or prevent graph save
+      process.env["API_KEY"] = "test";
+      store.save(graphPath, base);
+      assert.equal(NodeFS.existsSync(graphPath), true);
+      const loaded = store.load(graphPath);
+      assert.deepEqual(loaded, base);
+      assert.equal(loaded?.tests[0]?.unskippable, false);
+
+      // 5-char synthetic secret token MUST be scrubbed and mark the matching test unskippable
+      process.env["API_KEY"] = "s3cr5";
+      store.save(graphPath, {
+        ...base,
+        tests: base.tests.map((t) => ({ ...t, id: `${t.id}[s3cr5]`, name: "works[s3cr5]" })),
+      });
+      assert.equal(NodeFS.existsSync(graphPath), true);
+      const raw = NodeFS.readFileSync(graphPath, "utf-8");
+      assert.ok(!raw.includes("s3cr5"));
+      assert.equal(store.load(graphPath)?.tests[0]?.unskippable, true);
+    } finally {
+      if (prevApiKey === undefined) delete process.env["API_KEY"];
+      else process.env["API_KEY"] = prevApiKey;
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects function references that do not resolve to a hashed source file", () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-contract-store-fn-"));
     try {

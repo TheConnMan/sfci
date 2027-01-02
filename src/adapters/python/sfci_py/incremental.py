@@ -122,13 +122,86 @@ def merge_incremental(
     # HMAC key, so prior and fresh digests always share one key.
     env_snapshot = carry("envSnapshot", kept_env)
     asset_hashes = carry("assetHashes", kept_assets)
-    test_file_hashes = carry("testFileHashes", {t["file"] for t in kept})
+    kept_test_files = {t["file"] for t in kept}
+    prior_tf_hashes = prior.get("testFileHashes") if isinstance(prior.get("testFileHashes"), dict) else {}
+    fresh_tf_hashes = fresh.get("testFileHashes") if isinstance(fresh.get("testFileHashes"), dict) else {}
+    prior_bodies = prior.get("testFileBodies") if isinstance(prior.get("testFileBodies"), dict) else {}
+    fresh_bodies = fresh.get("testFileBodies") if isinstance(fresh.get("testFileBodies"), dict) else {}
+    selected_set = set(_scrubbed_ids(selected_ids))
+
+    def _resolve_body_key(rec: dict[str, Any], bodies_map: dict[str, Any]) -> str | None:
+        name = str(rec.get("name", ""))
+        if name in bodies_map:
+            return name
+        if "[" in name:
+            base = name[: name.index("[")]
+            if base in bodies_map:
+                return base
+        return None
+
+    kept_by_file: dict[str, list[dict[str, Any]]] = {}
+    for t in kept:
+        kept_by_file.setdefault(str(t["file"]), []).append(t)
+
+    test_file_hashes: dict[str, str] = {}
+    merged_bodies: dict[str, Any] = {}
+    for tf in sorted(kept_test_files | set(fresh_tf_hashes.keys())):
+        prior_h = prior_tf_hashes.get(tf)
+        fresh_h = fresh_tf_hashes.get(tf)
+        prior_b = prior_bodies.get(tf)
+        fresh_b = fresh_bodies.get(tf)
+        kept_in_file = kept_by_file.get(tf, [])
+
+        if not kept_in_file:
+            if fresh_h is not None:
+                test_file_hashes[tf] = fresh_h
+            if isinstance(fresh_b, dict):
+                merged_bodies[tf] = fresh_b
+            continue
+
+        if fresh_h is None or fresh_h == prior_h:
+            if prior_h is not None:
+                test_file_hashes[tf] = prior_h
+            if fresh_h is not None:
+                if isinstance(fresh_b, dict):
+                    merged_bodies[tf] = fresh_b
+            elif isinstance(prior_b, dict):
+                merged_bodies[tf] = prior_b
+            continue
+
+        # Mixed file with changed raw hash: adopt fresh (hash, bodies) ONLY when skeleton and
+        # every kept test's body hash are unchanged and all selected tests in `tf` re-recorded.
+        selected_in_file = [t for t in prior["tests"] if t["file"] == tf and t["id"] in selected_set]
+        all_sel_fresh = all(t["id"] in fresh_ids for t in selected_in_file)
+        can_adopt_fresh = (
+            isinstance(prior_b, dict)
+            and isinstance(fresh_b, dict)
+            and prior_b.get("skeleton") == fresh_b.get("skeleton")
+            and all_sel_fresh
+            and all(
+                (ok := _resolve_body_key(t, prior_b.get("bodies", {}))) is not None
+                and (nk := _resolve_body_key(t, fresh_b.get("bodies", {}))) == ok
+                and prior_b["bodies"][ok] == fresh_b["bodies"][nk]
+                for t in kept_in_file
+            )
+        )
+        if can_adopt_fresh:
+            test_file_hashes[tf] = fresh_h
+            merged_bodies[tf] = fresh_b
+        # Else: omit both `test_file_hashes[tf]` and `merged_bodies[tf]` so graph integrity
+        # validation refuses mixed-revision edges and falls back to a full record.
+    prior_meta = prior.get("meta") if isinstance(prior.get("meta"), dict) else {}
+    fresh_meta = fresh.get("meta") if isinstance(fresh.get("meta"), dict) else {}
+    merged_meta = {**prior_meta, **fresh_meta}
+    if prior_meta.get("e2eMode") is True or fresh_meta.get("e2eMode") is True:
+        merged_meta["e2eMode"] = True
     merged_graph: dict[str, Any] = {
         **prior,
         "baseCommit": get_git_head(git_root),
         "hmacKeyFingerprint": (
             (fresh.get("hmacKeyFingerprint") or prior["hmacKeyFingerprint"]) if env_snapshot else ""
         ),
+        "meta": merged_meta,
         # Selection fell back to a full run unless every prior global still matched
         "globalHashes": {**prior["globalHashes"], **fresh.get("globalHashes", {})},
         "envSnapshot": env_snapshot,
@@ -138,6 +211,10 @@ def merge_incremental(
         "testFileHashes": test_file_hashes,
         "tests": tests,
     }
+    if merged_bodies:
+        merged_graph["testFileBodies"] = merged_bodies
+    else:
+        merged_graph.pop("testFileBodies", None)
     if "observedRepoPaths" in prior and (subset is None or "observedRepoPaths" in fresh):
         # Never prune observedRepoPaths: keeping the full union guarantees a path dropped by
         # one re-recorded test remains observed for any other kept test that touched it.

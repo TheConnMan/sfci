@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import type { AstHasherPort, FileHashes } from "../../domain/types.ts";
+import type { AstHasherPort, FileHashes, TestFileBodyHashes } from "../../domain/types.ts";
 
 const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const HASHER_SCRIPT = NodePath.join(THIS_DIR, "sfci_py/hasher.py");
@@ -22,14 +22,41 @@ function parseFileHashes(raw: unknown, label: string): FileHashes {
   for (const [k, v] of Object.entries(fnsRaw)) {
     if (typeof v === "string") functions[k] = v;
   }
-  return { module: mod, full, functions };
+  const stateless = raw["stateless"];
+  return {
+    module: mod,
+    full,
+    functions,
+    ...(typeof stateless === "boolean" ? { stateless } : {}),
+  };
+}
+
+function parseTestFileBodies(raw: unknown): TestFileBodyHashes | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (!isRecord(raw)) return undefined;
+  const skeleton = raw["skeleton"];
+  const bodiesRaw = raw["bodies"];
+  if (typeof skeleton !== "string" || !isRecord(bodiesRaw)) return undefined;
+  const bodies: Record<string, string> = {};
+  for (const [k, v] of Object.entries(bodiesRaw)) {
+    if (typeof v === "string") bodies[k] = v;
+  }
+  return { skeleton, bodies };
 }
 
 export class PythonAstHasher implements AstHasherPort {
   private readonly precomputed: Map<string, FileHashes> | undefined;
+  private readonly precomputedBodies: Map<string, TestFileBodyHashes | null> | undefined;
+  private readonly repoRoot: string | undefined;
 
-  constructor(precomputed?: Map<string, FileHashes>) {
+  constructor(
+    precomputed?: Map<string, FileHashes>,
+    precomputedBodies?: Map<string, TestFileBodyHashes | null>,
+    repoRoot?: string,
+  ) {
     this.precomputed = precomputed;
+    this.precomputedBodies = precomputedBodies;
+    this.repoRoot = repoRoot;
   }
 
   canHash(relPath: string): boolean {
@@ -46,6 +73,48 @@ export class PythonAstHasher implements AstHasherPort {
       stdio: ["pipe", "pipe", "pipe"],
     });
     return parseFileHashes(JSON.parse(stdout), relPath);
+  }
+
+  async hashTestFile(relPath: string, code: string): Promise<TestFileBodyHashes | undefined> {
+    if (!this.canHash(relPath)) return undefined;
+    if (this.precomputedBodies?.has(relPath)) {
+      return this.precomputedBodies.get(relPath) ?? undefined;
+    }
+    const pyBin = process.env["SFCI_INPUT_PYTHON_BIN"] || "python3";
+    const args = [HASHER_SCRIPT, "--test-bodies", relPath];
+    if (this.repoRoot) args.push(this.repoRoot);
+    const stdout = execFileSync(pyBin, args, {
+      input: code,
+      encoding: "utf-8",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    return parseTestFileBodies(JSON.parse(stdout));
+  }
+
+  static batchHashTestFiles(
+    repoRoot: string,
+    relPaths: string[],
+  ): Map<string, TestFileBodyHashes | null> {
+    const out = new Map<string, TestFileBodyHashes | null>();
+    if (relPaths.length === 0) return out;
+    const pyBin = process.env["SFCI_INPUT_PYTHON_BIN"] || "python3";
+    try {
+      const stdout = execFileSync(pyBin, [HASHER_SCRIPT, "--batch-test-bodies", repoRoot], {
+        input: JSON.stringify(relPaths),
+        encoding: "utf-8",
+        maxBuffer: 32 * 1024 * 1024,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const parsed: unknown = JSON.parse(stdout);
+      if (isRecord(parsed)) {
+        for (const [rel, val] of Object.entries(parsed)) {
+          out.set(rel, parseTestFileBodies(val) ?? null);
+        }
+      }
+    } catch {
+      // fall back to individual hashTestFile calls
+    }
+    return out;
   }
 
   /**

@@ -1,16 +1,21 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { isSecretEnvKey } from "../../domain/selector.ts";
 import {
   type DependencyGraph,
   type FileHashes,
   type GraphMetadata,
   type GraphStorePort,
+  type TestFileBodyHashes,
   type TestRecord,
   UNSKIPPABLE_REASONS,
   type UnskippableReason,
 } from "../../domain/types.ts";
-import { sha16 } from "../shared/crypto.ts";
+import {
+  collectSecretNeedles,
+  findLeakedSecretInJson,
+  redactTextWithNeedles,
+  type SecretNeedle,
+} from "../shared/secret-scrub.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -51,11 +56,31 @@ function parseFileHashesRecord(value: unknown): Record<string, FileHashes> {
       throw new Error(`Invalid fileHashes[${rel}]: missing module or full hash`);
     }
     const functions = parseStringRecord(entry["functions"], `fileHashes[${rel}].functions`);
+    const stateless = entry["stateless"];
+    if (stateless !== undefined && typeof stateless !== "boolean") {
+      throw new Error(`Invalid fileHashes[${rel}].stateless: expected boolean`);
+    }
     out[rel] = {
       module: entry["module"],
       full: entry["full"],
       functions,
+      ...(stateless !== undefined ? { stateless } : {}),
     };
+  }
+  return out;
+}
+
+function parseTestFileBodiesRecord(value: unknown): Record<string, TestFileBodyHashes> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new Error("Invalid testFileBodies: expected object");
+  const out: Record<string, TestFileBodyHashes> = {};
+  for (const [rel, entry] of Object.entries(value)) {
+    if (!isRecord(entry)) throw new Error(`Invalid testFileBodies[${rel}]: expected object`);
+    if (typeof entry["skeleton"] !== "string") {
+      throw new Error(`Invalid testFileBodies[${rel}]: missing skeleton hash`);
+    }
+    const bodies = parseStringRecord(entry["bodies"], `testFileBodies[${rel}].bodies`);
+    out[rel] = { skeleton: entry["skeleton"], bodies };
   }
   return out;
 }
@@ -165,6 +190,7 @@ function parseTestRecords(
       item["unskippableReason"],
       `tests[${i}].unskippableReason`,
     );
+    const skipped = item["skipped"];
     if (
       typeof id !== "string" ||
       typeof file !== "string" ||
@@ -178,7 +204,8 @@ function parseTestRecords(
       (item["dbReads"] !== undefined && dbReads === undefined) ||
       (item["dbWrites"] !== undefined && dbWrites === undefined) ||
       (item["mutates"] !== undefined && mutates === undefined) ||
-      typeof unskippable !== "boolean"
+      typeof unskippable !== "boolean" ||
+      (skipped !== undefined && typeof skipped !== "boolean")
     ) {
       throw new Error(`Invalid tests[${i}]: malformed test record`);
     }
@@ -197,6 +224,7 @@ function parseTestRecords(
       ...(mutates !== undefined ? { mutates } : {}),
       unskippable,
       ...(unskippableReason !== undefined ? { unskippableReason } : {}),
+      ...(skipped ? { skipped: true } : {}),
     });
   }
   return out;
@@ -249,6 +277,7 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
   const fileHashes = parseFileHashesRecord(raw["fileHashes"]);
   const assetHashes = parseStringRecord(raw["assetHashes"], "assetHashes");
   const testFileHashes = parseStringRecord(raw["testFileHashes"], "testFileHashes");
+  const testFileBodies = parseTestFileBodiesRecord(raw["testFileBodies"]);
   const tests = parseTestRecords(raw["tests"], stringTable);
 
   // Enforce cross-reference integrity so stripped or tampered graphs fail open
@@ -304,68 +333,17 @@ export function validateDependencyGraph(raw: unknown): DependencyGraph {
     assetHashes,
     testFileHashes,
     ...(rawObserved !== undefined ? { observedRepoPaths: rawObserved } : {}),
+    ...(testFileBodies !== undefined ? { testFileBodies } : {}),
     tests,
   };
 }
 
-const URL_CRED_RE = /:\/\/[^/\s@"'\\]+:[^/\s@"'\\]+@/g;
-
-function collectSecretNeedles(): Array<{ needle: string; envKey: string }> {
-  const map = new Map<string, string>();
-  for (const [k, v] of Object.entries(process.env)) {
-    if (!v) continue;
-    const isHmac = k === "SFCI_HMAC_KEY";
-    if (!isHmac && !isSecretEnvKey(k)) continue;
-    const minLen = isHmac ? 1 : 6;
-    if (v.length < minLen) continue;
-
-    const addVariants = (raw: string) => {
-      const jsonEsc = JSON.stringify(raw).slice(1, -1);
-      for (const cand of [raw, jsonEsc]) {
-        if (cand.length >= minLen && !map.has(cand)) {
-          map.set(cand, k);
-        }
-      }
-    };
-
-    addVariants(v);
-    if (v.includes("\n") || v.includes("\r")) {
-      for (const line of v.split(/\r?\n/)) {
-        const stripped = line.trim();
-        if (stripped.length >= 8) {
-          addVariants(stripped);
-        }
-      }
-    }
-  }
-  return [...map.entries()]
-    .map(([needle, envKey]) => ({ needle, envKey }))
-    .sort((a, b) => b.needle.length - a.needle.length);
-}
-
 function scrubSecretValues(graph: DependencyGraph): {
   graph: DependencyGraph;
-  needles: Array<{ needle: string; envKey: string }>;
+  needles: SecretNeedle[];
 } {
   const needles = collectSecretNeedles();
-
-  const redact = (text: string): { value: string; changed: boolean } => {
-    let out = text;
-    let changed = false;
-    for (const { needle } of needles) {
-      if (out.includes(needle)) {
-        out = out.replaceAll(needle, `<redacted:${sha16(needle).slice(0, 8)}>`);
-        changed = true;
-      }
-    }
-    if (URL_CRED_RE.test(out)) {
-      URL_CRED_RE.lastIndex = 0;
-      out = out.replace(URL_CRED_RE, "://<redacted>@");
-      changed = true;
-    }
-    URL_CRED_RE.lastIndex = 0;
-    return { value: out, changed };
-  };
+  const redact = (text: string) => redactTextWithNeedles(text, needles);
 
   const redactArray = (
     items: string[] | undefined,
@@ -419,6 +397,7 @@ function scrubSecretValues(graph: DependencyGraph): {
       ...(rDbWrites.value !== undefined ? { dbWrites: rDbWrites.value } : {}),
       ...(rMutates.value !== undefined ? { mutates: rMutates.value } : {}),
       unskippable: true,
+      unskippableReason: t.unskippableReason ?? "redacted-secret",
     };
   });
 
@@ -450,21 +429,6 @@ function scrubSecretValues(graph: DependencyGraph): {
   };
 }
 
-function findLeakedSecretInJson(
-  serialized: string,
-  needles: Array<{ needle: string; envKey: string }>,
-): string | undefined {
-  URL_CRED_RE.lastIndex = 0;
-  if (URL_CRED_RE.test(serialized)) {
-    URL_CRED_RE.lastIndex = 0;
-    return "URL_CREDENTIALS";
-  }
-  for (const { needle, envKey } of needles) {
-    if (serialized.includes(needle)) return envKey;
-  }
-  return undefined;
-}
-
 function encodeInternedGraph(graph: DependencyGraph): Record<string, unknown> {
   const stringTable: string[] = [];
   const indexMap = new Map<string, number>();
@@ -491,6 +455,7 @@ function encodeInternedGraph(graph: DependencyGraph): Record<string, unknown> {
     ...(t.mutates !== undefined ? { mutates: t.mutates.map(intern) } : {}),
     unskippable: t.unskippable,
     ...(t.unskippableReason !== undefined ? { unskippableReason: t.unskippableReason } : {}),
+    ...(t.skipped ? { skipped: true } : {}),
   }));
   return {
     version: graph.version,
@@ -507,6 +472,7 @@ function encodeInternedGraph(graph: DependencyGraph): Record<string, unknown> {
     ...(graph.observedRepoPaths !== undefined
       ? { observedRepoPaths: graph.observedRepoPaths }
       : {}),
+    ...(graph.testFileBodies !== undefined ? { testFileBodies: graph.testFileBodies } : {}),
     stringTable,
     tests: encodedTests,
   };

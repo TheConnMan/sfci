@@ -21,6 +21,22 @@ inputs:
     description: "Relative path inside scope for storing the sfci dependency graph"
     required: false
     default: ".sfci/graph.json"
+  result-cache:
+    description: "Enable content-addressed test result reuse across pushes and branches (true or false)"
+    required: false
+    default: "true"
+  result-cache-path:
+    description: "Relative path inside scope for storing the local SQLite result cache"
+    required: false
+    default: ".sfci/results.sqlite"
+  result-cache-url:
+    description: "Optional remote HTTP/R2/S3 result cache endpoint for cross-PR and local-to-CI reuse"
+    required: false
+    default: ""
+  result-cache-token:
+    description: "Optional bearer token for the remote result cache endpoint"
+    required: false
+    default: ""
   cache-key-prefix:
     description: "Cache key prefix for the function-dependency graph"
     required: false
@@ -97,6 +113,9 @@ outputs:
   skipped-tests:
     description: "Number of tests skipped"
     value: ${{ steps.sfci.outputs.skipped-tests }}
+  cache-hit-tests:
+    description: "Number of affected tests skipped via content-addressed result cache reuse"
+    value: ${{ steps.sfci.outputs.cache-hit-tests }}
   skip-pct:
     description: "Percentage of tests skipped"
     value: ${{ steps.sfci.outputs.skip-pct }}
@@ -234,6 +253,7 @@ runs:
         SFCI_SCOPE: ${{ inputs.scope }}
         SFCI_LANG: ${{ inputs.language }}
         SFCI_GRAPH_PATH: ${{ inputs.graph-path }}
+        SFCI_RESULT_CACHE_PATH: ${{ inputs.result-cache-path }}
         SFCI_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_VITEST_CONFIG: ${{ inputs.vitest-config }}
         SFCI_VITEST_ARGS: ${{ inputs.vitest-args }}
@@ -243,6 +263,7 @@ runs:
         SFCI_NODE_TEST_ARGS: ${{ inputs.node-test-args }}
         SFCI_INPUT_E2E: ${{ inputs.e2e }}
         SFCI_NODE_BIN: ${{ steps.node-check.outputs.node_bin }}
+        SFCI_BRANCH_REF: ${{ github.head_ref || github.ref_name }}
       run: |
         NODE_BIN="${SFCI_NODE_BIN}"
         NODE_VER="$("$NODE_BIN" -v 2>/dev/null || echo none)"
@@ -349,16 +370,25 @@ runs:
           const scopeHash = crypto.createHash("sha256").update(process.env.SFCI_SCOPE || ".").digest("hex").slice(0, 12);
           const configHash = crypto.createHash("sha256").update(`${vitestCfg}:${vitestCfgHash}:${vitestArgs}:${pwCfg}:${pwCfgHash}:${pwArgs}:${pytestArgs}:${nodeTestArgs}:${e2eMode}`).digest("hex").slice(0, 12);
           const cachePath = path.relative(cwd, graphAbs) || graphAbs;
-          console.log(JSON.stringify({ pyVer, scopeHash, configHash, cachePath }));
+          const resultCacheRel = process.env.SFCI_RESULT_CACHE_PATH || ".sfci/results.sqlite";
+          const resultCacheAbs = path.resolve(scopeRoot, resultCacheRel);
+          checkBounds(resultCacheAbs, scopeRoot, gitRoot);
+          const resultCachePath = path.relative(cwd, resultCacheAbs) || resultCacheAbs;
+          const branchKey = (process.env.SFCI_BRANCH_REF || "default").replace(/[,\r\n\s]+/g, "-");
+          console.log(JSON.stringify({ pyVer, scopeHash, configHash, cachePath, resultCachePath, branchKey }));
         ')"
         PY_VER="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).pyVer)')"
         SCOPE_HASH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).scopeHash)')"
         CONFIG_HASH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).configHash)')"
         CACHE_PATH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).cachePath)')"
-        ADAPTER_VER="v0.6.0"
+        RESULT_CACHE_PATH="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).resultCachePath)')"
+        BRANCH_KEY="$(printf '%s' "$META_JSON" | "$NODE_BIN" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).branchKey)')"
+        ADAPTER_VER="v0.7.0"
         echo "runtime=${NODE_VER}-py${PY_VER}-${ADAPTER_VER}" >> "$GITHUB_OUTPUT"
         echo "scope_hash=${SCOPE_HASH}-${CONFIG_HASH}" >> "$GITHUB_OUTPUT"
         echo "cache_path=${CACHE_PATH}" >> "$GITHUB_OUTPUT"
+        echo "result_cache_path=${RESULT_CACHE_PATH}" >> "$GITHUB_OUTPUT"
+        echo "branch_key=${BRANCH_KEY}" >> "$GITHUB_OUTPUT"
         DEPS_HASH="$("$NODE_BIN" -e '
           const fs = require("node:fs");
           const crypto = require("node:crypto");
@@ -395,6 +425,17 @@ runs:
         restore-keys: |
           ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-
 
+    - name: Restore sfci content-addressed result cache
+      if: inputs.result-cache == 'true' && github.event_name != 'merge_group'
+      id: result-cache-restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.meta.outputs.result_cache_path }}
+        key: ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ steps.meta.outputs.branch_key }}-${{ github.sha }}
+        restore-keys: |
+          ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ steps.meta.outputs.branch_key }}-
+          ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-
+
     - name: Run sfci
       id: sfci
       shell: bash
@@ -403,6 +444,10 @@ runs:
         SFCI_INPUT_LANGUAGE: ${{ inputs.language }}
         SFCI_INPUT_SCOPE: ${{ inputs.scope }}
         SFCI_INPUT_GRAPH_PATH: ${{ inputs.graph-path }}
+        SFCI_INPUT_RESULT_CACHE: ${{ inputs.result-cache }}
+        SFCI_INPUT_RESULT_CACHE_PATH: ${{ inputs.result-cache-path }}
+        SFCI_INPUT_RESULT_CACHE_URL: ${{ inputs.result-cache-url }}
+        SFCI_INPUT_RESULT_CACHE_TOKEN: ${{ inputs.result-cache-token }}
         SFCI_INPUT_CANARY_RATE: ${{ inputs.canary-rate }}
         SFCI_INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_INPUT_VITEST_CONFIG: ${{ inputs.vitest-config }}
@@ -427,3 +472,10 @@ runs:
       with:
         path: ${{ steps.meta.outputs.cache_path }}
         key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ github.sha }}
+
+    - name: Save sfci content-addressed result cache (branch-isolated on PRs, rolling on default branch)
+      if: inputs.result-cache == 'true' && steps.sfci.outputs.should-save-result-cache == 'true' && github.event_name != 'merge_group'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.meta.outputs.result_cache_path }}
+        key: ${{ inputs.cache-key-prefix }}-results-${{ runner.os }}-${{ runner.arch }}-${{ inputs.language }}-${{ steps.meta.outputs.runtime }}-${{ steps.meta.outputs.scope_hash }}-${{ steps.meta.outputs.branch_key }}-${{ github.sha }}

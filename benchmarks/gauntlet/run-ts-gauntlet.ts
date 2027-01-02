@@ -1953,8 +1953,9 @@ function main(): number {
     resetRepo();
     failedCases += runStandaloneTsCouncil3Cases();
     failedCases += runStandaloneTsCouncil4Cases();
+    failedCases += runStandaloneTracingAndReuseCases();
 
-    const totalTsCases = cases.length + 10 + 21;
+    const totalTsCases = cases.length + 10 + 21 + 18;
     console.log(
       `\nTS SUMMARY: ${totalTsCases - failedCases}/${totalTsCases} cases passed (failed_cases=${failedCases}, vacuous=${vacuousCases}, precision_failures=${precisionFailures}).`,
     );
@@ -1962,6 +1963,1411 @@ function main(): number {
   } finally {
     NodeFS.rmSync(root, { recursive: true, force: true });
   }
+}
+
+function runStandaloneTracingAndReuseCases(): number {
+  let failures = 0;
+  const report = (ok: boolean, label: string, detail = "") => {
+    if (!ok) failures++;
+    console.log(`${(ok ? "PASS" : "FAIL").padEnd(10)} | tracing-reuse    | ${label}`);
+    if (!ok && detail) console.log(detail.slice(-600));
+  };
+
+  // TS50: Vitest per-test execution & test-body hashing skips sibling tests, but helper edit runs all
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts50-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "math.ts"),
+        "export function a(x: number) { return x + 1; }\nexport function b(x: number) { return x * 2; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "math.test.ts"),
+        [
+          'import { describe, expect, it } from "vitest";',
+          'import { a, b } from "./math.ts";',
+          "function helper(n: number) { return n + 10; }",
+          'describe("math [ops]", () => {',
+          '  it("test a (1)", () => { expect(a(1) + helper(0)).toBe(12); });',
+          '  it("test b (2)", () => { expect(b(2) + helper(0)).toBe(14); });',
+          '  it("test c (3)", () => { expect(helper(5)).toBe(15); });',
+          "});",
+          "",
+        ].join("\n"),
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      // Edit ONLY test a's body -> must fail test a and skip test b & test c
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "math.test.ts"),
+        NodeFS.readFileSync(NodePath.join(dir, "math.test.ts"), "utf-8").replace("toBe(12)", "toBe(999)"),
+      );
+      const selBody = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+      // Restore and edit shared helper() -> must re-run all 3 tests in math.test.ts
+      execFileSync("git", ["checkout", "--", "math.test.ts"], { cwd: dir });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "math.test.ts"),
+        NodeFS.readFileSync(NodePath.join(dir, "math.test.ts"), "utf-8").replace("return n + 10", "return n + 20"),
+      );
+      const selHelper = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+      report(
+        rec.exitCode === 0 &&
+          selBody.exitCode !== 0 &&
+          selBody.outputs["selected-tests"] === "1" &&
+          selBody.outputs["skipped-tests"] === "2" &&
+          selHelper.exitCode !== 0 &&
+          selHelper.outputs["selected-tests"] === "3",
+        "TS52. Vitest per-test execution and test-body hashing skips siblings and catches helper edits",
+        selBody.logs + selHelper.logs,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS51: Vitest content-addressed closureDigest result cache hits on repeat push & misses on new runtime edge
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts51-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "calc.ts"),
+        [
+          "export function alpha(x: number) { return x + 1; }",
+          "export function beta(x: number) { return x * 2; }",
+          "export function gamma(x: number) { return x + 10; }",
+          "",
+        ].join("\n"),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "calc.test.ts"),
+        [
+          'import { expect, it } from "vitest";',
+          'import { alpha, beta } from "./calc.ts";',
+          'it("alpha", () => { expect(alpha(2)).toBe(3); });',
+          'it("beta", () => { expect(beta(3)).toBe(6); });',
+          "",
+        ].join("\n"),
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      // Passing edit to alpha() that introduces a NEW runtime call edge to gamma()
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "calc.ts"),
+        NodeFS.readFileSync(NodePath.join(dir, "calc.ts"), "utf-8").replace("return x + 1;", "return gamma(x) - 9;"),
+      );
+      const push1 = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+      // Repeat push (unrelated doc edit): alpha should hit result cache -> 0 tests executed!
+      NodeFS.writeFileSync(NodePath.join(dir, "README.md"), "# repeat push\n");
+      const push2 = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+      // Break gamma() (the NEW runtime edge added in push1): must MISS cache and catch failure!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "calc.ts"),
+        NodeFS.readFileSync(NodePath.join(dir, "calc.ts"), "utf-8").replace("return x + 10;", "return x + 999;"),
+      );
+      const push3 = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+      report(
+        rec.exitCode === 0 &&
+          push1.exitCode === 0 &&
+          push1.outputs["selected-tests"] === "1" &&
+          push2.exitCode === 0 &&
+          push2.outputs["selected-tests"] === "0" &&
+          push2.outputs["cache-hit-tests"] === "1" &&
+          push3.exitCode !== 0 &&
+          push3.outputs["cache-hit-tests"] === "0",
+        "TS53. Vitest closureDigest result cache hits on repeat push and misses on newly added runtime edge",
+        `push1=${JSON.stringify(push1.outputs)} push2=${JSON.stringify(push2.outputs)} push3=${JSON.stringify(push3.outputs)}\n${push3.logs}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS52: node --test per-test function tracing & execution skips unrelated test in SAME file
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts52-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "ops.mjs"),
+        "export function add(a, b) { return a + b; }\nexport function mul(a, b) { return a * b; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "ops.test.mjs"),
+        [
+          'import assert from "node:assert/strict";',
+          'import { describe, it } from "node:test";',
+          'import { add, mul } from "./ops.mjs";',
+          'describe("ops", () => {',
+          '  it("adds", () => assert.equal(add(2, 3), 5));',
+          '  it("muls", () => assert.equal(mul(2, 3), 6));',
+          "});",
+          "",
+        ].join("\n"),
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "ops.mjs"),
+        NodeFS.readFileSync(NodePath.join(dir, "ops.mjs"), "utf-8").replace("a * b", "a * b + 1"),
+      );
+      const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      report(
+        rec.exitCode === 0 &&
+          rec.outputs["total-tests"] === "2" &&
+          sel.exitCode !== 0 &&
+          sel.outputs["selected-tests"] === "1" &&
+          sel.outputs["skipped-tests"] === "1",
+        "TS54. node --test per-test tracing isolates mul() failure and skips adds() in same file",
+        `rec=${JSON.stringify(rec.outputs)} sel=${JSON.stringify(sel.outputs)}\n${sel.logs}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS53: node --test test-body hashing + content-addressed result cache reuse
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts53-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "ops.mjs"),
+        "export function add(a, b) { return a + b; }\nexport function mul(a, b) { return a * b; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "ops.test.mjs"),
+        [
+          'import assert from "node:assert/strict";',
+          'import { describe, it } from "node:test";',
+          'import { add, mul } from "./ops.mjs";',
+          'describe("ops", () => {',
+          '  it("adds", () => assert.equal(add(2, 3), 5));',
+          '  it("muls", () => assert.equal(mul(2, 3), 6));',
+          "});",
+          "",
+        ].join("\n"),
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      // Passing edit to adds test body -> skips muls!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "ops.test.mjs"),
+        NodeFS.readFileSync(NodePath.join(dir, "ops.test.mjs"), "utf-8").replace("add(2, 3), 5", "add(3, 4), 7"),
+      );
+      const push1 = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      // Repeat push -> 100% result cache hit (0 tests executed)
+      NodeFS.writeFileSync(NodePath.join(dir, "README.md"), "# note\n");
+      const push2 = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      report(
+        rec.exitCode === 0 &&
+          push1.exitCode === 0 &&
+          push1.outputs["selected-tests"] === "1" &&
+          push1.outputs["skipped-tests"] === "1" &&
+          push2.exitCode === 0 &&
+          push2.outputs["selected-tests"] === "0" &&
+          push2.outputs["cache-hit-tests"] === "1",
+        "TS55. node --test test-body hashing skips sibling and reuses passing closure on repeat push",
+        `push1=${JSON.stringify(push1.outputs)} push2=${JSON.stringify(push2.outputs)}\n${push1.logs}\n${push2.logs}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS54: Incremental record on warm Vitest and node --test caches
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts54-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "lib.ts"),
+        "export function f1(x: number) { return x + 1; }\nexport function f2(x: number) { return x * 2; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "lib.test.ts"),
+        [
+          'import { expect, it } from "vitest";',
+          'import { f1, f2 } from "./lib.ts";',
+          'it("f1", () => expect(f1(2)).toBe(3));',
+          'it("f2", () => expect(f2(2)).toBe(4));',
+          "",
+        ].join("\n"),
+      );
+      initGit(dir);
+      const rec1 = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      // Commit a passing edit to f1() -> incremental record should re-record ONLY f1 (1/2)
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "lib.ts"),
+        NodeFS.readFileSync(NodePath.join(dir, "lib.ts"), "utf-8").replace("return x + 1;", "return x + 1 + 0;"),
+      );
+      execFileSync("git", ["add", "lib.ts"], { cwd: dir });
+      execFileSync("git", ["commit", "-q", "-m", "tweak f1"], { cwd: dir });
+      const rec2 = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      // Now break f2() (which was KEPT from rec1!) -> select must STILL catch f2 failing!
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "lib.ts"),
+        NodeFS.readFileSync(NodePath.join(dir, "lib.ts"), "utf-8").replace("return x * 2;", "return x * 9;"),
+      );
+      const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+      report(
+        rec1.exitCode === 0 &&
+          rec2.exitCode === 0 &&
+          rec2.outputs["run-all"] === "false" &&
+          rec2.outputs["selected-tests"] === "1" &&
+          rec2.outputs["skipped-tests"] === "1" &&
+          sel.exitCode !== 0 &&
+          sel.outputs["selected-tests"] === "1",
+        "TS56. Incremental Vitest record updates only affected test and keeps sibling edges sound",
+        `rec2=${JSON.stringify(rec2.outputs)} sel=${JSON.stringify(sel.outputs)}\n${rec2.logs}\n${sel.logs}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS55. Vitest it.each() parameterized tests retain all expanded cases during per-test selection
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts55-vitest-each-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "ops.ts"),
+        "export function double(x: number) { return x * 2; }\nexport function triple(x: number) { return x * 3; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "ops.test.ts"),
+        [
+          'import { describe, expect, it } from "vitest";',
+          'import { double, triple } from "./ops.ts";',
+          'describe("ops", () => {',
+          '  it.each([1, 2, 3])("double(%i) works", (n) => expect(double(n)).toBe(n * 2));',
+          '  it.each([1, 2])("triple(%i) works", (n) => expect(triple(n)).toBe(n * 3));',
+          "});",
+          "",
+        ].join("\n"),
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "ops.ts"),
+        NodeFS.readFileSync(NodePath.join(dir, "ops.ts"), "utf-8").replace(
+          "return x * 2;",
+          "return x * 2 + 1;",
+        ),
+      );
+      const gt = runVitestGroundTruth(dir);
+      const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+      report(
+        rec.exitCode === 0 &&
+          gt.exitCode !== 0 &&
+          sel.exitCode !== 0 &&
+          sel.outputs["total-tests"] === "5" &&
+          sel.outputs["selected-tests"] === "3" &&
+          sel.outputs["skipped-tests"] === "2",
+        "TS57. Vitest it.each() preserves all expanded cases and isolates only affected parameterized tests",
+        `gt=${gt.exitCode} rec=${JSON.stringify(rec.outputs)} sel=${JSON.stringify(sel.outputs)}\n${sel.logs}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS56. Mutable `const` objects/arrays shared between sibling tests bail out of test-body isolation
+  // in both Vitest and node --test so editing test a still runs and catches failing sibling test b
+  {
+    const dirV = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts56-mut-vitest-"));
+    const dirN = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts56-mut-node-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dirV, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "shared.test.ts"),
+        [
+          'import { expect, it } from "vitest";',
+          "export const box = { x: 0 };",
+          'it("a", () => { box.x = 0; expect(box.x).toBe(0); });',
+          'it("b", () => { expect(box.x).toBe(0); });',
+          "",
+        ].join("\n"),
+      );
+      initGit(dirV);
+      const recV = runActionEntry(dirV, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "shared.test.ts"),
+        NodeFS.readFileSync(NodePath.join(dirV, "shared.test.ts"), "utf-8").replace(
+          "box.x = 0; expect(box.x).toBe(0);",
+          "box.x = 1; expect(box.x).toBe(1);",
+        ),
+      );
+      const gtV = runVitestGroundTruth(dirV);
+      const selV = runActionEntry(dirV, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      NodeFS.writeFileSync(NodePath.join(dirN, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dirN, "shared.test.mjs"),
+        [
+          'import assert from "node:assert/strict";',
+          'import { test } from "node:test";',
+          "const seen = [];",
+          'test("a", () => { assert.equal(seen.length, 0); });',
+          'test("b", () => { assert.equal(seen.length, 0); });',
+          "",
+        ].join("\n"),
+      );
+      initGit(dirN);
+      const recN = runActionEntry(dirN, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirN, "shared.test.mjs"),
+        NodeFS.readFileSync(NodePath.join(dirN, "shared.test.mjs"), "utf-8").replace(
+          "assert.equal(seen.length, 0);",
+          "seen.push(1); assert.equal(seen.length, 1);",
+        ),
+      );
+      const gtN = spawnSync(process.execPath, ["--test", "shared.test.mjs"], {
+        cwd: dirN,
+        encoding: "utf-8",
+      });
+      const selN = runActionEntry(dirN, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+
+      report(
+        recV.exitCode === 0 &&
+          gtV.exitCode !== 0 &&
+          selV.exitCode !== 0 &&
+          recN.exitCode === 0 &&
+          (gtN.status ?? 0) !== 0 &&
+          selN.exitCode !== 0,
+        "TS58. Mutable const bindings shared across tests bail out of body isolation in Vitest and node --test",
+        `vitest=(gt=${gtV.exitCode}, sel=${selV.exitCode}) node=(gt=${gtN.status}, sel=${selN.exitCode})`,
+      );
+    } finally {
+      NodeFS.rmSync(dirV, { recursive: true, force: true });
+      NodeFS.rmSync(dirN, { recursive: true, force: true });
+    }
+  }
+
+  // TS57. node --test root after() teardown (including process.exit()) is captured/unskippable,
+  // and runtime t.skip() is never admitted to the passing result cache
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts57-node-after-"));
+    const dirExit = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts57-node-exit-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "teardown.mjs"),
+        "export function cleanup() { return 'ok'; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "suite.test.mjs"),
+        [
+          'import assert from "node:assert/strict";',
+          'import { after, test } from "node:test";',
+          'import { cleanup } from "./teardown.mjs";',
+          'test("passes", () => { assert.equal(1, 1); });',
+          'test("runtime_skip", (t) => { t.skip("deferred"); return; });',
+          'after(() => { assert.equal(cleanup(), "ok"); });',
+          "",
+        ].join("\n"),
+      );
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      const graph57 = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(dir, ".sfci/graph.json"), "utf-8"),
+      );
+      const skippedRec = (graph57.tests ?? []).find(
+        (t: { id?: string; skipped?: boolean }) => t.id === "suite.test.mjs::runtime_skip",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "teardown.mjs"),
+        "export function cleanup() { return 'broken'; }\n",
+      );
+      const gt = spawnSync(process.execPath, ["--test", "suite.test.mjs"], {
+        cwd: dir,
+        encoding: "utf-8",
+      });
+      const sel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dirExit, "package.json"),
+        JSON.stringify({ type: "module" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dirExit, "tear.mjs"),
+        "export function check() { return 2; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dirExit, "exit.test.mjs"),
+        [
+          'import assert from "node:assert/strict";',
+          'import { after, test } from "node:test";',
+          'import { check } from "./tear.mjs";',
+          'test("ok", () => { assert.equal(1, 1); });',
+          "after(() => { process.exit(check() === 2 ? 0 : 1); });",
+          "",
+        ].join("\n"),
+      );
+      initGit(dirExit);
+      const recExit = runActionEntry(dirExit, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirExit, "tear.mjs"),
+        "export function check() { return 9; }\n",
+      );
+      const gtExit = spawnSync(process.execPath, ["--test", "exit.test.mjs"], {
+        cwd: dirExit,
+        encoding: "utf-8",
+      });
+      const selExit = runActionEntry(dirExit, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+
+      report(
+        rec.exitCode === 0 &&
+          skippedRec?.skipped === true &&
+          (gt.status ?? 0) !== 0 &&
+          sel.exitCode !== 0 &&
+          recExit.exitCode === 0 &&
+          (gtExit.status ?? 0) !== 0 &&
+          selExit.exitCode !== 0,
+        "TS59. node --test root after() (and process.exit()) caught and runtime t.skip() excluded from cache",
+        `rec=${rec.exitCode} skippedRec=${JSON.stringify(skippedRec)} gt=${gt.status} sel=${sel.exitCode} exit=(rec=${recExit.exitCode},gt=${gtExit.status},sel=${selExit.exitCode})`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+      NodeFS.rmSync(dirExit, { recursive: true, force: true });
+    }
+  }
+
+  // TS58. Incremental Vitest record keeps raw+body hashes atomic on revert, and canary-rate=1
+  // executes unaffected tests even when warm result-cache entries exist
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts58-inc-canary-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dir, "val.ts"), "export function val() { return 1; }\n");
+      const origTest = [
+        'import { expect, it } from "vitest";',
+        'import { val } from "./val.ts";',
+        'it("a", () => expect(val()).toBe(1));',
+        'it("b", () => expect(2 + 2).toBe(4));',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dir, "val.test.ts"), origTest);
+      initGit(dir);
+      const rec1 = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      // Verify canary-rate=1 runs BOTH tests despite seeded result cache (0 cache hits)
+      const canarySel = runActionEntry(dir, "select", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        SFCI_INPUT_CANARY_RATE: "1",
+      });
+      // Commit 2: bump val() and test a to 2, run incremental record
+      NodeFS.writeFileSync(NodePath.join(dir, "val.ts"), "export function val() { return 2; }\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "val.test.ts"),
+        origTest.replace(".toBe(1)", ".toBe(2)"),
+      );
+      execFileSync("git", ["add", "val.ts", "val.test.ts"], { cwd: dir });
+      execFileSync("git", ["commit", "-q", "-m", "bump to 2"], { cwd: dir });
+      const rec2 = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      // Revert ONLY val.test.ts to commit 1 -> test a must run and fail!
+      NodeFS.writeFileSync(NodePath.join(dir, "val.test.ts"), origTest);
+      const gt = runVitestGroundTruth(dir);
+      const revSel = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      report(
+        rec1.exitCode === 0 &&
+          canarySel.exitCode === 0 &&
+          canarySel.outputs["selected-tests"] === "2" &&
+          canarySel.outputs["cache-hit-tests"] === "0" &&
+          rec2.exitCode === 0 &&
+          rec2.outputs["run-all"] === "false" &&
+          gt.exitCode !== 0 &&
+          revSel.exitCode !== 0,
+        "TS60. Incremental Vitest revert catches regression and canary-rate=1 is never bypassed by result cache",
+        `canary=${JSON.stringify(canarySel.outputs)} rec2=${JSON.stringify(rec2.outputs)} gt=${gt.exitCode} rev=${JSON.stringify(revSel.outputs)}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS61. Warm result-cache entries never hide a newly added failing test in an existing file (Vitest + node-test)
+  {
+    const dirV = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts61-new-vitest-"));
+    const dirN = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts61-new-node-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dirV, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirV, "m.ts"), "export function one() { return 1; }\n");
+      const vTest = [
+        'import { expect, it } from "vitest";',
+        'import { one } from "./m.ts";',
+        'it("existing", () => expect(one()).toBe(1));',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dirV, "m.test.ts"), vTest);
+      initGit(dirV);
+      const recV = runActionEntry(dirV, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "m.test.ts"),
+        `${vTest}it("newly_added_fail", () => expect(one()).toBe(999));\n`,
+      );
+      const gtV = runVitestGroundTruth(dirV);
+      const selV = runActionEntry(dirV, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      NodeFS.writeFileSync(NodePath.join(dirN, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirN, "m.mjs"), "export function one() { return 1; }\n");
+      const nTest = [
+        'import assert from "node:assert/strict";',
+        'import { test } from "node:test";',
+        'import { one } from "./m.mjs";',
+        'test("existing", () => assert.equal(one(), 1));',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dirN, "m.test.mjs"), nTest);
+      initGit(dirN);
+      const recN = runActionEntry(dirN, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirN, "m.test.mjs"),
+        `${nTest}test("newly_added_fail", () => assert.equal(one(), 999));\n`,
+      );
+      const gtN = spawnSync(process.execPath, ["--test", "m.test.mjs"], {
+        cwd: dirN,
+        encoding: "utf-8",
+      });
+      const selN = runActionEntry(dirN, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+
+      report(
+        recV.exitCode === 0 &&
+          gtV.exitCode !== 0 &&
+          selV.exitCode !== 0 &&
+          selV.outputs["cache-hit-tests"] === "0" &&
+          recN.exitCode === 0 &&
+          (gtN.status ?? 0) !== 0 &&
+          selN.exitCode !== 0 &&
+          selN.outputs["cache-hit-tests"] === "0",
+        "TS61. Result-cache bypasses structurally changed test files so newly added tests execute in Vitest and node --test",
+        `vitest=(gt=${gtV.exitCode}, sel=${selV.exitCode}, out=${JSON.stringify(selV.outputs)}) node=(gt=${gtN.status}, sel=${selN.exitCode}, out=${JSON.stringify(selN.outputs)})`,
+      );
+    } finally {
+      NodeFS.rmSync(dirV, { recursive: true, force: true });
+      NodeFS.rmSync(dirN, { recursive: true, force: true });
+    }
+  }
+
+  // TS62. Memoized module state across sibling tests (cfg() memoizes parse() reading cfg.json)
+  // catches both cfg.json edit and parse() edit in sibling test b for Vitest and node --test
+  {
+    const dirV = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts62-memo-vitest-"));
+    const dirN = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts62-memo-node-"));
+    try {
+      const cfgCode = [
+        'import fs from "node:fs";',
+        'import path from "node:path";',
+        "let cached;",
+        "function parse() {",
+        '  const raw = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "cfg.json"), "utf-8"));',
+        "  return { x: raw.x, y: raw.y + 0 };",
+        "}",
+        "export function cfg() {",
+        "  if (!cached) cached = parse();",
+        "  return cached;",
+        "}",
+        "",
+      ].join("\n");
+
+      NodeFS.writeFileSync(NodePath.join(dirV, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirV, "cfg.json"), JSON.stringify({ x: 1, y: 2 }));
+      NodeFS.writeFileSync(NodePath.join(dirV, "cfg.mjs"), cfgCode);
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "cfg.test.mjs"),
+        [
+          'import { expect, it } from "vitest";',
+          'import { cfg } from "./cfg.mjs";',
+          'it("a", () => expect(cfg().x).toBe(1));',
+          'it("b", () => expect(cfg().y).toBe(2));',
+          "",
+        ].join("\n"),
+      );
+      initGit(dirV);
+      const recV = runActionEntry(dirV, "record", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      NodeFS.writeFileSync(NodePath.join(dirV, "cfg.json"), JSON.stringify({ x: 1, y: 99 }));
+      const gtVJson = runVitestGroundTruth(dirV);
+      const selVJson = runActionEntry(dirV, "select", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      NodeFS.writeFileSync(NodePath.join(dirV, "cfg.json"), JSON.stringify({ x: 1, y: 2 }));
+      NodeFS.writeFileSync(NodePath.join(dirV, "cfg.mjs"), cfgCode.replace("raw.y + 0", "raw.y + 5"));
+      const gtVFn = runVitestGroundTruth(dirV);
+      const selVFn = runActionEntry(dirV, "select", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+
+      NodeFS.writeFileSync(NodePath.join(dirN, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirN, "cfg.json"), JSON.stringify({ x: 1, y: 2 }));
+      NodeFS.writeFileSync(NodePath.join(dirN, "cfg.mjs"), cfgCode);
+      NodeFS.writeFileSync(
+        NodePath.join(dirN, "cfg.test.mjs"),
+        [
+          'import assert from "node:assert/strict";',
+          'import { test } from "node:test";',
+          'import { cfg } from "./cfg.mjs";',
+          'test("a", () => assert.equal(cfg().x, 1));',
+          'test("b", () => assert.equal(cfg().y, 2));',
+          "",
+        ].join("\n"),
+      );
+      initGit(dirN);
+      const recN = runActionEntry(dirN, "record", {
+        SFCI_INPUT_LANGUAGE: "node-test",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      NodeFS.writeFileSync(NodePath.join(dirN, "cfg.json"), JSON.stringify({ x: 1, y: 99 }));
+      const gtNJson = spawnSync(process.execPath, ["--test", "cfg.test.mjs"], {
+        cwd: dirN,
+        encoding: "utf-8",
+      });
+      const selNJson = runActionEntry(dirN, "select", {
+        SFCI_INPUT_LANGUAGE: "node-test",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      NodeFS.writeFileSync(NodePath.join(dirN, "cfg.json"), JSON.stringify({ x: 1, y: 2 }));
+      NodeFS.writeFileSync(NodePath.join(dirN, "cfg.mjs"), cfgCode.replace("raw.y + 0", "raw.y + 5"));
+      const gtNFn = spawnSync(process.execPath, ["--test", "cfg.test.mjs"], {
+        cwd: dirN,
+        encoding: "utf-8",
+      });
+      const selNFn = runActionEntry(dirN, "select", {
+        SFCI_INPUT_LANGUAGE: "node-test",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+
+      report(
+        recV.exitCode === 0 &&
+          gtVJson.exitCode !== 0 &&
+          selVJson.exitCode !== 0 &&
+          gtVFn.exitCode !== 0 &&
+          selVFn.exitCode !== 0 &&
+          recN.exitCode === 0 &&
+          (gtNJson.status ?? 0) !== 0 &&
+          selNJson.exitCode !== 0 &&
+          (gtNFn.status ?? 0) !== 0 &&
+          selNFn.exitCode !== 0,
+        "TS62. Per-test memoization inherits non-stateless edges in Vitest and node --test (cfg.json and parse() edits)",
+        `vitest=(json:${gtVJson.exitCode}/${selVJson.exitCode}, fn:${gtVFn.exitCode}/${selVFn.exitCode}) node=(json:${gtNJson.status}/${selNJson.exitCode}, fn:${gtNFn.status}/${selNFn.exitCode})`,
+      );
+    } finally {
+      NodeFS.rmSync(dirV, { recursive: true, force: true });
+      NodeFS.rmSync(dirN, { recursive: true, force: true });
+    }
+  }
+
+  // TS63. Imported mutable module mutation (put(1) -> put(5) in test a breaks sibling test b)
+  // fails open to whole file in both Vitest and node --test (even with result cache disabled)
+  {
+    const dirV = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts63-imp-vitest-"));
+    const dirN = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts63-imp-node-"));
+    try {
+      const storeCode = "let val = 0;\nexport function put(v) { val = v; }\nexport function get() { return val; }\n";
+      NodeFS.writeFileSync(NodePath.join(dirV, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirV, "store.mjs"), storeCode);
+      const vStoreTest = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./store.mjs";',
+        'it("a", () => { put(1); expect(get()).toBe(1); });',
+        'it("b", () => { expect(get()).toBe(1); });',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dirV, "store.test.mjs"), vStoreTest);
+      initGit(dirV);
+      const recV = runActionEntry(dirV, "record", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "store.test.mjs"),
+        vStoreTest.replace("put(1); expect(get()).toBe(1);", "put(5); expect(get()).toBe(5);"),
+      );
+      const gtV = runVitestGroundTruth(dirV);
+      const selV = runActionEntry(dirV, "select", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+
+      NodeFS.writeFileSync(NodePath.join(dirN, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirN, "store.mjs"), storeCode);
+      const nStoreTest = [
+        'import assert from "node:assert/strict";',
+        'import { test } from "node:test";',
+        'import { get, put } from "./store.mjs";',
+        'test("a", () => { put(1); assert.equal(get(), 1); });',
+        'test("b", () => { assert.equal(get(), 1); });',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dirN, "store.test.mjs"), nStoreTest);
+      initGit(dirN);
+      const recN = runActionEntry(dirN, "record", {
+        SFCI_INPUT_LANGUAGE: "node-test",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      NodeFS.writeFileSync(
+        NodePath.join(dirN, "store.test.mjs"),
+        nStoreTest.replace("put(1); assert.equal(get(), 1);", "put(5); assert.equal(get(), 5);"),
+      );
+      const gtN = spawnSync(process.execPath, ["--test", "store.test.mjs"], {
+        cwd: dirN,
+        encoding: "utf-8",
+      });
+      const selN = runActionEntry(dirN, "select", {
+        SFCI_INPUT_LANGUAGE: "node-test",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+
+      report(
+        recV.exitCode === 0 &&
+          gtV.exitCode !== 0 &&
+          selV.exitCode !== 0 &&
+          recN.exitCode === 0 &&
+          (gtN.status ?? 0) !== 0 &&
+          selN.exitCode !== 0,
+        "TS63. Imported mutable module mutation in test a fails open to catch broken sibling test b (Vitest + node --test)",
+        `vitest=(gt=${gtV.exitCode}, sel=${selV.exitCode}) node=(gt=${gtN.status}, sel=${selN.exitCode})`,
+      );
+    } finally {
+      NodeFS.rmSync(dirV, { recursive: true, force: true });
+      NodeFS.rmSync(dirN, { recursive: true, force: true });
+    }
+  }
+
+  // TS64. Cached passing result never overrides a current unskippable graph record,
+  // and missing asset hashes fail open cleanly without cache hits
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts64-unskip-cache-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dir, "flag.txt"), "ok");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "svc.mjs"),
+        "export function val() { return 1; }\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "svc.test.mjs"),
+        [
+          'import assert from "node:assert/strict";',
+          'import { readFileSync } from "node:fs";',
+          'import path from "node:path";',
+          'import { test } from "node:test";',
+          'import { val } from "./svc.mjs";',
+          'test("uses_svc", () => {',
+          '  assert.equal(val(), 1);',
+          '  assert.equal(readFileSync(path.resolve(import.meta.dirname, "flag.txt"), "utf-8"), "ok");',
+          "});",
+          "",
+        ].join("\n"),
+      );
+      initGit(dir);
+      // Record seeds .sfci/results.sqlite with a passing closure for uses_svc
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      // Mark current graph record unskippable while keeping workspace identical (cached closure matches 100%):
+      // select MUST NOT cache-hit and MUST execute the test!
+      const gPath = NodePath.join(dir, ".sfci/graph.json");
+      const g = new JsonGraphStore().load(gPath);
+      if (!g || g.tests.length !== 1 || !g.tests[0]) {
+        throw new Error(`Expected 1 recorded test in TS64 graph`);
+      }
+      g.tests[0].unskippable = true;
+      new JsonGraphStore().save(gPath, g);
+      const selUnskip = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+
+      // Now delete flag.txt so asset hash is MISSING: ground truth fails and select fails with 0 cache hits
+      NodeFS.unlinkSync(NodePath.join(dir, "flag.txt"));
+      const gt = spawnSync(process.execPath, ["--test", "svc.test.mjs"], {
+        cwd: dir,
+        encoding: "utf-8",
+      });
+      const selMissing = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      report(
+        rec.exitCode === 0 &&
+          selUnskip.exitCode === 0 &&
+          selUnskip.outputs["selected-tests"] === "1" &&
+          selUnskip.outputs["cache-hit-tests"] === "0" &&
+          (gt.status ?? 0) !== 0 &&
+          selMissing.exitCode !== 0 &&
+          selMissing.outputs["cache-hit-tests"] === "0",
+        "TS64. Cached passing entry never overrides current unskippable record or missing asset hash",
+        `rec=${rec.exitCode} unskip=${JSON.stringify(selUnskip.outputs)} gt=${gt.status} missing=${selMissing.exitCode}/${JSON.stringify(selMissing.outputs)}`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // TS65. Result-cache revert cycle on stateful module (Vitest + node-test):
+  // record v0 (S.push(v) + put(1)), commit & record v1 (S.push(1) + put(2)), revert store to S.push(v)
+  // -> sibling b MUST NOT cache-hit from v0 and MUST fail just like native!
+  {
+    const dirV = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts65-rev-vitest-"));
+    const dirN = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts65-rev-node-"));
+    try {
+      const storeV0 =
+        "const S = [];\nexport function put(v) { S.push(v); }\nexport function get() { return S[S.length - 1]; }\n";
+      const storeV1 =
+        "const S = [];\nexport function put(v) { S.push(1); }\nexport function get() { return S[S.length - 1]; }\n";
+
+      NodeFS.writeFileSync(NodePath.join(dirV, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirV, "store.mjs"), storeV0);
+      const vTest0 = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./store.mjs";',
+        'it("a", () => { put(1); expect(get()).toBeGreaterThan(0); });',
+        'it("b", () => { expect(get()).toBe(1); });',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dirV, "store.test.mjs"), vTest0);
+      initGit(dirV);
+      const recV0 = runActionEntry(dirV, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(NodePath.join(dirV, "store.mjs"), storeV1);
+      NodeFS.writeFileSync(NodePath.join(dirV, "store.test.mjs"), vTest0.replace("put(1)", "put(2)"));
+      execFileSync("git", ["add", "-A"], { cwd: dirV });
+      execFileSync("git", ["commit", "-q", "-m", "v1"], { cwd: dirV });
+      const recV1 = runActionEntry(dirV, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(NodePath.join(dirV, "store.mjs"), storeV0);
+      const gtV = runVitestGroundTruth(dirV);
+      const selV = runActionEntry(dirV, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      NodeFS.writeFileSync(NodePath.join(dirN, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirN, "store.mjs"), storeV0);
+      const nTest0 = [
+        'import assert from "node:assert/strict";',
+        'import { test } from "node:test";',
+        'import { get, put } from "./store.mjs";',
+        'test("a", () => { put(1); assert.ok(get() > 0); });',
+        'test("b", () => { assert.equal(get(), 1); });',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dirN, "store.test.mjs"), nTest0);
+      initGit(dirN);
+      const recN0 = runActionEntry(dirN, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(NodePath.join(dirN, "store.mjs"), storeV1);
+      NodeFS.writeFileSync(NodePath.join(dirN, "store.test.mjs"), nTest0.replace("put(1)", "put(2)"));
+      execFileSync("git", ["add", "-A"], { cwd: dirN });
+      execFileSync("git", ["commit", "-q", "-m", "v1"], { cwd: dirN });
+      const recN1 = runActionEntry(dirN, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(NodePath.join(dirN, "store.mjs"), storeV0);
+      const gtN = spawnSync(process.execPath, ["--test", "store.test.mjs"], {
+        cwd: dirN,
+        encoding: "utf-8",
+      });
+      const selN = runActionEntry(dirN, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+
+      report(
+        recV0.exitCode === 0 &&
+          recV1.exitCode === 0 &&
+          gtV.exitCode !== 0 &&
+          selV.exitCode !== 0 &&
+          selV.outputs["cache-hit-tests"] === "0" &&
+          recN0.exitCode === 0 &&
+          recN1.exitCode === 0 &&
+          (gtN.status ?? 0) !== 0 &&
+          selN.exitCode !== 0 &&
+          selN.outputs["cache-hit-tests"] === "0",
+        "TS65. Result-cache revert cycle on stateful module never hides failing sibling (Vitest + node-test)",
+        `vitest=(gt=${gtV.exitCode}, sel=${selV.exitCode}, out=${JSON.stringify(selV.outputs)}) node=(gt=${gtN.status}, sel=${selN.exitCode}, out=${JSON.stringify(selN.outputs)})`,
+      );
+    } finally {
+      NodeFS.rmSync(dirV, { recursive: true, force: true });
+      NodeFS.rmSync(dirN, { recursive: true, force: true });
+    }
+  }
+
+  // TS66. Alias (const b = box; b.v = v) and default-parameter (b = box) stateless bypasses
+  // fail closed and catch broken sibling tests across Vitest and node-test with result-cache enabled
+  {
+    const dirV = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts66-alias-vitest-"));
+    const dirN = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts66-alias-node-"));
+    try {
+      const aliasMod =
+        "function box() {}\nexport function put(v) { const b = box; b.v = v; }\nexport function get() { return box.v; }\n";
+      const defMod =
+        "function box() {}\nexport function put(v, b = box) { b.v = v; }\nexport function get() { return box.v; }\n";
+
+      NodeFS.writeFileSync(NodePath.join(dirV, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirV, "alias.mjs"), aliasMod);
+      NodeFS.writeFileSync(NodePath.join(dirV, "def.mjs"), defMod);
+      const vAlias = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./alias.mjs";',
+        'it("a", () => { put(1); expect(get()).toBe(1); });',
+        'it("b", () => { expect(get()).toBe(1); });',
+        "",
+      ].join("\n");
+      const vDef = vAlias.replace("./alias.mjs", "./def.mjs");
+      NodeFS.writeFileSync(NodePath.join(dirV, "alias.test.mjs"), vAlias);
+      NodeFS.writeFileSync(NodePath.join(dirV, "def.test.mjs"), vDef);
+      initGit(dirV);
+      const recV = runActionEntry(dirV, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "alias.test.mjs"),
+        vAlias.replace("put(1); expect(get()).toBe(1);", "put(5); expect(get()).toBe(5);"),
+      );
+      const gtVA = runVitestGroundTruth(dirV);
+      const selVA = runActionEntry(dirV, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(NodePath.join(dirV, "alias.test.mjs"), vAlias);
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "def.test.mjs"),
+        vDef.replace("put(1); expect(get()).toBe(1);", "put(5); expect(get()).toBe(5);"),
+      );
+      const gtVD = runVitestGroundTruth(dirV);
+      const selVD = runActionEntry(dirV, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      NodeFS.writeFileSync(NodePath.join(dirN, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirN, "alias.mjs"), aliasMod);
+      NodeFS.writeFileSync(NodePath.join(dirN, "def.mjs"), defMod);
+      const nAlias = [
+        'import assert from "node:assert/strict";',
+        'import { test } from "node:test";',
+        'import { get, put } from "./alias.mjs";',
+        'test("a", () => { put(1); assert.equal(get(), 1); });',
+        'test("b", () => { assert.equal(get(), 1); });',
+        "",
+      ].join("\n");
+      const nDef = nAlias.replace("./alias.mjs", "./def.mjs");
+      NodeFS.writeFileSync(NodePath.join(dirN, "alias.test.mjs"), nAlias);
+      NodeFS.writeFileSync(NodePath.join(dirN, "def.test.mjs"), nDef);
+      initGit(dirN);
+      const recN = runActionEntry(dirN, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirN, "alias.test.mjs"),
+        nAlias.replace("put(1); assert.equal(get(), 1);", "put(5); assert.equal(get(), 5);"),
+      );
+      const gtNA = spawnSync(process.execPath, ["--test", "alias.test.mjs"], {
+        cwd: dirN,
+        encoding: "utf-8",
+      });
+      const selNA = runActionEntry(dirN, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+      NodeFS.writeFileSync(NodePath.join(dirN, "alias.test.mjs"), nAlias);
+      NodeFS.writeFileSync(
+        NodePath.join(dirN, "def.test.mjs"),
+        nDef.replace("put(1); assert.equal(get(), 1);", "put(5); assert.equal(get(), 5);"),
+      );
+      const gtND = spawnSync(process.execPath, ["--test", "def.test.mjs"], {
+        cwd: dirN,
+        encoding: "utf-8",
+      });
+      const selND = runActionEntry(dirN, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+
+      report(
+        recV.exitCode === 0 &&
+          gtVA.exitCode !== 0 &&
+          selVA.exitCode !== 0 &&
+          gtVD.exitCode !== 0 &&
+          selVD.exitCode !== 0 &&
+          recN.exitCode === 0 &&
+          (gtNA.status ?? 0) !== 0 &&
+          selNA.exitCode !== 0 &&
+          (gtND.status ?? 0) !== 0 &&
+          selND.exitCode !== 0,
+        "TS66. Alias and default-parameter stateless bypasses catch failing siblings (Vitest + node-test)",
+        `vitest=(alias:${gtVA.exitCode}/${selVA.exitCode}, def:${gtVD.exitCode}/${selVD.exitCode}) node=(alias:${gtNA.status}/${selNA.exitCode}, def:${gtND.status}/${selND.exitCode})`,
+      );
+    } finally {
+      NodeFS.rmSync(dirV, { recursive: true, force: true });
+      NodeFS.rmSync(dirN, { recursive: true, force: true });
+    }
+  }
+
+  // TS67. Vitest vi.setSystemTime body-level state fails open (cache off + cache on)
+  // AND API_KEY=test saves graph cleanly without breaking skipping
+  {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts67-vi-floor-"));
+    const dirKey = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts67-apikey-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+      const viTest = [
+        'import { expect, it, vi } from "vitest";',
+        'it("a", () => { vi.setSystemTime(1000); expect(Date.now()).toBe(1000); });',
+        'it("b", () => { expect(Date.now()).toBe(1000); });',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dir, "clock.test.ts"), viTest);
+      initGit(dir);
+      const rec = runActionEntry(dir, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "clock.test.ts"),
+        viTest.replace(
+          "vi.setSystemTime(1000); expect(Date.now()).toBe(1000);",
+          "vi.setSystemTime(2000); expect(Date.now()).toBe(2000);",
+        ),
+      );
+      const gt = runVitestGroundTruth(dir);
+      const selOff = runActionEntry(dir, "select", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      const selOn = runActionEntry(dir, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      NodeFS.writeFileSync(NodePath.join(dirKey, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirKey, "calc.ts"), "export function add(a: number, b: number) { return a + b; }\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dirKey, "calc.test.ts"),
+        'import { expect, it } from "vitest";\nimport { add } from "./calc.ts";\nit("adds", () => expect(add(1, 2)).toBe(3));\n',
+      );
+      initGit(dirKey);
+      const recKey = runActionEntry(dirKey, "record", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        API_KEY: "test",
+      });
+      const graphExists = NodeFS.existsSync(NodePath.join(dirKey, ".sfci/graph.json"));
+      const selKey = runActionEntry(dirKey, "select", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        API_KEY: "test",
+      });
+
+      report(
+        rec.exitCode === 0 &&
+          gt.exitCode !== 0 &&
+          selOff.exitCode !== 0 &&
+          selOn.exitCode !== 0 &&
+          selOn.outputs["cache-hit-tests"] === "0" &&
+          recKey.exitCode === 0 &&
+          graphExists &&
+          selKey.exitCode === 0 &&
+          selKey.outputs["run-all"] === "false" &&
+          selKey.outputs["selected-tests"] === "0",
+        "TS67. Vitest vi.setSystemTime fails open (cache off/on) and API_KEY=test saves graph cleanly",
+        `vi=(gt=${gt.exitCode}, off=${selOff.exitCode}, on=${selOn.exitCode}, out=${JSON.stringify(selOn.outputs)}) key=(rec=${recKey.exitCode}, saved=${graphExists}, sel=${JSON.stringify(selKey.outputs)})`,
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+      NodeFS.rmSync(dirKey, { recursive: true, force: true });
+    }
+  }
+
+  // TS68. Strict JS allowlist catches destructured Object.assign, for-of/for-in member targets,
+  // history.pushState/location.pathname, and performance.mark across Vitest and node-test
+  {
+    const dirV = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts68-allow-vitest-"));
+    const dirN = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts68-allow-node-"));
+    try {
+      const assignMod =
+        "function box() {}\nexport function put(v) { const { assign } = Object; assign(box, { v }); }\nexport function get() { return box.v; }\n";
+      const forOfMod =
+        "function box() {}\nexport function put(v) { for (box.v of [v]) {} }\nexport function get() { return box.v; }\n";
+      const forInMod =
+        "function box() {}\nexport function put(v) { for (box.v in { [v]: 1 }) {} }\nexport function get() { return box.v; }\n";
+      const perfMod =
+        'export function put(v) { performance.mark("m" + v); }\nexport function get() { return performance.getEntriesByName("m1").length; }\n';
+      const histMod =
+        'export function put(v) { history.pushState(null, "", "/p" + v); }\nexport function get() { return location.pathname; }\n';
+
+      // Vitest repo with minimal browser-like history/location setup (mimicking jsdom)
+      NodeFS.writeFileSync(NodePath.join(dirV, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "vitest.config.ts"),
+        'export default { test: { setupFiles: ["./dom-shim.ts"] } };\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "dom-shim.ts"),
+        [
+          'const loc = { pathname: "/" };',
+          "(globalThis as Record<string, unknown>).location = loc;",
+          "(globalThis as Record<string, unknown>).history = {",
+          "  pushState(_s: unknown, _t: string, url: string) { loc.pathname = String(url); },",
+          "};",
+          "",
+        ].join("\n"),
+      );
+      NodeFS.writeFileSync(NodePath.join(dirV, "assign.mjs"), assignMod);
+      NodeFS.writeFileSync(NodePath.join(dirV, "forof.mjs"), forOfMod);
+      NodeFS.writeFileSync(NodePath.join(dirV, "forin.mjs"), forInMod);
+      NodeFS.writeFileSync(NodePath.join(dirV, "perf.mjs"), perfMod);
+      NodeFS.writeFileSync(NodePath.join(dirV, "hist.mjs"), histMod);
+
+      const vAssign = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./assign.mjs";',
+        'it("a", () => { put(1); expect(get()).toBe(1); });',
+        'it("b", () => { expect(get()).toBe(1); });',
+        "",
+      ].join("\n");
+      const vForOf = vAssign.replace("./assign.mjs", "./forof.mjs");
+      const vForIn = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./forin.mjs";',
+        'it("a", () => { put("k1"); expect(get()).toBe("k1"); });',
+        'it("b", () => { expect(get()).toBe("k1"); });',
+        "",
+      ].join("\n");
+      const vPerf = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./perf.mjs";',
+        'it("a", () => { put(1); expect(get()).toBeGreaterThan(0); });',
+        'it("b", () => { expect(get()).toBe(1); });',
+        "",
+      ].join("\n");
+      const vHist = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./hist.mjs";',
+        'it("a", () => { put(1); expect(get()).toBe("/p1"); });',
+        'it("b", () => { expect(get()).toBe("/p1"); });',
+        "",
+      ].join("\n");
+
+      NodeFS.writeFileSync(NodePath.join(dirV, "assign.test.mjs"), vAssign);
+      NodeFS.writeFileSync(NodePath.join(dirV, "forof.test.mjs"), vForOf);
+      NodeFS.writeFileSync(NodePath.join(dirV, "forin.test.mjs"), vForIn);
+      NodeFS.writeFileSync(NodePath.join(dirV, "perf.test.mjs"), vPerf);
+      NodeFS.writeFileSync(NodePath.join(dirV, "hist.test.mjs"), vHist);
+      initGit(dirV);
+      const recV = runActionEntry(dirV, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      const checkVitestProbe = (
+        file: string,
+        orig: string,
+        from: string,
+        to: string,
+      ): { gt: number; off: number; on: number } => {
+        NodeFS.writeFileSync(NodePath.join(dirV, file), orig.replace(from, to));
+        const gt = runVitestGroundTruth(dirV);
+        const off = runActionEntry(dirV, "select", {
+          SFCI_INPUT_LANGUAGE: "vitest",
+          SFCI_INPUT_RESULT_CACHE: "false",
+        });
+        const on = runActionEntry(dirV, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+        NodeFS.writeFileSync(NodePath.join(dirV, file), orig);
+        return { gt: gt.exitCode, off: off.exitCode, on: on.exitCode };
+      };
+
+      const pVAssign = checkVitestProbe(
+        "assign.test.mjs",
+        vAssign,
+        "put(1); expect(get()).toBe(1);",
+        "put(5); expect(get()).toBe(5);",
+      );
+      const pVForOf = checkVitestProbe(
+        "forof.test.mjs",
+        vForOf,
+        "put(1); expect(get()).toBe(1);",
+        "put(5); expect(get()).toBe(5);",
+      );
+      const pVForIn = checkVitestProbe(
+        "forin.test.mjs",
+        vForIn,
+        'put("k1"); expect(get()).toBe("k1");',
+        'put("k2"); expect(get()).toBe("k2");',
+      );
+      const pVPerf = checkVitestProbe(
+        "perf.test.mjs",
+        vPerf,
+        "put(1); expect(get()).toBeGreaterThan(0);",
+        "put(2); expect(get()).toBe(0);",
+      );
+      const pVHist = checkVitestProbe(
+        "hist.test.mjs",
+        vHist,
+        'put(1); expect(get()).toBe("/p1");',
+        'put(2); expect(get()).toBe("/p2");',
+      );
+
+      // Node --test repo for Object destructuring, for-of, for-in, and performance.mark
+      NodeFS.writeFileSync(NodePath.join(dirN, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirN, "assign.mjs"), assignMod);
+      NodeFS.writeFileSync(NodePath.join(dirN, "forof.mjs"), forOfMod);
+      NodeFS.writeFileSync(NodePath.join(dirN, "forin.mjs"), forInMod);
+      NodeFS.writeFileSync(NodePath.join(dirN, "perf.mjs"), perfMod);
+
+      const nAssign = [
+        'import assert from "node:assert/strict";',
+        'import { test } from "node:test";',
+        'import { get, put } from "./assign.mjs";',
+        'test("a", () => { put(1); assert.equal(get(), 1); });',
+        'test("b", () => { assert.equal(get(), 1); });',
+        "",
+      ].join("\n");
+      const nForOf = nAssign.replace("./assign.mjs", "./forof.mjs");
+      const nForIn = [
+        'import assert from "node:assert/strict";',
+        'import { test } from "node:test";',
+        'import { get, put } from "./forin.mjs";',
+        'test("a", () => { put("k1"); assert.equal(get(), "k1"); });',
+        'test("b", () => { assert.equal(get(), "k1"); });',
+        "",
+      ].join("\n");
+      const nPerf = [
+        'import assert from "node:assert/strict";',
+        'import { test } from "node:test";',
+        'import { get, put } from "./perf.mjs";',
+        'test("a", () => { put(1); assert.ok(get() > 0); });',
+        'test("b", () => { assert.equal(get(), 1); });',
+        "",
+      ].join("\n");
+
+      NodeFS.writeFileSync(NodePath.join(dirN, "assign.test.mjs"), nAssign);
+      NodeFS.writeFileSync(NodePath.join(dirN, "forof.test.mjs"), nForOf);
+      NodeFS.writeFileSync(NodePath.join(dirN, "forin.test.mjs"), nForIn);
+      NodeFS.writeFileSync(NodePath.join(dirN, "perf.test.mjs"), nPerf);
+      initGit(dirN);
+      const recN = runActionEntry(dirN, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+
+      const checkNodeProbe = (
+        file: string,
+        orig: string,
+        from: string,
+        to: string,
+      ): { gt: number; off: number; on: number } => {
+        NodeFS.writeFileSync(NodePath.join(dirN, file), orig.replace(from, to));
+        const gt = spawnSync(process.execPath, ["--test", file], { cwd: dirN, encoding: "utf-8" });
+        const off = runActionEntry(dirN, "select", {
+          SFCI_INPUT_LANGUAGE: "node-test",
+          SFCI_INPUT_RESULT_CACHE: "false",
+        });
+        const on = runActionEntry(dirN, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+        NodeFS.writeFileSync(NodePath.join(dirN, file), orig);
+        return { gt: gt.status ?? 0, off: off.exitCode, on: on.exitCode };
+      };
+
+      const pNAssign = checkNodeProbe(
+        "assign.test.mjs",
+        nAssign,
+        "put(1); assert.equal(get(), 1);",
+        "put(5); assert.equal(get(), 5);",
+      );
+      const pNForOf = checkNodeProbe(
+        "forof.test.mjs",
+        nForOf,
+        "put(1); assert.equal(get(), 1);",
+        "put(5); assert.equal(get(), 5);",
+      );
+      const pNForIn = checkNodeProbe(
+        "forin.test.mjs",
+        nForIn,
+        'put("k1"); assert.equal(get(), "k1");',
+        'put("k2"); assert.equal(get(), "k2");',
+      );
+      const pNPerf = checkNodeProbe(
+        "perf.test.mjs",
+        nPerf,
+        "put(1); assert.ok(get() > 0);",
+        "put(2); assert.equal(get(), 0);",
+      );
+
+      const allCaught = [
+        pVAssign,
+        pVForOf,
+        pVForIn,
+        pVPerf,
+        pVHist,
+        pNAssign,
+        pNForOf,
+        pNForIn,
+        pNPerf,
+      ].every((r) => r.gt !== 0 && r.off !== 0 && r.on !== 0);
+
+      report(
+        recV.exitCode === 0 && recN.exitCode === 0 && allCaught,
+        "TS68. Strict JS allowlist catches Object destructure, for-of/for-in LHS, history.pushState, and performance.mark",
+        JSON.stringify({
+          recV: recV.exitCode,
+          recN: recN.exitCode,
+          pVAssign,
+          pVForOf,
+          pVForIn,
+          pVPerf,
+          pVHist,
+          pNAssign,
+          pNForOf,
+          pNForIn,
+          pNPerf,
+        }),
+      );
+    } finally {
+      NodeFS.rmSync(dirV, { recursive: true, force: true });
+      NodeFS.rmSync(dirN, { recursive: true, force: true });
+    }
+  }
+
+  // TS69. Vitest expect.extend inside test a bails out of testFileBodies to catch broken sibling b,
+  // while pure expect asymmetric matchers + safe Object/Array/Math builtins keep sibling skip precision
+  {
+    const dirBad = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts69-expect-ext-"));
+    const dirPure = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts69-pure-match-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dirBad, "package.json"), JSON.stringify({ type: "module" }));
+      const extTest = [
+        'import { expect, it } from "vitest";',
+        'it("a", () => {',
+        "  expect.extend({",
+        '    toBeOk(v: number) { return { pass: v === 1, message: () => "expected 1" }; },',
+        "  });",
+        "  (expect(1) as unknown as { toBeOk(): void }).toBeOk();",
+        "});",
+        'it("b", () => { (expect(1) as unknown as { toBeOk(): void }).toBeOk(); });',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dirBad, "matcher.test.ts"), extTest);
+      initGit(dirBad);
+      const recBad = runActionEntry(dirBad, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirBad, "matcher.test.ts"),
+        extTest
+          .replace("pass: v === 1", "pass: v === 2")
+          .replace(
+            "(expect(1) as unknown as { toBeOk(): void }).toBeOk();",
+            "(expect(2) as unknown as { toBeOk(): void }).toBeOk();",
+          ),
+      );
+      const gtBad = runVitestGroundTruth(dirBad);
+      const selBadOff = runActionEntry(dirBad, "select", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      const selBadOn = runActionEntry(dirBad, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dirPure, "package.json"),
+        JSON.stringify({ type: "module" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dirPure, "calc.ts"),
+        "export function score(obj: Record<string, number>, xs: number[]) { return Object.keys(obj).length + (Array.isArray(xs) ? Math.floor(xs.length) : 0); }\n",
+      );
+      const pureTest = [
+        'import { expect, it } from "vitest";',
+        'import { score } from "./calc.ts";',
+        'it("a", () => { expect({ n: score({ k: 1 }, [1, 2]) }).toEqual(expect.objectContaining({ n: expect.any(Number) })); });',
+        'it("b", () => { expect(score({ a: 1 }, [])).toBe(1); });',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dirPure, "calc.test.ts"), pureTest);
+      initGit(dirPure);
+      const recPure = runActionEntry(dirPure, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirPure, "calc.test.ts"),
+        pureTest.replace("expect.any(Number)", "expect.any(String)"),
+      );
+      const selPure = runActionEntry(dirPure, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      report(
+        recBad.exitCode === 0 &&
+          gtBad.exitCode !== 0 &&
+          selBadOff.exitCode !== 0 &&
+          selBadOn.exitCode !== 0 &&
+          selBadOn.outputs["cache-hit-tests"] === "0" &&
+          recPure.exitCode === 0 &&
+          selPure.exitCode !== 0 &&
+          selPure.outputs["selected-tests"] === "1" &&
+          selPure.outputs["skipped-tests"] === "1",
+        "TS69. expect.extend fails open across siblings while pure asymmetric matchers keep body-isolation precision",
+        `bad=(rec=${recBad.exitCode}, gt=${gtBad.exitCode}, off=${selBadOff.exitCode}, on=${selBadOn.exitCode}, out=${JSON.stringify(selBadOn.outputs)}) pure=(rec=${recPure.exitCode}, sel=${selPure.exitCode}, out=${JSON.stringify(selPure.outputs)})`,
+      );
+    } finally {
+      NodeFS.rmSync(dirBad, { recursive: true, force: true });
+      NodeFS.rmSync(dirPure, { recursive: true, force: true });
+    }
+  }
+
+  return failures;
 }
 
 process.exitCode = main();

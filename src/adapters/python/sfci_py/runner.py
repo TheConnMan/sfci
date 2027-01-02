@@ -43,7 +43,7 @@ import weakref
 from pathlib import Path
 from typing import Any
 
-from .hasher import hash_python_source, sha16
+from .hasher import hash_python_source, hash_python_test_file, sha16
 
 # Captured before any hooks are installed. The taint debug path must never
 # be read through hooked os.environ during recording, or the lookup itself
@@ -523,17 +523,20 @@ _URL_CRED_RE = re.compile(r"://[^/\s@\"'\\]+:[^/\s@\"'\\]+@")
 def _collect_secret_needles() -> list[tuple[str, set[str]]]:
     """Return (needle, env_key_names) pairs for all active secret-like env vars, longest first."""
     needles: dict[str, set[str]] = {}
+    tracked_keys = parse_hmac_tracked_env_keys()
     for k, v in os.environ.items():
         if not v:
             continue
         if k in ("SFCI_HMAC_TRACKED_ENV_KEYS", "SFCI_INPUT_HMAC_TRACKED_ENV_KEYS"):
             continue
         is_hmac = k == "SFCI_HMAC_KEY"
-        if not is_hmac and not is_secret_env_key(k):
+        is_tracked = k in tracked_keys
+        if not is_hmac and not is_tracked and not is_secret_env_key(k):
             continue
-        # The HMAC key must never leak at any length. Other values need a floor, or a secret-like
-        # variable set to "1" or "ok" would redact ordinary text.
-        min_len = 1 if is_hmac else 6
+        # The HMAC key must never leak at any length. Tracked keys scrub values of length >= 3;
+        # secret-named keys use a 5-character floor so 5-char tokens are scrubbed while common
+        # 4-character placeholders like API_KEY=test do not break graph saving.
+        min_len = 1 if is_hmac else (3 if is_tracked else 5)
         if len(v) < min_len:
             continue
 
@@ -693,6 +696,8 @@ def encode_graph_string_table(graph: dict) -> dict:
                 ]
         if "unskippableReason" in t:
             encoded["unskippableReason"] = t["unskippableReason"]
+        if t.get("skipped"):
+            encoded["skipped"] = True
         if "mutatorEdges" in t:
             encoded["mutatorEdges"] = {**t["mutatorEdges"], **encode_edges(t["mutatorEdges"])}
         encoded_tests.append(encoded)
@@ -820,8 +825,14 @@ def _find_state_mutator_qualnames(path: Path) -> set[str]:
                     root = _root_name(node.target.value)
                     if root in state_roots:
                         return True
+            if isinstance(node, ast.Delete):
+                for t in node.targets:
+                    if isinstance(t, (ast.Subscript, ast.Attribute)):
+                        root = _root_name(t.value)
+                        if root in state_roots:
+                            return True
             if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id == "setattr":
+                if isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr"):
                     return True
                 if (
                     isinstance(node.func, ast.Attribute)
@@ -2377,6 +2388,18 @@ class PythonTracer:
         env_snapshot = {k: hmac_env_value(env_hmac_key, os.environ.get(k)) for k in safe_env_keys}
         key_fp = hmac_key_fingerprint(env_hmac_key) if safe_env_keys else ""
         test_file_hashes = {rel: hash_raw_file(self.repo_root / rel) for rel in sorted(referenced_test_files)}
+        test_file_bodies: dict[str, dict] = {}
+        for rel in sorted(referenced_test_files):
+            full = self.repo_root / rel
+            if rel.endswith(".py") and full.is_file():
+                try:
+                    tb = hash_python_test_file(
+                        full.read_text(encoding="utf-8"), rel, repo_root=self.repo_root
+                    )
+                    if tb is not None:
+                        test_file_bodies[rel] = tb
+                except (OSError, SyntaxError, UnicodeDecodeError):
+                    pass
 
         arch = _normalized_arch()
         pytest_args_norm = os.environ.get("SFCI_INPUT_PYTEST_ARGS", "").strip()
@@ -2432,7 +2455,7 @@ class PythonTracer:
                 "os": sys.platform,
                 "arch": arch,
                 "runtimeVersion": f"python-{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-                "adapterVersion": "0.6.0",
+                "adapterVersion": "0.7.0",
             },
             "globalHashes": global_hashes,
             "envSnapshot": env_snapshot,
@@ -2440,6 +2463,7 @@ class PythonTracer:
             "fileHashes": file_hashes,
             "assetHashes": asset_hashes,
             "testFileHashes": test_file_hashes,
+            **({"testFileBodies": test_file_bodies} if test_file_bodies else {}),
             "tests": recorded_tests,
         }
         return scrub_secret_values_in_graph(graph)

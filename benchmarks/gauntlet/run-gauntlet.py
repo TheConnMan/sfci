@@ -7,7 +7,7 @@ Drives the Python, TypeScript, and Rust gauntlets through the REAL shipping path
   - TypeScript: `node src/action-entry.ts` -> Vitest V8 setupFile -> whole-file execution (no `-t`)
   - Rust: `node src/action-entry.ts` -> Cargo workspace execution (`benchmarks/gauntlet/run-rust-gauntlet.ts`)
 
-Run everything (233 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
+Run everything (276 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
 Pass `--skip-rust` only for local Python/TypeScript-only iteration; CI never skips Rust.
 
 Every bug case:
@@ -45,9 +45,9 @@ from sfci_py.runner import is_secret_env_key  # noqa: E402
 ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
 RUST_GAUNTLET = Path(__file__).resolve().parent / "run-rust-gauntlet.ts"
-EXPECTED_PY_CASES = 111
-EXPECTED_TS_CASES = 54
-EXPECTED_RUST_CASES = 17
+EXPECTED_PY_CASES = 120
+EXPECTED_TS_CASES = 72
+EXPECTED_RUST_CASES = 33
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
 
 
@@ -3067,6 +3067,7 @@ def run_standalone_python_split_job_cases() -> int:
             )
         # Without strace, a fresh record must not emit observedRepoPaths -> stays fail-open
         subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+        shutil.rmtree(r / "__pycache__", ignore_errors=True)
         (r / ".sfci" / "graph.json").unlink(missing_ok=True)
         rc_nostr, _, log_nostr = run_action_entry(r, "record", pytest_args=pargs, disable_strace=True)
         g_nostr = (
@@ -3229,12 +3230,522 @@ def run_standalone_python_split_job_cases() -> int:
             checks111,
         )
 
+    # Case 112: Python test-body hashing soundness (fixture named test_*, inter-test call, mutable module STATE)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-tbody-112-") as td:
+        r = Path(td)
+        (r / "test_fix.py").write_text(
+            "import pytest\n"
+            "@pytest.fixture\n"
+            "def test_user():\n"
+            "    return 'ok'\n"
+            "def test_uses(test_user):\n"
+            "    assert test_user == 'ok'\n"
+        )
+        (r / "test_call.py").write_text(
+            "def test_a():\n"
+            "    return 1\n"
+            "def test_b():\n"
+            "    assert test_a() == 1\n"
+        )
+        (r / "test_mut.py").write_text(
+            "STATE = {}\n"
+            "def test_one():\n"
+            "    STATE['k'] = 'ok'\n"
+            "    assert STATE['k'] == 'ok'\n"
+            "def test_two():\n"
+            "    assert STATE.get('k') == 'ok'\n"
+        )
+        (r / "test_cls_global.py").write_text(
+            "class Fake:\n"
+            "    rows = []\n"
+            "n = 0\n"
+            "def bump():\n"
+            "    global n\n"
+            "    n += 1\n"
+            "def test_a():\n"
+            "    assert len(Fake.rows) == 0\n"
+            "    assert n == 0\n"
+            "def test_b():\n"
+            "    assert len(Fake.rows) == 0 and n == 0\n"
+        )
+        _init_git(r)
+        rc0, _, log0 = run_action_entry(r, "record")
+        checks112: list[tuple[str, bool, str]] = [("record", rc0 == 0, log0)]
+        for rel, old, new, expect_id in (
+            ("test_fix.py", "return 'ok'", "return 'broken'", "test_fix.py::test_uses"),
+            ("test_call.py", "return 1", "return 99", "test_call.py::test_b"),
+            ("test_mut.py", "STATE['k'] = 'ok'\n    assert STATE['k'] == 'ok'", "STATE['k'] = 'bad'\n    assert STATE['k'] == 'bad'", "test_mut.py::test_two"),
+            ("test_cls_global.py", "assert len(Fake.rows) == 0\n    assert n == 0", "Fake.rows.append(1); bump(); assert len(Fake.rows) == 1", "test_cls_global.py::test_b"),
+        ):
+            subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+            p = r / rel
+            p.write_text(p.read_text().replace(old, new, 1))
+            gt_rc, gt = gt_pytest(r)
+            rc_s, out_s, log_s = run_action_entry(r, "select")
+            sf = parse_pytest_failed(log_s)
+            checks112.append(
+                (
+                    f"catches {rel}",
+                    gt_rc != 0 and expect_id in gt and rc_s != 0 and expect_id in sf,
+                    f"gt={gt} sel={sf} out={out_s}\n{log_s}",
+                )
+            )
+        finish(
+            "112. Python test-body hashing catches test_* fixture edits, inter-test calls, and mutable module state",
+            checks112,
+        )
+
+    # Case 113: Incremental Python record keeps raw testFileHashes and testFileBodies from same revision (revert safe)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-inc-rev-113-") as td:
+        r = Path(td)
+        (r / "app.py").write_text("def val():\n    return 1\n")
+        (r / "test_app.py").write_text(
+            "from app import val\n"
+            "def test_a():\n    assert val() == 1\n"
+            "def test_b():\n    assert True\n"
+        )
+        _init_git(r)
+        push_main = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+        rc0, _, log0 = run_action_entry(r, "auto", env_overrides=push_main)
+        orig_test = (r / "test_app.py").read_text()
+        # Commit 2: update both app.py and test_a to 2, incrementally record on main
+        (r / "app.py").write_text("def val():\n    return 2\n")
+        (r / "test_app.py").write_text(orig_test.replace("== 1", "== 2"))
+        subprocess.run(["git", "add", "-A"], cwd=r, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "bump to 2"], cwd=r, check=True)
+        rc1, out1, log1 = run_action_entry(r, "auto", env_overrides=push_main)
+        # Commit 3 (working tree): revert ONLY test_app.py back to commit 1 -> test_a MUST fail!
+        (r / "test_app.py").write_text(orig_test)
+        gt_rc, gt = gt_pytest(r)
+        rc2, out2, log2 = run_action_entry(r, "select")
+        sf = parse_pytest_failed(log2)
+        finish(
+            "113. Incremental Python record keeps raw and body hashes atomic so test-file reverts still catch failures",
+            [
+                ("base record", rc0 == 0, log0),
+                ("incremental record", rc1 == 0 and out1.get("run-all") == "false", f"{out1}\n{log1}"),
+                (
+                    "reverted test_app.py caught",
+                    gt_rc != 0 and gt == ["test_app.py::test_a"] and rc2 != 0 and "test_app.py::test_a" in sf,
+                    f"gt={gt} sel={sf} out={out2}\n{log2}",
+                ),
+            ],
+        )
+
+    # Case 114: Remote HTTP result cache lookup never transmits secret-bearing parametrized pytest IDs
+    with tempfile.TemporaryDirectory(prefix="sfci-py-sec-lookup-114-") as td:
+        r = Path(td)
+        secret_val = "sfci-super-secret-param-token-998877"
+        (r / "mod.py").write_text("def echo(x):\n    return x\n")
+        (r / "test_sec.py").write_text(
+            "import os, pytest\n"
+            "from mod import echo\n"
+            "@pytest.mark.parametrize('tok', [os.environ.get('API_SECRET_TOKEN', 'none')])\n"
+            "def test_secret_param(tok):\n"
+            "    assert echo(tok) == tok\n"
+        )
+        _init_git(r)
+        seen_bodies: list[str] = []
+
+        class CaptureHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n).decode("utf-8", errors="replace")
+                seen_bodies.append(raw)
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"entries":[]}')
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            env114 = {
+                "API_SECRET_TOKEN": secret_val,
+                "SFCI_INPUT_RESULT_CACHE_URL": f"http://127.0.0.1:{srv.server_address[1]}",
+            }
+            rc0, _, log0 = run_action_entry(r, "record", env_overrides=env114)
+            (r / "mod.py").write_text("def echo(x):\n    return 'broken'\n")
+            gt_rc, gt = gt_pytest(r)  # check with secret env
+            gt_proc = subprocess.run(
+                [PY_BIN, "-m", "pytest", "-q", "--tb=no"],
+                cwd=r,
+                env={**os.environ, "API_SECRET_TOKEN": secret_val},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            rc1, out1, log1 = run_action_entry(r, "select", env_overrides=env114)
+            leaked = any(secret_val in b for b in seen_bodies)
+            finish(
+                "114. Remote result cache lookup never transmits secret-bearing parametrized pytest IDs",
+                [
+                    ("record", rc0 == 0, log0),
+                    ("gt fails", gt_proc.returncode != 0, gt_proc.stdout + gt_proc.stderr),
+                    ("select fails locally", rc1 != 0, f"{out1}\n{log1}"),
+                    ("zero secret transmitted over HTTP", not leaked, f"seen_bodies={seen_bodies}"),
+                ],
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # Case 115: Python module-scoped fixture & imported mutable store both catch broken sibling test
+    with tempfile.TemporaryDirectory(prefix="sfci-py-shared-115-") as td:
+        r = Path(td)
+        (r / "store.py").write_text(
+            "_val = 0\n"
+            "def put(v):\n    global _val\n    _val = v\n"
+            "def get():\n    return _val\n"
+        )
+        (r / "test_store.py").write_text(
+            "import store\n"
+            "def test_a():\n    store.put(1)\n    assert store.get() == 1\n"
+            "def test_b():\n    assert store.get() == 1\n"
+        )
+        (r / "test_modfix.py").write_text(
+            "import pytest\n"
+            "@pytest.fixture(scope='module')\n"
+            "def buf():\n    return []\n"
+            "def test_write(buf):\n    buf.append(1)\n    assert buf == [1]\n"
+            "def test_read(buf):\n    assert buf == [1]\n"
+        )
+        _init_git(r)
+        rc0, _, log0 = run_action_entry(r, "record", env_overrides={"SFCI_INPUT_RESULT_CACHE": "false"})
+        checks115: list[tuple[str, bool, str]] = [("record", rc0 == 0, log0)]
+        for rel, old, new, expect_id in (
+            ("test_store.py", "store.put(1)\n    assert store.get() == 1", "store.put(5)\n    assert store.get() == 5", "test_store.py::test_b"),
+            ("test_modfix.py", "buf.append(1)\n    assert buf == [1]", "buf.append(2)\n    assert buf == [2]", "test_modfix.py::test_read"),
+        ):
+            subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+            p = r / rel
+            p.write_text(p.read_text().replace(old, new, 1))
+            gt_rc, gt = gt_pytest(r)
+            rc_s, out_s, log_s = run_action_entry(r, "select", env_overrides={"SFCI_INPUT_RESULT_CACHE": "false"})
+            sf = parse_pytest_failed(log_s)
+            checks115.append(
+                (
+                    f"catches {rel}",
+                    gt_rc != 0 and expect_id in gt and rc_s != 0 and expect_id in sf,
+                    f"gt={gt} sel={sf} out={out_s}\n{log_s}",
+                )
+            )
+        finish(
+            "115. Python module-scoped fixture and imported mutable store mutations catch broken sibling tests",
+            checks115,
+        )
+
+    # Case 116: Short 5-character secret token is scrubbed from graph JSON, SQLite, and HTTP payloads
+    with tempfile.TemporaryDirectory(prefix="sfci-py-shortsec-116-") as td:
+        r = Path(td)
+        short_tok = "s3cr5"
+        (r / "mod.py").write_text("def echo(x):\n    return x\n")
+        (r / "test_short.py").write_text(
+            "import os, pytest\n"
+            "from mod import echo\n"
+            "@pytest.mark.parametrize('tok', [os.environ.get('API_SECRET_TOKEN', 'none')])\n"
+            "def test_short_env_tok(tok):\n"
+            "    assert echo(tok) == tok\n"
+        )
+        (r / "test_short_lit.py").write_text(
+            "import pytest\n"
+            "from mod import echo\n"
+            "@pytest.mark.parametrize('tok', ['s3cr5'])\n"
+            "def test_short_lit_tok(tok):\n"
+            "    assert echo(tok) == tok\n"
+        )
+        _init_git(r)
+        seen_http: list[str] = []
+
+        class CaptureShortHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                seen_http.append(self.rfile.read(n).decode("utf-8", errors="replace"))
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"entries":[]}')
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CaptureShortHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            env116 = {
+                "API_SECRET_TOKEN": short_tok,
+                "SFCI_INPUT_RESULT_CACHE_URL": f"http://127.0.0.1:{srv.server_address[1]}",
+            }
+            rc0, _, log0 = run_action_entry(r, "record", env_overrides=env116)
+            graph_txt = (r / ".sfci" / "graph.json").read_text(encoding="utf-8")
+            graph_obj = json.loads(graph_txt)
+            by_prefix = {t["id"].split("[")[0]: t for t in graph_obj["tests"]}
+            t_env = by_prefix.get("test_short.py::test_short_env_tok", {})
+            t_lit = by_prefix.get("test_short_lit.py::test_short_lit_tok", {})
+            sqlite_path = r / ".sfci" / "results.sqlite"
+            sqlite_leaked = sqlite_path.exists() and short_tok.encode() in sqlite_path.read_bytes()
+            (r / "mod.py").write_text("def echo(x):\n    return 'broken'\n")
+            gt_proc = subprocess.run(
+                [PY_BIN, "-m", "pytest", "-q", "--tb=no"],
+                cwd=r,
+                env={**os.environ, "API_SECRET_TOKEN": short_tok},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            rc1, out1, log1 = run_action_entry(r, "select", env_overrides=env116)
+            http_leaked = any(short_tok in b for b in seen_http)
+            finish(
+                "116. Short 5-character secret token is scrubbed from graph, SQLite, and HTTP payloads and marked redacted-secret",
+                [
+                    ("record", rc0 == 0, log0),
+                    (
+                        "graph scrubbed + redacted-secret",
+                        short_tok not in graph_txt
+                        and "<redacted:" in t_env.get("id", "")
+                        and t_env.get("unskippable") is True
+                        and "<redacted:" in t_lit.get("id", "")
+                        and t_lit.get("unskippable") is True
+                        and t_lit.get("unskippableReason") == "redacted-secret",
+                        graph_txt,
+                    ),
+                    ("sqlite clean", not sqlite_leaked, "short token found in results.sqlite"),
+                    ("gt fails", gt_proc.returncode != 0, gt_proc.stdout + gt_proc.stderr),
+                    ("select catches locally", rc1 != 0, f"{out1}\n{log1}"),
+                    ("http clean", not http_leaked, f"seen_http={seen_http}"),
+                ],
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # Case 117: Incremental Python record deletes stale testFileBodies when a file becomes undecomposable
+    with tempfile.TemporaryDirectory(prefix="sfci-py-stalebody-117-") as td:
+        r = Path(td)
+        (r / "test_state.py").write_text(
+            "def test_a():\n    assert 1 == 1\n"
+            "def test_b():\n    assert 2 == 2\n"
+        )
+        _init_git(r)
+        push_main = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+        rc0, _, log0 = run_action_entry(r, "auto", env_overrides=push_main)
+        g0 = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+        # Commit 2: add module-level mutable STATE -> file is no longer body-decomposable
+        (r / "test_state.py").write_text(
+            "STATE = [0]\n"
+            "def test_a():\n    STATE[0] = 1\n    assert STATE[0] == 1\n"
+            "def test_b():\n    assert STATE[0] == 1\n"
+        )
+        subprocess.run(["git", "add", "-A"], cwd=r, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add shared STATE"], cwd=r, check=True)
+        rc1, _, log1 = run_action_entry(r, "auto", env_overrides=push_main)
+        g1 = json.loads((r / ".sfci" / "graph.json").read_text(encoding="utf-8"))
+        # Now edit test_a to break test_b: because stale testFileBodies was removed, both MUST run!
+        (r / "test_state.py").write_text(
+            "STATE = [0]\n"
+            "def test_a():\n    STATE[0] = 9\n    assert STATE[0] == 9\n"
+            "def test_b():\n    assert STATE[0] == 1\n"
+        )
+        gt_rc, gt = gt_pytest(r)
+        rc2, out2, log2 = run_action_entry(r, "select")
+        sf = parse_pytest_failed(log2)
+        finish(
+            "117. Incremental Python merge drops stale testFileBodies when a test file becomes undecomposable",
+            [
+                ("base record has testFileBodies", rc0 == 0 and "test_state.py" in g0.get("testFileBodies", {}), log0),
+                ("incremental record drops testFileBodies", rc1 == 0 and "test_state.py" not in g1.get("testFileBodies", {}), f"{g1.get('testFileBodies')}\n{log1}"),
+                ("sibling breakage caught", gt_rc != 0 and "test_state.py::test_b" in gt and rc2 != 0 and "test_state.py::test_b" in sf, f"gt={gt} sel={sf} out={out2}\n{log2}"),
+            ],
+        )
+
+    # Case 118: Python result-cache enabled catches sibling body edit on stateful store.py AND revert cycle
+    with tempfile.TemporaryDirectory(prefix="sfci-py-rc-state-118-") as td:
+        r = Path(td)
+        store_v0 = "_S = []\ndef put(v):\n    _S.append(v)\ndef get():\n    return _S[-1]\n"
+        store_v1 = "_S = []\ndef put(v):\n    _S.append(1)\ndef get():\n    return _S[-1]\n"
+        test_v0 = (
+            "import store\n"
+            "def test_a():\n    store.put(1)\n    assert store.get() > 0\n"
+            "def test_b():\n    assert store.get() == 1\n"
+        )
+        test_v1 = test_v0.replace("store.put(1)", "store.put(2)")
+        (r / "store.py").write_text(store_v0)
+        (r / "test_store.py").write_text(test_v0)
+        _init_git(r)
+        rc0, _, log0 = run_action_entry(r, "record")
+        # 118a: Direct sibling edit with result-cache ENABLED -> test_b MUST NOT cache-hit!
+        (r / "test_store.py").write_text(test_v1)
+        gt_a_rc, gt_a = gt_pytest(r)
+        sel_a_rc, sel_a_out, sel_a_log = run_action_entry(r, "select")
+        sel_a_fail = parse_pytest_failed(sel_a_log)
+        # 118b: Revert cycle (commit v1 with store_v1 + test_v1, record v1, revert store.py to v0)
+        (r / "store.py").write_text(store_v1)
+        subprocess.run(["git", "add", "-A"], cwd=r, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "v1"], cwd=r, check=True)
+        rc1, _, log1 = run_action_entry(r, "record")
+        (r / "store.py").write_text(store_v0)
+        gt_b_rc, gt_b = gt_pytest(r)
+        sel_b_rc, sel_b_out, sel_b_log = run_action_entry(r, "select")
+        sel_b_fail = parse_pytest_failed(sel_b_log)
+        finish(
+            "118. Python result-cache binds full test file hash on stateful modules (direct edit + revert cycle)",
+            [
+                ("record v0", rc0 == 0, log0),
+                (
+                    "direct edit catches test_b with cache on",
+                    gt_a_rc != 0
+                    and "test_store.py::test_b" in gt_a
+                    and sel_a_rc != 0
+                    and "test_store.py::test_b" in sel_a_fail
+                    and sel_a_out.get("cache-hit-tests") == "0",
+                    f"gt={gt_a} sel={sel_a_fail} out={sel_a_out}\n{sel_a_log}",
+                ),
+                ("record v1", rc1 == 0, log1),
+                (
+                    "revert cycle catches test_b with cache on",
+                    gt_b_rc != 0
+                    and "test_store.py::test_b" in gt_b
+                    and sel_b_rc != 0
+                    and "test_store.py::test_b" in sel_b_fail
+                    and sel_b_out.get("cache-hit-tests") == "0",
+                    f"gt={gt_b} sel={sel_b_fail} out={sel_b_out}\n{sel_b_log}",
+                ),
+            ],
+        )
+
+    # Case 119: Python stateless check rejects alias (b = box; b.v = v) and default-arg (b=[] / b=box) bypasses
+    with tempfile.TemporaryDirectory(prefix="sfci-py-alias-119-") as td:
+        r = Path(td)
+        (r / "alias_mod.py").write_text(
+            "def box():\n    pass\n"
+            "def put(v):\n    b = box\n    b.v = v\n"
+            "def get():\n    return box.v\n"
+        )
+        (r / "def_mod.py").write_text(
+            "def put(v, b=[]):\n    b.append(v)\n    return len(b)\n"
+            "def peek(b=[]):\n    return list(b)\n"
+        )
+        (r / "def_box.py").write_text(
+            "def box():\n    pass\n"
+            "def put(v, b=box):\n    b.v = v\n"
+            "def get():\n    return box.v\n"
+        )
+        (r / "test_alias.py").write_text(
+            "import alias_mod\n"
+            "def test_a():\n    alias_mod.put(1)\n    assert alias_mod.get() == 1\n"
+            "def test_b():\n    assert alias_mod.get() == 1\n"
+        )
+        (r / "test_def_box.py").write_text(
+            "import def_box\n"
+            "def test_a():\n    def_box.put(1)\n    assert def_box.get() == 1\n"
+            "def test_b():\n    assert def_box.get() == 1\n"
+        )
+        (r / "test_def_list.py").write_text(
+            "import def_mod\n"
+            "def test_a():\n    assert def_mod.put(1) == 1\n"
+            "def test_b():\n    assert def_mod.put(2) == 2\n"
+        )
+        _init_git(r)
+        rc0, _, log0 = run_action_entry(r, "record")
+        checks119: list[tuple[str, bool, str]] = [("record", rc0 == 0, log0)]
+        for rel, old, new, expect_id in (
+            ("test_alias.py", "alias_mod.put(1)\n    assert alias_mod.get() == 1", "alias_mod.put(5)\n    assert alias_mod.get() == 5", "test_alias.py::test_b"),
+            ("test_def_box.py", "def_box.put(1)\n    assert def_box.get() == 1", "def_box.put(5)\n    assert def_box.get() == 5", "test_def_box.py::test_b"),
+            ("test_def_list.py", "assert def_mod.put(1) == 1", "assert def_mod.put(1) == 1 and def_mod.put(9) == 2", "test_def_list.py::test_b"),
+        ):
+            subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+            p = r / rel
+            p.write_text(p.read_text().replace(old, new, 1))
+            gt_rc, gt = gt_pytest(r)
+            rc_s, out_s, log_s = run_action_entry(r, "select")
+            sf = parse_pytest_failed(log_s)
+            checks119.append(
+                (
+                    f"catches {rel}",
+                    gt_rc != 0 and expect_id in gt and rc_s != 0 and expect_id in sf,
+                    f"gt={gt} sel={sf} out={out_s}\n{log_s}",
+                )
+            )
+        finish(
+            "119. Python stateless AST check rejects alias and default-parameter mutations with cache on",
+            checks119,
+        )
+
+    # Case 120: Python random.seed body-level state caught (cache off + cache on) AND API_KEY=test saves graph cleanly
+    with tempfile.TemporaryDirectory(prefix="sfci-py-rand-floor-120-") as td:
+        r = Path(td)
+        (r / "test_rand.py").write_text(
+            "import random\n"
+            "def test_a():\n    random.seed(1)\n    assert True\n"
+            "def test_b():\n    assert 0.13 < random.random() < 0.14\n"
+        )
+        _init_git(r)
+        rc0, _, log0 = run_action_entry(r, "record")
+        (r / "test_rand.py").write_text(
+            "import random\n"
+            "def test_a():\n    random.seed(2)\n    assert True\n"
+            "def test_b():\n    assert 0.13 < random.random() < 0.14\n"
+        )
+        gt_rc, gt = gt_pytest(r)
+        sel_off_rc, sel_off_out, sel_off_log = run_action_entry(
+            r, "select", env_overrides={"SFCI_INPUT_RESULT_CACHE": "false"}
+        )
+        sel_on_rc, sel_on_out, sel_on_log = run_action_entry(r, "select")
+
+        # Sub-check: API_KEY=test (4 chars) does NOT block saving graph JSON or break skipping
+        r2 = Path(td) / "api_key_repo"
+        r2.mkdir()
+        (r2 / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        (r2 / "test_calc.py").write_text(
+            "from calc import add\n"
+            "def test_add():\n    assert add(1, 2) == 3\n"
+        )
+        _init_git(r2)
+        env_key = {"API_KEY": "test"}
+        rc_k0, _, log_k0 = run_action_entry(r2, "record", env_overrides=env_key)
+        graph_saved = (r2 / ".sfci" / "graph.json").is_file()
+        rc_k1, out_k1, log_k1 = run_action_entry(r2, "select", env_overrides=env_key)
+        finish(
+            "120. Python random.seed state fails open (cache off/on) and API_KEY=test saves graph cleanly",
+            [
+                ("record random", rc0 == 0, log0),
+                (
+                    "random.seed caught cache-off",
+                    gt_rc != 0
+                    and "test_rand.py::test_b" in gt
+                    and sel_off_rc != 0
+                    and "test_rand.py::test_b" in parse_pytest_failed(sel_off_log),
+                    f"gt={gt} out={sel_off_out}\n{sel_off_log}",
+                ),
+                (
+                    "random.seed caught cache-on",
+                    sel_on_rc != 0
+                    and "test_rand.py::test_b" in parse_pytest_failed(sel_on_log)
+                    and sel_on_out.get("cache-hit-tests") == "0",
+                    f"out={sel_on_out}\n{sel_on_log}",
+                ),
+                (
+                    "API_KEY=test saves graph and skips cleanly",
+                    rc_k0 == 0
+                    and graph_saved
+                    and rc_k1 == 0
+                    and out_k1.get("run-all") == "false"
+                    and out_k1.get("selected-tests") == "0",
+                    f"saved={graph_saved} out={out_k1}\n{log_k0}\n{log_k1}",
+                ),
+            ],
+        )
+
     return failures
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the full sfci adversarial gauntlet (Python 111 + Python+Playwright E2E 24 + TS/Node+Playwright E2E 27 + TypeScript 54 + Rust 17 = 233 cases)."
+        description="Run the full sfci adversarial gauntlet (Python 120 + Python+Playwright E2E 24 + TS/Node+Playwright E2E 27 + TypeScript 72 + Rust 33 = 276 cases)."
     )
     parser.add_argument(
         "--skip-rust",
@@ -3498,7 +4009,7 @@ def main(argv: list[str] | None = None) -> int:
                 failed_cases += run_standalone_python_review2_cases()
                 failed_cases += run_standalone_python_split_job_cases()
 
-            total_py = len(cases) + 7 + 27 + 6 + 5 + 7 + 9
+            total_py = len(cases) + 7 + 27 + 6 + 5 + 7 + 18
             print(
                 f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "
@@ -3524,7 +4035,11 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             # Run the TypeScript / Vitest V8 end-to-end gauntlet
-            ts_proc = subprocess.run(["node", str(TS_GAUNTLET)], capture_output=True, text=True, check=False)
+            ts_env = dict(os.environ)
+            ts_env.setdefault("SFCI_INPUT_PYTHON_BIN", PY_BIN)
+            ts_proc = subprocess.run(
+                ["node", str(TS_GAUNTLET)], env=ts_env, capture_output=True, text=True, check=False
+            )
             if ts_proc.stdout:
                 print(ts_proc.stdout, end="")
             if ts_proc.stderr:

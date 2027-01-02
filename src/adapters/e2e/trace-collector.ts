@@ -72,8 +72,8 @@ function redactHash(needle: string): string {
 
 /**
  * Secret needles mirror the graph store scrubber: values of secret-like env keys
- * (minimum length 6) plus every value of SFCI_HMAC_KEY, including JSON-escaped
- * forms and trimmed lines of multi-line values. Only lengths are ever handled in
+ * (minimum length 5), tracked env keys (minimum length 3), plus every value of
+ * SFCI_HMAC_KEY, including JSON-escaped forms and trimmed lines of multi-line values. Only lengths are ever handled in
  * memory here; needles are never written to diagnostics or output.
  */
 function parseTrackedEnvKeys(env: Readonly<Record<string, string | undefined>>): Set<string> {
@@ -117,7 +117,7 @@ export function collectSecretNeedles(env: Readonly<Record<string, string | undef
     const isHmac = key === "SFCI_HMAC_KEY";
     const isTracked = trackedKeys.has(key);
     if (!isHmac && !isTracked && !isSecretEnvKey(key)) continue;
-    const minLen = isHmac ? 1 : isTracked ? 3 : 4;
+    const minLen = isHmac ? 1 : isTracked ? 3 : 5;
     if (value.length < minLen) continue;
     const addVariants = (raw: string): void => {
       const jsonEsc = JSON.stringify(raw).slice(1, -1);

@@ -1168,6 +1168,87 @@ function main(): void {
           `FAIL 26_ignore_not_cached_and_child_profraw_isolated: ignoredRec=${JSON.stringify(ignoredRec)} gt=${gt26.exitCode} sel=${sel26.exitCode}\n${sel26.stdout}\n`,
         );
       }
+
+      // Case 27: Rust static AtomicUsize in src/lib.rs fails closed (stateless: false) so
+      // result-cache binds full test file hash and catches failing sibling under RUST_TEST_THREADS=1,
+      // AND structural bypass catches newly added failing #[test] in tests/state.rs
+      extraTotal++;
+      const c27 = NodePath.join(advRoot, "c27_static_atomic_cache");
+      write(
+        c27,
+        "Cargo.toml",
+        `[package]\nname = "rs_state"\nversion = "0.1.0"\nedition = "2021"\n`,
+      );
+      write(
+        c27,
+        "src/lib.rs",
+        [
+          "use std::sync::atomic::{AtomicUsize, Ordering};",
+          "static S: AtomicUsize = AtomicUsize::new(0);",
+          "pub fn put(v: usize) { S.store(v, Ordering::SeqCst); }",
+          "pub fn get() -> usize { S.load(Ordering::SeqCst) }",
+          "",
+        ].join("\n"),
+      );
+      const stateTestV0 = [
+        "#[test] fn a() { rs_state::put(0); assert_eq!(rs_state::get(), 0); }",
+        "#[test] fn b() { assert_eq!(rs_state::get(), 0); }",
+        "",
+      ].join("\n");
+      write(c27, "tests/state.rs", stateTestV0);
+      write(c27, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c27, stdio: "ignore" });
+      execFileSync("git", ["init", "-q"], { cwd: c27 });
+      execFileSync("git", ["config", "user.email", "gauntlet@sfci.local"], { cwd: c27 });
+      execFileSync("git", ["config", "user.name", "sfci"], { cwd: c27 });
+      execFileSync("git", ["add", "."], { cwd: c27 });
+      execFileSync("git", ["commit", "-q", "-m", "baseline"], { cwd: c27 });
+
+      const env27 = { RUST_TEST_THREADS: "1" };
+      const rec27 = runAction(c27, "record", env27);
+      // 27a: Edit sibling test a -> breaks b under RUST_TEST_THREADS=1 with result-cache ENABLED
+      write(
+        c27,
+        "tests/state.rs",
+        [
+          "#[test] fn a() { rs_state::put(1); assert_eq!(rs_state::get(), 1); }",
+          "#[test] fn b() { assert_eq!(rs_state::get(), 0); }",
+          "",
+        ].join("\n"),
+      );
+      const gt27a = runGroundTruthCargo(c27, env27);
+      const sel27a = runAction(c27, "select", env27);
+      const sel27aFailed = parseCargoFailed(`${sel27a.stdout}\n${sel27a.stderr}`);
+      // 27b: Restore and append a brand-new failing #[test] fn c() -> must execute and fail (0 cache hits)
+      write(
+        c27,
+        "tests/state.rs",
+        `${stateTestV0}#[test] fn c() { assert_eq!(rs_state::get(), 999); }\n`,
+      );
+      const gt27b = runGroundTruthCargo(c27, env27);
+      const sel27b = runAction(c27, "select", env27);
+      const sel27bFailed = parseCargoFailed(`${sel27b.stdout}\n${sel27b.stderr}`);
+      const ok27 =
+        rec27.exitCode === 0 &&
+        gt27a.exitCode !== 0 &&
+        sel27a.exitCode !== 0 &&
+        sel27aFailed.includes("b") &&
+        sel27a.outputs["cache-hit-tests"] === "0" &&
+        gt27b.exitCode !== 0 &&
+        sel27b.exitCode !== 0 &&
+        sel27bFailed.includes("c") &&
+        sel27b.outputs["cache-hit-tests"] === "0";
+      if (ok27) {
+        passed++;
+        process.stdout.write(
+          `PASS 27_rust_static_atomic_cache_sibling_and_new_test_caught (fail=true)\n`,
+        );
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 27_rust_static_atomic_cache_sibling_and_new_test_caught: a=(gt=${gt27a.exitCode},sel=${sel27a.exitCode},out=${JSON.stringify(sel27a.outputs)}) b=(gt=${gt27b.exitCode},sel=${sel27b.exitCode},out=${JSON.stringify(sel27b.outputs)})\n${sel27a.stdout}\n${sel27b.stdout}\n`,
+        );
+      }
     } finally {
       NodeFS.rmSync(advRoot, { recursive: true, force: true });
     }

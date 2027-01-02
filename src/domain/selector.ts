@@ -1,4 +1,4 @@
-import { resolveTestBodyKey, splitFunctionEdge } from "./closure.ts";
+import { isMissingSnapshotProbe, resolveTestBodyKey, splitFunctionEdge } from "./closure.ts";
 import secretPatternSources from "./secret-patterns.json" with { type: "json" };
 import type {
   AstHasherPort,
@@ -267,15 +267,6 @@ function mergeOptionalSorted(
   return [...new Set([...(a ?? []), ...(b ?? [])])].sort();
 }
 
-function isMissingSnapshotProbe(relPath: string, hash: string | undefined): boolean {
-  if (hash !== "MISSING") return false;
-  return (
-    relPath === "__snapshots__" ||
-    relPath.endsWith("/__snapshots__") ||
-    relPath.includes("__snapshots__/")
-  );
-}
-
 export function isTestRecordStatelessIsolated(
   t: TestRecord,
   fileHashes: Readonly<Record<string, FileHashes>>,
@@ -284,6 +275,8 @@ export function isTestRecordStatelessIsolated(
 ): boolean {
   if (
     t.unskippable ||
+    t.skipped ||
+    t.envKeys.length > 0 ||
     t.assets.some((a) => !isMissingSnapshotProbe(a, assetHashes?.[a])) ||
     t.dirReads.some((d) => !isMissingSnapshotProbe(d, dirHashes?.[d])) ||
     (t.dbReads !== undefined && t.dbReads.length > 0) ||
@@ -462,38 +455,7 @@ export async function selectAffectedTests(
     }
   }
 
-  // When a recorded test file changed and the graph recorded per-test body hashes,
-  // re-hash its test bodies so editing one test does not re-run unchanged sibling tests —
-  // ONLY when the skeleton is unchanged, no new test bodies appeared, and every recorded test
-  // in that file touches only proven-stateless modules (with zero assets/dirReads/DB/mutates).
-  if (hasher.hashTestFile && graph.testFileBodies) {
-    for (const rel of changedTestFiles) {
-      const oldBodies = Object.hasOwn(graph.testFileBodies, rel)
-        ? graph.testFileBodies[rel]
-        : undefined;
-      if (!oldBodies) continue;
-      const code = snapshot.readText(rel);
-      if (code === undefined) continue;
-      try {
-        const newBodies = await hasher.hashTestFile(rel, code);
-        if (!newBodies || newBodies.skeleton !== oldBodies.skeleton) continue;
-        const hasNewBodyKey = Object.keys(newBodies.bodies).some(
-          (k) => !Object.hasOwn(oldBodies.bodies, k),
-        );
-        if (hasNewBodyKey) continue;
-        const fileTests = graph.tests.filter((t) => t.file === rel);
-        if (fileTests.length === 0) continue;
-        const allIsolatedAndStateless = fileTests.every((t) =>
-          isTestRecordStatelessIsolated(t, graph.fileHashes, graph.assetHashes, graph.dirHashes),
-        );
-        if (allIsolatedAndStateless) {
-          testFileBodyDiffs.set(rel, { oldBodies, newBodies });
-        }
-      } catch {
-        // Parse error or unsupported construct: fail open to whole changed test file.
-      }
-    }
-  }
+  const effectiveFileHashes: Record<string, FileHashes> = { ...graph.fileHashes };
 
   for (const rel of changedFilesSet) {
     const baseName = rel.split("/").pop()?.toLowerCase() ?? "";
@@ -543,6 +505,7 @@ export async function selectAffectedTests(
 
     const newCode = snapshot.readText(rel);
     if (newCode === undefined || !hasher.canHash(rel)) {
+      effectiveFileHashes[rel] = { ...oldHashes, stateless: false };
       markFileFailOpen(rel, oldHashes, changedSymbols, fullAstChangedFiles);
       continue;
     }
@@ -551,8 +514,13 @@ export async function selectAffectedTests(
     try {
       newHashes = await hasher.hashSource(rel, newCode);
     } catch {
+      effectiveFileHashes[rel] = { ...oldHashes, stateless: false };
       markFileFailOpen(rel, oldHashes, changedSymbols, fullAstChangedFiles);
       continue;
+    }
+
+    if (oldHashes.stateless !== true || newHashes.stateless !== true) {
+      effectiveFileHashes[rel] = { ...newHashes, stateless: false };
     }
 
     let symbolChanged = false;
@@ -574,6 +542,40 @@ export async function selectAffectedTests(
     if (newHashes.full !== oldHashes.full) {
       fullAstChangedFiles.add(rel);
       if (!symbolChanged) changedSymbols.add(`${rel}::<module>`);
+    }
+  }
+
+  // When a recorded test file changed and the graph recorded per-test body hashes,
+  // re-hash its test bodies so editing one test does not re-run unchanged sibling tests —
+  // ONLY when the skeleton is unchanged, no new test bodies appeared, and every recorded test
+  // in that file touches only proven-stateless modules (both baseline and live, with zero
+  // assets/dirReads/envKeys/DB/mutates).
+  if (hasher.hashTestFile && graph.testFileBodies) {
+    for (const rel of changedTestFiles) {
+      const oldBodies = Object.hasOwn(graph.testFileBodies, rel)
+        ? graph.testFileBodies[rel]
+        : undefined;
+      if (!oldBodies) continue;
+      const code = snapshot.readText(rel);
+      if (code === undefined) continue;
+      try {
+        const newBodies = await hasher.hashTestFile(rel, code);
+        if (!newBodies || newBodies.skeleton !== oldBodies.skeleton) continue;
+        const hasNewBodyKey = Object.keys(newBodies.bodies).some(
+          (k) => !Object.hasOwn(oldBodies.bodies, k),
+        );
+        if (hasNewBodyKey) continue;
+        const fileTests = graph.tests.filter((t) => t.file === rel);
+        if (fileTests.length === 0) continue;
+        const allIsolatedAndStateless = fileTests.every((t) =>
+          isTestRecordStatelessIsolated(t, effectiveFileHashes, graph.assetHashes, graph.dirHashes),
+        );
+        if (allIsolatedAndStateless) {
+          testFileBodyDiffs.set(rel, { oldBodies, newBodies });
+        }
+      } catch {
+        // Parse error or unsupported construct: fail open to whole changed test file.
+      }
     }
   }
 

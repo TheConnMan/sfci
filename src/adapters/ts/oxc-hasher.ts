@@ -453,10 +453,11 @@ function postTransformFilename(relPath: string): string {
     .replace(/\.jsx$/i, ".js");
 }
 
-function isProvablyImmutableJsInit(node: unknown): boolean {
+function isProvablyImmutablePrimitiveJs(node: unknown): boolean {
   if (!isRecord(node)) return false;
   const t = node["type"];
   if (t === "Literal") {
+    // RegExp literals have mutable `.lastIndex` state under /g and /y flags
     return node["regex"] === undefined;
   }
   if (t === "TemplateLiteral") {
@@ -469,10 +470,59 @@ function isProvablyImmutableJsInit(node: unknown): boolean {
     const op = node["operator"];
     return (
       (op === "-" || op === "+" || op === "!" || op === "~" || op === "void") &&
-      isProvablyImmutableJsInit(node["argument"])
+      isProvablyImmutablePrimitiveJs(node["argument"])
     );
   }
-  if (isFunctionLike(node)) return true;
+  return false;
+}
+
+function isProvablyImmutableJsInit(node: unknown): boolean {
+  return isProvablyImmutablePrimitiveJs(node) || isFunctionLike(node);
+}
+
+function isFreshLiteralContainerJs(node: unknown): boolean {
+  if (!isRecord(node)) return false;
+  const t = node["type"];
+  if (t === "ObjectExpression") {
+    const props = node["properties"];
+    if (!Array.isArray(props)) return false;
+    for (const prop of props) {
+      if (!isRecord(prop) || prop["type"] !== "Property" || prop["kind"] !== "init") {
+        return false;
+      }
+      if (prop["computed"] === true && !isProvablyImmutablePrimitiveJs(prop["key"])) {
+        return false;
+      }
+      const val = prop["value"];
+      if (!isProvablyImmutablePrimitiveJs(val) && !isFreshLiteralContainerJs(val)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (t === "ArrayExpression") {
+    const els = node["elements"];
+    if (!Array.isArray(els)) return false;
+    for (const el of els) {
+      if (el === null) continue;
+      if (!isRecord(el) || el["type"] === "SpreadElement") return false;
+      if (!isProvablyImmutablePrimitiveJs(el) && !isFreshLiteralContainerJs(el)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (t === "NewExpression") {
+    const callee = node["callee"];
+    const args = node["arguments"];
+    return (
+      isRecord(callee) &&
+      callee["type"] === "Identifier" &&
+      (callee["name"] === "Map" || callee["name"] === "Set") &&
+      Array.isArray(args) &&
+      args.length === 0
+    );
+  }
   return false;
 }
 
@@ -488,7 +538,121 @@ const UNSAFE_STATELESS_GLOBALS = new Set([
   "eval",
   "Function",
   "require",
+  "Reflect",
+  "Proxy",
+  "Atomics",
+  "SharedArrayBuffer",
+  "Worker",
+  "BroadcastChannel",
 ]);
+
+const UNSAFE_TEST_BODY_GLOBALS = new Set([
+  ...UNSAFE_STATELESS_GLOBALS,
+  "vi",
+  "jest",
+  "mock",
+  "module",
+  "exports",
+]);
+
+const JS_MUTATING_METHODS = new Set([
+  "push",
+  "pop",
+  "shift",
+  "unshift",
+  "splice",
+  "sort",
+  "reverse",
+  "fill",
+  "copyWithin",
+  "set",
+  "delete",
+  "clear",
+  "add",
+  "append",
+  "prepend",
+  "insert",
+  "remove",
+  "write",
+  "writeFile",
+  "writeFileSync",
+  "appendFile",
+  "appendFileSync",
+  "mkdir",
+  "mkdirSync",
+  "rm",
+  "rmSync",
+  "unlink",
+  "unlinkSync",
+  "rename",
+  "renameSync",
+  "emit",
+  "dispatchEvent",
+  "setItem",
+  "removeItem",
+  "setPrototypeOf",
+  "defineProperty",
+  "defineProperties",
+  "deleteProperty",
+  "assign",
+  "freeze",
+  "seal",
+  "preventExtensions",
+  "setTime",
+  "setFullYear",
+  "setMonth",
+  "setDate",
+  "setHours",
+  "setMinutes",
+  "setSeconds",
+  "setMilliseconds",
+  "setUTCFullYear",
+  "setUTCMonth",
+  "setUTCDate",
+  "setUTCHours",
+  "setUTCMinutes",
+  "setUTCSeconds",
+  "setUTCMilliseconds",
+  "setSystemTime",
+  "useFakeTimers",
+  "useRealTimers",
+  "spyOn",
+  "stubEnv",
+  "stubGlobal",
+  "unstubAllEnvs",
+  "unstubAllGlobals",
+  "mock",
+  "doMock",
+  "unmock",
+  "doUnmock",
+  "resetModules",
+  "restoreAllMocks",
+  "clearAllMocks",
+  "resetAllMocks",
+]);
+
+const JS_UNSAFE_OBJECT_METHODS = new Set([
+  "assign",
+  "defineProperty",
+  "defineProperties",
+  "setPrototypeOf",
+  "freeze",
+  "seal",
+  "preventExtensions",
+]);
+
+const ALLOWED_VITEST_TEST_IMPORTS = new Set([
+  "describe",
+  "suite",
+  "it",
+  "test",
+  "expect",
+  "assert",
+]);
+
+const ALLOWED_NODE_TEST_IMPORTS = new Set(["describe", "suite", "it", "test"]);
+
+const ALLOWED_NODE_ASSERT_SOURCES = new Set(["node:assert", "node:assert/strict"]);
 
 function collectPatternNamesJs(pat: unknown, out: Set<string>): void {
   if (!isRecord(pat)) return;
@@ -510,156 +674,352 @@ function collectPatternNamesJs(pat: unknown, out: Set<string>): void {
   }
 }
 
-function getMemberRootNameJs(node: unknown): string | undefined {
-  let cur = node;
-  while (isRecord(cur) && cur["type"] === "MemberExpression") {
-    cur = cur["object"];
+function patternHasUnsafeDefaultJs(pat: unknown): boolean {
+  if (!isRecord(pat)) return true;
+  const t = pat["type"];
+  if (t === "Identifier") return false;
+  if (t === "AssignmentPattern") {
+    if (!isProvablyImmutablePrimitiveJs(pat["right"])) return true;
+    return patternHasUnsafeDefaultJs(pat["left"]);
   }
-  if (isRecord(cur) && cur["type"] === "Identifier" && typeof cur["name"] === "string") {
-    return cur["name"];
+  if (t === "RestElement") {
+    return patternHasUnsafeDefaultJs(pat["argument"]);
   }
-  return undefined;
+  if (t === "ArrayPattern") {
+    const els = pat["elements"];
+    if (!Array.isArray(els)) return true;
+    for (const el of els) {
+      if (el !== null && patternHasUnsafeDefaultJs(el)) return true;
+    }
+    return false;
+  }
+  if (t === "ObjectPattern") {
+    const props = pat["properties"];
+    if (!Array.isArray(props)) return true;
+    for (const prop of props) {
+      if (!isRecord(prop)) return true;
+      if (prop["type"] === "RestElement") {
+        if (patternHasUnsafeDefaultJs(prop["argument"])) return true;
+      } else {
+        if (prop["computed"] === true && !isProvablyImmutablePrimitiveJs(prop["key"])) return true;
+        if (patternHasUnsafeDefaultJs(prop["value"])) return true;
+      }
+    }
+    return false;
+  }
+  return true;
 }
 
-function jsFnHasStatefulOp(fnNode: Record<string, unknown>, strictGlobals: boolean): boolean {
-  const locals = new Set<string>();
-  if (Array.isArray(fnNode["params"])) {
-    for (const p of fnNode["params"]) collectPatternNamesJs(p, locals);
+function isDirectFreshIdentJs(node: unknown, freshMutableLocals: ReadonlySet<string>): boolean {
+  return (
+    isRecord(node) &&
+    node["type"] === "Identifier" &&
+    typeof node["name"] === "string" &&
+    freshMutableLocals.has(node["name"])
+  );
+}
+
+function jsFnHasStatefulOp(
+  fnNode: Record<string, unknown>,
+  bannedGlobals: ReadonlySet<string>,
+  enclosingLocalVars: ReadonlySet<string> = new Set(),
+): boolean {
+  const params = fnNode["params"];
+  if (!Array.isArray(params)) return true;
+
+  const ownLocals = new Set<string>();
+  const freshCandidates = new Set<string>();
+  const disqualified = new Set<string>();
+
+  for (const p of params) {
+    if (patternHasUnsafeDefaultJs(p)) return true;
+    collectPatternNamesJs(p, ownLocals);
+    collectPatternNamesJs(p, disqualified);
   }
-  const collectDecls = (node: unknown): void => {
+
+  // Collect declarations in THIS function's scope (stopping at nested function bodies)
+  const collectOwnDecls = (node: unknown): void => {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) collectDecls(item);
+      for (const item of node) collectOwnDecls(item);
       return;
     }
     if (!isRecord(node)) return;
+    if (isFunctionLike(node) && node !== fnNode) {
+      if (
+        node["type"] === "FunctionDeclaration" &&
+        isRecord(node["id"]) &&
+        typeof node["id"]["name"] === "string"
+      ) {
+        ownLocals.add(node["id"]["name"]);
+        disqualified.add(node["id"]["name"]);
+      }
+      return;
+    }
     const t = node["type"];
     if (t === "VariableDeclarator") {
-      collectPatternNamesJs(node["id"], locals);
+      const id = node["id"];
+      collectPatternNamesJs(id, ownLocals);
+      if (isRecord(id) && id["type"] === "Identifier" && typeof id["name"] === "string") {
+        if (isFreshLiteralContainerJs(node["init"])) {
+          freshCandidates.add(id["name"]);
+        } else {
+          disqualified.add(id["name"]);
+        }
+      } else {
+        collectPatternNamesJs(id, disqualified);
+      }
     } else if (
-      (t === "FunctionDeclaration" || t === "ClassDeclaration") &&
+      t === "ClassDeclaration" &&
       isRecord(node["id"]) &&
       typeof node["id"]["name"] === "string"
     ) {
-      locals.add(node["id"]["name"]);
+      ownLocals.add(node["id"]["name"]);
+      disqualified.add(node["id"]["name"]);
     } else if (t === "CatchClause") {
-      collectPatternNamesJs(node["param"], locals);
-    }
-    if (isFunctionLike(node) && node !== fnNode) {
-      if (Array.isArray(node["params"])) {
-        for (const p of node["params"]) collectPatternNamesJs(p, locals);
+      collectPatternNamesJs(node["param"], ownLocals);
+      collectPatternNamesJs(node["param"], disqualified);
+    } else if (t === "ForInStatement" || t === "ForOfStatement") {
+      const left = node["left"];
+      if (
+        isRecord(left) &&
+        left["type"] === "VariableDeclaration" &&
+        Array.isArray(left["declarations"])
+      ) {
+        for (const d of left["declarations"]) {
+          if (isRecord(d)) {
+            collectPatternNamesJs(d["id"], ownLocals);
+            collectPatternNamesJs(d["id"], disqualified);
+          }
+        }
+      } else {
+        collectPatternNamesJs(left, disqualified);
       }
     }
     for (const [k, v] of Object.entries(node)) {
       if (k === "start" || k === "end" || k === "loc") continue;
-      collectDecls(v);
+      collectOwnDecls(v);
     }
   };
-  collectDecls(fnNode["body"]);
+  collectOwnDecls(fnNode["body"]);
 
-  let unsafe = false;
-  const scan = (node: unknown, parentKey?: string, parentType?: string): void => {
-    if (unsafe || !node || typeof node !== "object") return;
+  // Disqualify any fresh candidate that is reassigned (anywhere, including nested closures)
+  // to a non-fresh expression or updated via compound/update operators.
+  const collectDisqualifyingWrites = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) scan(item, parentKey, parentType);
+      for (const item of node) collectDisqualifyingWrites(item);
       return;
     }
     if (!isRecord(node)) return;
     const t = node["type"];
-    if (strictGlobals && t === "ImportExpression") {
-      unsafe = true;
-      return;
-    }
-    if (
-      strictGlobals &&
-      t === "Identifier" &&
-      typeof node["name"] === "string" &&
-      UNSAFE_STATELESS_GLOBALS.has(node["name"]) &&
-      !locals.has(node["name"]) &&
-      !(parentKey === "property" && parentType === "MemberExpression") &&
-      !(parentKey === "key" && (parentType === "Property" || parentType === "MethodDefinition"))
-    ) {
-      unsafe = true;
-      return;
-    }
     if (t === "AssignmentExpression") {
       const left = node["left"];
-      if (isRecord(left)) {
-        if (left["type"] === "MemberExpression") {
-          const root = getMemberRootNameJs(left);
-          if (!root || !locals.has(root)) {
-            unsafe = true;
-            return;
-          }
-        } else if (left["type"] === "Identifier") {
-          const nm = typeof left["name"] === "string" ? left["name"] : "";
-          if (!nm || !locals.has(nm)) {
-            unsafe = true;
-            return;
-          }
-        } else {
-          unsafe = true;
-          return;
+      if (isRecord(left) && left["type"] === "Identifier" && typeof left["name"] === "string") {
+        if (node["operator"] !== "=" || !isFreshLiteralContainerJs(node["right"])) {
+          disqualified.add(left["name"]);
         }
+      } else {
+        collectPatternNamesJs(left, disqualified);
       }
     } else if (t === "UpdateExpression") {
       const arg = node["argument"];
-      if (isRecord(arg)) {
-        const root =
-          arg["type"] === "MemberExpression"
-            ? getMemberRootNameJs(arg)
-            : arg["type"] === "Identifier" && typeof arg["name"] === "string"
-              ? arg["name"]
-              : undefined;
-        if (!root || !locals.has(root)) {
+      if (isRecord(arg) && arg["type"] === "Identifier" && typeof arg["name"] === "string") {
+        disqualified.add(arg["name"]);
+      }
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "start" || k === "end" || k === "loc") continue;
+      collectDisqualifyingWrites(v);
+    }
+  };
+  collectDisqualifyingWrites(fnNode["body"]);
+
+  const freshMutableLocals = new Set<string>();
+  for (const nm of freshCandidates) {
+    if (!disqualified.has(nm)) freshMutableLocals.add(nm);
+  }
+  const visibleLocalVars = new Set<string>([...enclosingLocalVars, ...ownLocals]);
+
+  let unsafe = false;
+  const scan = (node: unknown, parentKey?: string, parentNode?: Record<string, unknown>): void => {
+    if (unsafe || !node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) scan(item, parentKey, parentNode);
+      return;
+    }
+    if (!isRecord(node)) return;
+    if (isFunctionLike(node) && node !== fnNode) {
+      if (jsFnHasStatefulOp(node, bannedGlobals, visibleLocalVars)) {
+        unsafe = true;
+      }
+      return;
+    }
+    const t = node["type"];
+    if (t === "ImportExpression" || t === "WithStatement") {
+      unsafe = true;
+      return;
+    }
+    if (t === "Identifier" && typeof node["name"] === "string") {
+      const parentType = parentNode ? parentNode["type"] : undefined;
+      const isNonComputedProp =
+        parentKey === "property" &&
+        parentType === "MemberExpression" &&
+        parentNode?.["computed"] !== true;
+      const isNonComputedKey =
+        parentKey === "key" &&
+        (parentType === "Property" || parentType === "MethodDefinition") &&
+        parentNode?.["computed"] !== true;
+      const isLabel =
+        (parentKey === "label" &&
+          (parentType === "LabeledStatement" ||
+            parentType === "BreakStatement" ||
+            parentType === "ContinueStatement")) ||
+        false;
+      if (
+        !isNonComputedProp &&
+        !isNonComputedKey &&
+        !isLabel &&
+        bannedGlobals.has(node["name"]) &&
+        !visibleLocalVars.has(node["name"])
+      ) {
+        unsafe = true;
+        return;
+      }
+    }
+    if (t === "MemberExpression") {
+      const prop = node["property"];
+      const propName =
+        isRecord(prop) && prop["type"] === "Identifier" && node["computed"] !== true
+          ? prop["name"]
+          : isRecord(prop) && prop["type"] === "Literal" && typeof prop["value"] === "string"
+            ? prop["value"]
+            : undefined;
+      if (propName === "prototype" || propName === "__proto__") {
+        unsafe = true;
+        return;
+      }
+      // Block reflective Object.* mutation helpers (including aliasing `const oa = Object.assign`)
+      // except direct `Object.assign(freshTarget, ...)` calls.
+      if (
+        isRecord(node["object"]) &&
+        node["object"]["type"] === "Identifier" &&
+        node["object"]["name"] === "Object" &&
+        !visibleLocalVars.has("Object") &&
+        typeof propName === "string" &&
+        JS_UNSAFE_OBJECT_METHODS.has(propName)
+      ) {
+        const isDirectAssignOnFresh =
+          propName === "assign" &&
+          parentKey === "callee" &&
+          parentNode?.["type"] === "CallExpression" &&
+          Array.isArray(parentNode["arguments"]) &&
+          parentNode["arguments"].length > 0 &&
+          (isDirectFreshIdentJs(parentNode["arguments"][0], freshMutableLocals) ||
+            isFreshLiteralContainerJs(parentNode["arguments"][0]));
+        if (!isDirectAssignOnFresh) {
           unsafe = true;
           return;
         }
       }
+    }
+    if (t === "AssignmentExpression") {
+      const left = node["left"];
+      if (!isRecord(left)) {
+        unsafe = true;
+        return;
+      }
+      if (left["type"] === "MemberExpression") {
+        if (!isDirectFreshIdentJs(left["object"], freshMutableLocals)) {
+          unsafe = true;
+          return;
+        }
+      } else if (left["type"] === "Identifier") {
+        const nm = typeof left["name"] === "string" ? left["name"] : "";
+        if (!nm || !visibleLocalVars.has(nm)) {
+          unsafe = true;
+          return;
+        }
+      } else {
+        unsafe = true;
+        return;
+      }
+    } else if (t === "UpdateExpression") {
+      const arg = node["argument"];
+      if (!isRecord(arg)) {
+        unsafe = true;
+        return;
+      }
+      if (arg["type"] === "MemberExpression") {
+        if (!isDirectFreshIdentJs(arg["object"], freshMutableLocals)) {
+          unsafe = true;
+          return;
+        }
+      } else if (arg["type"] === "Identifier") {
+        const nm = typeof arg["name"] === "string" ? arg["name"] : "";
+        if (!nm || !visibleLocalVars.has(nm)) {
+          unsafe = true;
+          return;
+        }
+      } else {
+        unsafe = true;
+        return;
+      }
     } else if (t === "UnaryExpression" && node["operator"] === "delete") {
       const arg = node["argument"];
-      const root = isRecord(arg) ? getMemberRootNameJs(arg) : undefined;
-      if (!root || !locals.has(root)) {
+      if (
+        !isRecord(arg) ||
+        arg["type"] !== "MemberExpression" ||
+        !isDirectFreshIdentJs(arg["object"], freshMutableLocals)
+      ) {
         unsafe = true;
         return;
       }
     } else if (t === "CallExpression" && isRecord(node["callee"])) {
       const callee = node["callee"];
-      if (
-        callee["type"] === "MemberExpression" &&
-        isRecord(callee["object"]) &&
-        callee["object"]["type"] === "Identifier" &&
-        isRecord(callee["property"]) &&
-        callee["property"]["type"] === "Identifier"
-      ) {
-        const obj = callee["object"]["name"];
-        const prop = callee["property"]["name"];
-        if (
-          (obj === "Reflect" &&
-            (prop === "set" || prop === "defineProperty" || prop === "deleteProperty")) ||
-          (obj === "Object" &&
-            (prop === "assign" ||
-              prop === "defineProperty" ||
-              prop === "defineProperties" ||
-              prop === "setPrototypeOf"))
-        ) {
-          const firstArg = Array.isArray(node["arguments"]) ? node["arguments"][0] : undefined;
-          const root =
-            isRecord(firstArg) &&
-            firstArg["type"] === "Identifier" &&
-            typeof firstArg["name"] === "string"
-              ? firstArg["name"]
-              : undefined;
-          if (!root || !locals.has(root)) {
+      if (callee["type"] === "MemberExpression") {
+        if (callee["computed"] === true) {
+          if (!isDirectFreshIdentJs(callee["object"], freshMutableLocals)) {
             unsafe = true;
             return;
+          }
+        } else if (
+          isRecord(callee["property"]) &&
+          callee["property"]["type"] === "Identifier" &&
+          typeof callee["property"]["name"] === "string"
+        ) {
+          const prop = callee["property"]["name"];
+          if (prop === "call" || prop === "apply") {
+            if (isRecord(callee["object"]) && callee["object"]["type"] === "MemberExpression") {
+              unsafe = true;
+              return;
+            }
+          }
+          if (JS_MUTATING_METHODS.has(prop)) {
+            const isObjectAssignFresh =
+              prop === "assign" &&
+              isRecord(callee["object"]) &&
+              callee["object"]["type"] === "Identifier" &&
+              callee["object"]["name"] === "Object" &&
+              !visibleLocalVars.has("Object") &&
+              Array.isArray(node["arguments"]) &&
+              node["arguments"].length > 0 &&
+              (isDirectFreshIdentJs(node["arguments"][0], freshMutableLocals) ||
+                isFreshLiteralContainerJs(node["arguments"][0]));
+            if (
+              !isObjectAssignFresh &&
+              !isDirectFreshIdentJs(callee["object"], freshMutableLocals)
+            ) {
+              unsafe = true;
+              return;
+            }
           }
         }
       }
     }
     for (const [k, v] of Object.entries(node)) {
       if (k === "start" || k === "end" || k === "loc") continue;
-      scan(v, k, typeof t === "string" ? t : undefined);
+      scan(v, k, node);
     }
   };
   scan(fnNode["body"]);
@@ -686,7 +1046,13 @@ function isJsModuleLocallyStateless(program: unknown): boolean {
     } else if (rawStmt["type"] === "ExportDefaultDeclaration") {
       const decl = rawStmt["declaration"];
       if (isFunctionLike(decl) || isProvablyImmutableJsInit(decl)) {
-        if (isRecord(decl) && isFunctionLike(decl) && jsFnHasStatefulOp(decl, true)) return false;
+        if (
+          isRecord(decl) &&
+          isFunctionLike(decl) &&
+          jsFnHasStatefulOp(decl, UNSAFE_STATELESS_GLOBALS)
+        ) {
+          return false;
+        }
         continue;
       }
       return false;
@@ -714,7 +1080,7 @@ function isJsModuleLocallyStateless(program: unknown): boolean {
       continue;
     }
     if (stmt["type"] === "FunctionDeclaration") {
-      if (jsFnHasStatefulOp(stmt, true)) return false;
+      if (jsFnHasStatefulOp(stmt, UNSAFE_STATELESS_GLOBALS)) return false;
       continue;
     }
     if (stmt["type"] === "VariableDeclaration") {
@@ -722,7 +1088,7 @@ function isJsModuleLocallyStateless(program: unknown): boolean {
       for (const decl of stmt["declarations"]) {
         if (!isRecord(decl) || !isProvablyImmutableJsInit(decl["init"])) return false;
         if (isRecord(decl["init"]) && isFunctionLike(decl["init"])) {
-          if (jsFnHasStatefulOp(decl["init"], true)) return false;
+          if (jsFnHasStatefulOp(decl["init"], UNSAFE_STATELESS_GLOBALS)) return false;
         }
       }
       continue;
@@ -730,6 +1096,40 @@ function isJsModuleLocallyStateless(program: unknown): boolean {
     return false;
   }
   return true;
+}
+
+function isAllowedTestFileImportJs(stmt: Record<string, unknown>): boolean {
+  const specs = stmt["specifiers"];
+  if (!Array.isArray(specs) || specs.length === 0) return false;
+  const src = isRecord(stmt["source"]) ? stmt["source"]["value"] : undefined;
+  if (typeof src !== "string") return false;
+
+  if (src.startsWith("./") || src.startsWith("../")) {
+    return /\.[cm]?[jt]sx?$/i.test(src) || !/\.[a-z0-9]+$/i.test(src);
+  }
+  if (ALLOWED_NODE_ASSERT_SOURCES.has(src)) {
+    return true;
+  }
+  if (src === "vitest" || src === "node:test") {
+    const allowed = src === "vitest" ? ALLOWED_VITEST_TEST_IMPORTS : ALLOWED_NODE_TEST_IMPORTS;
+    for (const spec of specs) {
+      if (!isRecord(spec) || spec["type"] !== "ImportSpecifier") return false;
+      const imported = spec["imported"];
+      const importedName =
+        isRecord(imported) &&
+        imported["type"] === "Identifier" &&
+        typeof imported["name"] === "string"
+          ? imported["name"]
+          : isRecord(imported) &&
+              imported["type"] === "Literal" &&
+              typeof imported["value"] === "string"
+            ? imported["value"]
+            : undefined;
+      if (!importedName || !allowed.has(importedName)) return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -1152,6 +1552,15 @@ export class OxcAstHasher implements AstHasherPort {
             rawStmt["source"] !== undefined &&
             Array.isArray(rawStmt["specifiers"])
           ) {
+            const src = isRecord(rawStmt["source"]) ? rawStmt["source"]["value"] : undefined;
+            if (
+              typeof src !== "string" ||
+              !(src.startsWith("./") || src.startsWith("../")) ||
+              !(/\.[cm]?[jt]sx?$/i.test(src) || !/\.[a-z0-9]+$/i.test(src))
+            ) {
+              bailOut = true;
+              return skel;
+            }
             skel.push(canonicalize(rawStmt));
             continue;
           } else {
@@ -1161,6 +1570,10 @@ export class OxcAstHasher implements AstHasherPort {
         }
 
         if (stmt["type"] === "ImportDeclaration") {
+          if (!isAllowedTestFileImportJs(stmt)) {
+            bailOut = true;
+            return skel;
+          }
           skel.push(canonicalize(rawStmt));
           continue;
         }
@@ -1239,6 +1652,12 @@ export class OxcAstHasher implements AstHasherPort {
               const fnArg = args[args.length - 1];
               const optsArg = args.length === 3 ? args[1] : undefined;
               if (title !== undefined && isRecord(fnArg) && isFunctionLike(fnArg)) {
+                // Reject test callbacks that take context parameters (e.g. node:test `(t) => t.mock...`
+                // or Vitest test context fixtures) since they can mutate timers/mocks/globals.
+                if (Array.isArray(fnArg["params"]) && fnArg["params"].length > 0) {
+                  bailOut = true;
+                  return skel;
+                }
                 const fullName = [...suitePrefix, title].join(" > ");
                 if (Object.hasOwn(bodies, fullName)) {
                   bailOut = true;
@@ -1264,173 +1683,19 @@ export class OxcAstHasher implements AstHasherPort {
       return skel;
     };
 
-    const collectPatternNames = (pat: unknown, out: Set<string>): void => {
-      if (!isRecord(pat)) return;
-      const t = pat["type"];
-      if (t === "Identifier" && typeof pat["name"] === "string") {
-        out.add(pat["name"]);
-      } else if (t === "AssignmentPattern") {
-        collectPatternNames(pat["left"], out);
-      } else if (t === "RestElement") {
-        collectPatternNames(pat["argument"], out);
-      } else if (t === "ArrayPattern" && Array.isArray(pat["elements"])) {
-        for (const el of pat["elements"]) collectPatternNames(el, out);
-      } else if (t === "ObjectPattern" && Array.isArray(pat["properties"])) {
-        for (const prop of pat["properties"]) {
-          if (!isRecord(prop)) continue;
-          if (prop["type"] === "RestElement") collectPatternNames(prop["argument"], out);
-          else collectPatternNames(prop["value"], out);
-        }
-      }
-    };
-
-    const getMemberRootName = (node: unknown): string | undefined => {
-      let cur = node;
-      while (isRecord(cur) && cur["type"] === "MemberExpression") {
-        cur = cur["object"];
-      }
-      if (isRecord(cur) && cur["type"] === "Identifier" && typeof cur["name"] === "string") {
-        return cur["name"];
-      }
-      return undefined;
-    };
-
-    const fnHasNonLocalMutation = (fnNode: Record<string, unknown>): boolean => {
-      const locals = new Set<string>();
-      if (Array.isArray(fnNode["params"])) {
-        for (const p of fnNode["params"]) collectPatternNames(p, locals);
-      }
-      const collectDecls = (node: unknown): void => {
-        if (!node || typeof node !== "object") return;
-        if (Array.isArray(node)) {
-          for (const item of node) collectDecls(item);
-          return;
-        }
-        if (!isRecord(node)) return;
-        const t = node["type"];
-        if (t === "VariableDeclarator") {
-          collectPatternNames(node["id"], locals);
-        } else if (
-          (t === "FunctionDeclaration" || t === "ClassDeclaration") &&
-          isRecord(node["id"]) &&
-          typeof node["id"]["name"] === "string"
-        ) {
-          locals.add(node["id"]["name"]);
-        } else if (t === "CatchClause") {
-          collectPatternNames(node["param"], locals);
-        }
-        if (isFunctionLike(node) && node !== fnNode) {
-          if (Array.isArray(node["params"])) {
-            for (const p of node["params"]) collectPatternNames(p, locals);
-          }
-        }
-        for (const [k, v] of Object.entries(node)) {
-          if (k === "start" || k === "end" || k === "loc") continue;
-          collectDecls(v);
-        }
-      };
-      collectDecls(fnNode["body"]);
-
-      let unsafe = false;
-      const scan = (node: unknown): void => {
-        if (unsafe || !node || typeof node !== "object") return;
-        if (Array.isArray(node)) {
-          for (const item of node) scan(item);
-          return;
-        }
-        if (!isRecord(node)) return;
-        const t = node["type"];
-        if (t === "AssignmentExpression") {
-          const left = node["left"];
-          if (isRecord(left)) {
-            if (left["type"] === "MemberExpression") {
-              const root = getMemberRootName(left);
-              if (!root || !locals.has(root)) {
-                unsafe = true;
-                return;
-              }
-            } else if (left["type"] === "Identifier") {
-              const nm = typeof left["name"] === "string" ? left["name"] : "";
-              if (!nm || !locals.has(nm)) {
-                unsafe = true;
-                return;
-              }
-            }
-          }
-        } else if (t === "UpdateExpression") {
-          const arg = node["argument"];
-          if (isRecord(arg)) {
-            const root =
-              arg["type"] === "MemberExpression"
-                ? getMemberRootName(arg)
-                : arg["type"] === "Identifier" && typeof arg["name"] === "string"
-                  ? arg["name"]
-                  : undefined;
-            if (!root || !locals.has(root)) {
-              unsafe = true;
-              return;
-            }
-          }
-        } else if (t === "UnaryExpression" && node["operator"] === "delete") {
-          const arg = node["argument"];
-          const root = isRecord(arg) ? getMemberRootName(arg) : undefined;
-          if (!root || !locals.has(root)) {
-            unsafe = true;
-            return;
-          }
-        } else if (t === "CallExpression" && isRecord(node["callee"])) {
-          const callee = node["callee"];
-          if (
-            callee["type"] === "MemberExpression" &&
-            isRecord(callee["object"]) &&
-            callee["object"]["type"] === "Identifier" &&
-            isRecord(callee["property"]) &&
-            callee["property"]["type"] === "Identifier"
-          ) {
-            const obj = callee["object"]["name"];
-            const prop = callee["property"]["name"];
-            if (
-              (obj === "Reflect" &&
-                (prop === "set" || prop === "defineProperty" || prop === "deleteProperty")) ||
-              (obj === "Object" &&
-                (prop === "assign" ||
-                  prop === "defineProperty" ||
-                  prop === "defineProperties" ||
-                  prop === "setPrototypeOf"))
-            ) {
-              const firstArg = Array.isArray(node["arguments"]) ? node["arguments"][0] : undefined;
-              const root =
-                isRecord(firstArg) &&
-                firstArg["type"] === "Identifier" &&
-                typeof firstArg["name"] === "string"
-                  ? firstArg["name"]
-                  : undefined;
-              if (!root || !locals.has(root)) {
-                unsafe = true;
-                return;
-              }
-            }
-          }
-        }
-        for (const [k, v] of Object.entries(node)) {
-          if (k === "start" || k === "end" || k === "loc") continue;
-          scan(v);
-        }
-      };
-      scan(fnNode["body"]);
-      return unsafe;
-    };
-
     const skeleton = walkStatements(program["body"], []);
     if (bailOut || Object.keys(bodies).length === 0) return undefined;
 
-    // Also verify no helper or test function body mutates non-local state (e.g. `globalThis.S = {}`
-    // or `fn.x = 0` inside a test or helper body).
+    // Also verify no helper, suite, or test function body mutates non-local state, uses unsafe
+    // defaults/aliases, or touches runtime/mock/global APIs (`vi`, `jest`, `mock`, `process`,
+    // `globalThis`, `Reflect`, `Object.defineProperty`, built-in prototypes, dynamic `import()`).
     const checkAllFns = (node: unknown): boolean => {
       if (!node || typeof node !== "object") return false;
       if (Array.isArray(node)) return node.some(checkAllFns);
       if (!isRecord(node)) return false;
-      if (isFunctionLike(node) && fnHasNonLocalMutation(node)) return true;
+      if (isFunctionLike(node)) {
+        return jsFnHasStatefulOp(node, UNSAFE_TEST_BODY_GLOBALS);
+      }
       for (const [k, v] of Object.entries(node)) {
         if (k === "start" || k === "end" || k === "loc") continue;
         if (checkAllFns(v)) return true;

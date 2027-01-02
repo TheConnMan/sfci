@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 import {
   type ClosureWorkspaceAccess,
   computeClosureDigest,
+  isMissingSnapshotProbe,
   isRecordCacheIneligible,
   partitionByResultCache,
   type ResultCachePartition,
@@ -49,6 +50,12 @@ export interface WorkspaceClosureOptions {
   precomputedFileHashes?: ReadonlyMap<string, FileHashes> | undefined;
   /** Optional precomputed test file body hashes. */
   precomputedTestBodies?: ReadonlyMap<string, TestFileBodyHashes | null> | undefined;
+  /** All known tests in the current graph/run, used to verify file-wide stateless isolation. */
+  referenceTests?: readonly TestRecord[] | undefined;
+  /** Recorded testFileBodies from the current graph/run (required for body-isolated digests). */
+  recordedTestFileBodies?: Readonly<Record<string, TestFileBodyHashes>> | undefined;
+  /** Structurally changed test files that must bypass body-isolated digest reuse. */
+  bypassFiles?: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -65,67 +72,131 @@ export function createWorkspaceClosureAccess(
   const rawCache = new Map<string, string>();
   const dirCache = new Map<string, string>();
   const envCache = new Map<string, string | null>();
+  const isolationCache = new Map<string, boolean>();
+  const testsByFile = new Map<string, TestRecord[]>();
+  for (const t of opts.referenceTests ?? []) {
+    const list = testsByFile.get(t.file) ?? [];
+    list.push(t);
+    testsByFile.set(t.file, list);
+  }
+
+  const getFileHashes = async (relPath: string): Promise<FileHashes | undefined> => {
+    const cached = fileCache.get(relPath);
+    if (cached !== undefined) return cached ?? undefined;
+    if (!opts.hasher.canHash(relPath)) {
+      fileCache.set(relPath, null);
+      return undefined;
+    }
+    const abs = resolveRecordedPath(opts.gitRoot, relPath);
+    try {
+      if (!NodeFS.existsSync(abs) || !NodeFS.statSync(abs).isFile()) {
+        fileCache.set(relPath, null);
+        return undefined;
+      }
+      const code = NodeFS.readFileSync(abs, "utf-8");
+      const hashed = await opts.hasher.hashSource(relPath, code);
+      fileCache.set(relPath, hashed);
+      return hashed;
+    } catch {
+      fileCache.set(relPath, null);
+      return undefined;
+    }
+  };
+
+  const getRawFileHash = (relPath: string): string => {
+    const cached = rawCache.get(relPath);
+    if (cached !== undefined) return cached;
+    const h = hashRawFile(resolveRecordedPath(opts.gitRoot, relPath));
+    rawCache.set(relPath, h);
+    return h;
+  };
+
+  const getTestFileBodies = async (relPath: string): Promise<TestFileBodyHashes | undefined> => {
+    if (!opts.hasher.hashTestFile) return undefined;
+    const cached = bodyCache.get(relPath);
+    if (cached !== undefined) return cached ?? undefined;
+    const abs = resolveRecordedPath(opts.gitRoot, relPath);
+    try {
+      if (!NodeFS.existsSync(abs) || !NodeFS.statSync(abs).isFile()) {
+        bodyCache.set(relPath, null);
+        return undefined;
+      }
+      const code = NodeFS.readFileSync(abs, "utf-8");
+      const bodies = await opts.hasher.hashTestFile(relPath, code);
+      bodyCache.set(relPath, bodies ?? null);
+      return bodies;
+    } catch {
+      bodyCache.set(relPath, null);
+      return undefined;
+    }
+  };
+
+  const getDirHash = (relPath: string): string => {
+    const cached = dirCache.get(relPath);
+    if (cached !== undefined) return cached;
+    const h = hashDirListing(resolveRecordedPath(opts.gitRoot, relPath));
+    dirCache.set(relPath, h);
+    return h;
+  };
+
+  const isTestFileBodyIsolated = async (relPath: string): Promise<boolean> => {
+    const cached = isolationCache.get(relPath);
+    if (cached !== undefined) return cached;
+
+    const finish = (val: boolean): boolean => {
+      isolationCache.set(relPath, val);
+      return val;
+    };
+
+    if (opts.bypassFiles?.has(relPath)) return finish(false);
+    if (!opts.recordedTestFileBodies || !Object.hasOwn(opts.recordedTestFileBodies, relPath)) {
+      return finish(false);
+    }
+    const fileTests = testsByFile.get(relPath);
+    if (!fileTests || fileTests.length === 0) return finish(false);
+
+    const liveBodies = await getTestFileBodies(relPath);
+    if (!liveBodies) return finish(false);
+
+    for (const t of fileTests) {
+      if (isRecordCacheIneligible(t) || t.envKeys.length > 0) return finish(false);
+      for (const a of t.assets) {
+        if (!isMissingSnapshotProbe(a, getRawFileHash(a))) return finish(false);
+      }
+      for (const d of t.dirReads) {
+        if (!isMissingSnapshotProbe(d, getDirHash(d))) return finish(false);
+      }
+      for (const m of t.modules) {
+        const fh = await getFileHashes(m);
+        if (fh?.stateless !== true) return finish(false);
+      }
+      for (const edge of t.functions) {
+        let matched: FileHashes | undefined;
+        for (let sep = edge.lastIndexOf("::"); sep > 0; sep = edge.lastIndexOf("::", sep - 1)) {
+          if (sep + 2 >= edge.length) continue;
+          const fh = await getFileHashes(edge.slice(0, sep));
+          if (fh) {
+            matched = fh;
+            break;
+          }
+        }
+        if (matched?.stateless !== true) return finish(false);
+      }
+    }
+
+    return finish(true);
+  };
 
   return {
     language: opts.language,
     meta: opts.meta,
     globalHashes: opts.globalHashes,
     hmacKeyFingerprint: activeFingerprint,
-    getFileHashes: async (relPath: string): Promise<FileHashes | undefined> => {
-      const cached = fileCache.get(relPath);
-      if (cached !== undefined) return cached ?? undefined;
-      if (!opts.hasher.canHash(relPath)) {
-        fileCache.set(relPath, null);
-        return undefined;
-      }
-      const abs = resolveRecordedPath(opts.gitRoot, relPath);
-      try {
-        if (!NodeFS.existsSync(abs) || !NodeFS.statSync(abs).isFile()) {
-          fileCache.set(relPath, null);
-          return undefined;
-        }
-        const code = NodeFS.readFileSync(abs, "utf-8");
-        const hashed = await opts.hasher.hashSource(relPath, code);
-        fileCache.set(relPath, hashed);
-        return hashed;
-      } catch {
-        fileCache.set(relPath, null);
-        return undefined;
-      }
-    },
-    getRawFileHash: (relPath: string): string => {
-      const cached = rawCache.get(relPath);
-      if (cached !== undefined) return cached;
-      const h = hashRawFile(resolveRecordedPath(opts.gitRoot, relPath));
-      rawCache.set(relPath, h);
-      return h;
-    },
-    getTestFileBodies: async (relPath: string): Promise<TestFileBodyHashes | undefined> => {
-      if (!opts.hasher.hashTestFile) return undefined;
-      const cached = bodyCache.get(relPath);
-      if (cached !== undefined) return cached ?? undefined;
-      const abs = resolveRecordedPath(opts.gitRoot, relPath);
-      try {
-        if (!NodeFS.existsSync(abs) || !NodeFS.statSync(abs).isFile()) {
-          bodyCache.set(relPath, null);
-          return undefined;
-        }
-        const code = NodeFS.readFileSync(abs, "utf-8");
-        const bodies = await opts.hasher.hashTestFile(relPath, code);
-        bodyCache.set(relPath, bodies ?? null);
-        return bodies;
-      } catch {
-        bodyCache.set(relPath, null);
-        return undefined;
-      }
-    },
-    getDirHash: (relPath: string): string => {
-      const cached = dirCache.get(relPath);
-      if (cached !== undefined) return cached;
-      const h = hashDirListing(resolveRecordedPath(opts.gitRoot, relPath));
-      dirCache.set(relPath, h);
-      return h;
-    },
+    getFileHashes,
+    getRawFileHash,
+    getTestFileBodies,
+    isTestFileBodyIsolated,
+    getDirHash,
     getEnvDigest: (key: string): string | null | undefined => {
       if (!activeHmacKey) return undefined;
       if (envCache.has(key)) return envCache.get(key) ?? null;
@@ -184,7 +255,12 @@ export async function filterPlanWithResultCache(
   if (candidates.size === 0) {
     return { cacheHits: [], toExecute: [...plan.selected] };
   }
-  const ws = createWorkspaceClosureAccess(opts);
+  const ws = createWorkspaceClosureAccess({
+    ...opts,
+    referenceTests: opts.referenceTests ?? currentGraph.tests,
+    recordedTestFileBodies: opts.recordedTestFileBodies ?? currentGraph.testFileBodies,
+    bypassFiles: bypassFiles ?? opts.bypassFiles,
+  });
   const part = await partitionByResultCache(
     { ...plan, selected: safeSelected },
     candidates,
@@ -215,7 +291,19 @@ export async function storeTracedPassingResults(
     idCounts.set(record.id, (idCounts.get(record.id) ?? 0) + 1);
   }
 
-  const ws = createWorkspaceClosureAccess(opts);
+  // Overlay freshly traced records onto any baseline reference tests so file-wide isolation
+  // checks see every sibling test in the file even during subset traced select runs.
+  const mergedById = new Map<string, TestRecord>();
+  for (const t of opts.referenceTests ?? []) {
+    mergedById.set(t.id, t);
+  }
+  for (const r of records) {
+    mergedById.set(r.id, r);
+  }
+  const ws = createWorkspaceClosureAccess({
+    ...opts,
+    referenceTests: [...mergedById.values()],
+  });
   const scope = opts.meta.scope ?? ".";
   const now = new Date().toISOString();
   const entries: ResultCacheEntry[] = [];
@@ -276,6 +364,23 @@ export async function findStructurallyChangedTestFiles(
         ? graph.testFileBodies[rel]
         : undefined;
     if (!oldBodies || !hasher.hashTestFile) {
+      if (graph.language === "rust" && Object.hasOwn(graph.fileHashes, rel)) {
+        const oldSrc = graph.fileHashes[rel];
+        try {
+          if (oldSrc && NodeFS.existsSync(abs) && NodeFS.statSync(abs).isFile()) {
+            const curSrc = await hasher.hashSource(rel, NodeFS.readFileSync(abs, "utf-8"));
+            if (
+              curSrc.module === oldSrc.module &&
+              curSrc.stateless === true &&
+              oldSrc.stateless === true
+            ) {
+              continue;
+            }
+          }
+        } catch {
+          // fall through to bypass
+        }
+      }
       bypass.add(rel);
       continue;
     }
@@ -300,11 +405,36 @@ export async function findStructurallyChangedTestFiles(
       continue;
     }
     const fileTests = testsByFile.get(rel) ?? [];
-    const allStateless =
+    let allStateless =
       fileTests.length > 0 &&
       fileTests.every((t) =>
         isTestRecordStatelessIsolated(t, graph.fileHashes, graph.assetHashes, graph.dirHashes),
       );
+    if (allStateless) {
+      const checkedMods = new Set<string>();
+      for (const t of fileTests) {
+        for (const m of t.modules) {
+          if (checkedMods.has(m)) continue;
+          checkedMods.add(m);
+          const mAbs = resolveRecordedPath(gitRoot, m);
+          try {
+            if (!NodeFS.existsSync(mAbs) || !NodeFS.statSync(mAbs).isFile() || !hasher.canHash(m)) {
+              allStateless = false;
+              break;
+            }
+            const curMod = await hasher.hashSource(m, NodeFS.readFileSync(mAbs, "utf-8"));
+            if (curMod.stateless !== true) {
+              allStateless = false;
+              break;
+            }
+          } catch {
+            allStateless = false;
+            break;
+          }
+        }
+        if (!allStateless) break;
+      }
+    }
     if (!allStateless) {
       bypass.add(rel);
     }

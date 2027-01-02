@@ -288,5 +288,157 @@ describe("OxcAstHasher post-transform JS soundness", () => {
       ).stateless,
       false,
     );
+
+    // Alias, nested container, reassigned local, parameter, and default-param bypasses MUST fail closed
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "alias.ts",
+          "function box() {}\nexport function put(v: number) { const b: Record<string, unknown> = box as unknown as Record<string, unknown>; b.v = v; }\nexport function get() { return (box as unknown as Record<string, unknown>).v; }\n",
+        )
+      ).stateless,
+      false,
+    );
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "defparam.ts",
+          "function box() {}\nexport function put(v: number, b: Record<string, unknown> = box as unknown as Record<string, unknown>) { b.v = v; }\n",
+        )
+      ).stateless,
+      false,
+    );
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "mutdef.ts",
+          "export function put(v: number, arr: number[] = []) { arr.push(v); return arr; }\n",
+        )
+      ).stateless,
+      false,
+    );
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "parammut.ts",
+          "export function put(v: number, arr: number[]) { arr.push(v); }\n",
+        )
+      ).stateless,
+      false,
+    );
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "nestedalias.ts",
+          "function box() {}\nexport function put(v: number) { const tmp: Record<string, unknown> = {}; tmp.b = box; (tmp.b as Record<string, unknown>).v = v; }\n",
+        )
+      ).stateless,
+      false,
+    );
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "reassign.ts",
+          "function box() {}\nexport function put(v: number) { let b: Record<string, unknown> = {}; b = box as unknown as Record<string, unknown>; b.v = v; }\n",
+        )
+      ).stateless,
+      false,
+    );
+
+    // Pure calc with primitive defaults and fresh literal local container stays stateless: true
+    assert.equal(
+      (
+        await hasher.hashSource(
+          "pure_calc.ts",
+          "export function calc(a: number, b = 2, label = 'ok') { const items: number[] = []; items.push(a + b); return label + items.length; }\n",
+        )
+      ).stateless,
+      true,
+    );
+  });
+
+  it("enforces fail-closed import and global allowlists for body-isolated test files", async () => {
+    const repo = makeTempRepo();
+    const hasher = new OxcAstHasher(repo);
+
+    // Vitest vi import (including alias/namespace) and global vi usage must bail out
+    assert.equal(
+      await hasher.hashTestFile(
+        "vi.test.ts",
+        'import { expect, it, vi } from "vitest";\nit("a", () => { vi.setSystemTime(1000); expect(Date.now()).toBe(1000); });\nit("b", () => { expect(Date.now()).toBe(1000); });\n',
+      ),
+      undefined,
+    );
+    assert.equal(
+      await hasher.hashTestFile(
+        "vi_alias.test.ts",
+        'import { expect, it, vi as timers } from "vitest";\nit("a", () => { timers.setSystemTime(1000); });\nit("b", () => { expect(Date.now()).toBe(1000); });\n',
+      ),
+      undefined,
+    );
+    assert.equal(
+      await hasher.hashTestFile(
+        "vi_global.test.ts",
+        'it("a", () => { vi.setSystemTime(1000); });\nit("b", () => { expect(Date.now()).toBe(1000); });\n',
+      ),
+      undefined,
+    );
+    // node:test mock import and TestContext parameter must bail out
+    assert.equal(
+      await hasher.hashTestFile(
+        "mock.test.mjs",
+        'import { mock, test } from "node:test";\ntest("a", () => { mock.timers.enable(); });\ntest("b", () => {});\n',
+      ),
+      undefined,
+    );
+    assert.equal(
+      await hasher.hashTestFile(
+        "ctx.test.mjs",
+        'import { test } from "node:test";\ntest("a", (t) => { t.mock.timers.enable(); });\ntest("b", () => {});\n',
+      ),
+      undefined,
+    );
+    // Non-allowlisted package imports, process, Reflect, Object.defineProperty, dynamic import(), prototype mutation
+    assert.equal(
+      await hasher.hashTestFile(
+        "ext.test.ts",
+        'import { expect, it } from "vitest";\nimport path from "node:path";\nit("a", () => expect(path.sep).toBe("/"));\n',
+      ),
+      undefined,
+    );
+    assert.equal(
+      await hasher.hashTestFile(
+        "proc.test.ts",
+        'import { expect, it } from "vitest";\nit("a", () => expect(process.platform).toBeTruthy());\n',
+      ),
+      undefined,
+    );
+    assert.equal(
+      await hasher.hashTestFile(
+        "dyn.test.ts",
+        'import { it } from "vitest";\nit("a", async () => { await import("./calc.ts"); });\n',
+      ),
+      undefined,
+    );
+    assert.equal(
+      await hasher.hashTestFile(
+        "proto.test.ts",
+        'import { it } from "vitest";\nit("a", () => { Object.defineProperty(Date, "now", { value: () => 1 }); });\n',
+      ),
+      undefined,
+    );
+
+    // Pure relative import + vitest/node:test/node:assert stays body-isolated
+    const cleanVitest = await hasher.hashTestFile(
+      "calc.test.ts",
+      'import { describe, expect, it } from "vitest";\nimport { add } from "./calc.ts";\ndescribe("calc", () => {\n  it("a", () => expect(add(1, 2)).toBe(3));\n  it("b", () => expect(add(2, 3)).toBe(5));\n});\n',
+    );
+    assert.ok(cleanVitest && Object.keys(cleanVitest.bodies).length === 2);
+
+    const cleanNode = await hasher.hashTestFile(
+      "ops.test.mjs",
+      'import assert from "node:assert/strict";\nimport { describe, it } from "node:test";\nimport { add } from "./ops.mjs";\ndescribe("ops", () => {\n  it("a", () => assert.equal(add(1, 2), 3));\n  it("b", () => assert.equal(add(2, 3), 5));\n});\n',
+    );
+    assert.ok(cleanNode && Object.keys(cleanNode.bodies).length === 2);
   });
 });

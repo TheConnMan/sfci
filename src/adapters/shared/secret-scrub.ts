@@ -47,7 +47,7 @@ export function collectSecretNeedles(): SecretNeedle[] {
     const isHmac = k === "SFCI_HMAC_KEY";
     const isTracked = trackedKeys.has(k);
     if (!isHmac && !isTracked && !isSecretEnvKey(k)) continue;
-    const minLen = isHmac ? 1 : isTracked ? 3 : 4;
+    const minLen = isHmac ? 1 : isTracked ? 3 : 5;
     if (v.length < minLen) continue;
 
     const addVariants = (raw: string) => {

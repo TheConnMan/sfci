@@ -287,6 +287,107 @@ describe("closureDigest & partitionByResultCache soundness", () => {
     assert.equal(forgedPart.cacheHits.length, 0);
     assert.equal(forgedPart.toExecute.length, 1);
   });
+
+  it("binds raw test file hash unless file is proven stateless-isolated (prevents sibling/revert cache hits)", async () => {
+    const pureRec = makeRecord({
+      id: "tests/s.test.ts::b",
+      file: "tests/s.test.ts",
+      name: "b",
+      modules: ["src/store.ts"],
+      functions: ["src/store.ts::get"],
+      assets: [],
+      envKeys: [],
+      dirReads: [],
+    });
+
+    const mkBodyWs = (opts: {
+      stateless: boolean;
+      rawHash: string;
+      isolated?: boolean;
+      bodyA?: string;
+    }) =>
+      makeWs({
+        getFileHashes: async () => ({
+          module: "m1",
+          full: "f1",
+          functions: { get: "h_get", put: "h_put" },
+          stateless: opts.stateless,
+        }),
+        getRawFileHash: () => opts.rawHash,
+        getTestFileBodies: async () => ({
+          skeleton: "skel1",
+          bodies: { a: opts.bodyA ?? "ba_1", b: "bb_same" },
+        }),
+        ...(opts.isolated !== undefined
+          ? { isTestFileBodyIsolated: () => opts.isolated === true }
+          : {}),
+      });
+
+    // Stateful module (stateless: false): sibling edit changing raw file hash MUST invalidate b's digest
+    const statefulD0 = await computeClosureDigest(
+      pureRec,
+      mkBodyWs({ stateless: false, rawHash: "raw_v0", isolated: true, bodyA: "ba_1" }),
+      sha256,
+    );
+    const statefulD1 = await computeClosureDigest(
+      pureRec,
+      mkBodyWs({ stateless: false, rawHash: "raw_v1", isolated: true, bodyA: "ba_2" }),
+      sha256,
+    );
+    assert.ok(statefulD0 && statefulD1);
+    assert.notEqual(statefulD0, statefulD1);
+
+    // Even when record's own module is stateless, omitted or false isTestFileBodyIsolated binds raw file hash
+    const unisolatedD0 = await computeClosureDigest(
+      pureRec,
+      mkBodyWs({ stateless: true, rawHash: "raw_v0", isolated: false, bodyA: "ba_1" }),
+      sha256,
+    );
+    const unisolatedD1 = await computeClosureDigest(
+      pureRec,
+      mkBodyWs({ stateless: true, rawHash: "raw_v1", isolated: false, bodyA: "ba_2" }),
+      sha256,
+    );
+    assert.ok(unisolatedD0 && unisolatedD1);
+    assert.notEqual(unisolatedD0, unisolatedD1);
+
+    const omittedPredD0 = await computeClosureDigest(
+      pureRec,
+      mkBodyWs({ stateless: true, rawHash: "raw_v0", bodyA: "ba_1" }),
+      sha256,
+    );
+    const omittedPredD1 = await computeClosureDigest(
+      pureRec,
+      mkBodyWs({ stateless: true, rawHash: "raw_v1", bodyA: "ba_2" }),
+      sha256,
+    );
+    assert.ok(omittedPredD0 && omittedPredD1);
+    assert.notEqual(omittedPredD0, omittedPredD1);
+
+    // Proven stateless + isTestFileBodyIsolated() === true: sibling body edit keeps b's digest stable
+    const isolatedD0 = await computeClosureDigest(
+      pureRec,
+      mkBodyWs({ stateless: true, rawHash: "raw_v0", isolated: true, bodyA: "ba_1" }),
+      sha256,
+    );
+    const isolatedD1 = await computeClosureDigest(
+      pureRec,
+      mkBodyWs({ stateless: true, rawHash: "raw_v1", isolated: true, bodyA: "ba_2" }),
+      sha256,
+    );
+    assert.ok(isolatedD0 && isolatedD1);
+    assert.equal(isolatedD0, isolatedD1);
+
+    // Missing test file raw hash always fails open (returns undefined)
+    assert.equal(
+      await computeClosureDigest(
+        pureRec,
+        mkBodyWs({ stateless: true, rawHash: "MISSING", isolated: true }),
+        sha256,
+      ),
+      undefined,
+    );
+  });
 });
 
 describe("mergeIncrementalGraph invariants", () => {

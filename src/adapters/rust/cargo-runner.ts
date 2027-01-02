@@ -1270,6 +1270,25 @@ export async function recordRustGraph(
             );
             needPerTestStrace =
               probeDyn.assets.size > 0 || probeDyn.dirReads.size > 0 || probeDyn.unskippable;
+          } else if (filterIds && selectedTestNames.length > 1) {
+            // Even when strace is disabled, verify selected sibling tests pass together in one
+            // binary process (honoring RUST_TEST_THREADS) so shared static state failures are caught.
+            const combined = spawnSync(
+              bin,
+              filterIds.has(target.id) ? [] : ["--exact", ...selectedTestNames],
+              {
+                cwd: pkg.dirAbs,
+                env: testEnv,
+                encoding: "utf-8",
+                maxBuffer: 64 * 1024 * 1024,
+              },
+            );
+            if (combined.status !== 0) {
+              failures.push(
+                `Rust test target ${target.id} failed:\n${combined.stdout ?? ""}\n${combined.stderr ?? ""}`,
+              );
+              continue;
+            }
           }
 
           const targetSafe = target.id.replace(/[^a-zA-Z0-9_-]/g, "_");

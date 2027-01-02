@@ -60,7 +60,7 @@ export class CompositeAstHasher implements AstHasherPort {
     pyPrecomputed?: Map<string, FileHashes>,
     pyPrecomputedBodies?: Map<string, TestFileBodyHashes | null>,
   ) {
-    this.pyHasher = new PythonAstHasher(pyPrecomputed, pyPrecomputedBodies);
+    this.pyHasher = new PythonAstHasher(pyPrecomputed, pyPrecomputedBodies, repoRoot);
     this.tsHasher = new OxcAstHasher(repoRoot);
     this.rustHasher = new RustAstHasher();
   }

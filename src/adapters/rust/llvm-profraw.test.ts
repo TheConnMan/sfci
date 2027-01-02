@@ -116,6 +116,44 @@ describe("Rust LLVM -C instrument-coverage pure-TS reader", () => {
     const genSym = extractRustSymbolSegments("_RINvCs1234_7mycrate5applyFNvB2_6helperE");
     assert.deepEqual(genSym.segments, ["mycrate", "apply"]);
     assert.ok(!genSym.segments.includes("helper"));
+
+    // Rust stateless & test-body fail-closed checks on static, Atomic*, locks, unsafe, and std IO/state
+    assert.equal(
+      (await hasher.hashSource("src/pure.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"))
+        .stateless,
+      true,
+    );
+    for (const [label, src] of [
+      [
+        "static_atomic",
+        "use std::sync::atomic::{AtomicUsize, Ordering};\nstatic S: AtomicUsize = AtomicUsize::new(0);\npub fn get() -> usize { S.load(Ordering::SeqCst) }\n",
+      ],
+      ["unsafe_block", "pub fn f() { unsafe {} }\n"],
+      ["thread_local", "thread_local! { static X: usize = 0; }\n"],
+      [
+        "once_lock",
+        "use std::sync::OnceLock;\npub fn f() -> &'static OnceLock<usize> { todo!() }\n",
+      ],
+      ["lazy_lock", "use std::sync::LazyLock;\npub fn f() { let _ = LazyLock::new(|| 1); }\n"],
+      ["mutex", "use std::sync::Mutex;\npub fn f() { let _ = Mutex::new(1); }\n"],
+      ["rwlock", "use std::sync::RwLock;\npub fn f() { let _ = RwLock::new(1); }\n"],
+      ["std_env", 'pub fn f() { let _ = std::env::var("X"); }\n'],
+      ["std_time", "pub fn f() { let _ = std::time::SystemTime::now(); }\n"],
+      ["external_crate", "use rand::Rng;\npub fn f() {}\n"],
+    ] as const) {
+      assert.equal(
+        (await hasher.hashSource(`src/${label}.rs`, src)).stateless,
+        false,
+        `expected ${label} to be stateless: false`,
+      );
+    }
+    assert.equal(
+      await hasher.hashTestFile(
+        "tests/env_mut.rs",
+        '#[test] fn a() { std::env::set_var("K", "1"); }\n#[test] fn b() { assert_eq!(std::env::var("K").unwrap(), "1"); }\n',
+      ),
+      undefined,
+    );
   });
 
   it("parses synthetic LLVM raw profile v9 (112-byte header) cleanly", () => {

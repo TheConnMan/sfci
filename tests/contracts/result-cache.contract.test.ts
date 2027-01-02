@@ -202,6 +202,17 @@ describe("ResultCachePort contract: SqliteResultCache", () => {
         badEntries.map((e) => e.testId),
       );
       assert.equal(found.size, 0, `unexpectedly cached entries: ${[...found.keys()].join(", ")}`);
+
+      // 4-char API_KEY=test placeholder MUST NOT block caching ordinary *.test.ts entries
+      process.env["API_KEY"] = "test";
+      try {
+        const cleanEntry = makeEntry({ closureDigest: "a".repeat(64) });
+        await cache.store([cleanEntry]);
+        const cleanFound = await cache.lookup("ts", ".", [cleanEntry.testId]);
+        assert.equal(cleanFound.get(cleanEntry.testId)?.length, 1);
+      } finally {
+        delete process.env["API_KEY"];
+      }
     } finally {
       if (prevSecret === undefined) delete process.env["API_SECRET_TOKEN"];
       else process.env["API_SECRET_TOKEN"] = prevSecret;

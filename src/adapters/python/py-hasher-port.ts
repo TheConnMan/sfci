@@ -47,13 +47,16 @@ function parseTestFileBodies(raw: unknown): TestFileBodyHashes | undefined {
 export class PythonAstHasher implements AstHasherPort {
   private readonly precomputed: Map<string, FileHashes> | undefined;
   private readonly precomputedBodies: Map<string, TestFileBodyHashes | null> | undefined;
+  private readonly repoRoot: string | undefined;
 
   constructor(
     precomputed?: Map<string, FileHashes>,
     precomputedBodies?: Map<string, TestFileBodyHashes | null>,
+    repoRoot?: string,
   ) {
     this.precomputed = precomputed;
     this.precomputedBodies = precomputedBodies;
+    this.repoRoot = repoRoot;
   }
 
   canHash(relPath: string): boolean {
@@ -78,7 +81,9 @@ export class PythonAstHasher implements AstHasherPort {
       return this.precomputedBodies.get(relPath) ?? undefined;
     }
     const pyBin = process.env["SFCI_INPUT_PYTHON_BIN"] || "python3";
-    const stdout = execFileSync(pyBin, [HASHER_SCRIPT, "--test-bodies", relPath], {
+    const args = [HASHER_SCRIPT, "--test-bodies", relPath];
+    if (this.repoRoot) args.push(this.repoRoot);
+    const stdout = execFileSync(pyBin, args, {
       input: code,
       encoding: "utf-8",
       stdio: ["pipe", "pipe", "pipe"],

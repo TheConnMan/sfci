@@ -24,10 +24,26 @@ export interface ClosureWorkspaceAccess {
   getRawFileHash: (relPath: string) => string | undefined;
   /** Optional per-test body decomposition for test files. */
   getTestFileBodies?: (relPath: string) => Promise<TestFileBodyHashes | undefined>;
+  /**
+   * Optional fail-closed predicate proving `relPath` is isolated for per-test body identity
+   * (recorded `testFileBodies[relPath]` exists, file is not structurally bypassed, and every
+   * test in `relPath` touches only proven-stateless repo modules with zero shared-state risk).
+   * When omitted or returning `false`, `computeClosureDigest` binds the raw full test file hash.
+   */
+  isTestFileBodyIsolated?: (relPath: string) => Promise<boolean> | boolean;
   /** Resolve current directory listing hash (or "MISSING" / undefined). */
   getDirHash: (relPath: string) => string | undefined;
   /** Resolve current keyed HMAC digest (or explicit null when unset) for a non-secret env key. */
   getEnvDigest: (key: string) => string | null | undefined;
+}
+
+export function isMissingSnapshotProbe(relPath: string, hash: string | undefined): boolean {
+  if (hash !== "MISSING") return false;
+  return (
+    relPath === "__snapshots__" ||
+    relPath.endsWith("/__snapshots__") ||
+    relPath.includes("__snapshots__/")
+  );
 }
 
 export function isRecordCacheIneligible(record: TestRecord): boolean {
@@ -129,21 +145,6 @@ export async function computeClosureDigest(
     return undefined;
   }
 
-  let testIdentity:
-    | { kind: "body"; skeleton: string; body: string }
-    | { kind: "file"; hash: string } = { kind: "file", hash: rawTestFileHash };
-
-  if (ws.getTestFileBodies) {
-    const bodyHashes = await ws.getTestFileBodies(record.file);
-    if (bodyHashes) {
-      const bodyKey = resolveTestBodyKey(record, bodyHashes.bodies);
-      const bodyHash = bodyKey !== undefined ? bodyHashes.bodies[bodyKey] : undefined;
-      if (bodyHash !== undefined) {
-        testIdentity = { kind: "body", skeleton: bodyHashes.skeleton, body: bodyHash };
-      }
-    }
-  }
-
   const fileHashCache = new Map<string, FileHashes | null>();
   const loadFileHashes = async (rel: string): Promise<FileHashes | undefined> => {
     const cached = fileHashCache.get(rel);
@@ -153,12 +154,16 @@ export async function computeClosureDigest(
     return computed;
   };
 
+  let recordStateless = record.envKeys.length === 0;
+
   const moduleDigests: Array<[string, string]> = [];
   for (const modRel of [...new Set(record.modules)].sort()) {
     const fh = await loadFileHashes(modRel);
     if (fh) {
+      if (fh.stateless !== true) recordStateless = false;
       moduleDigests.push([modRel, `ast:${fh.module}`]);
     } else {
+      recordStateless = false;
       const raw = ws.getRawFileHash(modRel);
       if (!raw || raw === "MISSING" || raw === "NOT_A_FILE") return undefined;
       moduleDigests.push([modRel, `raw:${raw}`]);
@@ -185,6 +190,9 @@ export async function computeClosureDigest(
     if (!matchedFile || !matchedSymbol || !matchedHashes) {
       return undefined;
     }
+    if (matchedHashes.stateless !== true) {
+      recordStateless = false;
+    }
     if (matchedSymbol === "<module>") {
       functionDigests.push([edge, `mod:${matchedHashes.module}`]);
     } else if (Object.hasOwn(matchedHashes.functions, matchedSymbol)) {
@@ -203,6 +211,9 @@ export async function computeClosureDigest(
     if (!assetHash || assetHash === "NOT_A_FILE") {
       return undefined;
     }
+    if (!isMissingSnapshotProbe(assetRel, assetHash)) {
+      recordStateless = false;
+    }
     assetDigests.push([assetRel, assetHash]);
   }
 
@@ -212,6 +223,9 @@ export async function computeClosureDigest(
     if (!dirHash || dirHash === "NOT_A_DIR") {
       return undefined;
     }
+    if (!isMissingSnapshotProbe(dirRel, dirHash)) {
+      recordStateless = false;
+    }
     dirDigests.push([dirRel, dirHash]);
   }
 
@@ -220,6 +234,26 @@ export async function computeClosureDigest(
     const digest = ws.getEnvDigest(envKey);
     if (digest === undefined) return undefined;
     envDigests.push([envKey, digest]);
+  }
+
+  let testIdentity:
+    | { kind: "body"; skeleton: string; body: string }
+    | { kind: "file"; hash: string } = { kind: "file", hash: rawTestFileHash };
+
+  if (
+    recordStateless &&
+    ws.getTestFileBodies &&
+    ws.isTestFileBodyIsolated &&
+    (await ws.isTestFileBodyIsolated(record.file)) === true
+  ) {
+    const bodyHashes = await ws.getTestFileBodies(record.file);
+    if (bodyHashes) {
+      const bodyKey = resolveTestBodyKey(record, bodyHashes.bodies);
+      const bodyHash = bodyKey !== undefined ? bodyHashes.bodies[bodyKey] : undefined;
+      if (bodyHash !== undefined) {
+        testIdentity = { kind: "body", skeleton: bodyHashes.skeleton, body: bodyHash };
+      }
+    }
   }
 
   const globalEntries = Object.keys(ws.globalHashes)

@@ -533,9 +533,10 @@ def _collect_secret_needles() -> list[tuple[str, set[str]]]:
         is_tracked = k in tracked_keys
         if not is_hmac and not is_tracked and not is_secret_env_key(k):
             continue
-        # The HMAC key must never leak at any length. Secret-named and tracked keys scrub any
-        # value of length >= 3 so short synthetic tokens never survive graph or cache storage.
-        min_len = 1 if is_hmac else (3 if is_tracked else 4)
+        # The HMAC key must never leak at any length. Tracked keys scrub values of length >= 3;
+        # secret-named keys use a 5-character floor so 5-char tokens are scrubbed while common
+        # 4-character placeholders like API_KEY=test do not break graph saving.
+        min_len = 1 if is_hmac else (3 if is_tracked else 5)
         if len(v) < min_len:
             continue
 
@@ -2392,7 +2393,9 @@ class PythonTracer:
             full = self.repo_root / rel
             if rel.endswith(".py") and full.is_file():
                 try:
-                    tb = hash_python_test_file(full.read_text(encoding="utf-8"), rel)
+                    tb = hash_python_test_file(
+                        full.read_text(encoding="utf-8"), rel, repo_root=self.repo_root
+                    )
                     if tb is not None:
                         test_file_bodies[rel] = tb
                 except (OSError, SyntaxError, UnicodeDecodeError):

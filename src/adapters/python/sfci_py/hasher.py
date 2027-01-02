@@ -106,22 +106,370 @@ _PURE_PY_STDLIB_MODULES = frozenset(
         "math",
         "typing",
         "typing_extensions",
-        "decimal",
         "fractions",
         "string",
         "itertools",
         "operator",
         "numbers",
+        "dataclasses",
     }
 )
 
-_UNSAFE_STATELESS_CALLS = frozenset(
-    {"setattr", "delattr", "globals", "vars", "exec", "eval", "__import__", "open", "input", "compile", "breakpoint"}
+_ALLOWED_TEST_STDLIB_MODULES = frozenset({"__future__", "math", "typing", "dataclasses"})
+
+_ALLOWED_PYTEST_ATTRS = frozenset(
+    {"fixture", "mark", "param", "raises", "approx", "fail", "skip", "xfail"}
 )
+
+_UNSAFE_STATELESS_CALLS = frozenset(
+    {
+        "setattr",
+        "delattr",
+        "getattr",
+        "globals",
+        "locals",
+        "vars",
+        "exec",
+        "eval",
+        "__import__",
+        "open",
+        "input",
+        "compile",
+        "breakpoint",
+    }
+)
+
+_PY_MUTATING_METHODS = frozenset(
+    {
+        "append",
+        "extend",
+        "insert",
+        "pop",
+        "remove",
+        "clear",
+        "sort",
+        "reverse",
+        "update",
+        "setdefault",
+        "popitem",
+        "add",
+        "discard",
+        "intersection_update",
+        "difference_update",
+        "symmetric_difference_update",
+        "write",
+        "writelines",
+        "truncate",
+        "flush",
+        "close",
+        "seek",
+        "put",
+        "set",
+        "delete",
+        "seed",
+        "setstate",
+        "setenv",
+        "delenv",
+        "setattr",
+        "delattr",
+        "setitem",
+        "delitem",
+        "chdir",
+        "syspath_prepend",
+    }
+)
+
+_PY_PURE_READONLY_METHODS = frozenset(
+    {
+        "lower",
+        "upper",
+        "title",
+        "capitalize",
+        "casefold",
+        "swapcase",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "removeprefix",
+        "removesuffix",
+        "split",
+        "rsplit",
+        "splitlines",
+        "partition",
+        "rpartition",
+        "join",
+        "replace",
+        "startswith",
+        "endswith",
+        "find",
+        "rfind",
+        "index",
+        "rindex",
+        "count",
+        "format",
+        "encode",
+        "decode",
+        "isdigit",
+        "isalpha",
+        "isalnum",
+        "isspace",
+        "islower",
+        "isupper",
+        "isnumeric",
+        "isdecimal",
+        "isascii",
+        "keys",
+        "values",
+        "items",
+        "get",
+        "copy",
+        "union",
+        "intersection",
+        "difference",
+        "symmetric_difference",
+        "issubset",
+        "issuperset",
+        "isdisjoint",
+        "bit_length",
+        "bit_count",
+        "is_integer",
+        "as_integer_ratio",
+        "real",
+        "imag",
+        "conjugate",
+    }
+)
+
+_EXCLUDED_REPO_DIR_PARTS = frozenset(
+    {".venv", "venv", "site-packages", "node_modules", ".git", ".sfci", "__pycache__"}
+)
+
+
+def _is_immutable_py_expr(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (str, int, float, bool, bytes, type(None)))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not, ast.Invert)):
+        return _is_immutable_py_expr(node.operand)
+    if isinstance(node, ast.Tuple):
+        return all(_is_immutable_py_expr(e) for e in node.elts)
+    return False
+
+
+def _is_fresh_py_container(node: ast.AST | None) -> bool:
+    """True only for freshly allocated literal containers containing no refs to non-local values."""
+    if node is None:
+        return False
+    if isinstance(node, ast.List):
+        return all(_is_immutable_py_expr(e) or _is_fresh_py_container(e) for e in node.elts)
+    if isinstance(node, ast.Set):
+        return all(_is_immutable_py_expr(e) or _is_fresh_py_container(e) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            k is not None
+            and _is_immutable_py_expr(k)
+            and (_is_immutable_py_expr(v) or _is_fresh_py_container(v))
+            for k, v in zip(node.keys, node.values)
+        )
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("list", "dict", "set")
+        and not node.args
+        and not node.keywords
+    ):
+        return True
+    return False
+
+
+def _has_unsafe_fn_defaults(args: ast.arguments) -> bool:
+    for d in args.defaults:
+        if not _is_immutable_py_expr(d):
+            return True
+    for d in args.kw_defaults:
+        if d is not None and not _is_immutable_py_expr(d):
+            return True
+    return False
+
+
+def _collect_store_names(target: ast.AST, out: set[str]) -> None:
+    for sub in ast.walk(target):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+            out.add(sub.id)
+
+
+def _collect_fresh_and_scalar_locals_py(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[set[str], set[str]]:
+    """Return (fresh_mutable_locals, pure_scalar_locals) inside `fn` (fail-closed)."""
+    disqualified_fresh: set[str] = set()
+    disqualified_scalar: set[str] = set()
+    fresh_candidates: set[str] = set()
+    scalar_candidates: set[str] = set()
+
+    all_args = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
+    if fn.args.vararg is not None:
+        all_args.append(fn.args.vararg)
+    if fn.args.kwarg is not None:
+        all_args.append(fn.args.kwarg)
+    for a in all_args:
+        disqualified_fresh.add(a.arg)
+        disqualified_scalar.add(a.arg)
+
+    for sub in ast.walk(fn):
+        if sub is fn:
+            continue
+        if isinstance(sub, ast.Assign):
+            if len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                nm = sub.targets[0].id
+                if _is_fresh_py_container(sub.value):
+                    fresh_candidates.add(nm)
+                    disqualified_scalar.add(nm)
+                elif _is_immutable_py_expr(sub.value):
+                    scalar_candidates.add(nm)
+                    disqualified_fresh.add(nm)
+                else:
+                    disqualified_fresh.add(nm)
+                    disqualified_scalar.add(nm)
+            else:
+                for t in sub.targets:
+                    _collect_store_names(t, disqualified_fresh)
+                    _collect_store_names(t, disqualified_scalar)
+        elif isinstance(sub, ast.AnnAssign):
+            if isinstance(sub.target, ast.Name):
+                nm = sub.target.id
+                if sub.value is not None and _is_fresh_py_container(sub.value):
+                    fresh_candidates.add(nm)
+                    disqualified_scalar.add(nm)
+                elif sub.value is not None and _is_immutable_py_expr(sub.value):
+                    scalar_candidates.add(nm)
+                    disqualified_fresh.add(nm)
+                else:
+                    disqualified_fresh.add(nm)
+                    disqualified_scalar.add(nm)
+            else:
+                _collect_store_names(sub.target, disqualified_fresh)
+                _collect_store_names(sub.target, disqualified_scalar)
+        elif isinstance(sub, ast.AugAssign):
+            if isinstance(sub.target, ast.Name):
+                if not _is_fresh_py_container(sub.value):
+                    disqualified_fresh.add(sub.target.id)
+        elif isinstance(sub, (ast.For, ast.AsyncFor)):
+            _collect_store_names(sub.target, disqualified_fresh)
+            _collect_store_names(sub.target, disqualified_scalar)
+        elif isinstance(sub, (ast.With, ast.AsyncWith)):
+            for item in sub.items:
+                if item.optional_vars is not None:
+                    _collect_store_names(item.optional_vars, disqualified_fresh)
+                    _collect_store_names(item.optional_vars, disqualified_scalar)
+        elif isinstance(sub, ast.comprehension):
+            _collect_store_names(sub.target, disqualified_fresh)
+            _collect_store_names(sub.target, disqualified_scalar)
+        elif isinstance(sub, ast.ExceptHandler) and sub.name:
+            disqualified_fresh.add(sub.name)
+            disqualified_scalar.add(sub.name)
+        elif isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+            disqualified_fresh.add(sub.target.id)
+            disqualified_scalar.add(sub.target.id)
+        elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            disqualified_fresh.add(sub.name)
+            disqualified_scalar.add(sub.name)
+        elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+            for alias in sub.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                disqualified_fresh.add(bound)
+                disqualified_scalar.add(bound)
+        elif isinstance(sub, ast.Delete):
+            for t in sub.targets:
+                if isinstance(t, ast.Name):
+                    disqualified_fresh.add(t.id)
+                    disqualified_scalar.add(t.id)
+
+    return fresh_candidates - disqualified_fresh, scalar_candidates - disqualified_scalar
+
+
+def _py_fn_is_stateless(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    imported_pure_mods: frozenset[str],
+) -> bool:
+    if fn.decorator_list:
+        return False
+    if _has_unsafe_fn_defaults(fn.args):
+        return False
+
+    fresh_locals, scalar_locals = _collect_fresh_and_scalar_locals_py(fn)
+
+    def check_node(node: ast.AST, cur_fresh: set[str], cur_scalar: set[str]) -> bool:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return _py_fn_is_stateless(node, imported_pure_mods)
+        if isinstance(node, ast.Lambda):
+            if _has_unsafe_fn_defaults(node.args):
+                return False
+            # Lambda parameters are never fresh mutable locals; disallow mutating outer fresh locals too
+            return check_node(node.body, set(), cur_scalar)
+        if isinstance(
+            node,
+            (ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom, ast.ClassDef, ast.With, ast.AsyncWith),
+        ):
+            return False
+        if isinstance(node, ast.Name) and node.id in _UNSAFE_STATELESS_CALLS:
+            return False
+        if isinstance(node, ast.Attribute):
+            if node.attr in _UNSAFE_STATELESS_CALLS:
+                return False
+            if node.attr.startswith("__") and node.attr.endswith("__"):
+                return False
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                return False
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if not (isinstance(node.value, ast.Name) and node.value.id in cur_fresh):
+                return False
+        if isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Attribute):
+                return False
+            if isinstance(node.target, ast.Subscript):
+                if not (
+                    isinstance(node.target.value, ast.Name)
+                    and node.target.value.id in cur_fresh
+                ):
+                    return False
+            elif isinstance(node.target, ast.Name):
+                if node.target.id not in cur_fresh and node.target.id not in cur_scalar:
+                    return False
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _UNSAFE_STATELESS_CALLS:
+                return False
+            if isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if attr in _UNSAFE_STATELESS_CALLS or (attr.startswith("__") and attr.endswith("__")):
+                    return False
+                recv = node.func.value
+                if attr in _PY_MUTATING_METHODS:
+                    if not (isinstance(recv, ast.Name) and recv.id in cur_fresh):
+                        return False
+                elif isinstance(recv, ast.Name) and (
+                    recv.id in cur_fresh or recv.id in imported_pure_mods
+                ):
+                    pass
+                elif attr in _PY_PURE_READONLY_METHODS:
+                    pass
+                else:
+                    return False
+        for child in ast.iter_child_nodes(node):
+            if not check_node(child, cur_fresh, cur_scalar):
+                return False
+        return True
+
+    for stmt in fn.body:
+        if not check_node(stmt, fresh_locals, scalar_locals):
+            return False
+    return True
 
 
 def _is_python_module_stateless(tree: ast.Module) -> bool:
     """Fail-closed static check proving a Python module cannot retain or mutate shared state."""
+    imported_pure_mods: set[str] = set()
     for stmt in tree.body:
         if isinstance(stmt, ast.Pass):
             continue
@@ -136,6 +484,7 @@ def _is_python_module_stateless(tree: ast.Module) -> bool:
                 root_mod = alias.name.split(".")[0]
                 if root_mod not in _PURE_PY_STDLIB_MODULES:
                     return False
+                imported_pure_mods.add(alias.asname or root_mod)
             continue
         if isinstance(stmt, ast.ImportFrom):
             if stmt.level != 0 or not stmt.module:
@@ -157,52 +506,11 @@ def _is_python_module_stateless(tree: ast.Module) -> bool:
                 return False
             continue
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if stmt.decorator_list:
+            if not _py_fn_is_stateless(stmt, frozenset(imported_pure_mods)):
                 return False
-            for d in stmt.args.defaults:
-                if not _is_immutable_py_expr(d):
-                    return False
-            for d in stmt.args.kw_defaults:
-                if d is not None and not _is_immutable_py_expr(d):
-                    return False
-            locals_set = _collect_local_names(stmt)
-            for sub in ast.walk(stmt):
-                if sub is stmt:
-                    continue
-                if isinstance(sub, (ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom, ast.ClassDef)):
-                    return False
-                if isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
-                    root = _root_name(sub.value)
-                    if root is None or root not in locals_set:
-                        return False
-                if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
-                    root = _root_name(sub.value)
-                    if root is None or root not in locals_set:
-                        return False
-                if isinstance(sub, ast.Call):
-                    if isinstance(sub.func, ast.Name) and sub.func.id in _UNSAFE_STATELESS_CALLS:
-                        return False
-                    if isinstance(sub.func, ast.Attribute):
-                        if sub.func.attr in _UNSAFE_STATELESS_CALLS:
-                            return False
-                        root = _root_name(sub.func.value)
-                        if root is not None and root not in locals_set and root not in _PURE_PY_STDLIB_MODULES:
-                            return False
             continue
         return False
     return True
-
-
-def _is_immutable_py_expr(node: ast.AST | None) -> bool:
-    if node is None:
-        return True
-    if isinstance(node, ast.Constant):
-        return isinstance(node.value, (str, int, float, bool, bytes, type(None)))
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not, ast.Invert)):
-        return _is_immutable_py_expr(node.operand)
-    if isinstance(node, ast.Tuple):
-        return all(_is_immutable_py_expr(e) for e in node.elts)
-    return False
 
 
 def _has_fixture_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -292,32 +600,169 @@ def _root_name(node: ast.AST) -> str | None:
     return None
 
 
-def _file_has_unsafe_shared_state(tree: ast.Module) -> bool:
-    """Return True if any construct in the AST can mutate state across sibling tests."""
-    # Reject imports of builtins or reflective mutation helpers (including aliases)
+def _resolve_git_root_hint(repo_root: Path | None, filename: str) -> Path | None:
+    if repo_root is None:
+        return None
+    root = repo_root.resolve()
+    if (root / filename).is_file() or (root / ".git").exists():
+        return root
+    cur = root
+    while cur.parent != cur:
+        if (cur / ".git").exists():
+            return cur
+        cur = cur.parent
+    return root
+
+
+def _is_valid_repo_py_file(path: Path, root: Path) -> bool:
+    try:
+        resolved = path.resolve()
+        if not resolved.is_file() or not resolved.is_relative_to(root):
+            return False
+        rel_parts = resolved.relative_to(root).parts
+        return not any(p in _EXCLUDED_REPO_DIR_PARTS for p in rel_parts)
+    except OSError:
+        return False
+
+
+def _is_repo_python_module(
+    mod_name: str | None,
+    level: int,
+    filename: str,
+    repo_root: Path | None,
+    imported_names: list[str] | None = None,
+) -> bool:
+    root = _resolve_git_root_hint(repo_root, filename)
+    if root is None:
+        return False
+
+    if level > 0:
+        try:
+            file_dir = (root / filename).resolve().parent
+            if not file_dir.is_relative_to(root):
+                return False
+            base = file_dir
+            for _ in range(level - 1):
+                base = base.parent
+            if not base.is_relative_to(root):
+                return False
+        except OSError:
+            return False
+        if mod_name:
+            target = base.joinpath(*mod_name.split("."))
+            if _is_valid_repo_py_file(target.with_suffix(".py"), root) or _is_valid_repo_py_file(
+                target / "__init__.py", root
+            ):
+                return True
+            if imported_names and target.is_dir():
+                return all(
+                    n != "*"
+                    and (
+                        _is_valid_repo_py_file(target / f"{n}.py", root)
+                        or _is_valid_repo_py_file(target / n / "__init__.py", root)
+                    )
+                    for n in imported_names
+                )
+            return False
+        if not imported_names:
+            return False
+        return all(
+            n != "*"
+            and (
+                _is_valid_repo_py_file(base / f"{n}.py", root)
+                or _is_valid_repo_py_file(base / n / "__init__.py", root)
+                or _is_valid_repo_py_file(base / "__init__.py", root)
+            )
+            for n in imported_names
+        )
+
+    if not mod_name:
+        return False
+    root_mod = mod_name.split(".")[0]
+    if root_mod in sys.stdlib_module_names:
+        return False
+
+    parts = mod_name.split(".")
+    search_roots: list[Path] = [root, root / "src"]
+    try:
+        file_dir = (root / filename).resolve().parent
+        if file_dir.is_relative_to(root) and file_dir not in search_roots:
+            search_roots.append(file_dir)
+    except OSError:
+        pass
+
+    for sr in search_roots:
+        target = sr.joinpath(*parts)
+        if _is_valid_repo_py_file(target.with_suffix(".py"), root) or _is_valid_repo_py_file(
+            target / "__init__.py", root
+        ):
+            return True
+        if imported_names and target.is_dir():
+            if all(
+                n != "*"
+                and (
+                    _is_valid_repo_py_file(target / f"{n}.py", root)
+                    or _is_valid_repo_py_file(target / n / "__init__.py", root)
+                )
+                for n in imported_names
+            ):
+                return True
+    return False
+
+
+def _file_has_unsafe_shared_state(
+    tree: ast.Module,
+    filename: str = "<string>",
+    repo_root: Path | None = None,
+) -> bool:
+    """Return True if any construct or non-allowlisted import can mutate state across sibling tests."""
+    pytest_aliases: set[str] = set()
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "builtins" or alias.name.startswith("builtins."):
+                mod = alias.name
+                root_mod = mod.split(".")[0]
+                if mod == "pytest":
+                    pytest_aliases.add(alias.asname or "pytest")
+                elif root_mod in _ALLOWED_TEST_STDLIB_MODULES:
+                    continue
+                elif _is_repo_python_module(mod, 0, filename, repo_root):
+                    continue
+                else:
                     return True
         elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod == "builtins" or mod.startswith("builtins."):
+            names = [a.name for a in node.names]
+            if "*" in names:
                 return True
-            for alias in node.names:
-                if alias.name in _UNSAFE_PY_BUILTINS:
+            if node.level == 0 and node.module == "pytest":
+                if not all(n in _ALLOWED_PYTEST_ATTRS for n in names):
                     return True
+            elif (
+                node.level == 0
+                and node.module
+                and node.module.split(".")[0] in _ALLOWED_TEST_STDLIB_MODULES
+            ):
+                continue
+            elif _is_repo_python_module(node.module, node.level, filename, repo_root, names):
+                continue
+            else:
+                return True
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             return True
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for d in node.args.defaults:
-                if not _is_immutable_py_expr(d):
-                    return True
-            for d in node.args.kw_defaults:
-                if d is not None and not _is_immutable_py_expr(d):
-                    return True
+            if _has_unsafe_fn_defaults(node.args):
+                return True
+        elif isinstance(node, ast.Lambda):
+            if _has_unsafe_fn_defaults(node.args):
+                return True
+        elif isinstance(node, ast.Name):
+            if node.id in _UNSAFE_PY_BUILTINS or node.id in ("monkeypatch", "MonkeyPatch"):
+                return True
         elif isinstance(node, ast.Attribute):
-            if node.attr in _UNSAFE_PY_BUILTINS:
+            if node.attr in _UNSAFE_PY_BUILTINS or node.attr in ("monkeypatch", "MonkeyPatch"):
+                return True
+            if node.attr.startswith("__") and node.attr.endswith("__"):
                 return True
             if isinstance(node.ctx, (ast.Store, ast.Del)):
                 if not (isinstance(node.value, ast.Name) and node.value.id == "self"):
@@ -328,24 +773,48 @@ def _file_has_unsafe_shared_state(tree: ast.Module) -> bool:
             if isinstance(node.func, ast.Attribute) and node.func.attr in _UNSAFE_PY_BUILTINS:
                 return True
 
-    # Check every function/method body for non-local subscript writes or chained mutations on
-    # non-local roots (for example `vars()['x'] = 1` or `some_mod.STATE.append(1)`).
+    if pytest_aliases:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in pytest_aliases
+                and node.attr not in _ALLOWED_PYTEST_ATTRS
+            ):
+                return True
+
+    # Check every function/method body so subscript writes, in-place aug-assigns, and mutating
+    # method calls are ONLY allowed on freshly allocated literal container locals.
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        locals_set = _collect_local_names(node)
+        fresh_locals, scalar_locals = _collect_fresh_and_scalar_locals_py(node)
         for sub in ast.walk(node):
             if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
-                root = _root_name(sub.value)
-                if root is None or root not in locals_set:
+                if not (isinstance(sub.value, ast.Name) and sub.value.id in fresh_locals):
                     return True
+            elif isinstance(sub, ast.AugAssign):
+                if isinstance(sub.target, ast.Subscript):
+                    if not (
+                        isinstance(sub.target.value, ast.Name)
+                        and sub.target.value.id in fresh_locals
+                    ):
+                        return True
+                elif isinstance(sub.target, ast.Name):
+                    if (
+                        sub.target.id not in fresh_locals
+                        and sub.target.id not in scalar_locals
+                    ):
+                        return True
             elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
-                # Calling a method on an attribute/subscript of a non-local root (e.g.
-                # `some_mod.STATE.append(1)`) can mutate shared module state.
                 recv = sub.func.value
+                attr = sub.func.attr
+                if attr in _PY_MUTATING_METHODS:
+                    if not (isinstance(recv, ast.Name) and recv.id in fresh_locals):
+                        return True
                 if isinstance(recv, (ast.Attribute, ast.Subscript)):
                     root = _root_name(recv)
-                    if root is None or (root not in locals_set and root != "self"):
+                    if root is None or (root not in fresh_locals and root != "self"):
                         return True
     return False
 
@@ -431,11 +900,17 @@ def _fn_param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef, *, drop_self: bo
     return names
 
 
-def hash_python_test_file(source: str, filename: str = "<string>") -> dict | None:
+def hash_python_test_file(
+    source: str,
+    filename: str = "<string>",
+    repo_root: Path | None = None,
+) -> dict | None:
     """Decompose a Python test file into a shared skeleton plus per-test normalized AST bodies.
 
     Soundness fail-open rules (strict allowlist):
-    1. Bails out (returns None) on ANY `global`/`nonlocal`, mutable default argument, non-`self`
+    1. Bails out (returns None) on ANY non-allowlisted import (only repository modules inside
+       `repo_root`, `pytest` without `monkeypatch`/`MonkeyPatch`, or pure stdlib `math`/`typing`/
+       `dataclasses` are allowed), `global`/`nonlocal`, mutable default argument, non-`self`
        attribute write, `setattr`/`delattr`/`globals` call, non-`Test*` class, control-flow block
        (`if`/`try`/`for`) at top-level/class-level, class attribute assignment on `Test*`, or
        non-literal module binding.
@@ -447,7 +922,7 @@ def hash_python_test_file(source: str, filename: str = "<string>") -> dict | Non
     4. Returns None on duplicate test names or when zero isolated test bodies remain.
     """
     tree = ast.parse(source, filename=filename)
-    if _file_has_unsafe_shared_state(tree):
+    if _file_has_unsafe_shared_state(tree, filename=filename, repo_root=repo_root):
         return None
 
     # First pass: validate all fixtures in the file and collect proven local function-scoped fixtures.
@@ -603,7 +1078,7 @@ def batch_hash_test_files(repo_root: Path, rel_paths: list[str]) -> dict[str, di
             out[rel] = None
             continue
         try:
-            out[rel] = hash_python_test_file(full.read_text(encoding="utf-8"), rel)
+            out[rel] = hash_python_test_file(full.read_text(encoding="utf-8"), rel, repo_root=repo_root)
         except (OSError, SyntaxError, UnicodeDecodeError):
             out[rel] = None
     return out
@@ -722,8 +1197,13 @@ def self_test() -> None:
     assert hash_python_test_file("from builtins import setattr as sa\ndef test_a():\n    sa(object(), 'x', 1)\n") is None
     assert hash_python_test_file("import some_mod\ndef test_a():\n    some_mod.STATE.append(1)\n") is None
     assert hash_python_test_file("def test_a():\n    vars()['x'] = 1\n") is None
+    assert hash_python_test_file("import random\ndef test_a():\n    random.seed(1)\n") is None
+    assert hash_python_source("def box(): pass\ndef put(v):\n    b = box\n    b.v = v\n")["stateless"] is False
+    assert hash_python_source("def box(): pass\ndef put(v, b=box):\n    b.v = v\n")["stateless"] is False
+    assert hash_python_source("def put(v, b=[]):\n    b.append(v)\n")["stateless"] is False
+    assert hash_python_source("def add(a, b=1):\n    return a + b\n")["stateless"] is True
 
-    print("sfci python hasher self-test passed (23/23 invariants).")
+    print("sfci python hasher self-test passed (28/28 invariants).")
 
 
 if __name__ == "__main__":
@@ -737,7 +1217,8 @@ if __name__ == "__main__":
     elif "--test-bodies" in sys.argv:
         idx = sys.argv.index("--test-bodies")
         fname = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else "<stdin>"
-        print(json.dumps(hash_python_test_file(sys.stdin.read(), fname)))
+        root = Path(sys.argv[idx + 2]) if idx + 2 < len(sys.argv) else None
+        print(json.dumps(hash_python_test_file(sys.stdin.read(), fname, repo_root=root)))
     elif "--batch" in sys.argv:
         idx = sys.argv.index("--batch")
         root = Path(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else Path.cwd()

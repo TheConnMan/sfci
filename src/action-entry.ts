@@ -1743,6 +1743,7 @@ function makeClosureOptions(
   graph: DependencyGraph,
   snapshotGlobalHashes: Record<string, string>,
   hasher: CompositeAstHasher,
+  bypassFiles?: ReadonlySet<string>,
 ): WorkspaceClosureOptions {
   return {
     gitRoot,
@@ -1750,6 +1751,9 @@ function makeClosureOptions(
     meta: graph.meta,
     globalHashes: snapshotGlobalHashes,
     hasher,
+    referenceTests: graph.tests,
+    recordedTestFileBodies: graph.testFileBodies,
+    ...(bypassFiles !== undefined ? { bypassFiles } : {}),
   };
 }
 
@@ -2173,6 +2177,8 @@ async function main(): Promise<void> {
                 hasher: new CompositeAstHasher(scopeRoot),
                 precomputedFileHashes: precomputed,
                 precomputedTestBodies: precomputedBodies,
+                referenceTests: savedGraph.tests,
+                recordedTestFileBodies: savedGraph.testFileBodies,
               },
             );
             resultCacheUpdated = stored > 0;
@@ -2333,12 +2339,20 @@ async function main(): Promise<void> {
             ? PythonAstHasher.batchHashTestFiles(gitRoot, pyTestChanged)
             : undefined;
         const hasher = new CompositeAstHasher(scopeRoot, pyBatch, pyBodiesBatch);
-        const closureOpts = makeClosureOptions(gitRoot, graph, snapshot.globalHashes, hasher);
+        const bypassFiles = await findStructurallyChangedTestFiles(gitRoot, graph, hasher);
+        const closureOpts = makeClosureOptions(
+          gitRoot,
+          graph,
+          snapshot.globalHashes,
+          hasher,
+          bypassFiles,
+        );
         const part = await filterPlanWithResultCache(
           plan,
           graph,
           resultCacheHandle.cache,
           closureOpts,
+          bypassFiles,
         );
         cacheHitTests = part.cacheHits.length;
         const toExecute = part.toExecute;
@@ -2374,6 +2388,8 @@ async function main(): Promise<void> {
                   precomputedTestBodies: subsetRes.tracedGraph.testFileBodies
                     ? new Map(Object.entries(subsetRes.tracedGraph.testFileBodies))
                     : undefined,
+                  recordedTestFileBodies:
+                    subsetRes.tracedGraph.testFileBodies ?? graph.testFileBodies,
                 },
               );
               savedResultCache = stored > 0;
@@ -2512,11 +2528,8 @@ async function main(): Promise<void> {
     lang !== "playwright" &&
     graph.meta.e2eMode !== true
   ) {
-    closureOpts = makeClosureOptions(gitRoot, graph, snapshotGlobalHashes, hasher);
-    const bypassFiles =
-      lang === "vitest" || lang === "node-test"
-        ? await findStructurallyChangedTestFiles(gitRoot, graph, hasher)
-        : undefined;
+    const bypassFiles = await findStructurallyChangedTestFiles(gitRoot, graph, hasher);
+    closureOpts = makeClosureOptions(gitRoot, graph, snapshotGlobalHashes, hasher, bypassFiles);
     const part = await filterPlanWithResultCache(
       plan,
       graph,
@@ -2714,6 +2727,7 @@ async function main(): Promise<void> {
                 precomputedTestBodies: tracedGraph.testFileBodies
                   ? new Map(Object.entries(tracedGraph.testFileBodies))
                   : undefined,
+                recordedTestFileBodies: tracedGraph.testFileBodies ?? graph?.testFileBodies,
               },
             );
             savedResultCache = stored > 0;

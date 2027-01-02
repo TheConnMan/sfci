@@ -1020,8 +1020,8 @@ def test_python_hasher_bails_on_non_function_and_external_fixtures() -> None:
     assert hash_python_test_file(conftest_fixture, "test_ext.py") is None
 
 
-def test_short_five_char_secret_is_scrubbed_from_python_graph(monkeypatch) -> None:
-    from sfci_py.runner import scrub_secret_values_in_graph
+def test_short_five_char_secret_is_scrubbed_from_python_graph(monkeypatch, tmp_path: Path) -> None:
+    from sfci_py.runner import safe_write_graph_json, scrub_secret_values_in_graph
 
     monkeypatch.setenv("API_SECRET_TOKEN", "s3cr5")
     g = {
@@ -1038,3 +1038,115 @@ def test_short_five_char_secret_is_scrubbed_from_python_graph(monkeypatch) -> No
     assert "s3cr5" not in g["tests"][0]["id"]
     assert g["tests"][0]["unskippable"] is True
     assert g["tests"][0]["unskippableReason"] == "redacted-secret"
+
+    # 4-char API_KEY=test placeholder must NOT match "test" in test_calc.py or block graph saving
+    monkeypatch.delenv("API_SECRET_TOKEN", raising=False)
+    monkeypatch.setenv("API_KEY", "test")
+    graph_out = tmp_path / ".sfci" / "graph.json"
+    clean_graph = {
+        "version": 3,
+        "language": "python",
+        "baseCommit": "0" * 40,
+        "hmacKeyFingerprint": "",
+        "meta": {"os": "linux", "runtimeVersion": "python-3.12.0", "adapterVersion": "0.7.0"},
+        "globalHashes": {"runtime:python": "3.12.0"},
+        "envSnapshot": {},
+        "dirHashes": {},
+        "fileHashes": {},
+        "assetHashes": {},
+        "testFileHashes": {"test_calc.py": "abc"},
+        "tests": [
+            {
+                "id": "test_calc.py::test_add",
+                "file": "test_calc.py",
+                "name": "test_add",
+                "durationMs": 1.0,
+                "modules": [],
+                "functions": [],
+                "assets": [],
+                "envKeys": [],
+                "dirReads": [],
+                "unskippable": False,
+            }
+        ],
+    }
+    scrub_secret_values_in_graph(clean_graph)
+    assert safe_write_graph_json(graph_out, clean_graph) is True
+    assert graph_out.is_file()
+    saved = json.loads(graph_out.read_text(encoding="utf-8"))
+    assert saved["tests"][0]["id"] == "test_calc.py::test_add"
+    assert saved["tests"][0]["unskippable"] is False
+
+
+def test_python_stateless_and_body_isolation_bypasses(tmp_path: Path) -> None:
+    from sfci_py.hasher import hash_python_source, hash_python_test_file
+
+    # Pure calc module stays stateless: True
+    assert (
+        hash_python_source(
+            "def add(a, b=1):\n    buf = []\n    buf.append(a + b)\n    return buf[0]\n"
+        )["stateless"]
+        is True
+    )
+
+    # Alias, default-param, lambda-default, param mutation, aug-assign, and decimal bypasses fail closed
+    for label, src in [
+        ("alias", "def box(): pass\ndef put(v):\n    b = box\n    b.v = v\n"),
+        ("default_symbol", "def box(): pass\ndef put(v, b=box):\n    b.v = v\n"),
+        ("default_list", "def put(v, b=[]):\n    b.append(v)\n"),
+        ("lambda_default", "def put(v):\n    f = lambda b=[]: b.append(v)\n    return f()\n"),
+        ("param_append", "def put(v, b):\n    b.append(v)\n"),
+        ("param_iadd", "def put(v, b):\n    b += [v]\n"),
+        ("nested_sub", "def box(): pass\ndef put(v):\n    d = {}\n    d['b'] = box\n    d['b'].v = v\n"),
+        ("decimal_ctx", "import decimal\ndef f():\n    return decimal.Decimal('1.0')\n"),
+    ]:
+        assert hash_python_source(src)["stateless"] is False, f"{label} should be stateless=False"
+
+    # Test-file import allowlist: random/os/sys/etc. and pytest.MonkeyPatch bail out
+    for mod in (
+        "random",
+        "os",
+        "sys",
+        "time",
+        "logging",
+        "unittest",
+        "locale",
+        "decimal",
+        "warnings",
+        "sqlite3",
+        "subprocess",
+        "pathlib",
+        "tempfile",
+        "shutil",
+    ):
+        assert (
+            hash_python_test_file(
+                f"import {mod}\ndef test_a():\n    assert True\ndef test_b():\n    assert True\n",
+                "test_mod.py",
+                repo_root=tmp_path,
+            )
+            is None
+        ), f"import {mod} must bail out of body isolation"
+
+    assert (
+        hash_python_test_file(
+            "import pytest\ndef test_a():\n    mp = pytest.MonkeyPatch()\n    mp.setenv('X', '1')\ndef test_b():\n    assert True\n",
+            "test_mp.py",
+            repo_root=tmp_path,
+        )
+        is None
+    )
+
+    # Repo module inside repo_root + pure stdlib (math/typing/dataclasses) + pytest allowed
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    pure_test = (
+        "import math\n"
+        "import pytest\n"
+        "from calc import add\n"
+        "def test_a():\n    assert add(1, 2) == int(math.sqrt(9))\n"
+        "def test_b():\n    assert add(2, 3) == 5\n"
+    )
+    bodies = hash_python_test_file(pure_test, "test_calc.py", repo_root=tmp_path)
+    assert bodies is not None and set(bodies["bodies"].keys()) == {"test_a", "test_b"}
+    # Without repo_root, importing `calc` fails closed
+    assert hash_python_test_file(pure_test, "test_calc.py") is None

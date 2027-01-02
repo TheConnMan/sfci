@@ -967,6 +967,7 @@ const RUST_STATEFUL_IDENTS = new Set([
   "static",
   "unsafe",
   "thread_local",
+  "extern",
   "OnceLock",
   "OnceCell",
   "LazyLock",
@@ -976,34 +977,135 @@ const RUST_STATEFUL_IDENTS = new Set([
   "RefCell",
   "Cell",
   "UnsafeCell",
-  "AtomicBool",
-  "AtomicI8",
-  "AtomicI16",
-  "AtomicI32",
-  "AtomicI64",
-  "AtomicIsize",
-  "AtomicU8",
-  "AtomicU16",
-  "AtomicU32",
-  "AtomicU64",
-  "AtomicUsize",
-  "AtomicPtr",
+  "ManuallyDrop",
+  "MaybeUninit",
+  "LocalKey",
+  "Command",
+  "File",
+  "SystemTime",
+  "Instant",
+  "ThreadId",
+  "include_str",
+  "include_bytes",
+  "option_env",
+  "lazy_static",
+  "once_cell",
+  "parking_lot",
+  "dashmap",
+  "crossbeam",
+  "rayon",
+  "tokio",
+  "async_std",
+  "rand",
+  "tempfile",
+  "log",
+  "tracing",
+  "env_logger",
+  "atomic",
 ]);
 
-const RUST_IO_MODULES = new Set(["fs", "env", "net", "process"]);
+const RUST_STATEFUL_MODULES = new Set([
+  "fs",
+  "env",
+  "net",
+  "process",
+  "io",
+  "sync",
+  "thread",
+  "time",
+  "ffi",
+  "os",
+  "path",
+  "cell",
+  "ptr",
+  "atomic",
+  "panic",
+  "intrinsics",
+  "arch",
+  "rand",
+  "log",
+  "tracing",
+]);
 
-function isRustModuleStateless(tokens: readonly Token[]): boolean {
+const PURE_RUST_STD_SUBMODULES = new Set([
+  "collections",
+  "cmp",
+  "convert",
+  "fmt",
+  "iter",
+  "marker",
+  "mem",
+  "num",
+  "ops",
+  "option",
+  "result",
+  "slice",
+  "str",
+  "string",
+  "vec",
+  "char",
+  "f32",
+  "f64",
+  "i8",
+  "i16",
+  "i32",
+  "i64",
+  "i128",
+  "isize",
+  "u8",
+  "u16",
+  "u32",
+  "u64",
+  "u128",
+  "usize",
+  "primitive",
+  "prelude",
+  "default",
+  "clone",
+  "hash",
+  "borrow",
+]);
+
+const LOCAL_RUST_USE_ROOTS = new Set(["crate", "self", "super", "core", "alloc", "std"]);
+
+function isRustModuleStateless(
+  tokens: readonly Token[],
+  opts: { allowExternalCrateUse?: boolean } = {},
+): boolean {
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (t?.kind !== "ident") continue;
-    if (RUST_STATEFUL_IDENTS.has(t.value)) return false;
-    if (RUST_IO_MODULES.has(t.value)) {
+    if (RUST_STATEFUL_IDENTS.has(t.value) || t.value.startsWith("Atomic")) return false;
+    if (t.value === "env" && tokens[i + 1]?.kind === "punct" && tokens[i + 1]?.value === "!") {
+      return false;
+    }
+    if (
+      (t.value === "std" || t.value === "core" || t.value === "alloc") &&
+      tokens[i + 1]?.kind === "punct" &&
+      tokens[i + 1]?.value === "::"
+    ) {
+      const sub = tokens[i + 2];
+      if (sub?.kind !== "ident" || !PURE_RUST_STD_SUBMODULES.has(sub.value)) {
+        return false;
+      }
+    }
+    if (RUST_STATEFUL_MODULES.has(t.value)) {
       const prev = tokens[i - 1];
       const next = tokens[i + 1];
       if (
         (prev?.kind === "punct" && prev.value === "::") ||
         (next?.kind === "punct" && next.value === "::")
       ) {
+        return false;
+      }
+    }
+    if (!opts.allowExternalCrateUse && t.value === "use") {
+      let nextIdx = i + 1;
+      if (tokens[nextIdx]?.kind === "punct" && tokens[nextIdx]?.value === "::") {
+        nextIdx++;
+      }
+      const root = tokens[nextIdx];
+      if (root?.kind === "ident" && !LOCAL_RUST_USE_ROOTS.has(root.value)) {
         return false;
       }
     }
@@ -1060,13 +1162,8 @@ export class RustAstHasher implements AstHasherPort {
     if (!this.canHash(relPath)) return undefined;
     const tokens = tokenizeRust(relPath, code);
     validateTokenStructure(relPath, tokens);
-    for (const t of tokens) {
-      if (
-        t.kind === "ident" &&
-        (t.value === "static" || t.value === "unsafe" || t.value === "thread_local")
-      ) {
-        return undefined;
-      }
+    if (!isRustModuleStateless(tokens, { allowExternalCrateUse: true })) {
+      return undefined;
     }
 
     const skeleton: string[] = [];

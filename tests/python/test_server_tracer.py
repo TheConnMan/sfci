@@ -1292,3 +1292,407 @@ class TestSigtermFlush:
             assert signal.getsignal(signal.SIGTERM) is sentinel
         finally:
             signal.signal(signal.SIGTERM, original)
+
+
+class TestInProcessServerTracer:
+    def test_in_process_coexists_with_python_tracer_and_ignores_main_thread_outside_request(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        svc_py = tmp_path / "inproc_svc.py"
+        svc_py.write_text(
+            "import os\n"
+            "VALUE = 0\n"
+            "def route_value():\n"
+            "    return 'route-v1'\n"
+            "def read_flag():\n"
+            "    return os.environ.get('SFCI_UNIT_FLAG')\n"
+            "def mutate_main():\n"
+            "    global VALUE\n"
+            "    VALUE += 1\n",
+            encoding="utf-8",
+        )
+        mod = _load_module_from_path("test_inproc_svc", svc_py)
+        monkeypatch.setenv("SFCI_UNIT_FLAG", "flag-v1")
+
+        from sfci_py.runner import PythonTracer
+
+        collector_dir = tmp_path / "collector"
+        py_tracer = PythonTracer(tmp_path, git_root=tmp_path)
+        py_tracer.install()
+        py_tracer.start_capture()
+        server_tracer = ServerTracer(
+            repo_root=tmp_path,
+            collector_dir=collector_dir,
+            nonce="n-inproc",
+            in_process=True,
+        )
+        try:
+            server_tracer.install()
+
+            # Deferred activation: no sys.monitoring tool_id until an in-process app is wrapped.
+            assert py_tracer._tool_id is not None
+            assert server_tracer._tool_id is None
+            assert server_tracer._in_process_deferred is True
+
+            # Main-thread repo work before any request reaches PythonTracer, never ServerTracer.
+            assert mod.read_flag() == "flag-v1"
+            snap = py_tracer.snapshot_current()
+            assert ("inproc_svc.py", "read_flag") in snap["funcs"]
+            assert "SFCI_UNIT_FLAG" in snap["env"]
+            server_tracer.flush()
+            assert server_tracer.emitted_spans == []
+
+            # Manually driven WSGI request on a daemon server thread records the request span.
+            seen_env: dict[str, Any] = {}
+
+            def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+                seen_env.clear()
+                seen_env.update(environ)
+                val = mod.route_value()
+                flag = mod.read_flag()
+                start_response("200 OK", [("Content-Type", "text/plain")])
+                return [f"{val}:{flag}".encode()]
+
+            wrapped = server_tracer.wrap_wsgi_app(wsgi_app)
+            # Distinct sys.monitoring tool_ids let both tracers run side by side once wrapped.
+            assert server_tracer._tool_id is not None
+            assert server_tracer._in_process_deferred is False
+            assert py_tracer._tool_id != server_tracer._tool_id
+            captured: list[bytes] = []
+
+            def run_request() -> None:
+                captured.extend(
+                    wrapped(
+                        {
+                            "REQUEST_METHOD": "GET",
+                            "PATH_INFO": "/inproc",
+                            "QUERY_STRING": "x=1&__sfci_tid=drop&__sfci_rid=drop2",
+                            "SERVER_NAME": "127.0.0.1",
+                            "SERVER_PORT": "5000",
+                            "HTTP_X_SFCI_TEST_ID": "tok-inproc",
+                            "HTTP_X_SFCI_REQ_ID": "req-inproc",
+                        },
+                        lambda status, headers, exc_info=None: None,
+                    )
+                )
+
+            thread = threading.Thread(target=run_request, name="sfci-test-server")
+            thread.start()
+            thread.join(timeout=5)
+            assert captured == [b"route-v1:flag-v1"]
+            assert "HTTP_X_SFCI_TEST_ID" not in seen_env
+            assert "HTTP_X_SFCI_REQ_ID" not in seen_env
+            assert "__sfci_tid" not in seen_env["QUERY_STRING"]
+
+            kinds = [s.get("kind") for s in server_tracer.emitted_spans]
+            assert kinds == ["server_boot", "server_request"]
+            boot = server_tracer.emitted_spans[0]
+            req = server_tracer.emitted_spans[1]
+            assert boot["pid"] == os.getpid()
+            assert boot["port"] == 5000
+            assert req["completed"] is True
+            assert req["testToken"] == "tok-inproc"
+            assert req["reqId"] == "req-inproc"
+            assert "inproc_svc.py::route_value" in req["functions"]
+            assert "inproc_svc.py::read_flag" in req["functions"]
+            assert "SFCI_UNIT_FLAG" in req["envKeys"]
+
+            # Main-thread execution outside a request after boot must not create a background
+            # frame / background-worker taint or smear into server spans.
+            mod.mutate_main()
+            server_tracer.flush()
+            assert [s.get("kind") for s in server_tracer.emitted_spans] == ["server_boot", "server_request"]
+            assert not any(s.get("kind") == "background_frame" for s in server_tracer.emitted_spans)
+        finally:
+            server_tracer.uninstall()
+            py_tracer.uninstall()
+            sys.modules.pop("test_inproc_svc", None)
+
+    def test_in_process_late_bound_werkzeug_make_server_none_custom_wsgi(self, tmp_path: Path) -> None:
+        from werkzeug.serving import make_server
+
+        svc_py = tmp_path / "late_wsgi_svc.py"
+        svc_py.write_text(
+            "def custom_route():\n"
+            "    return 'custom-v1'\n",
+            encoding="utf-8",
+        )
+        mod = _load_module_from_path("test_late_wsgi_svc", svc_py)
+        collector_dir = tmp_path / "collector"
+        tracer = ServerTracer(
+            repo_root=tmp_path,
+            collector_dir=collector_dir,
+            nonce="n-late-werkzeug",
+            in_process=True,
+        )
+        tracer.install()
+        srv = None
+        thread = None
+        try:
+            class Middleware:
+                def __init__(self, inner: Any) -> None:
+                    self.inner = inner
+
+                def __call__(self, environ: dict[str, Any], start_response: Any) -> Any:
+                    return self.inner(environ, start_response)
+
+            seen_headers: dict[str, Any] = {}
+
+            def inner_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+                seen_headers.clear()
+                seen_headers.update(environ)
+                body = mod.custom_route().encode()
+                start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", str(len(body)))])
+                return [body]
+
+            srv = make_server("127.0.0.1", 0, None, threaded=True)
+            srv.app = Middleware(inner_app)
+            get_app = getattr(srv, "get_app", None)
+            assert callable(get_app)
+            wrapped_app = get_app()
+            assert getattr(wrapped_app, "_sfci_wsgi_wrapped", False) is True
+            port = int(srv.server_port)
+
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(
+                    "GET",
+                    "/late",
+                    headers={"X-SFCI-Test-Id": "tok-late", "X-SFCI-Req-Id": "req-late"},
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+                assert resp.status == 200
+                assert body == b"custom-v1"
+            finally:
+                conn.close()
+            assert "HTTP_X_SFCI_TEST_ID" not in seen_headers
+            assert "HTTP_X_SFCI_REQ_ID" not in seen_headers
+
+            # BaseHTTPRequestHandler finishes the request span after the response is written.
+            srv.shutdown()
+            thread.join(timeout=5)
+            srv = None
+            thread = None
+
+            tracer.flush()
+            kinds = [s.get("kind") for s in tracer.emitted_spans]
+            assert kinds == ["server_boot", "server_request"]
+            req = tracer.emitted_spans[1]
+            assert req["completed"] is True
+            assert req["testToken"] == "tok-late"
+            assert req["reqId"] == "req-late"
+            assert "late_wsgi_svc.py::custom_route" in req["functions"]
+            assert req.get("unskippable") is not True
+        finally:
+            if srv is not None:
+                srv.shutdown()
+            if thread is not None:
+                thread.join(timeout=5)
+            tracer.uninstall()
+            sys.modules.pop("test_late_wsgi_svc", None)
+
+    def test_in_process_background_thread_external_socket_taints_boot_and_background(
+        self, tmp_path: Path
+    ) -> None:
+        import socket
+
+        collector_dir = tmp_path / "collector"
+        internal_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        internal_listener.bind(("127.0.0.1", 0))
+        internal_listener.listen(1)
+        internal_port = internal_listener.getsockname()[1]
+
+        ext_loopback = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ext_loopback.bind(("127.0.0.1", 0))
+        ext_loopback.listen(4)
+        ext_loopback_port = ext_loopback.getsockname()[1]
+
+        tracer = ServerTracer(
+            repo_root=tmp_path,
+            collector_dir=collector_dir,
+            nonce="n-bg-sock",
+            in_process=True,
+            is_internal_port=lambda p: p == internal_port,
+        )
+        tracer.install()
+        try:
+            def bg_boot_connect() -> None:
+                # Internal Playwright/CDP loopback port must be ignored.
+                dummy_int = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sys.audit("socket.connect", dummy_int, ("127.0.0.1", internal_port))
+                finally:
+                    dummy_int.close()
+
+                # Unhooked loopback socket must emit socket_event.
+                with socket.create_connection(("127.0.0.1", ext_loopback_port), timeout=2):
+                    pass
+
+                # External (non-loopback) socket must taint server_boot and emit socket_event.
+                dummy_ext = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sys.audit("socket.connect", dummy_ext, ("203.0.113.10", 8080))
+                finally:
+                    dummy_ext.close()
+
+            t1 = threading.Thread(target=bg_boot_connect, name="server-boot-bg")
+            t1.start()
+            t1.join(timeout=5)
+
+            # Wrapping and serving a request emits server_boot containing the boot taint.
+            def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+                start_response("200 OK", [("Content-Type", "text/plain")])
+                return [b"ok"]
+
+            wrapped = tracer.wrap_wsgi_app(wsgi_app)
+            wrapped(
+                {
+                    "REQUEST_METHOD": "GET",
+                    "PATH_INFO": "/one",
+                    "QUERY_STRING": "",
+                    "SERVER_NAME": "127.0.0.1",
+                    "SERVER_PORT": "5001",
+                    "HTTP_X_SFCI_TEST_ID": "tok-1",
+                    "HTTP_X_SFCI_REQ_ID": "req-1",
+                },
+                lambda status, headers, exc_info=None: None,
+            )
+
+            boot_spans = [s for s in tracer.emitted_spans if s.get("kind") == "server_boot"]
+            assert len(boot_spans) == 1
+            assert boot_spans[0].get("unskippable") is True
+            assert boot_spans[0].get("unskippableReason") == "external-socket"
+
+            sock_addrs = {
+                (s.get("host"), s.get("port"))
+                for s in tracer.emitted_spans
+                if s.get("kind") == "socket_event"
+            }
+            assert ("127.0.0.1", internal_port) not in sock_addrs
+            assert ("127.0.0.1", ext_loopback_port) in sock_addrs
+            assert ("203.0.113.10", 8080) in sock_addrs
+
+            # Between requests (post-boot background mode), an external socket on a
+            # non-main thread must flush a tainted background_frame span.
+            def bg_between_connect() -> None:
+                dummy_bg = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sys.audit("socket.connect", dummy_bg, ("203.0.113.20", 9090))
+                finally:
+                    dummy_bg.close()
+
+            t2 = threading.Thread(target=bg_between_connect, name="server-between-bg")
+            t2.start()
+            t2.join(timeout=5)
+            tracer.flush()
+
+            bg_spans = [s for s in tracer.emitted_spans if s.get("kind") == "background_frame"]
+            assert len(bg_spans) == 1
+            assert bg_spans[0].get("unskippable") is True
+            assert bg_spans[0].get("unskippableReason") == "external-socket"
+            sock_addrs_after = {
+                (s.get("host"), s.get("port"))
+                for s in tracer.emitted_spans
+                if s.get("kind") == "socket_event"
+            }
+            assert ("203.0.113.20", 9090) in sock_addrs_after
+        finally:
+            tracer.uninstall()
+            internal_listener.close()
+            ext_loopback.close()
+
+    def test_in_process_main_thread_full_env_read_does_not_taint_server_boot(
+        self, tmp_path: Path
+    ) -> None:
+        env_py = tmp_path / "env_reader_svc.py"
+        env_py.write_text(
+            "import os\n"
+            "def dump_env():\n"
+            "    return dict(os.environ)\n",
+            encoding="utf-8",
+        )
+        mod = _load_module_from_path("test_env_reader_svc", env_py)
+        tracer = ServerTracer(
+            repo_root=tmp_path,
+            collector_dir=tmp_path / "collector",
+            nonce="n-full-env",
+            in_process=True,
+        )
+        tracer.install()
+        try:
+            _ = mod.dump_env()
+            def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+                start_response("200 OK", [("Content-Type", "text/plain")])
+                return [b"ok"]
+
+            wrapped = tracer.wrap_wsgi_app(wsgi_app)
+            wrapped(
+                {
+                    "REQUEST_METHOD": "GET",
+                    "PATH_INFO": "/ok",
+                    "QUERY_STRING": "",
+                    "SERVER_NAME": "127.0.0.1",
+                    "SERVER_PORT": "5002",
+                    "HTTP_X_SFCI_TEST_ID": "tok-env",
+                    "HTTP_X_SFCI_REQ_ID": "req-env",
+                },
+                lambda status, headers, exc_info=None: None,
+            )
+            boot_spans = [s for s in tracer.emitted_spans if s.get("kind") == "server_boot"]
+            assert len(boot_spans) == 1
+            assert boot_spans[0].get("unskippable") is not True
+        finally:
+            tracer.uninstall()
+            sys.modules.pop("test_env_reader_svc", None)
+
+    def test_in_process_pre_wrap_background_thread_captures_env_and_funcs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bg_py = tmp_path / "bg_prewrap_svc.py"
+        bg_py.write_text(
+            "import os\n"
+            "def read_boot_banner():\n"
+            "    return os.environ.get('PREWRAP_BANNER_CFG', 'default')\n"
+            "def read_boot_secret():\n"
+            "    return os.environ.get('PREWRAP_API_SECRET', '')\n",
+            encoding="utf-8",
+        )
+        mod = _load_module_from_path("test_bg_prewrap_svc", bg_py)
+        monkeypatch.setenv("PREWRAP_BANNER_CFG", "hello-v1")
+        monkeypatch.setenv("PREWRAP_API_SECRET", "super-secret-value-123456")
+        tracer = ServerTracer(
+            repo_root=tmp_path,
+            collector_dir=tmp_path / "collector",
+            nonce="n-prewrap-bg",
+            in_process=True,
+        )
+        tracer.install()
+        try:
+            # Before any wrap_wsgi_app / begin_request, a non-main server thread
+            # reads env keys from repo code. Both env keys and repo functions must
+            # be recorded into boot_state instead of being dropped.
+            done = threading.Event()
+            def bg_init() -> None:
+                try:
+                    mod.read_boot_banner()
+                    mod.read_boot_secret()
+                finally:
+                    done.set()
+
+            th = threading.Thread(target=bg_init, name="prewrap-bg")
+            th.start()
+            assert done.wait(timeout=5)
+            th.join(timeout=5)
+
+            assert "PREWRAP_BANNER_CFG" in tracer._boot_state.env_keys
+            assert tracer._boot_state.unskippable is True
+            assert tracer._boot_state.unskippable_reason == "secret-env"
+            boot_funcs = tracer._boot_state.to_edges_dict().get("functions", [])
+            assert "bg_prewrap_svc.py::read_boot_banner" in boot_funcs
+            assert "bg_prewrap_svc.py::read_boot_secret" in boot_funcs
+        finally:
+            tracer.uninstall()
+            sys.modules.pop("test_bg_prewrap_svc", None)

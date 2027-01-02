@@ -1492,3 +1492,431 @@ def test_setup_session_resumes_paused_noopener_popup_without_stalling(tmp_path: 
     assert cdp._doc_script_ids.get("sid-pop") == "doc-1"
     bucket = tracer.end_test("t-w0-noopener")
     assert bucket.unskippable is False
+
+
+def test_popen_filtered_env_injects_trace_bootstrap_without_mutating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sfci_py.browser_tracer import _is_python_server_command
+
+    assert _is_python_server_command([sys.executable, "app.py"]) is True
+    assert _is_python_server_command(["uvicorn", "app:app"]) is True
+    assert _is_python_server_command(["gunicorn", "app:app"]) is True
+    assert _is_python_server_command(["hypercorn", "app:app"]) is True
+    assert _is_python_server_command(["flask", "--app", "app", "run"]) is True
+    assert _is_python_server_command(["shiny", "run", "app.py"]) is True
+    assert _is_python_server_command(["node", "server.js"]) is False
+
+    collector = tmp_path / "collector"
+    monkeypatch.setenv("SFCI_TRACE_MODE", "record")
+    monkeypatch.setenv("SFCI_TRACE_COLLECTOR_DIR", str(collector))
+    monkeypatch.setenv("SFCI_TRACE_NONCE", "nonce-popen-test")
+    monkeypatch.delenv("SFCI_GIT_ROOT", raising=False)
+
+    bootstrap_dir = str(REPO_ROOT / "src" / "adapters" / "python" / "sfci_py" / "bootstrap")
+    probe_script = tmp_path / "probe_server.py"
+    probe_script.write_text(
+        "import json, os\n"
+        "print(json.dumps({\n"
+        "  'mode': os.environ.get('SFCI_TRACE_MODE'),\n"
+        "  'collector': os.environ.get('SFCI_TRACE_COLLECTOR_DIR'),\n"
+        "  'nonce': os.environ.get('SFCI_TRACE_NONCE'),\n"
+        "  'gitRoot': os.environ.get('SFCI_GIT_ROOT'),\n"
+        "  'pythonpath': os.environ.get('PYTHONPATH'),\n"
+        "  'tracerActive': (__import__('sfci_py.server_tracer', fromlist=['get_active_server_tracer']).get_active_server_tracer() is not None),\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+
+    tracer = BrowserTracer(tmp_path)
+    tracer.install()
+    try:
+        caller_env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": "/user/custom/pythonpath"}
+        caller_snapshot = dict(caller_env)
+        proc = subprocess.run(
+            [sys.executable, str(probe_script)],
+            env=caller_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"child failed: {proc.stderr}"
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert data["mode"] == "record"
+        assert data["collector"] == str(collector)
+        assert data["nonce"] == "nonce-popen-test"
+        assert data["gitRoot"] == str(tmp_path)
+        pp_parts = data["pythonpath"].split(os.pathsep)
+        assert pp_parts == [bootstrap_dir, "/user/custom/pythonpath"]
+        assert data["tracerActive"] is True
+        assert caller_env == caller_snapshot
+
+        # An explicit empty env mapping is also a filtered env: inject without mutating it.
+        empty_env: dict[str, str] = {}
+        proc_empty = subprocess.run(
+            [sys.executable, str(probe_script)],
+            env=empty_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc_empty.returncode == 0, f"empty-env child failed: {proc_empty.stderr}"
+        data_empty = json.loads(proc_empty.stdout.strip().splitlines()[-1])
+        assert data_empty["mode"] == "record"
+        assert empty_env == {}
+
+        # Non-Python commands keep their exact env mapping untouched.
+        shell_env = {"PATH": os.environ.get("PATH", "")}
+        proc_sh = subprocess.run(
+            ["sh", "-c", "printf '%s' \"${SFCI_TRACE_MODE:-none}\""],
+            env=shell_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc_sh.returncode == 0
+        assert proc_sh.stdout == "none"
+        assert shell_env == {"PATH": os.environ.get("PATH", "")}
+    finally:
+        tracer.uninstall()
+
+
+def test_xdist_in_process_server_spans_flushed_to_shared_collector(tmp_path: Path) -> None:
+    """In-process Werkzeug servers in pytest-xdist workers flush PID-scoped spans before merge."""
+    repo = tmp_path / "xdist_inproc"
+    (repo / "server").mkdir(parents=True)
+    (repo / "server" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "server" / "routes.py").write_text(
+        "def route_0():\n"
+        "    return 'route-val-0'\n"
+        "def route_1():\n"
+        "    return 'route-val-1'\n",
+        encoding="utf-8",
+    )
+    (repo / "conftest.py").write_text(
+        "import threading\n"
+        "import pytest\n"
+        "from werkzeug.serving import make_server\n"
+        "from server import routes\n"
+        "@pytest.fixture(scope='session')\n"
+        "def server_url():\n"
+        "    def app(environ, start_response):\n"
+        "        path = environ.get('PATH_INFO', '')\n"
+        "        val = routes.route_0() if path == '/r0' else routes.route_1()\n"
+        "        body = val.encode()\n"
+        "        start_response('200 OK', [('Content-Type', 'text/plain'), ('Content-Length', str(len(body)))])\n"
+        "        return [body]\n"
+        "    srv = make_server('127.0.0.1', 0, None, threaded=True)\n"
+        "    srv.app = app\n"
+        "    port = srv.server_port\n"
+        "    th = threading.Thread(target=srv.serve_forever, daemon=True)\n"
+        "    th.start()\n"
+        "    try:\n"
+        "        yield f'http://127.0.0.1:{port}'\n"
+        "    finally:\n"
+        "        srv.shutdown()\n"
+        "        th.join(timeout=5)\n",
+        encoding="utf-8",
+    )
+    (repo / "test_inproc_xdist.py").write_text(
+        "import urllib.request\n"
+        "def test_one(server_url):\n"
+        "    assert urllib.request.urlopen(f'{server_url}/r0', timeout=5).read() == b'route-val-0'\n"
+        "def test_two(server_url):\n"
+        "    assert urllib.request.urlopen(f'{server_url}/r1', timeout=5).read() == b'route-val-1'\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    graph_path = repo / ".sfci" / "graph.json"
+    collector = tmp_path / "shared_collector"
+    collector.mkdir()
+    env = _clean_e2e_env(repo)
+    env["SFCI_TRACE_MODE"] = "record"
+    env["SFCI_TRACE_NONCE"] = "xdist-inproc-nonce"
+    env["SFCI_TRACE_COLLECTOR_DIR"] = str(collector)
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-n", "2", "-p", "sfci_py.pytest_sfci", f"--sfci-record={graph_path}"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert proc.returncode == 0, f"xdist in-process pytest failed:\n{proc.stdout}\n{proc.stderr}"
+
+    span_files = sorted(collector.glob("*.ndjson"))
+    assert len(span_files) == 2, f"expected 2 worker PID-scoped span files, got {[p.name for p in span_files]}"
+    all_funcs: set[str] = set()
+    for sf in span_files:
+        assert sf.stem.isdigit()
+        spans = [json.loads(line) for line in sf.read_text(encoding="utf-8").splitlines() if line.strip()]
+        kinds = [s.get("kind") for s in spans]
+        assert "server_boot" in kinds, f"{sf.name} missing server_boot: {kinds}"
+        reqs = [s for s in spans if s.get("kind") == "server_request"]
+        assert reqs, f"{sf.name} missing server_request: {kinds}"
+        assert all(r.get("completed") is True for r in reqs)
+        for r in reqs:
+            all_funcs.update(r.get("functions") or ())
+    assert "server/routes.py::route_0" in all_funcs
+    assert "server/routes.py::route_1" in all_funcs
+
+    graph = decode_graph_string_table(json.loads(graph_path.read_text(encoding="utf-8")))
+    assert graph["meta"].get("e2eMode") is True
+    by_name = {t["name"]: t for t in graph["tests"]}
+    assert by_name["test_one"].get("unskippable") is False, by_name["test_one"]
+    assert by_name["test_two"].get("unskippable") is False, by_name["test_two"]
+    assert "server/routes.py::route_0" in by_name["test_one"]["functions"]
+    assert "server/routes.py::route_1" in by_name["test_two"]["functions"]
+
+
+def test_xdist_workers_share_external_run_server_single_exempt_addr(tmp_path: Path) -> None:
+    """pytest -n 2 workers inherit SFCI_PW_WS_ENDPOINT and report one exempt driver address."""
+    mgr = PlaywrightRunServerManager()
+    endpoint = mgr.start()
+    try:
+        repo = tmp_path / "xdist_run_server"
+        (repo / "server").mkdir(parents=True)
+        (repo / "server" / "__init__.py").write_text("", encoding="utf-8")
+        (repo / "server" / "routes.py").write_text(
+            "def route_0():\n"
+            "    return 'ok-0'\n"
+            "def route_1():\n"
+            "    return 'ok-1'\n",
+            encoding="utf-8",
+        )
+        exe = _find_chromium_executable()
+        exe_line = f"executable_path={exe!r}, " if exe else ""
+        (repo / "conftest.py").write_text(
+            "import threading\n"
+            "import pytest\n"
+            "from werkzeug.serving import make_server\n"
+            "from playwright.sync_api import sync_playwright\n"
+            "from server import routes\n"
+            "@pytest.fixture(scope='session')\n"
+            "def server_url():\n"
+            "    def app(environ, start_response):\n"
+            "        val = routes.route_0() if environ.get('PATH_INFO') == '/r0' else routes.route_1()\n"
+            "        body = val.encode()\n"
+            "        start_response('200 OK', [('Content-Length', str(len(body)))])\n"
+            "        return [body]\n"
+            "    srv = make_server('127.0.0.1', 0, None, threaded=True)\n"
+            "    srv.app = app\n"
+            "    port = srv.server_port\n"
+            "    th = threading.Thread(target=srv.serve_forever, daemon=True)\n"
+            "    th.start()\n"
+            "    try:\n"
+            "        yield f'http://127.0.0.1:{port}'\n"
+            "    finally:\n"
+            "        srv.shutdown()\n"
+            "        th.join(timeout=5)\n"
+            "@pytest.fixture(scope='session')\n"
+            "def browser():\n"
+            "    with sync_playwright() as p:\n"
+            f"        b = p.chromium.launch({exe_line}headless=True)\n"
+            "        try:\n"
+            "            yield b\n"
+            "        finally:\n"
+            "            b.close()\n",
+            encoding="utf-8",
+        )
+        (repo / "test_xdist_run_server.py").write_text(
+            "import urllib.request\n"
+            "def test_one(browser, server_url):\n"
+            "    page = browser.new_page()\n"
+            "    page.goto(server_url + '/r0')\n"
+            "    assert page.content().find('ok-0') >= 0\n"
+            "    page.close()\n"
+            "def test_two(browser, server_url):\n"
+            "    page = browser.new_page()\n"
+            "    page.goto(server_url + '/r1')\n"
+            "    assert page.content().find('ok-1') >= 0\n"
+            "    page.close()\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+        graph_path = repo / ".sfci" / "graph.json"
+        collector = tmp_path / "collector"
+        collector.mkdir()
+        marker_map = tmp_path / "markers.json"
+        env = _clean_e2e_env(repo)
+        env["SFCI_TRACE_MODE"] = "record"
+        env["SFCI_TRACE_NONCE"] = "xdist-rs-nonce"
+        env["SFCI_TRACE_COLLECTOR_DIR"] = str(collector)
+        env["SFCI_PW_WS_ENDPOINT"] = endpoint
+        env["SFCI_STRACE_MARKERS"] = "1"
+        env["SFCI_STRACE_MARKER_MAP"] = str(marker_map)
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-n", "2", "-p", "sfci_py.pytest_sfci", f"--sfci-record={graph_path}"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, f"xdist run-server pytest failed:\n{proc.stdout}\n{proc.stderr}"
+        markers = json.loads(marker_map.read_text(encoding="utf-8"))
+        assert markers.get("exemptDriverAddrs") == [[mgr.host, mgr.port]], markers
+        graph = decode_graph_string_table(json.loads(graph_path.read_text(encoding="utf-8")))
+        assert graph["meta"].get("e2eMode") is True
+        by_name = {t["name"]: t for t in graph["tests"]}
+        assert "server/routes.py::route_0" in by_name["test_one"]["functions"]
+        assert "server/routes.py::route_1" in by_name["test_two"]["functions"]
+    finally:
+        mgr.stop()
+
+
+def test_popen_bytes_keyed_env_prepends_bootstrap_without_duplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collector = tmp_path / "collector"
+    monkeypatch.setenv("SFCI_TRACE_MODE", "record")
+    monkeypatch.setenv("SFCI_TRACE_COLLECTOR_DIR", str(collector))
+    monkeypatch.setenv("SFCI_TRACE_NONCE", "nonce-bytes-env")
+    monkeypatch.delenv("SFCI_GIT_ROOT", raising=False)
+
+    bootstrap_dir = str(REPO_ROOT / "src" / "adapters" / "python" / "sfci_py" / "bootstrap")
+    probe_script = tmp_path / "probe_bytes.py"
+    probe_script.write_text(
+        "import json, os\n"
+        "print(json.dumps({\n"
+        "  'mode': os.environ.get('SFCI_TRACE_MODE'),\n"
+        "  'collector': os.environ.get('SFCI_TRACE_COLLECTOR_DIR'),\n"
+        "  'nonce': os.environ.get('SFCI_TRACE_NONCE'),\n"
+        "  'gitRoot': os.environ.get('SFCI_GIT_ROOT'),\n"
+        "  'pythonpath': os.environ.get('PYTHONPATH'),\n"
+        "  'tracerActive': (__import__('sfci_py.server_tracer', fromlist=['get_active_server_tracer']).get_active_server_tracer() is not None),\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+
+    tracer = BrowserTracer(tmp_path)
+    tracer.install()
+    try:
+        caller_env = {
+            b"PATH": os.fsencode(os.environ.get("PATH", "")),
+            b"PYTHONPATH": b"/user/bytes/pp",
+        }
+        snapshot = dict(caller_env)
+        merged = tracer._traced_python_subprocess_env(caller_env)
+        assert caller_env == snapshot
+        assert all(isinstance(k, bytes) for k in merged.keys()), list(merged.keys())
+        assert b"PYTHONPATH" in merged and "PYTHONPATH" not in merged
+        assert merged[b"PYTHONPATH"].split(os.fsencode(os.pathsep)) == [
+            os.fsencode(bootstrap_dir),
+            b"/user/bytes/pp",
+        ]
+
+        proc = subprocess.run(
+            [sys.executable, str(probe_script)],
+            env=caller_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"bytes-env child failed: {proc.stderr}"
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert data["mode"] == "record"
+        assert data["collector"] == str(collector)
+        assert data["nonce"] == "nonce-bytes-env"
+        assert data["gitRoot"] == str(tmp_path)
+        assert data["pythonpath"].split(os.pathsep) == [bootstrap_dir, "/user/bytes/pp"]
+        assert data["tracerActive"] is True
+        assert caller_env == snapshot
+    finally:
+        tracer.uninstall()
+
+
+def test_popen_skips_inline_c_and_dash_s_and_handles_env_shell_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shlex
+    from sfci_py.browser_tracer import _is_python_server_command
+
+    assert _is_python_server_command([sys.executable, "-c", "print(1)"]) is False
+    assert _is_python_server_command([sys.executable, "-u", "-c", "print(1)"]) is False
+    assert _is_python_server_command([sys.executable, "-uc", "print(1)"]) is False
+    assert _is_python_server_command([sys.executable, "-S", "server.py"]) is False
+    assert _is_python_server_command([sys.executable, "-uS", "server.py"]) is False
+    assert _is_python_server_command(["waitress-serve", "app:app"]) is True
+    assert _is_python_server_command(["daphne", "app:application"]) is True
+    assert _is_python_server_command(["granian", "app:app"]) is True
+    assert _is_python_server_command([sys.executable, "-m", "http.server", "8080"]) is True
+    assert _is_python_server_command("env FOO=1 python app.py") is True
+    assert _is_python_server_command('"/tmp/dir with spaces/python" "/tmp/dir with spaces/app.py"') is True
+    assert _is_python_server_command('"/tmp/dir with spaces/python" -c "print(1)"') is False
+
+    collector = tmp_path / "collector"
+    monkeypatch.setenv("SFCI_TRACE_MODE", "record")
+    monkeypatch.setenv("SFCI_TRACE_COLLECTOR_DIR", str(collector))
+    monkeypatch.setenv("SFCI_TRACE_NONCE", "nonce-inline-check")
+    monkeypatch.delenv("SFCI_GIT_ROOT", raising=False)
+
+    bootstrap_dir = str(REPO_ROOT / "src" / "adapters" / "python" / "sfci_py" / "bootstrap")
+    spaced_dir = tmp_path / "dir with spaces"
+    spaced_dir.mkdir()
+    probe_script = spaced_dir / "probe_server.py"
+    probe_script.write_text(
+        "import json, os\n"
+        "print(json.dumps(dict(os.environ)))\n",
+        encoding="utf-8",
+    )
+
+    tracer = BrowserTracer(tmp_path)
+    tracer.install()
+    try:
+        # Inline python -c must see ONLY caller's explicit env.
+        inline_proc = subprocess.run(
+            [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+            env={"FOO": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert inline_proc.returncode == 0, inline_proc.stderr
+        inline_env = json.loads(inline_proc.stdout.strip())
+        # CPython PEP 538 may coerce C locale by injecting LC_CTYPE; no sfci keys may appear.
+        inline_env.pop("LC_CTYPE", None)
+        assert inline_env == {"FOO": "1"}
+
+        # python -S must NOT be injected.
+        dash_s_proc = subprocess.run(
+            [sys.executable, "-S", str(probe_script)],
+            env={"FOO": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert dash_s_proc.returncode == 0, dash_s_proc.stderr
+        dash_s_env = json.loads(dash_s_proc.stdout.strip())
+        assert "SFCI_TRACE_MODE" not in dash_s_env
+        assert "SFCI_TRACE_NONCE" not in dash_s_env
+        assert "PYTHONPATH" not in dash_s_env
+
+        # shell=True with `env FOO=1` and a quoted path containing spaces IS injected.
+        cmd_str = f"env FOO=1 {shlex.quote(sys.executable)} {shlex.quote(str(probe_script))}"
+        shell_proc = subprocess.run(
+            cmd_str,
+            shell=True,
+            env={"PATH": os.environ.get("PATH", "")},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert shell_proc.returncode == 0, shell_proc.stderr
+        shell_env = json.loads(shell_proc.stdout.strip())
+        assert shell_env.get("FOO") == "1"
+        assert shell_env.get("SFCI_TRACE_MODE") == "record"
+        assert shell_env.get("SFCI_TRACE_NONCE") == "nonce-inline-check"
+        assert shell_env.get("PYTHONPATH", "").split(os.pathsep)[0] == bootstrap_dir
+    finally:
+        tracer.uninstall()

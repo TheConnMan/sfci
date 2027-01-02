@@ -7,7 +7,7 @@ Drives the Python, TypeScript, and Rust gauntlets through the REAL shipping path
   - TypeScript: `node src/action-entry.ts` -> Vitest V8 setupFile -> whole-file execution (no `-t`)
   - Rust: `node src/action-entry.ts` -> Cargo workspace execution (`benchmarks/gauntlet/run-rust-gauntlet.ts`)
 
-Run everything (229 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
+Run everything (233 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
 Pass `--skip-rust` only for local Python/TypeScript-only iteration; CI never skips Rust.
 
 Every bug case:
@@ -3234,7 +3234,7 @@ def run_standalone_python_split_job_cases() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the full sfci adversarial gauntlet (Python 111 + Python+Playwright E2E 22 + TS/Node+Playwright E2E 24 + TypeScript 54 + Rust 17 = 228 cases)."
+        description="Run the full sfci adversarial gauntlet (Python 111 + Python+Playwright E2E 24 + TS/Node+Playwright E2E 27 + TypeScript 54 + Rust 17 = 233 cases)."
     )
     parser.add_argument(
         "--skip-rust",
@@ -3505,7 +3505,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"vacuous={vacuous_cases}, repro_failures={repro_failures}, precision_failures={precision_failures}).\n"
             )
 
-            # Run the 22-case Python + Playwright adversarial E2E gauntlet (hard-fails if Playwright/Chromium missing)
+            # Run the 24-case Python + Playwright adversarial E2E gauntlet (hard-fails if Playwright/Chromium missing)
             py_e2e_failed = run_py_e2e_cases(PY_BIN)
             py_e2e_total = EXPECTED_PY_E2E_CASES
             py_e2e_passed = max(0, py_e2e_total - py_e2e_failed)

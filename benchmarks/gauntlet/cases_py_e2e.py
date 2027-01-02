@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-22-case adversarial Python + Playwright E2E battle-test gauntlet.
+24-case adversarial Python + Playwright E2E battle-test gauntlet.
 
 Every case drives the REAL shipping path:
   `node src/action-entry.ts` -> `pytest -p sfci_py.pytest_sfci` -> `server_tracer` / `browser_tracer` -> `src/cli.ts`
@@ -10,6 +10,7 @@ Every bug case:
   2. Runs selection AND execution through the real `src/action-entry.ts` pipeline
   3. Verifies non-zero exit code and zero missed ground-truth failures (and exit 0 on skip cases)
   4. Enforces >= 60% skip floors on modular backend route and browser ES module edits
+     (>= 50% for in-process and filtered-env subprocess E2E regressions)
   5. Fails loudly (exit 1) when Playwright or Chromium is unavailable (never skips)
 """
 from __future__ import annotations
@@ -43,7 +44,7 @@ from gauntlet_common import (  # noqa: E402
     make_resetter as _shared_make_resetter,
 )
 
-EXPECTED_PY_E2E_CASES = 22
+EXPECTED_PY_E2E_CASES = 24
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-e2e-hmac-key-never-leak-32b"
 
 if str(PY_ADAPTER_DIR) not in sys.path:
@@ -229,7 +230,7 @@ def _conftest_server_snippet(server_script: str, extra_args: str = "") -> str:
 
 
 def run_py_e2e_cases(py_bin: str) -> int:
-    """Run all 22 adversarial Python+Playwright E2E cases and return count of failures."""
+    """Run all 24 adversarial Python+Playwright E2E cases and return count of failures."""
     failures = 0
     seen = 0
 
@@ -1747,9 +1748,14 @@ def run_py_e2e_cases(py_bin: str) -> int:
             "    http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()\n",
             encoding="utf-8",
         )
-        # Explicitly spawn server with env={} so sitecustomize.py / server_tracer never loads
+        # Explicitly spawn server with env={} and -S so sitecustomize.py / server_tracer never loads
         (r / "conftest.py").write_text(
-            _conftest_server_snippet("server/app.py").replace(
+            _conftest_server_snippet("server/app.py")
+            .replace(
+                "[sys.executable, str(ROOT /",
+                "[sys.executable, '-S', str(ROOT /",
+            )
+            .replace(
                 "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL",
                 "env={}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL",
             ),
@@ -2090,6 +2096,353 @@ def run_py_e2e_cases(py_bin: str) -> int:
                     f"out={out} t_ref={t_ref}",
                 ),
             )
+
+    # ------------------------------------------------------------------
+    # Group K: Case 23 (In-process Werkzeug make_server(..., None) + late srv.app = app)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-py-e2e-k-") as td:
+        r = Path(td)
+        (r / "server").mkdir()
+        (r / "static").mkdir()
+        (r / "server" / "__init__.py").write_text("", encoding="utf-8")
+        routes_lines = []
+        for i in range(5):
+            routes_lines.extend([
+                f"def route_{i}():",
+                f"    return 'route-val-{i}'",
+                "",
+            ])
+        (r / "server" / "routes.py").write_text("\n".join(routes_lines), encoding="utf-8")
+        for i in range(5):
+            (r / "static" / f"feature_{i}.js").write_text(
+                f"export function feature_{i}() {{ return 'js-val-{i}'; }}\n",
+                encoding="utf-8",
+            )
+        (r / "server" / "app.py").write_text(
+            "import json\n"
+            "from pathlib import Path\n"
+            "from server import routes\n"
+            "\n"
+            "ROOT = Path(__file__).resolve().parents[1]\n"
+            "ROUTE_HANDLERS = {\n"
+            + "".join(f"    '{i}': routes.route_{i},\n" for i in range(5))
+            + "}\n"
+            "\n"
+            "def create_app():\n"
+            "    def app(environ, start_response):\n"
+            "        path = environ.get('PATH_INFO', '/')\n"
+            "        if path.startswith('/api/r'):\n"
+            "            idx = path.removeprefix('/api/r')\n"
+            "            body = json.dumps({'val': ROUTE_HANDLERS[idx]()}).encode('utf-8')\n"
+            "            start_response('200 OK', [('Content-Type', 'application/json'), ('Content-Length', str(len(body)))])\n"
+            "            return [body]\n"
+            "        if path.startswith('/static/'):\n"
+            "            name = path.removeprefix('/static/')\n"
+            "            fp = ROOT / 'static' / name\n"
+            "            body = fp.read_bytes()\n"
+            "            start_response('200 OK', [('Content-Type', 'application/javascript'), ('Content-Length', str(len(body)))])\n"
+            "            return [body]\n"
+            "        if path.startswith('/page/'):\n"
+            "            i = int(path.removeprefix('/page/'))\n"
+            "            html = (\n"
+            "                \"<!doctype html><html><body><div id='out'></div>\"\n"
+            "                \"<script type='module'>import { feature_%d } from '/static/feature_%d.js';\" % (i, i)\n"
+            "                + \"fetch('/api/r%d')\" % i\n"
+            "                + \".then(r=>r.json()).then(d=>{document.getElementById('out').textContent=d.val+'|'+feature_%d();});\" % i\n"
+            "                + \"</script></body></html>\"\n"
+            "            ).encode('utf-8')\n"
+            "            start_response('200 OK', [('Content-Type', 'text/html; charset=utf-8'), ('Content-Length', str(len(html)))])\n"
+            "            return [html]\n"
+            "        start_response('404 Not Found', [('Content-Length', '0')])\n"
+            "        return [b'']\n"
+            "    return app\n",
+            encoding="utf-8",
+        )
+        (r / "conftest.py").write_text(
+            "import threading\n"
+            "from pathlib import Path\n"
+            "import pytest\n"
+            "from werkzeug.serving import make_server\n"
+            "from playwright.sync_api import sync_playwright\n"
+            "from server.app import create_app\n"
+            "\n"
+            "@pytest.fixture(scope='session')\n"
+            "def server_url():\n"
+            "    app = create_app()\n"
+            "    srv = make_server('127.0.0.1', 0, None, threaded=True)\n"
+            "    srv.app = app\n"
+            "    port = srv.server_port\n"
+            "    th = threading.Thread(target=srv.serve_forever, daemon=True)\n"
+            "    th.start()\n"
+            "    try:\n"
+            "        yield f'http://127.0.0.1:{port}'\n"
+            "    finally:\n"
+            "        srv.shutdown()\n"
+            "        th.join(timeout=5)\n"
+            "\n"
+            "@pytest.fixture(scope='session')\n"
+            "def browser():\n"
+            "    with sync_playwright() as p:\n"
+            "        b = p.chromium.launch(headless=True)\n"
+            "        try:\n"
+            "            yield b\n"
+            "        finally:\n"
+            "            b.close()\n",
+            encoding="utf-8",
+        )
+        test_lines = []
+        for i in range(5):
+            test_lines.extend([
+                f"def test_route_{i}(browser, server_url):",
+                "    ctx = browser.new_context()",
+                "    page = ctx.new_page()",
+                f"    page.goto(f'{{server_url}}/page/{i}')",
+                "    page.wait_for_function(\"document.querySelector('#out').textContent.length > 0\")",
+                "    txt = page.locator('#out').text_content()",
+                "    ctx.close()",
+                f"    assert txt == 'route-val-{i}|js-val-{i}', txt",
+                "",
+            ])
+        (r / "test_app.py").write_text("\n".join(test_lines), encoding="utf-8")
+        _init_git(r)
+
+        gt_rc, gt_base, gt_out = _run_pytest_gt(r, py_bin)
+        if gt_rc != 0 or gt_base:
+            report(False, "E2E-23 baseline failed", gt_out)
+        else:
+            rec_rc, _, rec_out = _run_action_entry(r, "record", py_bin)
+            gpath = r / ".sfci" / "graph.json"
+            if rec_rc != 0 or not gpath.exists():
+                report(False, "E2E-23. In-process Werkzeug late-bound WSGI app failed to record", rec_out)
+            else:
+                raw_g = gpath.read_text(encoding="utf-8")
+                graph_23 = json.loads(raw_g)
+                decoded_23 = _decode_graph_tests(graph_23)
+                in_proc_ok = True
+                in_proc_details: list[str] = []
+                for i in range(5):
+                    tid = f"test_app.py::test_route_{i}"
+                    rec = decoded_23.get(tid, {})
+                    fns = rec.get("functions", set())
+                    mods = rec.get("modules", set())
+                    assets = rec.get("assets", set())
+                    if rec.get("unskippable") is not False:
+                        in_proc_ok = False
+                        in_proc_details.append(f"{tid} tainted: {rec.get('unskippable')} {rec.get('unskippableReason')}")
+                    if f"server/routes.py::route_{i}" not in fns:
+                        in_proc_ok = False
+                        in_proc_details.append(f"{tid} missing route fn, got {sorted(fns)}")
+                    if f"static/feature_{i}.js" not in (mods | assets):
+                        in_proc_ok = False
+                        in_proc_details.append(f"{tid} missing static JS, mods={sorted(mods)} assets={sorted(assets)}")
+                reset_23 = _make_resetter(r, gpath, raw_g)
+
+                def _check_23(out: dict[str, str], _sel_out: str, _gt_failed: set[str]) -> tuple[bool, str]:
+                    ok = in_proc_ok and out.get("selected-tests") == "1"
+                    return ok, f"in_proc_ok={in_proc_ok} {in_proc_details} out={out}"
+
+                verify_select_case(
+                    label=(
+                        "E2E-23. In-process Werkzeug make_server(..., None) + late srv.app = WSGI "
+                        "app with static JS (>=50% skip)"
+                    ),
+                    root=r,
+                    reset=reset_23,
+                    mutate=lambda: _edit(
+                        r, "server/routes.py", "return 'route-val-2'", "return 'route-val-2-BROKEN'"
+                    ),
+                    expect_fail=True,
+                    min_skip_pct=50.0,
+                    must_catch={"test_app.py::test_route_2"},
+                    extra_check=_check_23,
+                )
+
+    # ------------------------------------------------------------------
+    # Group L: Case 24 (Subprocess Python server with filtered env={"PATH": ...})
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory(prefix="sfci-py-e2e-l-") as td:
+        r = Path(td)
+        (r / "server").mkdir()
+        (r / "static").mkdir()
+        (r / "server" / "__init__.py").write_text("", encoding="utf-8")
+        routes_lines = []
+        for i in range(5):
+            routes_lines.extend([
+                f"def route_{i}():",
+                f"    return 'route-val-{i}'",
+                "",
+            ])
+        (r / "server" / "routes.py").write_text("\n".join(routes_lines), encoding="utf-8")
+        for i in range(5):
+            (r / "static" / f"feature_{i}.js").write_text(
+                f"export function feature_{i}() {{ return 'js-val-{i}'; }}\n",
+                encoding="utf-8",
+            )
+            (r / "static" / f"page_{i}.html").write_text(
+                "<!doctype html><html><body><div id='out'></div>"
+                f"<script type='module'>import {{ feature_{i} }} from '/static/feature_{i}.js';"
+                f"fetch('/api/r{i}').then(r=>r.json()).then(d=>{{"
+                f"document.getElementById('out').textContent=d.val+'|'+feature_{i}();}});"
+                "</script></body></html>",
+                encoding="utf-8",
+            )
+        (r / "server" / "app.py").write_text(
+            "import http.server, json, sys\n"
+            "from pathlib import Path\n"
+            "ROOT = Path(__file__).resolve().parents[1]\n"
+            "sys.path.insert(0, str(ROOT))\n"
+            "from server import routes\n"
+            "\n"
+            "ROUTE_HANDLERS = {\n"
+            + "".join(f"    '{i}': routes.route_{i},\n" for i in range(5))
+            + "}\n"
+            "\n"
+            "class Handler(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *args): pass\n"
+            "    def _send(self, data, ctype, status=200):\n"
+            "        self.send_response(status)\n"
+            "        self.send_header('Content-Type', ctype)\n"
+            "        self.send_header('Content-Length', str(len(data)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(data)\n"
+            "    def do_GET(self):\n"
+            "        p = self.path.split('?', 1)[0]\n"
+            "        if p.startswith('/api/r') and p[6:].isdigit():\n"
+            "            body = json.dumps({'val': ROUTE_HANDLERS[p[6:]]()}).encode('utf-8')\n"
+            "            return self._send(body, 'application/json')\n"
+            "        if p.startswith('/static/') or (p.startswith('/page_') and p.endswith('.html')):\n"
+            "            rel = ('static/' + p.rsplit('/', 1)[-1]) if p.startswith('/page_') else p.lstrip('/')\n"
+            "            fp = ROOT / rel\n"
+            "            if fp.is_file():\n"
+            "                ctype = 'application/javascript' if p.endswith('.js') else 'text/html'\n"
+            "                return self._send(fp.read_bytes(), ctype)\n"
+            "        self.send_response(404); self.end_headers()\n"
+            "\n"
+            "if __name__ == '__main__':\n"
+            "    http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()\n",
+            encoding="utf-8",
+        )
+        (r / "conftest.py").write_text(
+            "import os, socket, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "import pytest\n"
+            "from playwright.sync_api import sync_playwright\n"
+            "\n"
+            "ROOT = Path(__file__).resolve().parent\n"
+            "\n"
+            "def _free_port():\n"
+            "    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:\n"
+            "        s.bind(('127.0.0.1', 0))\n"
+            "        return int(s.getsockname()[1])\n"
+            "\n"
+            "def _wait_port(port, timeout=10.0):\n"
+            "    deadline = time.time() + timeout\n"
+            "    while time.time() < deadline:\n"
+            "        try:\n"
+            "            with socket.create_connection(('127.0.0.1', port), timeout=0.2):\n"
+            "                return\n"
+            "        except OSError:\n"
+            "            time.sleep(0.05)\n"
+            "    raise RuntimeError(f'Server did not bind port {port}')\n"
+            "\n"
+            "@pytest.fixture(scope='session')\n"
+            "def server_url():\n"
+            "    port = _free_port()\n"
+            "    proc = subprocess.Popen(\n"
+            "        [sys.executable, str(ROOT / 'server/app.py'), str(port)],\n"
+            "        env={'PATH': os.environ['PATH']},\n"
+            "        stdout=subprocess.DEVNULL,\n"
+            "        stderr=subprocess.DEVNULL,\n"
+            "    )\n"
+            "    try:\n"
+            "        _wait_port(port)\n"
+            "        yield f'http://127.0.0.1:{port}'\n"
+            "    finally:\n"
+            "        proc.terminate()\n"
+            "        try:\n"
+            "            proc.wait(timeout=5)\n"
+            "        except subprocess.TimeoutExpired:\n"
+            "            proc.kill()\n"
+            "            proc.wait(timeout=5)\n"
+            "\n"
+            "@pytest.fixture(scope='session')\n"
+            "def browser():\n"
+            "    with sync_playwright() as p:\n"
+            "        b = p.chromium.launch(headless=True)\n"
+            "        try:\n"
+            "            yield b\n"
+            "        finally:\n"
+            "            b.close()\n",
+            encoding="utf-8",
+        )
+        test_lines = []
+        for i in range(5):
+            test_lines.extend([
+                f"def test_route_{i}(browser, server_url):",
+                "    ctx = browser.new_context()",
+                "    page = ctx.new_page()",
+                f"    page.goto(f'{{server_url}}/page_{i}.html')",
+                "    page.wait_for_function(\"document.querySelector('#out').textContent.length > 0\")",
+                "    txt = page.locator('#out').text_content()",
+                "    ctx.close()",
+                f"    assert txt == 'route-val-{i}|js-val-{i}', txt",
+                "",
+            ])
+        (r / "test_app.py").write_text("\n".join(test_lines), encoding="utf-8")
+        _init_git(r)
+
+        gt_rc, gt_base, gt_out = _run_pytest_gt(r, py_bin)
+        if gt_rc != 0 or gt_base:
+            report(False, "E2E-24 baseline failed", gt_out)
+        else:
+            rec_rc, _, rec_out = _run_action_entry(r, "record", py_bin)
+            gpath = r / ".sfci" / "graph.json"
+            if rec_rc != 0 or not gpath.exists():
+                report(False, "E2E-24. Subprocess filtered env server failed to record", rec_out)
+            else:
+                raw_g = gpath.read_text(encoding="utf-8")
+                graph_24 = json.loads(raw_g)
+                decoded_24 = _decode_graph_tests(graph_24)
+                subproc_ok = True
+                subproc_details: list[str] = []
+                for i in range(5):
+                    tid = f"test_app.py::test_route_{i}"
+                    rec = decoded_24.get(tid, {})
+                    fns = rec.get("functions", set())
+                    mods = rec.get("modules", set())
+                    assets = rec.get("assets", set())
+                    if rec.get("unskippable") is not False:
+                        subproc_ok = False
+                        subproc_details.append(
+                            f"{tid} tainted: {rec.get('unskippable')} {rec.get('unskippableReason')}"
+                        )
+                    if f"server/routes.py::route_{i}" not in fns:
+                        subproc_ok = False
+                        subproc_details.append(f"{tid} missing route fn, got {sorted(fns)}")
+                    if f"static/feature_{i}.js" not in (mods | assets):
+                        subproc_ok = False
+                        subproc_details.append(f"{tid} missing static JS, mods={sorted(mods)} assets={sorted(assets)}")
+                reset_24 = _make_resetter(r, gpath, raw_g)
+
+                def _check_24(out: dict[str, str], _sel_out: str, _gt_failed: set[str]) -> tuple[bool, str]:
+                    ok = subproc_ok and out.get("selected-tests") == "1"
+                    return ok, f"subproc_ok={subproc_ok} {subproc_details} out={out}"
+
+                verify_select_case(
+                    label=(
+                        "E2E-24. Subprocess Python server with filtered env={'PATH': ...} "
+                        "auto-attaches and catches route edit (>=50% skip)"
+                    ),
+                    root=r,
+                    reset=reset_24,
+                    mutate=lambda: _edit(
+                        r, "server/routes.py", "return 'route-val-2'", "return 'route-val-2-BROKEN'"
+                    ),
+                    expect_fail=True,
+                    min_skip_pct=50.0,
+                    must_catch={"test_app.py::test_route_2"},
+                    extra_check=_check_24,
+                )
 
     if seen != EXPECTED_PY_E2E_CASES:
         print(f"FAIL       | py-e2e           | Expected {EXPECTED_PY_E2E_CASES} cases, ran {seen}")

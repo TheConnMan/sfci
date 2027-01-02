@@ -1985,5 +1985,351 @@
       "totalRecorded": 640,
       "reason": "ground-truth collected 1 tests, below 80% of 640 recorded tests on a runtime assertion failure"
     }
-  ]
+  ],
+  "playwrightE2eReplays": {
+    "schema": "sfci-playwright-e2e-replay/v1",
+    "honestNote": "Fail-open selections (full-suite runs) still contain ground truth but report 0% skip and are not counted as skips.",
+    "typescript": {
+      "repo": "TanStack/router",
+      "scope": "e2e/react-router/basic-file-based",
+      "language": "playwright",
+      "cases": [
+        {
+          "name": "clean-comment-only",
+          "description": "TS index route comment-only edit; expect green and skip > 0%",
+          "file": "src/routes/index.tsx",
+          "groundTruthFailed": [],
+          "sfciFailed": [],
+          "escapes": [],
+          "escapeCount": 0,
+          "groundTruthSeconds": 46.93,
+          "sfciSeconds": 23.64,
+          "outputs": {
+            "mode": "select",
+            "language": "playwright",
+            "run-all": "false",
+            "total-tests": "206",
+            "selected-tests": "70",
+            "skipped-tests": "136",
+            "skip-pct": "66.0",
+            "wall-seconds": "23.49",
+            "should-save-cache": "false"
+          }
+        },
+        {
+          "name": "planted-ui-route",
+          "description": "TS index heading Welcome Home -> Welcome Broken",
+          "file": "src/routes/index.tsx",
+          "groundTruthFailed": [
+            "app.spec.ts::Navigating to a not-found route",
+            "document-navigation.spec.ts::button: explicit reload resolves a raw relative href in the browser",
+            "document-navigation.spec.ts::link: explicit reload resolves a raw relative href in the browser"
+          ],
+          "sfciFailed": [
+            "app.spec.ts::Navigating to a not-found route",
+            "document-navigation.spec.ts::button: explicit reload resolves a raw relative href in the browser",
+            "document-navigation.spec.ts::link: explicit reload resolves a raw relative href in the browser"
+          ],
+          "escapes": [],
+          "escapeCount": 0,
+          "groundTruthSeconds": 54.99,
+          "sfciSeconds": 33.79,
+          "outputs": {
+            "mode": "select",
+            "language": "playwright",
+            "run-all": "false",
+            "total-tests": "206",
+            "selected-tests": "91",
+            "skipped-tests": "115",
+            "skip-pct": "55.8",
+            "wall-seconds": "33.63",
+            "should-save-cache": "false"
+          }
+        },
+        {
+          "name": "planted-shared-layout",
+          "description": "TS shared _layout text I'm a layout -> I'm a broken layout",
+          "file": "src/routes/_layout.tsx",
+          "groundTruthFailed": [
+            "app.spec.ts::Navigating nested layouts"
+          ],
+          "sfciFailed": [
+            "app.spec.ts::Navigating nested layouts"
+          ],
+          "escapes": [],
+          "escapeCount": 0,
+          "groundTruthSeconds": 49.74,
+          "sfciSeconds": 26.22,
+          "outputs": {
+            "mode": "select",
+            "language": "playwright",
+            "run-all": "false",
+            "total-tests": "206",
+            "selected-tests": "70",
+            "skipped-tests": "136",
+            "skip-pct": "66.0",
+            "wall-seconds": "26.05",
+            "should-save-cache": "false"
+          }
+        },
+        {
+          "name": "planted-html-external",
+          "description": "TS public/external.html Hello World -> Broken External Page",
+          "file": "public/external.html",
+          "groundTruthFailed": [
+            "document-navigation.spec.ts::button: Navigate to absolute href",
+            "document-navigation.spec.ts::button: Navigate to admin",
+            "document-navigation.spec.ts::button: Navigate with external mask",
+            "document-navigation.spec.ts::button: Reload admin",
+            "document-navigation.spec.ts::button: Replace with admin",
+            "document-navigation.spec.ts::button: Replace with external mask",
+            "document-navigation.spec.ts::link: Navigate to absolute href",
+            "document-navigation.spec.ts::link: Navigate to admin",
+            "document-navigation.spec.ts::link: Navigate with external mask",
+            "document-navigation.spec.ts::link: Reload admin",
+            "document-navigation.spec.ts::link: Replace with admin",
+            "document-navigation.spec.ts::link: Replace with external mask"
+          ],
+          "sfciFailed": [
+            "document-navigation.spec.ts::button: Navigate to absolute href",
+            "document-navigation.spec.ts::button: Navigate to admin",
+            "document-navigation.spec.ts::button: Navigate with external mask",
+            "document-navigation.spec.ts::button: Reload admin",
+            "document-navigation.spec.ts::button: Replace with admin",
+            "document-navigation.spec.ts::button: Replace with external mask",
+            "document-navigation.spec.ts::link: Navigate to absolute href",
+            "document-navigation.spec.ts::link: Navigate to admin",
+            "document-navigation.spec.ts::link: Navigate with external mask",
+            "document-navigation.spec.ts::link: Reload admin",
+            "document-navigation.spec.ts::link: Replace with admin",
+            "document-navigation.spec.ts::link: Replace with external mask"
+          ],
+          "escapes": [],
+          "escapeCount": 0,
+          "groundTruthSeconds": 79.93,
+          "sfciSeconds": 57.78,
+          "outputs": {
+            "mode": "select",
+            "language": "playwright",
+            "run-all": "false",
+            "total-tests": "206",
+            "selected-tests": "84",
+            "skipped-tests": "122",
+            "skip-pct": "59.2",
+            "wall-seconds": "57.63",
+            "should-save-cache": "false"
+          }
+        },
+        {
+          "name": "planted-css-hide-h1",
+          "description": "TS styles.css hides h1 elements, breaking history-blocking visibility assertions",
+          "file": "src/styles.css",
+          "groundTruthFailed": [
+            "app.spec.ts::Proceeding through blocked navigation works",
+            "app.spec.ts::legacy Proceeding through blocked navigation works",
+            "app.spec.ts::legacy useBlocker does block navigation if condition is met",
+            "app.spec.ts::legacy useBlocker doesn't block navigation if condition is not met",
+            "app.spec.ts::useBlocker does block navigation if condition is met",
+            "app.spec.ts::useBlocker doesn't block navigation if condition is not met",
+            "history-blocking.spec.ts::history back can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history back to another document warns before losing edits",
+            "history-blocking.spec.ts::history forward can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history forward to another document warns before losing edits",
+            "history-blocking.spec.ts::history go(-1) can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history go(-1) to another document warns before losing edits",
+            "history-blocking.spec.ts::history go(-2) can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history go(-2) to another document warns before losing edits",
+            "history-blocking.spec.ts::history go(1) can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history go(1) to another document warns before losing edits",
+            "history-blocking.spec.ts::history go(2) can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history go(2) to another document warns before losing edits",
+            "scroll-into-view.spec.ts::Navigating via `useNavigate` with instant scroll behavior",
+            "scroll-into-view.spec.ts::Navigating via `useNavigate` with smooth scroll behavior",
+            "scroll-into-view.spec.ts::Navigating via anchor `Link` with default hash scrolling behavior",
+            "scroll-into-view.spec.ts::Navigating via anchor `Link` with smooth hash scrolling behavior",
+            "scroll-into-view.spec.ts::slash and backslash fragment data selects the matching anchor"
+          ],
+          "sfciFailed": [
+            "app.spec.ts::Proceeding through blocked navigation works",
+            "app.spec.ts::legacy Proceeding through blocked navigation works",
+            "app.spec.ts::legacy useBlocker does block navigation if condition is met",
+            "app.spec.ts::legacy useBlocker doesn't block navigation if condition is not met",
+            "app.spec.ts::useBlocker does block navigation if condition is met",
+            "app.spec.ts::useBlocker doesn't block navigation if condition is not met",
+            "history-blocking.spec.ts::history back can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history back to another document warns before losing edits",
+            "history-blocking.spec.ts::history forward can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history forward to another document warns before losing edits",
+            "history-blocking.spec.ts::history go(-1) can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history go(-1) to another document warns before losing edits",
+            "history-blocking.spec.ts::history go(-2) can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history go(-2) to another document warns before losing edits",
+            "history-blocking.spec.ts::history go(1) can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history go(1) to another document warns before losing edits",
+            "history-blocking.spec.ts::history go(2) can explicitly bypass a document unload warning",
+            "history-blocking.spec.ts::history go(2) to another document warns before losing edits",
+            "scroll-into-view.spec.ts::Navigating via `useNavigate` with instant scroll behavior",
+            "scroll-into-view.spec.ts::Navigating via `useNavigate` with smooth scroll behavior",
+            "scroll-into-view.spec.ts::Navigating via anchor `Link` with default hash scrolling behavior",
+            "scroll-into-view.spec.ts::Navigating via anchor `Link` with smooth hash scrolling behavior",
+            "scroll-into-view.spec.ts::slash and backslash fragment data selects the matching anchor"
+          ],
+          "escapes": [],
+          "escapeCount": 0,
+          "groundTruthSeconds": 110.08,
+          "sfciSeconds": 111.97,
+          "outputs": {
+            "mode": "select",
+            "language": "playwright",
+            "run-all": "false",
+            "total-tests": "206",
+            "selected-tests": "206",
+            "skipped-tests": "0",
+            "skip-pct": "0.0",
+            "wall-seconds": "111.81",
+            "should-save-cache": "false"
+          }
+        }
+      ],
+      "baselineFullSeconds": 46.81,
+      "recordSeconds": 59.28,
+      "recordOutputs": {
+        "mode": "record",
+        "language": "playwright",
+        "run-all": "true",
+        "total-tests": "206",
+        "selected-tests": "206",
+        "skipped-tests": "0",
+        "skip-pct": "0.0",
+        "wall-seconds": "59.06",
+        "should-save-cache": "false"
+      },
+      "recordOverhead": 1.267,
+      "recordedTests": "206",
+      "rawGraph": ""
+    },
+    "python": {
+      "repo": "posit-dev/py-shiny",
+      "sourceCommit": "c7a3d70756706d9e252912f315c0c8ad1aee9cec",
+      "scope": "tests/playwright/shiny/outputs",
+      "language": "python+playwright",
+      "cases": [
+        {
+          "name": "clean-comment-only",
+          "description": "Python comment-only edit in unrelated express example file unused by the core outputs suite; expect green and skip > 0%",
+          "file": "/tmp/sfci-oss-work/py-shiny-export/shiny/api-examples/output_text/app-express.py",
+          "groundTruthFailed": [],
+          "sfciFailed": [],
+          "escapes": [],
+          "escapeCount": 0,
+          "groundTruthSeconds": 4.88,
+          "sfciSeconds": 5.4,
+          "outputs": {
+            "mode": "select",
+            "language": "python",
+            "run-all": "true",
+            "total-tests": "6",
+            "selected-tests": "6",
+            "skipped-tests": "0",
+            "skip-pct": "0.0",
+            "wall-seconds": "5.26",
+            "should-save-cache": "false"
+          }
+        },
+        {
+          "name": "planted-ui-output-id",
+          "description": "Python app UI edit renames output_text id text -> text_broken",
+          "file": "/tmp/sfci-oss-work/py-shiny-export/shiny/api-examples/output_text/app-core.py",
+          "groundTruthFailed": [
+            "tests.playwright.shiny.outputs.test_output_text::test_output_text_kitchen[chromium]"
+          ],
+          "sfciFailed": [
+            "tests.playwright.shiny.outputs.test_output_text::test_output_text_kitchen[chromium]"
+          ],
+          "escapes": [],
+          "escapeCount": 0,
+          "groundTruthSeconds": 9.79,
+          "sfciSeconds": 11.1,
+          "outputs": {
+            "mode": "select",
+            "language": "python",
+            "run-all": "false",
+            "total-tests": "6",
+            "selected-tests": "6",
+            "skipped-tests": "0",
+            "skip-pct": "0.0",
+            "wall-seconds": "10.95",
+            "should-save-cache": "false"
+          }
+        },
+        {
+          "name": "planted-backend-text",
+          "description": "Python app backend edit breaks render.text return value",
+          "file": "/tmp/sfci-oss-work/py-shiny-export/shiny/api-examples/output_text/app-core.py",
+          "groundTruthFailed": [
+            "tests.playwright.shiny.outputs.test_output_text::test_output_text_kitchen[chromium]"
+          ],
+          "sfciFailed": [
+            "tests.playwright.shiny.outputs.test_output_text::test_output_text_kitchen[chromium]"
+          ],
+          "escapes": [],
+          "escapeCount": 0,
+          "groundTruthSeconds": 10.08,
+          "sfciSeconds": 10.53,
+          "outputs": {
+            "mode": "select",
+            "language": "python",
+            "run-all": "false",
+            "total-tests": "6",
+            "selected-tests": "6",
+            "skipped-tests": "0",
+            "skip-pct": "0.0",
+            "wall-seconds": "10.38",
+            "should-save-cache": "false"
+          }
+        },
+        {
+          "name": "planted-backend-code",
+          "description": "Python app backend edit breaks render.code verb return value",
+          "file": "/tmp/sfci-oss-work/py-shiny-export/shiny/api-examples/output_text/app-core.py",
+          "groundTruthFailed": [
+            "tests.playwright.shiny.outputs.test_output_text::test_output_text_kitchen[chromium]"
+          ],
+          "sfciFailed": [
+            "tests.playwright.shiny.outputs.test_output_text::test_output_text_kitchen[chromium]"
+          ],
+          "escapes": [],
+          "escapeCount": 0,
+          "groundTruthSeconds": 10.69,
+          "sfciSeconds": 11.66,
+          "outputs": {
+            "mode": "select",
+            "language": "python",
+            "run-all": "false",
+            "total-tests": "6",
+            "selected-tests": "6",
+            "skipped-tests": "0",
+            "skip-pct": "0.0",
+            "wall-seconds": "11.36",
+            "should-save-cache": "false"
+          }
+        }
+      ],
+      "baselineFullSeconds": 4.97,
+      "baselineTests": 6,
+      "recordSeconds": 11.37,
+      "recordOutputs": {
+        "mode": "record",
+        "language": "python",
+        "run-all": "true",
+        "total-tests": "6",
+        "selected-tests": "6",
+        "skipped-tests": "0",
+        "skip-pct": "0.0",
+        "wall-seconds": "11.22",
+        "should-save-cache": "false"
+      },
+      "recordOverhead": 2.287
+    }
+  }
 }

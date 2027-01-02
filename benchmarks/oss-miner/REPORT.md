@@ -116,3 +116,31 @@ The 4 `ratatui/ratatui` rows below are compile-error replays. All other rows are
 | pytest-dev/pytest (core suite) | [`98b6887efe`](https://github.com/pytest-dev/pytest/commit/98b6887efeeb73a0b0e3703c4e313824183a7f8a) | Warn when `monkeypatch.setenv(prepend=...)` hits a set but empty variable, add ` | 640 | 640 | 0.0% | 1 | 100.0% | 13.51 | 15.10 | 0.89x |
 | pytest-dev/pytest (core suite) | [`dcd0e636b4`](https://github.com/pytest-dev/pytest/commit/dcd0e636b4ce69021a9f607b060ea0056c339fd2) | Fix IndexError in Collector.repr_failure for CollectError without args | 640 | 534 | 16.6% | 1 | 100.0% | 14.12 | 15.00 | 0.94x |
 | pytest-dev/pytest (core suite) | [`2348a08745`](https://github.com/pytest-dev/pytest/commit/2348a08745117305bd52a01326c600af3df6fc05) | config: preserve indentation and blank lines in help texts | 640 | 640 | 0.0% | 15 | 100.0% | 18.60 | 23.56 | 0.79x |
+
+## Large MIT Playwright E2E Replays and Live GitHub Actions Proofs (AC-7)
+
+Two large strictly MIT licensed public repositories carry real Playwright E2E suites. TanStack/router (MIT verified in its LICENSE file) runs 206 `@playwright/test` tests in `e2e/react-router/basic-file-based`. posit-dev/py-shiny (MIT verified in its LICENSE file) carries 420 Playwright test functions across 237 files; the local replay scopes the 6 test `tests/playwright/shiny/outputs` kitchen sink suite in a clean `git archive` export of commit `fa7cd236db98` plus a fresh local bench commit. The reproducible harness is `replay-e2e.py` in this directory, and exact per-case results are recorded under the `playwrightE2eReplays` key in `results.json`. Every case plants one edit, measures a full uninstrumented ground truth run, then runs the real `src/action-entry.ts` select pipeline and requires ground truth failing IDs to be contained in sfci failing IDs.
+
+Local TypeScript replay on TanStack/router measured a 46.81s clean full run and a 59.28s record run, a record overhead of 1.267x. Local Python replay on py-shiny measured a 4.97s warm clean full run and an 11.37s record run in audit hook tracing mode (2.287x on this 6 test suite, where fixed snapshot hashing over 2548 exported files dominates; the strace variant measured 3.3x to 9.8x on the same suite, and the amortized 20 test gauntlet benchmark in AC-5 remains the record overhead gate at 1.24x). Python app files are read by the uvicorn server subprocess, which main process tracing does not attribute to individual tests, so selection soundly runs all 6 tests for app edits and fail opens run-all for the unrelated express example edit. Containment held with zero escapes in every Python case at an honestly reported 0.0% skip.
+
+| Local replay case | Ground truth failing | sfci failing | Escapes | Skip % | Ground truth wall (s) | sfci wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| TanStack clean comment only (index route) | 0 | 0 | 0 | 66.0 | 46.93 | 23.64 |
+| TanStack planted UI route heading | 3 | 3 | 0 | 55.8 | 54.99 | 33.79 |
+| TanStack planted shared layout text | 1 | 1 | 0 | 66.0 | 49.74 | 26.22 |
+| TanStack planted HTML external page | 12 | 12 | 0 | 59.2 | 79.93 | 57.78 |
+| TanStack planted CSS hide h1 | 23 | 23 | 0 | 0.0 | 110.08 | 111.97 |
+| py-shiny clean comment only (unrelated express example) | 0 | 0 | 0 | 0.0 run-all | 4.88 | 5.40 |
+| py-shiny planted UI output id | 1 | 1 | 0 | 0.0 | 9.79 | 11.10 |
+| py-shiny planted backend render.text | 1 | 1 | 0 | 0.0 | 10.08 | 10.53 |
+| py-shiny planted backend render.code | 1 | 1 | 0 | 0.0 | 10.69 | 11.66 |
+
+Live proofs ran on stock `ubuntu-latest` runners in the public fork `TheConnMan/router`, pinned to sfci main `1e36f1d385a226a42c8b09f549b0ad2fd895f750` with `build.sourcemap: true` and `build.manifest: true` in the example Vite config. The push record run saved the graph cache that every later run restored. Merge queue is not enabled on the fork, so the audit parity job (`mode: audit`, the same engine `merge_group` invokes) ran on each pull request instead of a real `merge_group` event, and this substitution is stated plainly here. Earlier attempts are disclosed for auditability: the first r4 pull requests restored cache before the record run saved it and correctly fail opened at 0.0% skip, r5 core util and external page edits selected 154 and 168 of 206 tests on the unsplit bundle graph, and r6 still selected 154 of 206 before upstream `autoCodeSplitting` was restored on the fork and the graph re-recorded. The r7 pull requests below are attempt 1 on their branches.
+
+| Live proof | Run | Result | Selected | Skip % | sfci wall (s) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Push main record (push run 53217794451) | https://github.com/TheConnMan/router/actions/runs/53217794451 | success, job 147s vs 140s uninstrumented baseline job (1.05x), step wall 88.99s | 206 of 206 | 0.0 record | 88.99 |
+| Clean PR #13 leaf route comment (run 53218540558) | https://github.com/TheConnMan/router/actions/runs/53218540558 | success attempt 1, audit-escapes=0 | 82 of 206 | 60.2 | 30.45 |
+| Planted bug PR #14 home heading (run 53218544562) | https://github.com/TheConnMan/router/actions/runs/53218544562 | failure attempt 1 with 3 heading failures, audit-escapes=0 | 103 of 206 | 50.0 | 45.77 |
+
+Zero leaked secrets were verified in the cached graph on the push, clean, and planted runs: the dummy ambient secret and the HMAC key never appear in `.sfci/graph.json`, no `envHmacKey` field is present, and the dummy secret name is absent from the env snapshot. The planted audit job concludes failure because the planted bug fails the full audit run, while `audit-escapes=0` and `audit-passed=true` record that selection contained every ground truth failure.

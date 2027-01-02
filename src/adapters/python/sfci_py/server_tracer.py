@@ -603,9 +603,43 @@ class ServerTracer:
     def _record_full_env_read(self) -> None:
         if self._active and not self._should_ignore_activity() and self._full_env_caller_is_repo_code():
             bucket, mode = self._current_bucket()
+            self._record_stack_repo_frames_and_activate(bucket, mode)
             bucket.mark_unskippable("full-env")
             if mode == "background":
                 self._bg_dirty = True
+
+    def _record_stack_repo_frames_and_activate(self, bucket: RequestSpanState, mode: str) -> None:
+        """Capture current repo call stack and activate sys.monitoring on first non-main-thread repo activity."""
+        if not self._in_process_deferred:
+            return
+        found_repo = False
+        try:
+            f = sys._getframe(2)
+        except ValueError:
+            return
+        depth = 0
+        while f is not None and depth < 40:
+            code = f.f_code
+            depth += 1
+            rel = self._rel_code_filename(code.co_filename)
+            if rel is not None:
+                found_repo = True
+                if rel.endswith(".py"):
+                    norm_qual = self._normalize_py_qualname(rel, code.co_qualname)
+                    bucket.add_func(rel, norm_qual)
+                    if mode == "background":
+                        self._bg_has_repo_code = True
+                        self._bg_dirty = True
+                        if norm_qual in self._get_mutator_qualnames(rel):
+                            bucket.add_mutate(f"py-mod:{rel}")
+                elif rel != ".":
+                    bucket.add_asset(rel)
+                    if mode == "background":
+                        self._bg_has_repo_code = True
+                        self._bg_dirty = True
+            f = f.f_back
+        if found_repo:
+            self._ensure_in_process_activated()
 
     def _is_loader_open(self) -> bool:
         try:
@@ -1006,6 +1040,8 @@ class ServerTracer:
         if self._should_ignore_activity():
             return
         bucket, mode = self._current_bucket()
+        if self._in_process_deferred:
+            self._record_stack_repo_frames_and_activate(bucket, mode)
         if event == "open":
             path_arg = args[0] if args else None
             if isinstance(path_arg, (str, bytes, os.PathLike)):
@@ -1070,6 +1106,8 @@ class ServerTracer:
         if key in RUNTIME_ENV_KEYS or key.startswith(RUNTIME_ENV_PREFIXES):
             return
         bucket, mode = self._current_bucket()
+        if self._in_process_deferred:
+            self._record_stack_repo_frames_and_activate(bucket, mode)
         if is_secret_env_key(key):
             if not self._direct_caller_is_repo_code():
                 return
@@ -1101,6 +1139,8 @@ class ServerTracer:
         if self._should_ignore_activity():
             return
         bucket, mode = self._current_bucket()
+        if self._in_process_deferred:
+            self._record_stack_repo_frames_and_activate(bucket, mode)
         if operation == "read":
             for tbl in tables:
                 bucket.add_db_read(f"{db_instance_id}::{tbl}")
@@ -1484,6 +1524,7 @@ class ServerTracer:
                 self._orig_hooks["werkzeug.serving.make_server"] = (ws_mod, "make_server", orig_make_server)
 
                 def hooked_make_server(host: Any, port: Any, app: Any, *args: Any, **kwargs: Any) -> Any:
+                    tracer._ensure_in_process_activated()
                     wrapped_app = tracer.wrap_wsgi_app(app) if callable(app) else app
                     return orig_make_server(host, port, wrapped_app, *args, **kwargs)
 
@@ -2162,14 +2203,14 @@ class ServerTracer:
         install_sqlite_hooks(self._on_db_event)
         install_pg_hooks(self._on_db_event, self._on_socket_event)
 
-        # 7. Repo-only sys.monitoring (PY_START | PY_RESUME).
-        # In in-process pytest mode, defer env/cache hooks and sys.monitoring until
-        # the first WSGI/ASGI/HTTP app is actually wrapped or serves a request so
-        # subprocess-server suites incur zero per-call overhead.
+        # 7. Env/cache hooks (eager so pre-wrap server-thread env reads are never missed)
+        # and repo-only sys.monitoring (deferred in in-process pytest mode until the first
+        # server wrap/bind or non-main-thread repo activity so subprocess-server suites
+        # incur zero per-call monitoring overhead).
+        self._install_env_and_cache_hooks()
         if self.in_process:
             self._in_process_deferred = True
         else:
-            self._install_env_and_cache_hooks()
             self._install_monitoring()
 
         self._active = True
@@ -2423,13 +2464,12 @@ class ServerTracer:
         sys.monitoring.set_events(self._tool_id, events)
 
     def _ensure_in_process_activated(self) -> None:
-        """Lazily enable env/cache hooks and sys.monitoring on first in-process app wrap."""
+        """Lazily enable sys.monitoring on first in-process server wrap/bind or non-main-thread repo activity."""
         if not self._in_process_deferred:
             return
         with self._state_lock:
             if not self._in_process_deferred or not self._active:
                 return
-            self._install_env_and_cache_hooks()
             self._install_monitoring()
             self._in_process_deferred = False
 

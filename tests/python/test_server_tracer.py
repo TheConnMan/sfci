@@ -1647,3 +1647,52 @@ class TestInProcessServerTracer:
         finally:
             tracer.uninstall()
             sys.modules.pop("test_env_reader_svc", None)
+
+    def test_in_process_pre_wrap_background_thread_captures_env_and_funcs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bg_py = tmp_path / "bg_prewrap_svc.py"
+        bg_py.write_text(
+            "import os\n"
+            "def read_boot_banner():\n"
+            "    return os.environ.get('PREWRAP_BANNER_CFG', 'default')\n"
+            "def read_boot_secret():\n"
+            "    return os.environ.get('PREWRAP_API_SECRET', '')\n",
+            encoding="utf-8",
+        )
+        mod = _load_module_from_path("test_bg_prewrap_svc", bg_py)
+        monkeypatch.setenv("PREWRAP_BANNER_CFG", "hello-v1")
+        monkeypatch.setenv("PREWRAP_API_SECRET", "super-secret-value-123456")
+        tracer = ServerTracer(
+            repo_root=tmp_path,
+            collector_dir=tmp_path / "collector",
+            nonce="n-prewrap-bg",
+            in_process=True,
+        )
+        tracer.install()
+        try:
+            # Before any wrap_wsgi_app / begin_request, a non-main server thread
+            # reads env keys from repo code. Both env keys and repo functions must
+            # be recorded into boot_state instead of being dropped.
+            done = threading.Event()
+            def bg_init() -> None:
+                try:
+                    mod.read_boot_banner()
+                    mod.read_boot_secret()
+                finally:
+                    done.set()
+
+            th = threading.Thread(target=bg_init, name="prewrap-bg")
+            th.start()
+            assert done.wait(timeout=5)
+            th.join(timeout=5)
+
+            assert "PREWRAP_BANNER_CFG" in tracer._boot_state.env_keys
+            assert tracer._boot_state.unskippable is True
+            assert tracer._boot_state.unskippable_reason == "secret-env"
+            boot_funcs = tracer._boot_state.to_edges_dict().get("functions", [])
+            assert "bg_prewrap_svc.py::read_boot_banner" in boot_funcs
+            assert "bg_prewrap_svc.py::read_boot_secret" in boot_funcs
+        finally:
+            tracer.uninstall()
+            sys.modules.pop("test_bg_prewrap_svc", None)

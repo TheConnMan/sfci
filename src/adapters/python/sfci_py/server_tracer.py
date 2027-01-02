@@ -41,6 +41,7 @@ from .runner import (
     _find_class_qualnames,
     _find_state_mutator_qualnames,
     _is_excluded_rel,
+    _is_sfci_py_file,
     get_git_root,
     is_secret_env_key,
 )
@@ -319,7 +320,9 @@ class ServerTracer:
         repo_root: Path | None = None,
         collector_dir: Path | None = None,
         nonce: str | None = None,
+        in_process: bool = False,
     ) -> None:
+        self.in_process = in_process
         env_git_root = os.environ.get("SFCI_GIT_ROOT")
         env_repo_root = os.environ.get("SFCI_REPO_ROOT")
         if repo_root is not None:
@@ -410,6 +413,7 @@ class ServerTracer:
         self.emitted_spans: list[dict[str, Any]] = []
 
         self._orig_hooks: dict[str, Any] = {}
+        self._added_attrs: list[tuple[Any, str]] = []
         self._hooked_frameworks: set[str] = set()
         self._prev_sigterm_handler: Any = None
         self._sigterm_handler: Any = None
@@ -532,7 +536,7 @@ class ServerTracer:
         while f is not None and depth < 40:
             fn = f.f_code.co_filename
             depth += 1
-            if fn != this_file:
+            if fn != this_file and not _is_sfci_py_file(fn):
                 return self._rel_code_filename(fn) is not None
             f = f.f_back
         return False
@@ -548,7 +552,7 @@ class ServerTracer:
         while f is not None and depth < 40:
             fn = f.f_code.co_filename
             depth += 1
-            if fn == this_file:
+            if fn == this_file or _is_sfci_py_file(fn):
                 f = f.f_back
                 continue
             norm = fn.replace("\\", "/")
@@ -574,7 +578,7 @@ class ServerTracer:
         while f is not None and depth < 40:
             fn = f.f_code.co_filename
             depth += 1
-            if fn == this_file:
+            if fn == this_file or _is_sfci_py_file(fn):
                 f = f.f_back
                 continue
             if fn == "<frozen _collections_abc>" or fn.replace("\\", "/").endswith("/_collections_abc.py"):
@@ -626,6 +630,23 @@ class ServerTracer:
     # ------------------------------------------------------------------
     # Active Target Bucket (Request vs Boot vs Background)
     # ------------------------------------------------------------------
+
+    def _has_active_request(self) -> bool:
+        ctx = _CURRENT_REQUEST_CTX.get()
+        return ctx is not None and not ctx.finished
+
+    def _should_ignore_activity(self) -> bool:
+        """In in-process pytest mode ignore main-thread work outside an HTTP request.
+
+        Without this gate, pytest's own test/collection code on the main thread
+        would be attributed to server_boot or a background frame, smearing test
+        code into server spans and falsely tainting requests as background-worker.
+        """
+        if not self.in_process:
+            return False
+        if self._has_active_request():
+            return False
+        return threading.current_thread() is threading.main_thread()
 
     def _current_bucket(self) -> tuple[RequestSpanState, str]:
         """Return (active_state, mode) where mode is 'request', 'boot', or 'background'."""
@@ -730,7 +751,7 @@ class ServerTracer:
         Only emits server_boot when this process actually acted as a server (listened on a
         socket, handled a request, or answered HEAD /__sfci_flush), never for plain scripts.
         """
-        if self._is_server or force_boot:
+        if self._is_server or (force_boot and not self.in_process):
             self.ensure_boot_emitted()
         self.flush_background()
 
@@ -938,6 +959,8 @@ class ServerTracer:
             return sys.monitoring.DISABLE
         if not self._active:
             return None
+        if self._should_ignore_activity():
+            return None
 
         bucket, mode = self._current_bucket()
         if rel.endswith(".py"):
@@ -966,6 +989,8 @@ class ServerTracer:
             self._in_hook.active = False
 
     def _on_audit_inner(self, event: str, args: tuple[Any, ...]) -> None:
+        if self._should_ignore_activity():
+            return
         bucket, mode = self._current_bucket()
         if event == "open":
             path_arg = args[0] if args else None
@@ -996,6 +1021,12 @@ class ServerTracer:
         elif event == "socket.connect":
             if is_in_hooked_db_connect():
                 return
+            # In-process pytest mode: outbound connections made by the test
+            # harness itself (for example Playwright's CDP loop thread) live in
+            # this same process outside any HTTP request. Only server-side
+            # connections inside an active request belong to a server span.
+            if self.in_process and not self._has_active_request():
+                return
             sock_arg = args[0] if args else None
             addr_arg = args[1] if len(args) > 1 else None
             family = getattr(sock_arg, "family", None)
@@ -1013,6 +1044,8 @@ class ServerTracer:
 
     def _record_env_read(self, key: Any, current_value: str | None) -> None:
         if not self._active:
+            return
+        if self._should_ignore_activity():
             return
         if isinstance(key, bytes):
             key = key.decode("utf-8", "surrogateescape")
@@ -1051,6 +1084,8 @@ class ServerTracer:
     ) -> None:
         if not self._active:
             return
+        if self._should_ignore_activity():
+            return
         bucket, mode = self._current_bucket()
         if operation == "read":
             for tbl in tables:
@@ -1087,6 +1122,8 @@ class ServerTracer:
     ) -> None:
         if not self._active:
             return
+        if self.in_process and not self._has_active_request():
+            return
         bucket, mode = self._current_bucket()
         span: dict[str, Any] = {
             "kind": "socket_event",
@@ -1105,6 +1142,8 @@ class ServerTracer:
     def record_static_asset(self, file_path: str | os.PathLike[str], url_path: str | None = None) -> None:
         """Record a served static asset / template in the current request and provenance map."""
         if not self._active:
+            return
+        if self._should_ignore_activity():
             return
         rel = self._rel_path(Path(file_path), resolve_symlinks=True)
         if not rel or rel == ".":
@@ -1427,9 +1466,70 @@ class ServerTracer:
                 self._orig_hooks["werkzeug.serving.make_server"] = (ws_mod, "make_server", orig_make_server)
 
                 def hooked_make_server(host: Any, port: Any, app: Any, *args: Any, **kwargs: Any) -> Any:
-                    return orig_make_server(host, port, tracer.wrap_wsgi_app(app), *args, **kwargs)
+                    wrapped_app = tracer.wrap_wsgi_app(app) if callable(app) else app
+                    return orig_make_server(host, port, wrapped_app, *args, **kwargs)
 
                 ws_mod.make_server = hooked_make_server
+
+                base_cls = getattr(ws_mod, "BaseWSGIServer", None)
+                if base_cls is not None:
+                    if not hasattr(base_cls, "get_app"):
+                        def _sfci_default_get_app(s_self: Any) -> Any:
+                            return getattr(s_self, "app", None)
+
+                        base_cls.get_app = _sfci_default_get_app  # type: ignore[attr-defined]
+                        self._added_attrs.append((base_cls, "get_app"))
+
+                    orig_get_app = base_cls.get_app
+                    self._orig_hooks["werkzeug.serving.BaseWSGIServer.get_app"] = (
+                        base_cls,
+                        "get_app",
+                        orig_get_app,
+                    )
+
+                    def hooked_get_app(s_self: Any) -> Any:
+                        raw_app = orig_get_app(s_self)
+                        return tracer.wrap_wsgi_app(raw_app) if callable(raw_app) else raw_app
+
+                    base_cls.get_app = hooked_get_app  # type: ignore[method-assign]
+
+                    if hasattr(base_cls, "set_app"):
+                        orig_set_app = base_cls.set_app
+                        self._orig_hooks["werkzeug.serving.BaseWSGIServer.set_app"] = (
+                            base_cls,
+                            "set_app",
+                            orig_set_app,
+                        )
+
+                        def hooked_set_app(s_self: Any, app: Any) -> Any:
+                            wrapped_app = tracer.wrap_wsgi_app(app) if callable(app) else app
+                            return orig_set_app(s_self, wrapped_app)
+
+                        base_cls.set_app = hooked_set_app  # type: ignore[method-assign]
+
+                handler_cls = getattr(ws_mod, "WSGIRequestHandler", None)
+                if handler_cls is not None and hasattr(handler_cls, "run_wsgi"):
+                    orig_run_wsgi = handler_cls.run_wsgi
+                    self._orig_hooks["werkzeug.serving.WSGIRequestHandler.run_wsgi"] = (
+                        handler_cls,
+                        "run_wsgi",
+                        orig_run_wsgi,
+                    )
+
+                    def hooked_run_wsgi(h_self: Any) -> Any:
+                        srv = getattr(h_self, "server", None)
+                        if srv is not None:
+                            raw_app = getattr(srv, "app", None)
+                            if callable(raw_app):
+                                wrapped_app = tracer.wrap_wsgi_app(raw_app)
+                                if wrapped_app is not raw_app:
+                                    try:
+                                        srv.app = wrapped_app
+                                    except Exception:
+                                        pass
+                        return orig_run_wsgi(h_self)
+
+                    handler_cls.run_wsgi = hooked_run_wsgi  # type: ignore[method-assign]
 
         if (name == "werkzeug" or name.startswith("werkzeug.")) and "werkzeug.utils" not in self._hooked_frameworks:
             wu_mod = sys.modules.get("werkzeug.utils")
@@ -1934,7 +2034,11 @@ class ServerTracer:
 
         def hooked_sock_listen(sock_self: socket.socket, *args: Any, **kwargs: Any) -> Any:
             res = orig_sock_listen(sock_self, *args, **kwargs)
-            self._is_server = True
+            # In in-process pytest mode, a listening socket alone (for example a
+            # fixture that binds before making any request) must not emit a phantom
+            # server_boot span. begin_request() marks the process as a server.
+            if not self.in_process:
+                self._is_server = True
             try:
                 sn = sock_self.getsockname()
                 fam = sock_self.family
@@ -2137,7 +2241,7 @@ class ServerTracer:
 
             @functools.wraps(user_fn)
             def tracked(*args: Any, **kwargs: Any) -> Any:
-                if not tracer._active:
+                if not tracer._active or tracer._should_ignore_activity():
                     return cached_wrapper(*args, **kwargs)
                 bucket, _ = tracer._current_bucket()
                 if code is not None:
@@ -2191,7 +2295,7 @@ class ServerTracer:
             return decorator
 
         def hooked_cached_prop_get(cp_self: Any, instance: Any, owner: Any = None) -> Any:
-            if not tracer._active or instance is None:
+            if not tracer._active or instance is None or tracer._should_ignore_activity():
                 return orig_cached_prop_get(cp_self, instance, owner)
             bucket, _ = tracer._current_bucket()
             fn = getattr(cp_self, "func", None)
@@ -2316,6 +2420,12 @@ class ServerTracer:
             except Exception:
                 pass
         self._orig_inherited_hooks.clear()
+        for target, attr in self._added_attrs:
+            try:
+                delattr(target, attr)
+            except Exception:
+                pass
+        self._added_attrs.clear()
         self._hooked_frameworks.clear()
         uninstall_sqlite_hooks()
         uninstall_pg_hooks()
@@ -2336,13 +2446,15 @@ def get_active_server_tracer() -> ServerTracer | None:
     return _ACTIVE_SERVER_TRACER
 
 
-def auto_install_if_recording() -> ServerTracer | None:
+def auto_install_if_recording(in_process: bool = False) -> ServerTracer | None:
     """Install ServerTracer automatically when SFCI_TRACE_MODE=record."""
     if os.environ.get("SFCI_TRACE_MODE") != "record":
         return None
     existing = _ACTIVE_SERVER_TRACER
     if existing is not None:
+        if in_process:
+            existing.in_process = True
         return existing
-    tracer = ServerTracer()
+    tracer = ServerTracer(in_process=in_process)
     tracer.install()
     return tracer

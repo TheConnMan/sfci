@@ -508,6 +508,7 @@ class SfciPytestPlugin:
         self._marker_prefix = f"{xdist_worker_id}:" if xdist_worker_id else ""
 
         self.browser_tracer: BrowserTracer | None = None
+        self.server_tracer: Any | None = None
         self._collector_dir: Path | None = None
         self._owns_collector_dir = False
         self._saved_e2e_env: dict[str, str | None] = {}
@@ -674,9 +675,39 @@ class SfciPytestPlugin:
         if defer_pw_patch:
             self.browser_tracer._installed = True
             self.browser_tracer._install_http_client_hooks()
+            self.browser_tracer._install_subprocess_hooks()
             self._pending_pw_patch = True
         else:
             self.browser_tracer.install()
+
+        # In-process Python web servers (Flask/Werkzeug/FastAPI/Starlette/Django/
+        # wsgiref/aiohttp) started inside pytest fixtures run in this already-running
+        # process (or an xdist worker), so bootstrap/sitecustomize.py never executes
+        # here. Install ServerTracer directly with in_process=True so request/boot
+        # spans are emitted for the pytest process itself. The distinct
+        # sys.monitoring tool_id coexists with PythonTracer's tool_id.
+        from .server_tracer import ServerTracer, get_active_server_tracer
+
+        active_st = get_active_server_tracer()
+        if active_st is not None:
+            active_st.in_process = True
+            self.server_tracer = active_st
+        else:
+            st = ServerTracer(
+                repo_root=self.git_root,
+                collector_dir=self._collector_dir,
+                nonce=os.environ.get("SFCI_TRACE_NONCE"),
+                in_process=True,
+            )
+            st.install()
+            self.server_tracer = st
+
+    def _flush_server_tracer(self) -> None:
+        if self.server_tracer is not None:
+            try:
+                self.server_tracer.flush()
+            except Exception:
+                pass
 
     def _teardown_e2e_recording(self) -> None:
         if self._lazy_e2e_hook is not None:
@@ -686,6 +717,12 @@ class SfciPytestPlugin:
                 pass
             self._lazy_e2e_hook = None
         self._pending_pw_patch = False
+        self._flush_server_tracer()
+        if self.server_tracer is not None:
+            try:
+                self.server_tracer.uninstall()
+            finally:
+                self.server_tracer = None
         if self.browser_tracer is not None:
             try:
                 self.browser_tracer.uninstall()
@@ -1215,6 +1252,9 @@ class SfciPytestPlugin:
                 self._item_start.pop(nid, None)
 
     def pytest_sessionfinish(self, session: Any, exitstatus: int) -> None:
+        # Flush in-process server spans to the collector BEFORE any xdist shard
+        # merge, finalize-e2e, or worker teardown reads the collector directory.
+        self._flush_server_tracer()
         if self.stats_out is not None:
             if self._is_xdist_worker:
                 stats_shards = _xdist_shard_dir(self.stats_out)

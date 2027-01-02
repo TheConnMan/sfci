@@ -1472,6 +1472,55 @@ def _extract_input_file_paths(files: Any) -> list[str]:
     return out
 
 
+_PYTHON_SERVER_CLIS = frozenset({"uvicorn", "gunicorn", "hypercorn", "flask", "shiny"})
+_PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$")
+
+
+def _normalize_command_tokens(args: Any) -> list[str]:
+    """Extract the executable name candidates from Popen args (list/tuple or string)."""
+    if args is None:
+        return []
+    if isinstance(args, (str, bytes, os.PathLike)):
+        raw = os.fsdecode(args) if isinstance(args, (bytes, os.PathLike)) else args
+        text = raw.strip()
+        if not text:
+            return []
+        # For a string command, inspect only the first token (no shell splitting needed).
+        first = text.split(None, 1)[0]
+        return [first]
+    if isinstance(args, (list, tuple)):
+        if not args:
+            return []
+        first = args[0]
+        if isinstance(first, (str, bytes, os.PathLike)):
+            return [os.fsdecode(first) if isinstance(first, (bytes, os.PathLike)) else first]
+    return []
+
+
+def _is_python_or_server_cli(token: str) -> bool:
+    if not token:
+        return False
+    base = os.path.basename(token.replace("\\", "/")).lower()
+    stem = base[:-4] if base.endswith(".exe") else base
+    if stem in _PYTHON_SERVER_CLIS:
+        return True
+    if _PYTHON_EXE_RE.match(base):
+        return True
+    try:
+        if os.path.realpath(token) == os.path.realpath(sys.executable):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _is_python_server_command(args: Any, executable: Any = None) -> bool:
+    tokens = _normalize_command_tokens(args)
+    if executable is not None:
+        tokens.append(os.fsdecode(executable) if isinstance(executable, (bytes, os.PathLike)) else str(executable))
+    return any(_is_python_or_server_cli(tok) for tok in tokens)
+
+
 class BrowserTracer:
     """
     Coordinates raw CDP tracing, Playwright impl patches, HTTP client patches,
@@ -1520,6 +1569,8 @@ class BrowserTracer:
 
         self._orig_pw: list[tuple[Any, str, Any]] = []
         self._orig_http: list[tuple[Any, str, Any]] = []
+        self._orig_subprocess: list[tuple[Any, str, Any]] = []
+        self._subprocess_patched = False
         self._in_internal_http = threading.local()
 
     @property
@@ -1845,7 +1896,77 @@ class BrowserTracer:
             return
         self._installed = True
         self._install_http_client_hooks()
+        self._install_subprocess_hooks()
         self.try_patch_playwright()
+
+    def _traced_python_subprocess_env(self, env_mapping: Any) -> dict[str, Any]:
+        """Copy an explicit Popen env and inject sfci tracing bootstrap for Python children."""
+        merged = dict(env_mapping)
+        collector = os.environ.get("SFCI_TRACE_COLLECTOR_DIR")
+        if not collector:
+            try:
+                from .server_tracer import get_active_server_tracer
+
+                active = get_active_server_tracer()
+                if active is not None and active.collector_dir is not None:
+                    collector = str(active.collector_dir)
+            except Exception:
+                pass
+        if not collector:
+            collector = str(self.git_root / ".sfci" / "e2e-spans")
+        nonce = os.environ.get("SFCI_TRACE_NONCE") or secrets.token_hex(12)
+        merged["SFCI_TRACE_MODE"] = "record"
+        merged["SFCI_TRACE_COLLECTOR_DIR"] = collector
+        merged["SFCI_TRACE_NONCE"] = nonce
+        if not merged.get("SFCI_GIT_ROOT"):
+            merged["SFCI_GIT_ROOT"] = str(self.git_root)
+        bootstrap_dir = str(Path(__file__).resolve().parent / "bootstrap")
+        cur_pp = merged.get("PYTHONPATH", "")
+        if isinstance(cur_pp, bytes):
+            cur_pp = os.fsdecode(cur_pp)
+        parts = [p for p in str(cur_pp or "").split(os.pathsep) if p and p != bootstrap_dir]
+        merged["PYTHONPATH"] = os.pathsep.join([bootstrap_dir, *parts])
+        return merged
+
+    def _install_subprocess_hooks(self) -> None:
+        if self._subprocess_patched:
+            return
+        self._subprocess_patched = True
+        tracer = self
+        orig_popen_init = subprocess.Popen.__init__
+        self._orig_subprocess.append((subprocess.Popen, "__init__", orig_popen_init))
+
+        def hooked_popen_init(popen_self: Any, *args: Any, **kwargs: Any) -> Any:
+            new_args = args
+            new_kwargs = kwargs
+            if os.environ.get("SFCI_TRACE_MODE") == "record":
+                cmd_args = args[0] if len(args) >= 1 else kwargs.get("args")
+                executable = args[2] if len(args) > 2 else kwargs.get("executable")
+                env_pos_idx = 10
+                env_mapping: Any = None
+                env_is_positional = False
+                if len(args) > env_pos_idx and args[env_pos_idx] is not None:
+                    env_mapping = args[env_pos_idx]
+                    env_is_positional = True
+                elif kwargs.get("env") is not None:
+                    env_mapping = kwargs.get("env")
+                if env_mapping is not None and _is_python_server_command(cmd_args, executable):
+                    try:
+                        traced_env = tracer._traced_python_subprocess_env(env_mapping)
+                    except Exception:
+                        traced_env = None
+                    if traced_env is not None:
+                        if env_is_positional:
+                            args_list = list(args)
+                            args_list[env_pos_idx] = traced_env
+                            new_args = tuple(args_list)
+                        else:
+                            new_kwargs = dict(kwargs)
+                            new_kwargs["env"] = traced_env
+            return orig_popen_init(popen_self, *new_args, **new_kwargs)
+
+        subprocess.Popen.__init__ = hooked_popen_init  # type: ignore[method-assign]
+
 
     def try_patch_playwright(self) -> bool:
         """Patch Playwright _impl classes if playwright is importable. Idempotent."""
@@ -2591,6 +2712,14 @@ class BrowserTracer:
                 pass
         self._orig_http.clear()
         self._http_patched = False
+
+        for obj, attr, orig in reversed(self._orig_subprocess):
+            try:
+                setattr(obj, attr, orig)
+            except Exception:
+                pass
+        self._orig_subprocess.clear()
+        self._subprocess_patched = False
 
     # ------------------------------------------------------------------
     # Script URL -> Repo File Resolution & Browser Span Generation

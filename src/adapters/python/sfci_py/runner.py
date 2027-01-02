@@ -953,6 +953,16 @@ def _global_audit_hook(event: str, args: tuple) -> None:
         tracer._on_audit(event, args)
 
 
+def _is_sfci_py_file(filename: str) -> bool:
+    """True for any sfci_py adapter module frame (tracer hooks may wrap each other)."""
+    if not filename or filename.startswith("<"):
+        return False
+    try:
+        return os.path.dirname(os.path.realpath(filename)) == os.path.dirname(os.path.realpath(__file__))
+    except OSError:
+        return False
+
+
 def _ensure_audit_hook_installed() -> None:
     global _AUDIT_HOOK_INSTALLED
     if not _AUDIT_HOOK_INSTALLED:
@@ -1451,7 +1461,7 @@ class PythonTracer:
         while f is not None and depth < 40:
             fn = f.f_code.co_filename
             depth += 1
-            if fn != this_file:
+            if fn != this_file and not _is_sfci_py_file(fn):
                 return self._rel_code_filename(fn) is not None
             f = f.f_back
         return False
@@ -1467,7 +1477,7 @@ class PythonTracer:
         while f is not None and depth < 40:
             fn = f.f_code.co_filename
             depth += 1
-            if fn == this_file:
+            if fn == this_file or _is_sfci_py_file(fn):
                 f = f.f_back
                 continue
             norm = fn.replace("\\", "/")
@@ -1507,7 +1517,7 @@ class PythonTracer:
         while f is not None and depth < 40:
             fn = f.f_code.co_filename
             depth += 1
-            if fn == this_file:
+            if fn == this_file or _is_sfci_py_file(fn):
                 f = f.f_back
                 continue
             if fn.startswith("<frozen"):

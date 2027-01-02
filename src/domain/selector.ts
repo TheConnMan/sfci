@@ -12,6 +12,11 @@ import type {
 
 export interface SelectionPolicy {
   alwaysRunPrefixes?: string[] | undefined;
+  /**
+   * Default off. For node-test graphs only, trust the recorded graph to be complete: an ordinary
+   * modified JS/TS file that appears nowhere in it no longer forces a full run.
+   */
+  trustGraph?: boolean | undefined;
 }
 
 const SECRET_ENV_PATTERNS: readonly RegExp[] = secretPatternSources.map(
@@ -213,12 +218,53 @@ function isUnreferencedModifiedCodeOrScript(
   return false;
 }
 
+const NODE_SOURCE_RE = /\.[cm]?[jt]sx?$/i;
+const NODE_CONFIG_RE = /\.config\.[cm]?[jt]sx?$/i;
+
+/** Case-insensitive and Unicode-normalizing filesystems can record a spelling git never reports. */
+function foldPath(relPath: string): string {
+  return relPath.normalize("NFC").toLowerCase();
+}
+
+function collectRecordedPaths(graph: DependencyGraph): Set<string> {
+  const paths = [
+    ...Object.keys(graph.fileHashes),
+    ...Object.keys(graph.assetHashes),
+    ...Object.keys(graph.testFileHashes),
+    ...(graph.observedRepoPaths ?? []),
+  ];
+  for (const t of graph.tests) {
+    paths.push(t.file, ...t.modules, ...t.assets);
+    for (const edge of t.functions) paths.push(edge.slice(0, edge.lastIndexOf("::")));
+  }
+  return new Set(paths.map(foldPath));
+}
+
+/**
+ * Opt-in `trustGraph` exemption. Absence from a node-test graph is evidence, not proof, that no
+ * test depends on a file (DESIGN.md lists what the recorder cannot see), so it stays limited to
+ * content-only edits of ordinary source files. Dot paths, `*.config.*` files, and `node_modules`
+ * (which the recorder ignores on purpose) keep failing open.
+ */
+function isTrustedUnrecordedSource(
+  relPath: string,
+  trustedRecordedPaths: Set<string>,
+  plainModifiedRegularSet: Set<string>,
+  addedOrDeletedSet: Set<string>,
+): boolean {
+  if (!plainModifiedRegularSet.has(relPath) || addedOrDeletedSet.has(relPath)) return false;
+  if (!NODE_SOURCE_RE.test(relPath) || NODE_CONFIG_RE.test(relPath)) return false;
+  if (relPath.split("/").some((seg) => seg.startsWith(".") || seg === "node_modules")) return false;
+  return !trustedRecordedPaths.has(foldPath(relPath));
+}
+
 /**
  * Inverted unknown-file rule: ANY unrecognized changed file fails open (runAll),
  * with ONLY a tiny explicit safe-ignore allowlist (*.md, LICENSE, .gitignore, .editorconfig)
  * that no test was seen reading, a proven addition/deletion directly inside a tracked
- * non-root directory whose listing hash changed, or a proven plain-modified regular
- * code/script file that was never observed during recording.
+ * non-root directory whose listing hash changed, a proven plain-modified regular
+ * code/script file that was never observed during recording, or an unrecorded source file
+ * under the opt-in `trustGraph` policy.
  */
 function isRiskyUnrecognizedFile(
   relPath: string,
@@ -230,6 +276,7 @@ function isRiskyUnrecognizedFile(
   provenSiblingTestSet: Set<string>,
   currentDirHashes: Record<string, string>,
   addedOrDeletedSet: Set<string>,
+  trustedRecordedPaths: Set<string> | undefined,
 ): boolean {
   // sfci's own derived cache lives in .sfci/ inside the repo by default.
   // Its contents are outputs, never test inputs (recorders exclude it), so
@@ -244,6 +291,17 @@ function isRiskyUnrecognizedFile(
       plainModifiedRegularFiles,
       plainModifiedRegularSet,
       provenSiblingTestSet,
+    )
+  ) {
+    return false;
+  }
+  if (
+    trustedRecordedPaths !== undefined &&
+    isTrustedUnrecordedSource(
+      relPath,
+      trustedRecordedPaths,
+      plainModifiedRegularSet,
+      addedOrDeletedSet,
     )
   ) {
     return false;
@@ -341,6 +399,10 @@ export async function selectAffectedTests(
   const addedOrDeletedSet = new Set(snapshot.addedOrDeletedFiles ?? []);
   const plainModifiedRegularSet = new Set(snapshot.plainModifiedRegularFiles ?? []);
   const observedRepoSet = new Set(graph.observedRepoPaths ?? []);
+  const trustedRecordedPaths =
+    policy.trustGraph === true && graph.language === "node-test"
+      ? collectRecordedPaths(graph)
+      : undefined;
   const changedSymbols = new Set<string>();
   const changedAssets = new Set<string>();
   const changedTestFiles = new Set<string>();
@@ -397,6 +459,7 @@ export async function selectAffectedTests(
           provenSiblingTestSet,
           snapshot.currentDirHashes,
           addedOrDeletedSet,
+          trustedRecordedPaths,
         )
       ) {
         return runAllPlan(graph, `unrecognized file changed: ${rel}`, liveTests);

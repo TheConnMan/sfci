@@ -266,7 +266,7 @@ function createTsBattleRepo(root: string): void {
 
 function runActionEntry(
   scopeRoot: string,
-  mode: "record" | "select",
+  mode: "record" | "select" | "audit",
   extraEnv: Record<string, string> = {},
 ): {
   exitCode: number;
@@ -1636,6 +1636,135 @@ function runStandaloneTsCouncil4Cases(): number {
   return failures;
 }
 
+/** `trust-graph` on node-test: precise on recorded code, and still run-all behind every other gate. */
+function runStandaloneTrustGraphCases(): number {
+  let failures = 0;
+  const report = (ok: boolean, label: string, detail = "") => {
+    if (ok) {
+      console.log(`PASS       | ${label}`);
+    } else {
+      failures++;
+      console.log(`FAIL       | ${label}\n${detail.slice(-1500)}`);
+    }
+  };
+  const base = { SFCI_INPUT_LANGUAGE: "node-test" };
+  const trust = { ...base, SFCI_INPUT_TRUST_GRAPH: "true" };
+  const dir = NodeFS.realpathSync(
+    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts52-")),
+  );
+  const write = (rel: string, text: string) => {
+    NodeFS.mkdirSync(NodePath.dirname(NodePath.join(dir, rel)), { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(dir, rel), text);
+  };
+  const testFile = (rel: string, imports: string, check: string) =>
+    write(
+      rel,
+      `import assert from "node:assert/strict";\nimport { test } from "node:test";\n${imports}\ntest("t", async () => { ${check} });\n`,
+    );
+  const groundTruthFails = () =>
+    spawnSync("node", ["--test"], { cwd: dir, encoding: "utf-8" }).status !== 0;
+  const reset = () => {
+    execFileSync("git", ["reset", "-q", "--hard"], { cwd: dir });
+    execFileSync("git", ["clean", "-fdq", "-e", ".sfci"], { cwd: dir });
+  };
+
+  try {
+    write("package.json", JSON.stringify({ type: "module" }));
+    write("tools/release.ts", "export const channel = 1;\n");
+    write("src/calc.ts", "export const inc = (x: number) => x + 1;\n");
+    testFile("calc.test.ts", 'import { inc } from "./src/calc.ts";', "assert.equal(inc(1), 2);");
+    write("node_modules/vendored/index.js", "export const v = 1;\n");
+    testFile("vendored.test.ts", 'import { v } from "vendored";', "assert.equal(v, 1);");
+    write("src/one.ts", "export const n = 1;\n");
+    write("src/two.ts", "export const n = 2;\n");
+    NodeFS.symlinkSync("one.ts", NodePath.join(dir, "src/link.ts"));
+    testFile("link.test.ts", 'import { n } from "./src/link.ts";', "assert.equal(n, 1);");
+    write("cjs/dep/index.js", "module.exports = 1;\n");
+    write("cjs/package.json", "{}\n");
+    testFile(
+      "shadow.test.ts",
+      'import { createRequire } from "node:module";',
+      'assert.equal(createRequire(import.meta.url)("./cjs/dep"), 1);',
+    );
+    write("src/broken.ts", "export const = 1;\n");
+    testFile("broken.test.ts", "", 'await assert.rejects(import("./src/broken.ts"));');
+    initGit(dir);
+    const rec = runActionEntry(dir, "record", base);
+
+    // TS52: an unrecorded edit beside a real regression runs only the regressed test
+    write("tools/release.ts", "export const channel = 2;\n");
+    const clean = runActionEntry(dir, "select", trust);
+    write("src/calc.ts", "export const inc = (x: number) => x + 2;\n");
+    const gt = groundTruthFails();
+    const off = runActionEntry(dir, "select", base);
+    const on = runActionEntry(dir, "select", trust);
+    report(
+      rec.exitCode === 0 &&
+        clean.exitCode === 0 &&
+        clean.outputs["selected-tests"] === "0" &&
+        gt &&
+        off.exitCode !== 0 &&
+        off.outputs["run-all"] === "true" &&
+        on.exitCode !== 0 &&
+        on.outputs["run-all"] === "false" &&
+        on.outputs["selected-tests"] === "1",
+      "TS52. trust-graph: unrecorded edit beside a real regression runs only the regressed test",
+      `gt=${gt} clean=${JSON.stringify(clean.outputs)} off=${JSON.stringify(off.outputs)}\n${rec.logs}\n${on.logs}`,
+    );
+
+    // TS53: real regressions behind the other gates still run everything with trust on
+    const gated: Array<[string, () => void]> = [
+      ["vendored node_modules edit", () => write("node_modules/vendored/index.js", "export const v = 2;\n")],
+      [
+        "symlink retarget",
+        () => {
+          NodeFS.unlinkSync(NodePath.join(dir, "src/link.ts"));
+          NodeFS.symlinkSync("two.ts", NodePath.join(dir, "src/link.ts"));
+        },
+      ],
+      ["new file shadowing a directory", () => write("cjs/dep.js", "module.exports = 2;\n")],
+    ];
+    const gateErrors: string[] = [];
+    for (const [name, mutate] of gated) {
+      reset();
+      mutate();
+      const fails = groundTruthFails();
+      const sel = runActionEntry(dir, "select", trust);
+      if (!fails || sel.exitCode === 0 || sel.outputs["run-all"] !== "true") {
+        gateErrors.push(`${name}: gt=${fails} out=${JSON.stringify(sel.outputs)}`);
+      }
+    }
+    report(
+      gateErrors.length === 0,
+      "TS53. trust-graph: vendored, symlink, and new-file regressions still run everything",
+      gateErrors.join("\n"),
+    );
+
+    // TS54: the documented blind spot (a module that never parsed) is missed by select and must
+    // be reported as an escape by an audit using the same option
+    reset();
+    write("src/broken.ts", "export const ok = 1;\n");
+    const blindGt = groundTruthFails();
+    const safe = runActionEntry(dir, "select", base);
+    const missed = runActionEntry(dir, "select", trust);
+    const audit = runActionEntry(dir, "audit", trust);
+    report(
+      blindGt &&
+        safe.exitCode !== 0 &&
+        missed.exitCode === 0 &&
+        missed.outputs["run-all"] === "false" &&
+        audit.exitCode !== 0 &&
+        audit.outputs["audit-escapes"] === "1" &&
+        audit.outputs["audit-passed"] === "false",
+      "TS54. trust-graph: audit reports the escape when a never-parsed module changes",
+      `gt=${blindGt} safe=${JSON.stringify(safe.outputs)} missed=${JSON.stringify(missed.outputs)} audit=${JSON.stringify(audit.outputs)}\n${audit.logs}`,
+    );
+  } finally {
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
+  return failures;
+}
+
 function main(): number {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-gauntlet-ts-"));
   const scopeRoot = NodePath.join(root, "apps/web");
@@ -1953,8 +2082,9 @@ function main(): number {
     resetRepo();
     failedCases += runStandaloneTsCouncil3Cases();
     failedCases += runStandaloneTsCouncil4Cases();
+    failedCases += runStandaloneTrustGraphCases();
 
-    const totalTsCases = cases.length + 10 + 21;
+    const totalTsCases = cases.length + 10 + 21 + 3;
     console.log(
       `\nTS SUMMARY: ${totalTsCases - failedCases}/${totalTsCases} cases passed (failed_cases=${failedCases}, vacuous=${vacuousCases}, precision_failures=${precisionFailures}).`,
     );

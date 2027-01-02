@@ -21,6 +21,19 @@ Core drop-in constraints:
 5. **Python hashing, pytest plugin, and OS tracing.** Includes class decorators, metaclasses, ordered method headers, return annotations, docstrings, type parameters, and `PY_RESUME` alongside `PY_START`. Supports `pytest-xdist` worker shard recording and controller merging, per-PID `strace` scope stacks with fork inheritance, and `strace --seccomp-bpf` auto-detection on Linux. A child process that calls `execve` is tracked instead of pinned: every repo file it touches (`.py` included) becomes a hashed asset, its inherited environment becomes one keyed digest, and it stays unskippable when it forks without `execve`, calls `os.fork` or `os.forkpty` from Python, reads a pre-existing file outside the repo (including any `/etc` file that is not a standard OS lookup), reads the repo's own `.git`, talks to an endpoint not bound in the trace, or inherits a secret-like variable. Set `SFCI_DEBUG_TAINT=<file>` to log why a test was pinned. On a warm graph, `mode: record` runs the canonical selector first and re-records only the selected tests, falling back to a full recording whenever selection would run everything or the merge cannot be verified. Each test that mutates module state records the edges a later reader inherits, so the link survives when only one of the two is re-recorded.
 6. **Rust Cargo workspaces.** `RustAstHasher` parses Rust items while preserving doc comments, attributes, `macro_rules!` (including metavariable token trees), `const`/`static`, and generics, paired with `cargo metadata` crate graphs, unambiguous `name@version` package specs, batched parallel `cargo test -p ...` execution, Linux `strace --seccomp-bpf` runtime IO capture, and selective `rustfmt`/`clippy`.
 
+## Trust-graph limitations
+
+`trust-graph` (default off, `node-test` graphs only) lets the selector ignore a content-only edit to an ordinary JS/TS file that appears nowhere in the recorded graph. The recorder has known gaps, and with the option on an edit to any of these files can skip a test that would fail:
+
+1. Modules that were requested but never evaluated, such as a file with a syntax error whose import the test expects to reject, or a module after a sibling that threw.
+2. JS/TS source read as data by a package (compilers, linters, bundlers) where no repository frame is on the captured stack, and reads through APIs the recorder does not hook, such as `fs.cpSync` and `fs.openAsBlob`.
+3. Branches the recording never took: conditional imports, skipped tests, or behavior that depends on time, platform, or randomness.
+4. Anything loaded by a test that ends through `process.reallyExit`, which discards the recorded reads without marking the test unskippable.
+5. Symlink targets under `--preserve-symlinks`, where the graph holds the link path and git reports the target.
+6. The path `src/adapters/ts/node-test-preload.ts`, which the recorder leaves out because it is sfci's own preload. Do not enable the option on sfci itself.
+
+To audit it, run `mode: audit` with the same `trust-graph` value. Audit applies the option to the selection it checks, runs the full suite anyway, and counts skipped failures in `audit-escapes`. It can only expose a gap when a test fails, so a clean audit is evidence rather than proof. Vitest, Playwright, pytest, and Cargo graphs ignore the option.
+
 ## Phase 2: Beyond unit tests (integration, API, and E2E tests)
 
 CI is only as fast as its slowest link, and in full-stack web apps that link is often integration and E2E tests (Playwright, Cypress, API suites hitting a local backend and database). Pure in-process tracing stops at the network socket, which intentionally keeps those tests in the `unskippable` bucket in v1.

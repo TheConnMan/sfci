@@ -9,6 +9,7 @@ import { ambientEnvMaterial } from "./adapters/shared/crypto.ts";
 
 const REPO_ROOT = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
 const ACTION_ENTRY = NodePath.join(REPO_ROOT, "src/action-entry.ts");
+const CLI = NodePath.join(REPO_ROOT, "src/cli.ts");
 const ACTION_YML = NodePath.join(REPO_ROOT, "action.yml");
 
 function parseGitHubOutput(raw: string): Record<string, string> {
@@ -217,6 +218,75 @@ describe("action-entry merge_group behavior", () => {
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("trust-graph option", () => {
+  it("reaches select, audit, and the CLI identically and only when explicitly true", () => {
+    const dir = createMiniNodeRepo();
+    try {
+      // The recorder cannot see a module that fails to parse, so fixing it is a known escape
+      NodeFS.writeFileSync(NodePath.join(dir, "broken.mjs"), "export const = 1;\n");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "broken.test.mjs"),
+        'import assert from "node:assert/strict";\nimport { test } from "node:test";\ntest("rejects", () => assert.rejects(import("./broken.mjs")));\n',
+      );
+      execFileSync("git", ["add", "."], { cwd: dir });
+      execFileSync("git", ["commit", "-q", "-m", "broken"], { cwd: dir });
+      const run = (mode: string, trustGraph?: string) =>
+        runAction(dir, {
+          SFCI_INPUT_MODE: mode,
+          SFCI_INPUT_LANGUAGE: "node-test",
+          ...(trustGraph === undefined ? {} : { SFCI_INPUT_TRUST_GRAPH: trustGraph }),
+        });
+      assert.equal(run("record").status, 0);
+      NodeFS.writeFileSync(NodePath.join(dir, "broken.mjs"), "export const ok = 1;\n");
+
+      for (const off of [undefined, "false", "yes"]) {
+        const sel = run("select", off);
+        assert.equal(sel.outputs["run-all"], "true", `trust-graph=${off}`);
+        assert.notEqual(sel.status, 0, "the full run must catch the regression");
+      }
+      const trusted = run("select", "true");
+      assert.equal(trusted.status, 0, trusted.stderr);
+      assert.equal(trusted.outputs["run-all"], "false");
+      assert.equal(trusted.outputs["skipped-tests"], "3");
+
+      // Audit must judge the selection the same option would make
+      const auditOff = run("audit");
+      assert.notEqual(auditOff.status, 0);
+      assert.equal(auditOff.outputs["audit-escapes"], "0");
+      const auditOn = run("audit", "true");
+      assert.notEqual(auditOn.status, 0);
+      assert.equal(auditOn.outputs["audit-escapes"], "1");
+      assert.equal(auditOn.outputs["audit-passed"], "false");
+
+      for (const [flags, runAll] of [
+        [[], true],
+        [["--trust-graph", "false"], true],
+        [["--trust-graph"], false],
+        [["--trust-graph", "true"], false],
+        [["--trust-graph", "--repo", "."], false],
+      ] as const) {
+        const out = execFileSync(
+          process.execPath,
+          [CLI, "select", "--graph", ".sfci/graph.json", ...flags],
+          { cwd: dir, encoding: "utf-8" },
+        );
+        assert.equal(JSON.parse(out).runAll, runAll, flags.join(" "));
+      }
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("action.yml forwards trust-graph and defaults it to false", () => {
+    const yml = NodeFS.readFileSync(ACTION_YML, "utf-8");
+    assert.match(
+      yml,
+      /\n {2}trust-graph:\n {4}description: .+\n {4}required: false\n {4}default: "false"\n/,
+    );
+    assert.match(yml, /SFCI_INPUT_TRUST_GRAPH: \$\{\{ inputs\.trust-graph \}\}/);
   });
 });
 

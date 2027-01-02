@@ -46,7 +46,7 @@ ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
 RUST_GAUNTLET = Path(__file__).resolve().parent / "run-rust-gauntlet.ts"
 EXPECTED_PY_CASES = 111
-EXPECTED_TS_CASES = 54
+EXPECTED_TS_CASES = 57
 EXPECTED_RUST_CASES = 17
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
 
@@ -3234,7 +3234,7 @@ def run_standalone_python_split_job_cases() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the full sfci adversarial gauntlet (Python 111 + Python+Playwright E2E 22 + TS/Node+Playwright E2E 24 + TypeScript 54 + Rust 17 = 228 cases)."
+        description="Run the full sfci adversarial gauntlet (Python 111 + Python+Playwright E2E 22 + TS/Node+Playwright E2E 27 + TypeScript 57 + Rust 17 = 234 cases)."
     )
     parser.add_argument(
         "--skip-rust",

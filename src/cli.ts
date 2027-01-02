@@ -28,6 +28,13 @@ function parseFlag(args: string[], flag: string): string | undefined {
   return args[idx + 1];
 }
 
+/** True for a bare `--flag` or `--flag true`; any other value keeps the option off. */
+function parseBooleanFlag(args: string[], flag: string): boolean {
+  if (!args.includes(flag)) return false;
+  const value = parseFlag(args, flag);
+  return value === undefined || value.startsWith("--") || value.trim().toLowerCase() === "true";
+}
+
 function parseDiscoveredTests(raw: unknown): DiscoveredTest[] {
   if (!Array.isArray(raw)) throw new Error("Invalid discovered tests JSON: expected array");
   const out: DiscoveredTest[] = [];
@@ -251,10 +258,11 @@ async function cmdSelect(args: string[]): Promise<number> {
   const scopeRoot = NodePath.resolve(parseFlag(args, "--repo") ?? process.cwd());
   const discoveredPath = parseFlag(args, "--discovered");
   const alwaysRunRaw = parseFlag(args, "--always-run");
+  const trustGraph = parseBooleanFlag(args, "--trust-graph");
 
   if (!graphPath) {
     process.stderr.write(
-      "Usage: sfci select --graph <path> [--repo <dir>] [--discovered <json>]\n",
+      "Usage: sfci select --graph <path> [--repo <dir>] [--discovered <json>] [--trust-graph [true|false]]\n",
     );
     return 2;
   }
@@ -323,7 +331,10 @@ async function cmdSelect(args: string[]): Promise<number> {
   const hasher = new runtimeMod.CompositeAstHasher(scopeRoot, pyBatch);
   const alwaysRunPrefixes = alwaysRunRaw ? alwaysRunRaw.split(",").filter(Boolean) : undefined;
 
-  const plan = await selectAffectedTests(graph, snapshot, hasher, { alwaysRunPrefixes });
+  const plan = await selectAffectedTests(graph, snapshot, hasher, {
+    alwaysRunPrefixes,
+    trustGraph,
+  });
   process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
   return 0;
 }

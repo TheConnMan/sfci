@@ -683,3 +683,275 @@ describe("selectAffectedTests soundness invariants", () => {
     assert.equal(rec.unskippableReason, "incomplete-server-trace");
   });
 });
+
+/** mulberry32: a tiny seeded generator, so any failure replays from the printed seed. */
+function seededRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const JS_TS_EXTENSIONS = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+
+interface TrustCase {
+  graph: DependencyGraph;
+  snapshot: WorkspaceSnapshot;
+  hashes: Record<string, FileHashes>;
+  /** Unrecorded ordinary sources edited in this case. */
+  unrecorded: string[];
+  /** Test IDs an independent model says must run once the unrecorded edits are trusted. */
+  expected: Set<string>;
+}
+
+/** Random node-test graph plus random real edits, with the expected selection built alongside. */
+function generateTrustCase(rand: () => number): TrustCase {
+  const int = (n: number) => Math.floor(rand() * n);
+  const chance = (p: number) => rand() < p;
+  const ext = () => JS_TS_EXTENSIONS[int(JS_TS_EXTENSIONS.length)] ?? "ts";
+  const hash = (v: string): FileHashes => ({ module: "m", full: v, functions: { f: v, g: "g" } });
+
+  const modules = Array.from({ length: 2 + int(6) }, (_, i) => `src/Mod${i}.${ext()}`);
+  const edited = new Set(modules.filter(() => chance(0.25)));
+  const assetEdited = chance(0.2);
+  const envEdited = chance(0.2);
+  const dirEdited = chance(0.2);
+  const editedTests = new Set<string>();
+  const expected = new Set<string>();
+
+  const tests = Array.from({ length: 1 + int(7) }, (_, i) => {
+    const file = `test/t${i}.test.ts`;
+    const used = modules.filter(() => chance(0.35));
+    const calls = used.filter(() => chance(0.7));
+    const readsAsset = chance(0.25);
+    const readsEnv = chance(0.25);
+    const readsDir = chance(0.25);
+    const unskippable = chance(0.15);
+    if (chance(0.15)) editedTests.add(file);
+    if (
+      unskippable ||
+      editedTests.has(file) ||
+      calls.some((m) => edited.has(m)) ||
+      (readsAsset && assetEdited) ||
+      (readsEnv && envEdited) ||
+      (readsDir && dirEdited)
+    ) {
+      expected.add(file);
+    }
+    return {
+      id: file,
+      file,
+      name: file,
+      durationMs: 1,
+      modules: used,
+      functions: [...used.map((m) => `${m}::g`), ...calls.map((m) => `${m}::f`)],
+      assets: readsAsset ? ["data/rates.json"] : [],
+      envKeys: readsEnv ? ["TAX_MODE"] : [],
+      dirReads: readsDir ? ["data"] : [],
+      unskippable,
+    };
+  });
+
+  const graph: DependencyGraph = {
+    ...baseGraph(),
+    language: "node-test",
+    envSnapshot: { TAX_MODE: "v1" },
+    dirHashes: { data: "v1" },
+    fileHashes: Object.fromEntries(modules.map((m) => [m, hash("v1")])),
+    assetHashes: { "data/rates.json": "v1" },
+    testFileHashes: Object.fromEntries(tests.map((t) => [t.file, "v1"])),
+    tests,
+  };
+
+  const discovered = tests.map(({ id, file, name }) => ({ id, file, name }));
+  const added: string[] = [];
+  if (chance(0.2)) {
+    const file = "test/brand-new.test.ts";
+    discovered.push({ id: file, file, name: file });
+    added.push(file);
+    expected.add(file);
+  }
+
+  const unrecorded = Array.from(
+    { length: 1 + int(4) },
+    (_, i) => `${["lib", "tools/deep", "constructor"][int(3)]}/extra${i}.${ext()}`,
+  );
+  const plain = [
+    ...unrecorded,
+    ...edited,
+    ...editedTests,
+    ...(assetEdited ? ["data/rates.json"] : []),
+  ];
+  const rawEdited = new Set([...editedTests, ...(assetEdited ? ["data/rates.json"] : [])]);
+  return {
+    graph,
+    hashes: Object.fromEntries(modules.map((m) => [m, hash(edited.has(m) ? "v2" : "v1")])),
+    snapshot: baseSnapshot({
+      changedFiles: [...plain, ...added].sort(),
+      addedOrDeletedFiles: added,
+      plainModifiedRegularFiles: plain,
+      currentEnv: { TAX_MODE: envEdited ? "v2" : "v1" },
+      currentDirHashes: { data: dirEdited ? "v2" : "v1" },
+      discoveredTests: discovered,
+      hashRawFile: (p) => (rawEdited.has(p) ? "v2" : "v1"),
+    }),
+    unrecorded,
+    expected,
+  };
+}
+
+/** Each hazard turns an otherwise trusted case into one that must still run everything. */
+const TRUST_HAZARDS: Record<string, (c: TrustCase) => void> = {
+  ...Object.fromEntries(
+    [
+      "vitest.config.ts",
+      "knip.config.mts",
+      "lib/app.config.js",
+      "package.json",
+      ".mocharc.cjs",
+      ".github/actions/x/index.js",
+      "node_modules/vendored/index.js",
+      "packages/a/node_modules/b/index.mjs",
+      "src/template.css",
+      "src/data.json",
+      "src/native.node",
+      "src/extensionless",
+      "src/typescript.ts.snap",
+    ].map((file) => [
+      `plain edit of ${file}`,
+      (c: TrustCase) => {
+        c.snapshot.changedFiles.push(file);
+        c.snapshot.plainModifiedRegularFiles?.push(file);
+      },
+    ]),
+  ),
+  "added source": (c) => {
+    c.snapshot.changedFiles.push("lib/added.ts");
+    c.snapshot.addedOrDeletedFiles?.push("lib/added.ts");
+  },
+  "deleted source": (c) => {
+    c.snapshot.changedFiles.push("lib/deleted.ts");
+    c.snapshot.addedOrDeletedFiles?.push("lib/deleted.ts");
+  },
+  "renamed source": (c) => {
+    c.snapshot.changedFiles.push("lib/old.ts", "lib/new.ts");
+    c.snapshot.addedOrDeletedFiles?.push("lib/old.ts", "lib/new.ts");
+  },
+  "mode, symlink, or type change": (c) => {
+    c.snapshot.changedFiles.push("lib/not-plain.ts");
+  },
+  "path reported both modified and deleted": (c) => {
+    c.snapshot.changedFiles.push("lib/both.ts");
+    c.snapshot.plainModifiedRegularFiles?.push("lib/both.ts");
+    c.snapshot.addedOrDeletedFiles?.push("lib/both.ts");
+  },
+  "no raw git proof": (c) => {
+    c.snapshot.plainModifiedRegularFiles = undefined;
+  },
+  "recorded path spelled with other case": (c) => {
+    const file = (Object.keys(c.graph.fileHashes)[0] ?? "").toLowerCase();
+    c.snapshot.changedFiles.push(file);
+    c.snapshot.plainModifiedRegularFiles?.push(file);
+  },
+  "recorded path spelled with other Unicode form": (c) => {
+    c.graph.tests[0]?.assets.push("lib/caf\u00e9.ts");
+    c.snapshot.changedFiles.push("lib/cafe\u0301.ts");
+    c.snapshot.plainModifiedRegularFiles?.push("lib/cafe\u0301.ts");
+  },
+  "module edge without a file hash": (c) => {
+    c.graph.tests[0]?.modules.push("lib/unhashed.ts");
+    c.snapshot.changedFiles.push("lib/unhashed.ts");
+    c.snapshot.plainModifiedRegularFiles?.push("lib/unhashed.ts");
+  },
+  "function edge without a file hash": (c) => {
+    c.graph.tests[0]?.functions.push("lib/unhashed.ts::run");
+    c.snapshot.changedFiles.push("lib/unhashed.ts");
+    c.snapshot.plainModifiedRegularFiles?.push("lib/unhashed.ts");
+  },
+  "stale base commit": (c) => {
+    c.snapshot.baseCommitValid = false;
+  },
+  "lockfile change": (c) => {
+    c.snapshot.globalHashes = { "pnpm-lock.yaml": "lock_v2" };
+  },
+  ...Object.fromEntries(
+    ["ts", "playwright", "python", "rust"].map((language) => [
+      `${language} graph`,
+      (c: TrustCase) => {
+        c.graph.language = language;
+      },
+    ]),
+  ),
+};
+
+describe("trustGraph policy (seeded generated cases)", () => {
+  // Replay a failure with SFCI_PROPERTY_SEED=<seed from the message>
+  const rawSeed = Number(process.env["SFCI_PROPERTY_SEED"] ?? 20260731);
+  assert.ok(Number.isSafeInteger(rawSeed), "SFCI_PROPERTY_SEED must be an integer");
+  const seed = rawSeed >>> 0;
+  const select = (c: TrustCase, trustGraph?: boolean) =>
+    selectAffectedTests(c.graph, c.snapshot, new NodeSourceHasher(c.hashes), { trustGraph });
+
+  class NodeSourceHasher extends FakeAstHasher {
+    override canHash(relPath: string): boolean {
+      return /\.[cm]?[jt]sx?$/i.test(relPath);
+    }
+  }
+
+  it("stays off by default and selects exactly the modelled tests when on", async () => {
+    let partial = 0;
+    let recordedEdits = 0;
+    for (let i = 0; i < 1500; i++) {
+      const caseSeed = (seed + i) >>> 0;
+      const label = `SFCI_PROPERTY_SEED=${caseSeed}`;
+      const c = generateTrustCase(seededRandom(caseSeed));
+      for (const off of [undefined, false]) {
+        const plan = await select(c, off);
+        assert.equal(plan.runAll, true, label);
+        assert.match(plan.runAllReason ?? "", /^unrecognized file changed: /, label);
+        assert.equal(plan.selected.length, c.snapshot.discoveredTests?.length, label);
+      }
+      const plan = await select(c, true);
+      assert.equal(plan.runAll, false, `${label}: ${plan.runAllReason}`);
+      assert.deepEqual(plan.selected.map((s) => s.testId).sort(), [...c.expected].sort(), label);
+
+      // Trusting the unrecorded edits must equal never having made them, with the option off
+      const extra = new Set(c.unrecorded);
+      c.snapshot.changedFiles = c.snapshot.changedFiles.filter((f) => !extra.has(f));
+      assert.deepEqual(plan, await select(c), label);
+
+      if (plan.selected.length > 0 && plan.skippedCount > 0) partial++;
+      if (plan.changedSymbols.length > 0) recordedEdits++;
+    }
+    assert.ok(partial > 300, `only ${partial} cases both selected and skipped tests`);
+    assert.ok(recordedEdits > 300, `only ${recordedEdits} cases edited recorded code`);
+  });
+
+  for (const [name, apply] of Object.entries(TRUST_HAZARDS)) {
+    it(`still runs everything on ${name}`, async () => {
+      for (let i = 0; i < 40; i++) {
+        const caseSeed = (seed + i) >>> 0;
+        const label = `SFCI_PROPERTY_SEED=${caseSeed}`;
+        const c = generateTrustCase(seededRandom(caseSeed));
+        assert.equal((await select(c, true)).runAll, false, `${label}: control must be trusted`);
+        apply(c);
+        const plan = await select(c, true);
+        assert.equal(plan.runAll, true, label);
+        assert.equal(plan.selected.length, c.snapshot.discoveredTests?.length, label);
+      }
+    });
+  }
+
+  it("keeps always-run prefixes ahead of trust", async () => {
+    const c = generateTrustCase(seededRandom(seed));
+    const plan = await selectAffectedTests(c.graph, c.snapshot, new NodeSourceHasher(c.hashes), {
+      trustGraph: true,
+      alwaysRunPrefixes: [c.unrecorded[0] ?? "missing"],
+    });
+    assert.match(plan.runAllReason ?? "", /^always-run path changed: /);
+  });
+});

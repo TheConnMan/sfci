@@ -1519,6 +1519,7 @@ async function computeAuditSelection(
   extraPytestArgs: string[],
   playwrightConfig: string | undefined,
   extraPlaywrightArgs: string[],
+  trustGraph: boolean,
 ): Promise<AuditSelection> {
   if (lang === "python") {
     const pyBin = resolvePythonBin(scopeRoot, gitRoot);
@@ -1566,7 +1567,7 @@ async function computeAuditSelection(
       playwrightConfig,
     );
     const hasher = new CompositeAstHasher(scopeRoot);
-    plan = await selectAffectedTests(graph, snapshot, hasher);
+    plan = await selectAffectedTests(graph, snapshot, hasher, { trustGraph });
   }
   return planToAuditSelection(plan);
 }
@@ -1651,6 +1652,8 @@ async function main(): Promise<void> {
   const extraNodeTestArgs = parseExtraArgs(process.env["SFCI_INPUT_NODE_TEST_ARGS"]);
   const extraCargoArgs = parseExtraArgs(process.env["SFCI_INPUT_CARGO_ARGS"]);
   const recordWorkers = process.env["SFCI_INPUT_RECORD_WORKERS"]?.trim() || undefined;
+  // Only an explicit "true" opts in, so a typo keeps the fail-open default
+  const trustGraph = process.env["SFCI_INPUT_TRUST_GRAPH"]?.trim().toLowerCase() === "true";
   const canaryRate = Math.max(
     0,
     Math.min(1, Number(process.env["SFCI_INPUT_CANARY_RATE"] || "0") || 0),
@@ -1865,6 +1868,7 @@ async function main(): Promise<void> {
           extraPytestArgs,
           playwrightConfig,
           extraPlaywrightArgs,
+          trustGraph,
         );
       } catch (err) {
         process.stderr.write(
@@ -2010,7 +2014,7 @@ async function main(): Promise<void> {
       playwrightConfig,
     );
     const hasher = new CompositeAstHasher(scopeRoot);
-    plan = await selectAffectedTests(graph, snapshot, hasher);
+    plan = await selectAffectedTests(graph, snapshot, hasher, { trustGraph });
     plan = applyCanaryAudit(plan, discovered, canaryRate);
   }
 

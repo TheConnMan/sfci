@@ -29,6 +29,10 @@ inputs:
     description: "Optional fraction (0.0 to 1.0) of skipped tests to run as canary audits"
     required: false
     default: "0"
+  trust-graph:
+    description: "Set to true to skip the full-suite fallback when an ordinary modified JS/TS file is absent from a node-test graph. Can miss dependencies the recorder cannot see, so pair it with merge_group audits"
+    required: false
+    default: "false"
   hmac-key:
     description: "Optional HMAC key for digesting non-secret env vars (never written to cache). Without it, tests that read env vars or spawn subprocesses always run"
     required: false
@@ -404,6 +408,7 @@ runs:
         SFCI_INPUT_SCOPE: ${{ inputs.scope }}
         SFCI_INPUT_GRAPH_PATH: ${{ inputs.graph-path }}
         SFCI_INPUT_CANARY_RATE: ${{ inputs.canary-rate }}
+        SFCI_INPUT_TRUST_GRAPH: ${{ inputs.trust-graph }}
         SFCI_INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
         SFCI_INPUT_VITEST_CONFIG: ${{ inputs.vitest-config }}
         SFCI_INPUT_VITEST_ARGS: ${{ inputs.vitest-args }}

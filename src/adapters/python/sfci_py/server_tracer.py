@@ -284,11 +284,29 @@ _CURRENT_REQUEST_CTX: contextvars.ContextVar[RequestSpanState | None] = contextv
 
 _ACTIVE_SERVER_TRACER: ServerTracer | None = None
 _SERVER_AUDIT_INSTALLED = False
+_MAIN_THREAD_IDENT = threading.main_thread().ident
+_SERVER_AUDIT_EVENTS = frozenset(
+    {
+        "open",
+        "os.listdir",
+        "os.scandir",
+        "socket.connect",
+        "subprocess.Popen",
+        "os.system",
+        "os.posix_spawn",
+        "os.fork",
+        "os.forkpty",
+    }
+)
 
 
 def _server_audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    if event not in _SERVER_AUDIT_EVENTS:
+        return
     tracer = _ACTIVE_SERVER_TRACER
     if tracer is not None and tracer._active:
+        if tracer.in_process and threading.get_ident() == _MAIN_THREAD_IDENT and _CURRENT_REQUEST_CTX.get() is None:
+            return
         tracer._on_audit(event, args)
 
 
@@ -682,9 +700,9 @@ class ServerTracer:
         """
         if not self.in_process:
             return False
-        if self._has_active_request():
+        if threading.get_ident() != _MAIN_THREAD_IDENT:
             return False
-        return threading.current_thread() is threading.main_thread()
+        return not self._has_active_request()
 
     def _current_bucket(self) -> tuple[RequestSpanState, str]:
         """Return (active_state, mode) where mode is 'request', 'boot', or 'background'."""
@@ -2203,14 +2221,15 @@ class ServerTracer:
         install_sqlite_hooks(self._on_db_event)
         install_pg_hooks(self._on_db_event, self._on_socket_event)
 
-        # 7. Env/cache hooks (eager so pre-wrap server-thread env reads are never missed)
-        # and repo-only sys.monitoring (deferred in in-process pytest mode until the first
-        # server wrap/bind or non-main-thread repo activity so subprocess-server suites
-        # incur zero per-call monitoring overhead).
-        self._install_env_and_cache_hooks()
+        # 7. Env hooks (eager so pre-wrap server-thread env reads are never missed)
+        # and cache hooks + repo-only sys.monitoring (deferred in in-process pytest mode
+        # until the first server wrap or non-main-thread repo activity so subprocess-server
+        # suites incur zero per-call monitoring or lru_cache wrapper overhead).
+        self._install_env_hooks()
         if self.in_process:
             self._in_process_deferred = True
         else:
+            self._install_cache_hooks()
             self._install_monitoring()
 
         self._active = True
@@ -2218,7 +2237,7 @@ class ServerTracer:
         atexit.register(self.flush)
         self._install_sigterm_flush()
 
-    def _install_env_and_cache_hooks(self) -> None:
+    def _install_env_hooks(self) -> None:
         if self._env_hooks_installed:
             return
         tracer = self
@@ -2335,7 +2354,12 @@ class ServerTracer:
         env_cls.keys = hooked_env_keys
         env_cls.items = hooked_env_items
         env_cls.values = hooked_env_values
+        self._env_hooks_installed = True
 
+    def _install_cache_hooks(self) -> None:
+        if getattr(self, "_cache_hooks_installed", False):
+            return
+        tracer = self
         # 5. functools.lru_cache / cache / cached_property (WITHOUT restart_events()!)
         orig_lru_cache = functools.lru_cache
         orig_cache = getattr(functools, "cache", None)
@@ -2452,7 +2476,7 @@ class ServerTracer:
         if orig_cache is not None:
             functools.cache = lambda user_fn: hooked_lru_cache(maxsize=None)(user_fn)
         functools.cached_property.__get__ = hooked_cached_prop_get  # type: ignore[method-assign]
-        self._env_hooks_installed = True
+        self._cache_hooks_installed = True
 
     def _install_monitoring(self) -> None:
         if self._tool_id is not None:
@@ -2464,12 +2488,13 @@ class ServerTracer:
         sys.monitoring.set_events(self._tool_id, events)
 
     def _ensure_in_process_activated(self) -> None:
-        """Lazily enable sys.monitoring on first in-process server wrap/bind or non-main-thread repo activity."""
+        """Lazily enable cache hooks and sys.monitoring on first in-process server wrap or non-main-thread repo activity."""
         if not self._in_process_deferred:
             return
         with self._state_lock:
             if not self._in_process_deferred or not self._active:
                 return
+            self._install_cache_hooks()
             self._install_monitoring()
             self._in_process_deferred = False
 
@@ -2502,6 +2527,7 @@ class ServerTracer:
                 pass
         self._orig_hooks.clear()
         self._env_hooks_installed = False
+        self._cache_hooks_installed = False
         for target, attr in self._orig_inherited_hooks:
             try:
                 delattr(target, attr)

@@ -1514,7 +1514,8 @@ def test_popen_filtered_env_injects_trace_bootstrap_without_mutating(
     monkeypatch.delenv("SFCI_GIT_ROOT", raising=False)
 
     bootstrap_dir = str(REPO_ROOT / "src" / "adapters" / "python" / "sfci_py" / "bootstrap")
-    probe = (
+    probe_script = tmp_path / "probe_server.py"
+    probe_script.write_text(
         "import json, os\n"
         "print(json.dumps({\n"
         "  'mode': os.environ.get('SFCI_TRACE_MODE'),\n"
@@ -1523,7 +1524,8 @@ def test_popen_filtered_env_injects_trace_bootstrap_without_mutating(
         "  'gitRoot': os.environ.get('SFCI_GIT_ROOT'),\n"
         "  'pythonpath': os.environ.get('PYTHONPATH'),\n"
         "  'tracerActive': (__import__('sfci_py.server_tracer', fromlist=['get_active_server_tracer']).get_active_server_tracer() is not None),\n"
-        "}))\n"
+        "}))\n",
+        encoding="utf-8",
     )
 
     tracer = BrowserTracer(tmp_path)
@@ -1532,7 +1534,7 @@ def test_popen_filtered_env_injects_trace_bootstrap_without_mutating(
         caller_env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": "/user/custom/pythonpath"}
         caller_snapshot = dict(caller_env)
         proc = subprocess.run(
-            [sys.executable, "-c", probe],
+            [sys.executable, str(probe_script)],
             env=caller_env,
             capture_output=True,
             text=True,
@@ -1552,14 +1554,15 @@ def test_popen_filtered_env_injects_trace_bootstrap_without_mutating(
         # An explicit empty env mapping is also a filtered env: inject without mutating it.
         empty_env: dict[str, str] = {}
         proc_empty = subprocess.run(
-            [sys.executable, "-c", "import os; print(os.environ.get('SFCI_TRACE_MODE', ''))"],
+            [sys.executable, str(probe_script)],
             env=empty_env,
             capture_output=True,
             text=True,
             timeout=15,
         )
         assert proc_empty.returncode == 0, f"empty-env child failed: {proc_empty.stderr}"
-        assert proc_empty.stdout.strip() == "record"
+        data_empty = json.loads(proc_empty.stdout.strip().splitlines()[-1])
+        assert data_empty["mode"] == "record"
         assert empty_env == {}
 
         # Non-Python commands keep their exact env mapping untouched.
@@ -1770,3 +1773,150 @@ def test_xdist_workers_share_external_run_server_single_exempt_addr(tmp_path: Pa
         assert "server/routes.py::route_1" in by_name["test_two"]["functions"]
     finally:
         mgr.stop()
+
+
+def test_popen_bytes_keyed_env_prepends_bootstrap_without_duplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collector = tmp_path / "collector"
+    monkeypatch.setenv("SFCI_TRACE_MODE", "record")
+    monkeypatch.setenv("SFCI_TRACE_COLLECTOR_DIR", str(collector))
+    monkeypatch.setenv("SFCI_TRACE_NONCE", "nonce-bytes-env")
+    monkeypatch.delenv("SFCI_GIT_ROOT", raising=False)
+
+    bootstrap_dir = str(REPO_ROOT / "src" / "adapters" / "python" / "sfci_py" / "bootstrap")
+    probe_script = tmp_path / "probe_bytes.py"
+    probe_script.write_text(
+        "import json, os\n"
+        "print(json.dumps({\n"
+        "  'mode': os.environ.get('SFCI_TRACE_MODE'),\n"
+        "  'collector': os.environ.get('SFCI_TRACE_COLLECTOR_DIR'),\n"
+        "  'nonce': os.environ.get('SFCI_TRACE_NONCE'),\n"
+        "  'gitRoot': os.environ.get('SFCI_GIT_ROOT'),\n"
+        "  'pythonpath': os.environ.get('PYTHONPATH'),\n"
+        "  'tracerActive': (__import__('sfci_py.server_tracer', fromlist=['get_active_server_tracer']).get_active_server_tracer() is not None),\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+
+    tracer = BrowserTracer(tmp_path)
+    tracer.install()
+    try:
+        caller_env = {
+            b"PATH": os.fsencode(os.environ.get("PATH", "")),
+            b"PYTHONPATH": b"/user/bytes/pp",
+        }
+        snapshot = dict(caller_env)
+        merged = tracer._traced_python_subprocess_env(caller_env)
+        assert caller_env == snapshot
+        assert all(isinstance(k, bytes) for k in merged.keys()), list(merged.keys())
+        assert b"PYTHONPATH" in merged and "PYTHONPATH" not in merged
+        assert merged[b"PYTHONPATH"].split(os.fsencode(os.pathsep)) == [
+            os.fsencode(bootstrap_dir),
+            b"/user/bytes/pp",
+        ]
+
+        proc = subprocess.run(
+            [sys.executable, str(probe_script)],
+            env=caller_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"bytes-env child failed: {proc.stderr}"
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert data["mode"] == "record"
+        assert data["collector"] == str(collector)
+        assert data["nonce"] == "nonce-bytes-env"
+        assert data["gitRoot"] == str(tmp_path)
+        assert data["pythonpath"].split(os.pathsep) == [bootstrap_dir, "/user/bytes/pp"]
+        assert data["tracerActive"] is True
+        assert caller_env == snapshot
+    finally:
+        tracer.uninstall()
+
+
+def test_popen_skips_inline_c_and_dash_s_and_handles_env_shell_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shlex
+    from sfci_py.browser_tracer import _is_python_server_command
+
+    assert _is_python_server_command([sys.executable, "-c", "print(1)"]) is False
+    assert _is_python_server_command([sys.executable, "-u", "-c", "print(1)"]) is False
+    assert _is_python_server_command([sys.executable, "-uc", "print(1)"]) is False
+    assert _is_python_server_command([sys.executable, "-S", "server.py"]) is False
+    assert _is_python_server_command([sys.executable, "-uS", "server.py"]) is False
+    assert _is_python_server_command(["waitress-serve", "app:app"]) is True
+    assert _is_python_server_command(["daphne", "app:application"]) is True
+    assert _is_python_server_command(["granian", "app:app"]) is True
+    assert _is_python_server_command([sys.executable, "-m", "http.server", "8080"]) is True
+    assert _is_python_server_command("env FOO=1 python app.py") is True
+    assert _is_python_server_command('"/tmp/dir with spaces/python" "/tmp/dir with spaces/app.py"') is True
+    assert _is_python_server_command('"/tmp/dir with spaces/python" -c "print(1)"') is False
+
+    collector = tmp_path / "collector"
+    monkeypatch.setenv("SFCI_TRACE_MODE", "record")
+    monkeypatch.setenv("SFCI_TRACE_COLLECTOR_DIR", str(collector))
+    monkeypatch.setenv("SFCI_TRACE_NONCE", "nonce-inline-check")
+    monkeypatch.delenv("SFCI_GIT_ROOT", raising=False)
+
+    bootstrap_dir = str(REPO_ROOT / "src" / "adapters" / "python" / "sfci_py" / "bootstrap")
+    spaced_dir = tmp_path / "dir with spaces"
+    spaced_dir.mkdir()
+    probe_script = spaced_dir / "probe_server.py"
+    probe_script.write_text(
+        "import json, os\n"
+        "print(json.dumps(dict(os.environ)))\n",
+        encoding="utf-8",
+    )
+
+    tracer = BrowserTracer(tmp_path)
+    tracer.install()
+    try:
+        # Inline python -c must see ONLY caller's explicit env.
+        inline_proc = subprocess.run(
+            [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+            env={"FOO": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert inline_proc.returncode == 0, inline_proc.stderr
+        inline_env = json.loads(inline_proc.stdout.strip())
+        # CPython PEP 538 may coerce C locale by injecting LC_CTYPE; no sfci keys may appear.
+        inline_env.pop("LC_CTYPE", None)
+        assert inline_env == {"FOO": "1"}
+
+        # python -S must NOT be injected.
+        dash_s_proc = subprocess.run(
+            [sys.executable, "-S", str(probe_script)],
+            env={"FOO": "1"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert dash_s_proc.returncode == 0, dash_s_proc.stderr
+        dash_s_env = json.loads(dash_s_proc.stdout.strip())
+        assert "SFCI_TRACE_MODE" not in dash_s_env
+        assert "SFCI_TRACE_NONCE" not in dash_s_env
+        assert "PYTHONPATH" not in dash_s_env
+
+        # shell=True with `env FOO=1` and a quoted path containing spaces IS injected.
+        cmd_str = f"env FOO=1 {shlex.quote(sys.executable)} {shlex.quote(str(probe_script))}"
+        shell_proc = subprocess.run(
+            cmd_str,
+            shell=True,
+            env={"PATH": os.environ.get("PATH", "")},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert shell_proc.returncode == 0, shell_proc.stderr
+        shell_env = json.loads(shell_proc.stdout.strip())
+        assert shell_env.get("FOO") == "1"
+        assert shell_env.get("SFCI_TRACE_MODE") == "record"
+        assert shell_env.get("SFCI_TRACE_NONCE") == "nonce-inline-check"
+        assert shell_env.get("PYTHONPATH", "").split(os.pathsep)[0] == bootstrap_dir
+    finally:
+        tracer.uninstall()

@@ -2119,8 +2119,8 @@ def run_py_e2e_cases(py_bin: str) -> int:
                 encoding="utf-8",
             )
         (r / "server" / "app.py").write_text(
+            "import json\n"
             "from pathlib import Path\n"
-            "from flask import Flask, jsonify, send_from_directory\n"
             "from server import routes\n"
             "\n"
             "ROOT = Path(__file__).resolve().parents[1]\n"
@@ -2129,22 +2129,32 @@ def run_py_e2e_cases(py_bin: str) -> int:
             + "}\n"
             "\n"
             "def create_app():\n"
-            "    app = Flask(__name__, static_folder=None)\n"
-            "    @app.get('/api/r<int:i>')\n"
-            "    def api_r(i):\n"
-            "        return jsonify({'val': ROUTE_HANDLERS[str(i)]()})\n"
-            "    @app.get('/static/<path:name>')\n"
-            "    def static_file(name):\n"
-            "        return send_from_directory(str(ROOT / 'static'), name)\n"
-            "    @app.get('/page/<int:i>')\n"
-            "    def page(i):\n"
-            "        return (\n"
-            "            \"<!doctype html><html><body><div id='out'></div>\"\n"
-            "            \"<script type='module'>import { feature_%d } from '/static/feature_%d.js';\" % (i, i)\n"
-            "            + \"fetch('/api/r%d')\" % i\n"
-            "            + \".then(r=>r.json()).then(d=>{document.getElementById('out').textContent=d.val+'|'+feature_%d();});\" % i\n"
-            "            + \"</script></body></html>\"\n"
-            "        )\n"
+            "    def app(environ, start_response):\n"
+            "        path = environ.get('PATH_INFO', '/')\n"
+            "        if path.startswith('/api/r'):\n"
+            "            idx = path.removeprefix('/api/r')\n"
+            "            body = json.dumps({'val': ROUTE_HANDLERS[idx]()}).encode('utf-8')\n"
+            "            start_response('200 OK', [('Content-Type', 'application/json'), ('Content-Length', str(len(body)))])\n"
+            "            return [body]\n"
+            "        if path.startswith('/static/'):\n"
+            "            name = path.removeprefix('/static/')\n"
+            "            fp = ROOT / 'static' / name\n"
+            "            body = fp.read_bytes()\n"
+            "            start_response('200 OK', [('Content-Type', 'application/javascript'), ('Content-Length', str(len(body)))])\n"
+            "            return [body]\n"
+            "        if path.startswith('/page/'):\n"
+            "            i = int(path.removeprefix('/page/'))\n"
+            "            html = (\n"
+            "                \"<!doctype html><html><body><div id='out'></div>\"\n"
+            "                \"<script type='module'>import { feature_%d } from '/static/feature_%d.js';\" % (i, i)\n"
+            "                + \"fetch('/api/r%d')\" % i\n"
+            "                + \".then(r=>r.json()).then(d=>{document.getElementById('out').textContent=d.val+'|'+feature_%d();});\" % i\n"
+            "                + \"</script></body></html>\"\n"
+            "            ).encode('utf-8')\n"
+            "            start_response('200 OK', [('Content-Type', 'text/html; charset=utf-8'), ('Content-Length', str(len(html)))])\n"
+            "            return [html]\n"
+            "        start_response('404 Not Found', [('Content-Length', '0')])\n"
+            "        return [b'']\n"
             "    return app\n",
             encoding="utf-8",
         )
@@ -2203,7 +2213,7 @@ def run_py_e2e_cases(py_bin: str) -> int:
             rec_rc, _, rec_out = _run_action_entry(r, "record", py_bin)
             gpath = r / ".sfci" / "graph.json"
             if rec_rc != 0 or not gpath.exists():
-                report(False, "E2E-23. In-process Werkzeug late-bound Flask app failed to record", rec_out)
+                report(False, "E2E-23. In-process Werkzeug late-bound WSGI app failed to record", rec_out)
             else:
                 raw_g = gpath.read_text(encoding="utf-8")
                 graph_23 = json.loads(raw_g)
@@ -2233,7 +2243,7 @@ def run_py_e2e_cases(py_bin: str) -> int:
 
                 verify_select_case(
                     label=(
-                        "E2E-23. In-process Werkzeug make_server(..., None) + late srv.app = Flask "
+                        "E2E-23. In-process Werkzeug make_server(..., None) + late srv.app = WSGI "
                         "app with static JS (>=50% skip)"
                     ),
                     root=r,

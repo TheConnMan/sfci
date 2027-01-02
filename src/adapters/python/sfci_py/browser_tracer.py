@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -1472,12 +1473,24 @@ def _extract_input_file_paths(files: Any) -> list[str]:
     return out
 
 
-_PYTHON_SERVER_CLIS = frozenset({"uvicorn", "gunicorn", "hypercorn", "flask", "shiny"})
+_PYTHON_SERVER_CLIS = frozenset({
+    "uvicorn",
+    "gunicorn",
+    "hypercorn",
+    "flask",
+    "shiny",
+    "waitress-serve",
+    "daphne",
+    "granian",
+})
 _PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_PY_ARG_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_PY_ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
 
 
-def _normalize_command_tokens(args: Any) -> list[str]:
-    """Extract the executable name candidates from Popen args (list/tuple or string)."""
+def _normalize_command_argv(args: Any) -> list[str]:
+    """Extract argv tokens from Popen args (list/tuple or shell string)."""
     if args is None:
         return []
     if isinstance(args, (str, bytes, os.PathLike)):
@@ -1485,40 +1498,125 @@ def _normalize_command_tokens(args: Any) -> list[str]:
         text = raw.strip()
         if not text:
             return []
-        # For a string command, inspect only the first token (no shell splitting needed).
-        first = text.split(None, 1)[0]
-        return [first]
+        try:
+            return shlex.split(text)
+        except ValueError:
+            return text.split()
     if isinstance(args, (list, tuple)):
-        if not args:
-            return []
-        first = args[0]
-        if isinstance(first, (str, bytes, os.PathLike)):
-            return [os.fsdecode(first) if isinstance(first, (bytes, os.PathLike)) else first]
+        out: list[str] = []
+        for item in args:
+            if isinstance(item, (str, bytes, os.PathLike)):
+                out.append(os.fsdecode(item) if isinstance(item, (bytes, os.PathLike)) else item)
+        return out
     return []
 
 
-def _is_python_or_server_cli(token: str) -> bool:
+def _strip_env_prefix(argv: list[str]) -> list[str]:
+    """Strip leading KEY=VAL assignments and `env [flags] [KEY=VAL]...` wrappers."""
+    idx = 0
+    n = len(argv)
+    while idx < n:
+        tok = argv[idx]
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        base = os.path.basename(tok.replace("\\", "/")).lower()
+        if base == "env":
+            idx += 1
+            while idx < n:
+                sub = argv[idx]
+                if sub == "--":
+                    idx += 1
+                    break
+                if sub in _PY_ENV_VALUE_FLAGS:
+                    idx += 2
+                    continue
+                if sub.startswith("-") or _ENV_ASSIGN_RE.match(sub):
+                    idx += 1
+                    continue
+                break
+            continue
+        break
+    return argv[idx:]
+
+
+def _classify_python_executable(token: str) -> str | None:
     if not token:
-        return False
+        return None
     base = os.path.basename(token.replace("\\", "/")).lower()
     stem = base[:-4] if base.endswith(".exe") else base
     if stem in _PYTHON_SERVER_CLIS:
-        return True
+        return "cli"
     if _PYTHON_EXE_RE.match(base):
-        return True
+        return "python"
     try:
         if os.path.realpath(token) == os.path.realpath(sys.executable):
-            return True
+            return "python"
     except OSError:
         pass
+    return None
+
+
+def _python_args_allow_injection(rest: list[str]) -> bool:
+    """Return True for `python -m <mod>` and `python <script.py>`, False for `-c`, `-S`, stdin, or REPL."""
+    idx = 0
+    n = len(rest)
+    while idx < n:
+        tok = rest[idx]
+        if tok == "--":
+            return idx + 1 < n and bool(rest[idx + 1]) and rest[idx + 1] != "-"
+        if tok == "-":
+            return False
+        if tok in _PY_ARG_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith(("-W", "-X")) and len(tok) > 2:
+            idx += 1
+            continue
+        if tok.startswith("--"):
+            if tok.startswith("--check-hash-based-pycs="):
+                idx += 1
+                continue
+            return False
+        if tok.startswith("-") and len(tok) > 1:
+            flags = tok[1:]
+            for pos, ch in enumerate(flags):
+                if ch in ("c", "S"):
+                    return False
+                if ch == "m":
+                    return True
+                if ch in ("W", "X"):
+                    # Remaining characters are the flag argument if attached; otherwise consume next token.
+                    if pos + 1 < len(flags):
+                        break
+                    idx += 1
+                    break
+            idx += 1
+            continue
+        # First positional argument is a script file path.
+        return True
     return False
 
 
 def _is_python_server_command(args: Any, executable: Any = None) -> bool:
-    tokens = _normalize_command_tokens(args)
+    raw_argv = _normalize_command_argv(args)
     if executable is not None:
-        tokens.append(os.fsdecode(executable) if isinstance(executable, (bytes, os.PathLike)) else str(executable))
-    return any(_is_python_or_server_cli(tok) for tok in tokens)
+        exec_str = os.fsdecode(executable) if isinstance(executable, (bytes, os.PathLike)) else str(executable)
+        kind = _classify_python_executable(exec_str)
+        if kind == "cli":
+            return True
+        if kind == "python":
+            return _python_args_allow_injection(raw_argv[1:])
+        return False
+    argv = _strip_env_prefix(raw_argv)
+    if not argv:
+        return False
+    kind = _classify_python_executable(argv[0])
+    if kind == "cli":
+        return True
+    if kind == "python":
+        return _python_args_allow_injection(argv[1:])
+    return False
 
 
 class BrowserTracer:
@@ -1899,9 +1997,35 @@ class BrowserTracer:
         self._install_subprocess_hooks()
         self.try_patch_playwright()
 
-    def _traced_python_subprocess_env(self, env_mapping: Any) -> dict[str, Any]:
+    def _traced_python_subprocess_env(self, env_mapping: Any) -> dict[Any, Any]:
         """Copy an explicit Popen env and inject sfci tracing bootstrap for Python children."""
         merged = dict(env_mapping)
+        existing_keys = list(merged.keys())
+        use_bytes = bool(existing_keys) and all(isinstance(k, (bytes, bytearray)) for k in existing_keys)
+
+        def _find_keys(name: str) -> list[Any]:
+            target_b = name.encode("ascii")
+            return [
+                k
+                for k in list(merged.keys())
+                if (isinstance(k, str) and k == name)
+                or (isinstance(k, (bytes, bytearray)) and bytes(k) == target_b)
+            ]
+
+        def _set_env(name: str, value: str, *, only_if_empty: bool = False) -> None:
+            matches = _find_keys(name)
+            if only_if_empty:
+                for mk in matches:
+                    if merged.get(mk):
+                        return
+            if matches:
+                target_key: Any = matches[0]
+                for dup in matches[1:]:
+                    merged.pop(dup, None)
+            else:
+                target_key = name.encode("ascii") if use_bytes else name
+            merged[target_key] = os.fsencode(value) if isinstance(target_key, (bytes, bytearray)) else value
+
         collector = os.environ.get("SFCI_TRACE_COLLECTOR_DIR")
         if not collector:
             try:
@@ -1915,17 +2039,19 @@ class BrowserTracer:
         if not collector:
             collector = str(self.git_root / ".sfci" / "e2e-spans")
         nonce = os.environ.get("SFCI_TRACE_NONCE") or secrets.token_hex(12)
-        merged["SFCI_TRACE_MODE"] = "record"
-        merged["SFCI_TRACE_COLLECTOR_DIR"] = collector
-        merged["SFCI_TRACE_NONCE"] = nonce
-        if not merged.get("SFCI_GIT_ROOT"):
-            merged["SFCI_GIT_ROOT"] = str(self.git_root)
+        _set_env("SFCI_TRACE_MODE", "record")
+        _set_env("SFCI_TRACE_COLLECTOR_DIR", collector)
+        _set_env("SFCI_TRACE_NONCE", nonce)
+        _set_env("SFCI_GIT_ROOT", str(self.git_root), only_if_empty=True)
         bootstrap_dir = str(Path(__file__).resolve().parent / "bootstrap")
-        cur_pp = merged.get("PYTHONPATH", "")
-        if isinstance(cur_pp, bytes):
-            cur_pp = os.fsdecode(cur_pp)
-        parts = [p for p in str(cur_pp or "").split(os.pathsep) if p and p != bootstrap_dir]
-        merged["PYTHONPATH"] = os.pathsep.join([bootstrap_dir, *parts])
+        pp_matches = _find_keys("PYTHONPATH")
+        cur_pp_raw = merged.get(pp_matches[0], "") if pp_matches else ""
+        if isinstance(cur_pp_raw, (bytes, bytearray)):
+            cur_pp = os.fsdecode(bytes(cur_pp_raw))
+        else:
+            cur_pp = str(cur_pp_raw or "")
+        parts = [p for p in cur_pp.split(os.pathsep) if p and p != bootstrap_dir]
+        _set_env("PYTHONPATH", os.pathsep.join([bootstrap_dir, *parts]))
         return merged
 
     def _install_subprocess_hooks(self) -> None:

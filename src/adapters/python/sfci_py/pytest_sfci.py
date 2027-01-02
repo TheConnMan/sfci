@@ -691,6 +691,7 @@ class SfciPytestPlugin:
         active_st = get_active_server_tracer()
         if active_st is not None:
             active_st.in_process = True
+            active_st._internal_port_check = self.browser_tracer.is_internal_port
             self.server_tracer = active_st
         else:
             st = ServerTracer(
@@ -698,6 +699,7 @@ class SfciPytestPlugin:
                 collector_dir=self._collector_dir,
                 nonce=os.environ.get("SFCI_TRACE_NONCE"),
                 in_process=True,
+                is_internal_port=self.browser_tracer.is_internal_port,
             )
             st.install()
             self.server_tracer = st

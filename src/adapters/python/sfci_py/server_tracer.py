@@ -321,8 +321,10 @@ class ServerTracer:
         collector_dir: Path | None = None,
         nonce: str | None = None,
         in_process: bool = False,
+        is_internal_port: Any = None,
     ) -> None:
         self.in_process = in_process
+        self._internal_port_check = is_internal_port
         env_git_root = os.environ.get("SFCI_GIT_ROOT")
         env_repo_root = os.environ.get("SFCI_REPO_ROOT")
         if repo_root is not None:
@@ -359,6 +361,8 @@ class ServerTracer:
 
         self._active = False
         self._installed = False
+        self._env_hooks_installed = False
+        self._in_process_deferred = False
         self._in_hook = threading.local()
         self._tool_id: int | None = None
         self._write_lock = threading.RLock()
@@ -597,7 +601,7 @@ class ServerTracer:
         return False
 
     def _record_full_env_read(self) -> None:
-        if self._active and self._full_env_caller_is_repo_code():
+        if self._active and not self._should_ignore_activity() and self._full_env_caller_is_repo_code():
             bucket, mode = self._current_bucket()
             bucket.mark_unskippable("full-env")
             if mode == "background":
@@ -811,6 +815,15 @@ class ServerTracer:
         h = host.strip().lower().strip("[]")
         return h in ("127.0.0.1", "localhost", "::1") or h.startswith("127.")
 
+    def _is_internal_port(self, port: int) -> bool:
+        fn = self._internal_port_check
+        if fn is None:
+            return False
+        try:
+            return bool(fn(int(port)))
+        except Exception:
+            return False
+
     def _next_client_req_id(self) -> str:
         with self._state_lock:
             self._client_req_seq += 1
@@ -861,6 +874,7 @@ class ServerTracer:
         port: int | None = None,
         url_path: str = "",
     ) -> tuple[RequestSpanState, contextvars.Token[RequestSpanState | None]]:
+        self._ensure_in_process_activated()
         self._is_server = True
         self.ensure_boot_emitted(host=host, port=port)
         state = RequestSpanState(
@@ -1021,26 +1035,26 @@ class ServerTracer:
         elif event == "socket.connect":
             if is_in_hooked_db_connect():
                 return
-            # In-process pytest mode: outbound connections made by the test
-            # harness itself (for example Playwright's CDP loop thread) live in
-            # this same process outside any HTTP request. Only server-side
-            # connections inside an active request belong to a server span.
-            if self.in_process and not self._has_active_request():
-                return
             sock_arg = args[0] if args else None
             addr_arg = args[1] if len(args) > 1 else None
             family = getattr(sock_arg, "family", None)
             if family in (socket.AF_INET, socket.AF_INET6) and isinstance(addr_arg, tuple) and len(addr_arg) >= 2:
                 host, port = str(addr_arg[0]), int(addr_arg[1])
+                is_loopback = self._is_loopback_host(host)
+                if is_loopback and self._is_internal_port(port):
+                    return
                 if (family, host, port) not in self._bound_sock_addrs:
                     # Emit unhooked socket_event (non-loopback marks unskippable immediately;
                     # loopback is reconciled against hooked DB drivers by mergeDistributedTraces).
-                    is_loopback = host in ("127.0.0.1", "localhost", "::1") or host.startswith("127.")
                     if not is_loopback:
                         bucket.mark_unskippable("external-socket")
+                        if mode == "background":
+                            self._bg_dirty = True
                     self._on_socket_event(host, port, False, None)
         elif event in ("subprocess.Popen", "os.system", "os.posix_spawn", "os.fork", "os.forkpty"):
             bucket.mark_unskippable("subprocess")
+            if mode == "background":
+                self._bg_dirty = True
 
     def _record_env_read(self, key: Any, current_value: str | None) -> None:
         if not self._active:
@@ -1122,7 +1136,9 @@ class ServerTracer:
     ) -> None:
         if not self._active:
             return
-        if self.in_process and not self._has_active_request():
+        if self._should_ignore_activity():
+            return
+        if self._is_loopback_host(host) and self._is_internal_port(port):
             return
         bucket, mode = self._current_bucket()
         span: dict[str, Any] = {
@@ -1162,6 +1178,7 @@ class ServerTracer:
 
     def wrap_asgi_app(self, app: Any) -> Any:
         """Wrap an ASGI 3.0 application with sfci tracing, header/query stripping, CORS, and flush."""
+        self._ensure_in_process_activated()
         if getattr(app, "_sfci_asgi_wrapped", False):
             return app
         tracer = self
@@ -1286,6 +1303,7 @@ class ServerTracer:
 
     def wrap_wsgi_app(self, app: Any) -> Any:
         """Wrap a WSGI application with sfci tracing, header/query stripping, CORS, and flush."""
+        self._ensure_in_process_activated()
         if getattr(app, "_sfci_wsgi_wrapped", False):
             return app
         tracer = self
@@ -2100,6 +2118,69 @@ class ServerTracer:
 
         http.client.HTTPConnection.request = hooked_http_request  # type: ignore[method-assign]
 
+        # 6. Lazy import hook for frameworks & PG drivers
+        orig_import = builtins.__import__
+        orig_import_module = importlib.import_module
+        self._orig_hooks["builtins.__import__"] = (builtins, "__import__", orig_import)
+        self._orig_hooks["importlib.import_module"] = (importlib, "import_module", orig_import_module)
+
+        _WATCHED_ROOTS = frozenset(
+            {
+                "anyio", "jinja2", "werkzeug", "flask", "django", "gunicorn",
+                "uvicorn", "starlette", "hypercorn", "aiohttp", "wsgiref", "httpx",
+                "psycopg", "psycopg2", "psycopg_pool", "asyncpg",
+            }
+        )
+
+        def _after_import(mod_name: str, mod: Any) -> None:
+            if not isinstance(mod_name, str) or not mod_name:
+                return
+            root = mod_name.split(".", 1)[0]
+            if root in _WATCHED_ROOTS:
+                tracer._try_hook_framework(mod_name)
+                try_hook_pg_module(mod_name, mod)
+
+        def hooked_import(name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0) -> Any:
+            mod = orig_import(name, globals, locals, fromlist, level)
+            if level == 0:
+                _after_import(name, mod)
+            return mod
+
+        def hooked_import_module(name: str, package: str | None = None) -> Any:
+            mod = orig_import_module(name, package)
+            _after_import(name, mod)
+            return mod
+
+        builtins.__import__ = hooked_import
+        importlib.import_module = hooked_import_module
+
+        # Hook any already-imported frameworks & DB drivers
+        for mod_name in list(sys.modules):
+            root = mod_name.split(".", 1)[0]
+            if root in _WATCHED_ROOTS:
+                self._try_hook_framework(mod_name)
+        install_sqlite_hooks(self._on_db_event)
+        install_pg_hooks(self._on_db_event, self._on_socket_event)
+
+        # 7. Repo-only sys.monitoring (PY_START | PY_RESUME).
+        # In in-process pytest mode, defer env/cache hooks and sys.monitoring until
+        # the first WSGI/ASGI/HTTP app is actually wrapped or serves a request so
+        # subprocess-server suites incur zero per-call overhead.
+        if self.in_process:
+            self._in_process_deferred = True
+        else:
+            self._install_env_and_cache_hooks()
+            self._install_monitoring()
+
+        self._active = True
+        self._installed = True
+        atexit.register(self.flush)
+        self._install_sigterm_flush()
+
+    def _install_env_and_cache_hooks(self) -> None:
+        if self._env_hooks_installed:
+            return
+        tracer = self
         # 4. os.environ hooks (strict secret-env provenance + full-env detection)
         env_cls = os.environ.__class__
         orig_getenv = os.getenv
@@ -2330,66 +2411,32 @@ class ServerTracer:
         if orig_cache is not None:
             functools.cache = lambda user_fn: hooked_lru_cache(maxsize=None)(user_fn)
         functools.cached_property.__get__ = hooked_cached_prop_get  # type: ignore[method-assign]
+        self._env_hooks_installed = True
 
-        # 6. Lazy import hook for frameworks & PG drivers
-        orig_import = builtins.__import__
-        orig_import_module = importlib.import_module
-        self._orig_hooks["builtins.__import__"] = (builtins, "__import__", orig_import)
-        self._orig_hooks["importlib.import_module"] = (importlib, "import_module", orig_import_module)
-
-        _WATCHED_ROOTS = frozenset(
-            {
-                "anyio", "jinja2", "werkzeug", "flask", "django", "gunicorn",
-                "uvicorn", "starlette", "hypercorn", "aiohttp", "wsgiref", "httpx",
-                "psycopg", "psycopg2", "psycopg_pool", "asyncpg",
-            }
-        )
-
-        def _after_import(mod_name: str, mod: Any) -> None:
-            if not isinstance(mod_name, str) or not mod_name:
-                return
-            root = mod_name.split(".", 1)[0]
-            if root in _WATCHED_ROOTS:
-                tracer._try_hook_framework(mod_name)
-                try_hook_pg_module(mod_name, mod)
-
-        def hooked_import(name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0) -> Any:
-            mod = orig_import(name, globals, locals, fromlist, level)
-            if level == 0:
-                _after_import(name, mod)
-            return mod
-
-        def hooked_import_module(name: str, package: str | None = None) -> Any:
-            mod = orig_import_module(name, package)
-            _after_import(name, mod)
-            return mod
-
-        builtins.__import__ = hooked_import
-        importlib.import_module = hooked_import_module
-
-        # Hook any already-imported frameworks & DB drivers
-        for mod_name in list(sys.modules):
-            root = mod_name.split(".", 1)[0]
-            if root in _WATCHED_ROOTS:
-                self._try_hook_framework(mod_name)
-        install_sqlite_hooks(self._on_db_event)
-        install_pg_hooks(self._on_db_event, self._on_socket_event)
-
-        # 7. Repo-only sys.monitoring (PY_START | PY_RESUME)
+    def _install_monitoring(self) -> None:
+        if self._tool_id is not None:
+            return
         self._tool_id = _acquire_server_tool_id()
         events = sys.monitoring.events.PY_START | sys.monitoring.events.PY_RESUME
         sys.monitoring.register_callback(self._tool_id, sys.monitoring.events.PY_START, self._on_py_event)
         sys.monitoring.register_callback(self._tool_id, sys.monitoring.events.PY_RESUME, self._on_py_event)
         sys.monitoring.set_events(self._tool_id, events)
 
-        self._active = True
-        self._installed = True
-        atexit.register(self.flush)
-        self._install_sigterm_flush()
+    def _ensure_in_process_activated(self) -> None:
+        """Lazily enable env/cache hooks and sys.monitoring on first in-process app wrap."""
+        if not self._in_process_deferred:
+            return
+        with self._state_lock:
+            if not self._in_process_deferred or not self._active:
+                return
+            self._install_env_and_cache_hooks()
+            self._install_monitoring()
+            self._in_process_deferred = False
 
     def uninstall(self) -> None:
         global _ACTIVE_SERVER_TRACER
         self._active = False
+        self._in_process_deferred = False
         if not self._installed:
             return
         try:
@@ -2414,6 +2461,7 @@ class ServerTracer:
             except Exception:
                 pass
         self._orig_hooks.clear()
+        self._env_hooks_installed = False
         for target, attr in self._orig_inherited_hooks:
             try:
                 delattr(target, attr)

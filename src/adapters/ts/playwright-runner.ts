@@ -3275,7 +3275,7 @@ export async function recordPlaywrightGraph(
         os: process.platform,
         arch: process.arch,
         runtimeVersion: `node-${process.version}`,
-        adapterVersion: "0.6.0",
+        adapterVersion: "0.7.0",
         e2eMode: true,
       },
       globalHashes,

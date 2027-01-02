@@ -3,7 +3,14 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import type { DependencyGraph, DiscoveredTest, TestRecord } from "../../domain/types.ts";
+import { mergeIncrementalGraph } from "../../domain/incremental.ts";
+import type {
+  DependencyGraph,
+  DiscoveredTest,
+  SelectionReason,
+  TestFileBodyHashes,
+  TestRecord,
+} from "../../domain/types.ts";
 import {
   collectGlobalFileHashes,
   generateEnvHmacKey,
@@ -60,6 +67,10 @@ export interface VitestRunResult {
   skippedCount: number;
   totalCount: number;
   failedCount: number;
+  /** Freshly traced passing test records when executed with tracing enabled. */
+  tracedRecords?: TestRecord[] | undefined;
+  /** True when per-test filtering missed a selected test and failed open to whole files. */
+  fellBackToFiles?: boolean | undefined;
 }
 
 export class VitestTestFailureError extends Error {
@@ -535,6 +546,7 @@ function parseShardTests(raw: unknown): TestRecord[] {
         envKeys: envKeys.filter((v): v is string => typeof v === "string"),
         dirReads: dirReads.filter((v): v is string => typeof v === "string"),
         unskippable,
+        ...(item["skipped"] === true ? { skipped: true } : {}),
       });
     }
   }
@@ -798,8 +810,14 @@ export function discoverVitestTestFiles(
 }
 
 /**
- * Reconcile Vitest tests using Vitest's own resolved config (`vitest list --filesOnly --json`)
- * while never dropping a recorded test file that still exists on disk.
+ * Reconcile Vitest tests using Vitest's own resolved config (`vitest list --filesOnly --json`
+ * with disk-walk fallback) while preserving every recorded test whose file still exists on disk.
+ *
+ * We intentionally do NOT replace recorded `graph.tests` with `vitest list --json`: Vitest 5
+ * emits unexpanded `it.each` format templates (`%s`) and escaped quotes that do not match runtime
+ * task names, which would drop real recorded tests. Newly added or renamed tests in an existing
+ * test file always change `testFileBodies.skeleton` (or fall back to whole-file hashing), which
+ * selects the entire file and runs it unfiltered in `runVitestSelectedTests`.
  */
 export function reconcileVitestTests(
   scopeRoot: string,
@@ -1006,8 +1024,18 @@ export async function recordVitestGraph(
     }
 
     const testFileHashes: Record<string, string> = {};
+    const testFileBodies: Record<string, TestFileBodyHashes> = {};
     for (const rel of [...refTestFiles].sort()) {
-      testFileHashes[rel] = hashRawFile(NodePath.join(gitRoot, rel));
+      const full = NodePath.join(gitRoot, rel);
+      testFileHashes[rel] = hashRawFile(full);
+      if (hasher.canHash(rel) && NodeFS.existsSync(full) && NodeFS.statSync(full).isFile()) {
+        try {
+          const bodies = await hasher.hashTestFile(rel, NodeFS.readFileSync(full, "utf-8"));
+          if (bodies) testFileBodies[rel] = bodies;
+        } catch {
+          // Parse failure or unsupported syntax: fail open to whole-file hashing
+        }
+      }
     }
 
     const envHmacKey = process.env["SFCI_HMAC_KEY"] || generateEnvHmacKey();
@@ -1049,7 +1077,7 @@ export async function recordVitestGraph(
         os: process.platform,
         arch: process.arch,
         runtimeVersion: `node-${process.version}`,
-        adapterVersion: "0.6.0",
+        adapterVersion: "0.7.0",
       },
       globalHashes,
       envSnapshot,
@@ -1057,6 +1085,7 @@ export async function recordVitestGraph(
       fileHashes,
       assetHashes,
       testFileHashes,
+      ...(Object.keys(testFileBodies).length > 0 ? { testFileBodies } : {}),
       tests,
     };
 
@@ -1169,5 +1198,487 @@ export function runVitestFiles(
     };
   } finally {
     NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function collectVitestTracedShards(
+  shardDir: string,
+  gitRoot: string,
+  absScope: string,
+): TestRecord[] {
+  let sequenceHooksList = false;
+  let hasExternalProjects = false;
+  const metaPath = NodePath.join(shardDir, "config-meta.json");
+  if (NodeFS.existsSync(metaPath)) {
+    try {
+      const metaRaw: unknown = JSON.parse(NodeFS.readFileSync(metaPath, "utf-8"));
+      if (isRecord(metaRaw)) {
+        if (metaRaw["sequenceHooks"] === "list") sequenceHooksList = true;
+        if (metaRaw["hasExternalProjects"] === true) hasExternalProjects = true;
+      }
+    } catch {
+      // ignore malformed config meta
+    }
+  }
+  const hasher = new OxcAstHasher(absScope);
+  const tests: TestRecord[] = [];
+  for (const entry of NodeFS.readdirSync(shardDir)) {
+    if (!entry.startsWith("shard-") || !entry.endsWith(".json")) continue;
+    try {
+      const parsed: unknown = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(shardDir, entry), "utf-8"),
+      );
+      tests.push(...parseShardTests(parsed));
+    } catch {
+      // ignore unreadable shard
+    }
+  }
+  for (const t of tests) {
+    if (sequenceHooksList || hasExternalProjects) t.unskippable = true;
+    const cleanModules: string[] = [];
+    const extraAssets = new Set(t.assets);
+    const validSourceFiles = new Set<string>();
+    for (const m of t.modules) {
+      const full = NodePath.join(gitRoot, m);
+      if (!NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) continue;
+      if (hasher.canHash(m)) {
+        cleanModules.push(m);
+        validSourceFiles.add(m);
+      } else {
+        extraAssets.add(m);
+      }
+    }
+    t.modules = cleanModules;
+    t.assets = [...extraAssets].sort();
+    t.functions = t.functions.filter((fnKey) => {
+      const sep = fnKey.indexOf("::");
+      const fileRel = sep === -1 ? fnKey : fnKey.slice(0, sep);
+      if (validSourceFiles.has(fileRel)) return true;
+      const full = NodePath.join(gitRoot, fileRel);
+      return hasher.canHash(fileRel) && NodeFS.existsSync(full) && NodeFS.statSync(full).isFile();
+    });
+  }
+  return tests.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+function parseVitestJsonReport(
+  jsonOut: string,
+  absGit: string,
+  absScope: string,
+): {
+  totalCount: number;
+  passedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  executedIds: Set<string>;
+} {
+  let totalCount = 0;
+  let passedCount = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+  const executedIds = new Set<string>();
+  if (!NodeFS.existsSync(jsonOut)) {
+    return { totalCount, passedCount, failedCount, skippedCount, executedIds };
+  }
+  const exportPath = process.env["SFCI_VITEST_JSON_OUT"];
+  if (exportPath) {
+    NodeFS.mkdirSync(NodePath.dirname(exportPath), { recursive: true });
+    NodeFS.copyFileSync(jsonOut, exportPath);
+  }
+  try {
+    const report: unknown = JSON.parse(NodeFS.readFileSync(jsonOut, "utf-8"));
+    if (isRecord(report)) {
+      totalCount = typeof report["numTotalTests"] === "number" ? report["numTotalTests"] : 0;
+      passedCount = typeof report["numPassedTests"] === "number" ? report["numPassedTests"] : 0;
+      failedCount = typeof report["numFailedTests"] === "number" ? report["numFailedTests"] : 0;
+      const pending = typeof report["numPendingTests"] === "number" ? report["numPendingTests"] : 0;
+      const todo = typeof report["numTodoTests"] === "number" ? report["numTodoTests"] : 0;
+      skippedCount = pending + todo;
+      if (Array.isArray(report["testResults"])) {
+        for (const suite of report["testResults"]) {
+          if (!isRecord(suite) || typeof suite["name"] !== "string") continue;
+          const absFile = NodePath.isAbsolute(suite["name"])
+            ? suite["name"]
+            : NodePath.resolve(absScope, suite["name"]);
+          let realFile = absFile;
+          try {
+            if (NodeFS.existsSync(absFile)) realFile = NodeFS.realpathSync(absFile);
+          } catch {
+            // keep lexical
+          }
+          let realGit = absGit;
+          try {
+            if (NodeFS.existsSync(absGit)) realGit = NodeFS.realpathSync(absGit);
+          } catch {
+            // keep lexical
+          }
+          const rel = NodePath.relative(realGit, realFile).replaceAll("\\", "/");
+          const assertions = Array.isArray(suite["assertionResults"])
+            ? suite["assertionResults"]
+            : [];
+          for (const assertion of assertions) {
+            if (!isRecord(assertion)) continue;
+            const status = typeof assertion["status"] === "string" ? assertion["status"] : "";
+            if (status !== "passed" && status !== "failed" && status !== "fail") continue;
+            const ancestors = Array.isArray(assertion["ancestorTitles"])
+              ? assertion["ancestorTitles"].filter((s): s is string => typeof s === "string")
+              : [];
+            const title = typeof assertion["title"] === "string" ? assertion["title"] : "";
+            const fullName =
+              ancestors.length > 0
+                ? [...ancestors, title].join(" > ")
+                : typeof assertion["fullName"] === "string" && assertion["fullName"].length > 0
+                  ? assertion["fullName"].trim()
+                  : title;
+            if (rel && fullName) executedIds.add(`${rel}::${fullName}`);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore JSON parse failure; exitCode governs
+  }
+  return { totalCount, passedCount, failedCount, skippedCount, executedIds };
+}
+
+/**
+ * Execute only the exact selected Vitest tests using `vitest-setup.ts`'s `beforeAll` task-mode
+ * filter (works with `describe()`, `it.each()`, and arbitrary regex characters), with optional
+ * V8/IO tracing enabled so passing results can populate the content-addressed result cache.
+ *
+ * Soundness invariant: verifies every selected test ID was matched in `beforeAll` AND either
+ * executed (`passed`/`failed` in the JSON report) or was already marked `skip`/`todo` in source.
+ * If ANY selected test ID was missed, fails open to running the affected files unfiltered.
+ */
+export function runVitestSelectedTests(
+  scopeRoot: string,
+  gitRoot: string,
+  selected: readonly SelectionReason[],
+  allDiscovered: readonly DiscoveredTest[],
+  explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
+  options: { trace?: boolean | undefined } = {},
+): VitestRunResult {
+  if (selected.length === 0) {
+    return { exitCode: 0, executedCount: 0, skippedCount: 0, totalCount: 0, failedCount: 0 };
+  }
+
+  const absScope = NodePath.resolve(scopeRoot);
+  const absGit = NodePath.resolve(gitRoot);
+  const selectedFiles = [...new Set(selected.map((s) => s.file))].sort();
+  const discoveredByFile = new Map<string, number>();
+  for (const d of allDiscovered) {
+    discoveredByFile.set(d.file, (discoveredByFile.get(d.file) ?? 0) + 1);
+  }
+
+  const selectedIdsByFile = new Map<string, Set<string>>();
+  const fullFiles = new Set<string>();
+  for (const s of selected) {
+    if (s.testId.endsWith("::<new-file>") || s.testId.endsWith("::<file>")) {
+      fullFiles.add(s.file);
+      continue;
+    }
+    const set = selectedIdsByFile.get(s.file) ?? new Set<string>();
+    set.add(s.testId);
+    selectedIdsByFile.set(s.file, set);
+  }
+  for (const [f, set] of selectedIdsByFile.entries()) {
+    const totalInFile = discoveredByFile.get(f) ?? 0;
+    if (totalInFile > 0 && set.size >= totalInFile) {
+      fullFiles.add(f);
+    }
+  }
+
+  // If every affected file needs all its tests and tracing is off, run whole files directly.
+  const allFull = selectedFiles.every((f) => fullFiles.has(f));
+  if (allFull && !options.trace) {
+    return runVitestFiles(scopeRoot, gitRoot, selectedFiles, explicitConfig, extraVitestArgs);
+  }
+
+  const selectedIds: string[] = [];
+  for (const [f, set] of selectedIdsByFile.entries()) {
+    if (!fullFiles.has(f)) {
+      for (const id of set) selectedIds.push(id);
+    }
+  }
+
+  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-vitest-sel-"));
+  const selectFile = NodePath.join(tmpDir, "select.json");
+  const matchedDir = NodePath.join(tmpDir, "matched");
+  const jsonOut = NodePath.join(tmpDir, "report.json");
+  const vitestCmd = resolveVitestCommand(absScope);
+  const wrapperConfig = writeWrapperConfig(tmpDir, absScope, explicitConfig, extraVitestArgs);
+
+  try {
+    NodeFS.writeFileSync(
+      selectFile,
+      JSON.stringify({
+        selectedIds,
+        fullFiles: [...fullFiles].sort(),
+      }),
+      "utf-8",
+    );
+
+    const args = [
+      ...vitestCmd.prefix,
+      "run",
+      "--config",
+      wrapperConfig,
+      "--reporter=default",
+      "--reporter=json",
+      `--outputFile=${jsonOut}`,
+    ];
+    for (let i = 0; i < extraVitestArgs.length; i++) {
+      const a = extraVitestArgs[i] ?? "";
+      if (a.startsWith("-")) {
+        args.push(a);
+        if (
+          !a.includes("=") &&
+          i + 1 < extraVitestArgs.length &&
+          !(extraVitestArgs[i + 1] ?? "").startsWith("-")
+        ) {
+          args.push(extraVitestArgs[i + 1] ?? "");
+          i++;
+        }
+      }
+    }
+    const scopeFiles = selectedFiles.map((f) =>
+      NodePath.relative(absScope, NodePath.join(absGit, f)).replaceAll("\\", "/"),
+    );
+    args.push(...scopeFiles);
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      SFCI_REPO_ROOT: absScope,
+      SFCI_GIT_ROOT: absGit,
+      SFCI_VITEST_SELECT_FILE: selectFile,
+      SFCI_VITEST_MATCHED_DIR: matchedDir,
+    };
+    if (options.trace) {
+      env["SFCI_VITEST_SHARD_DIR"] = tmpDir;
+    }
+
+    const proc = spawnSync(vitestCmd.bin, args, {
+      cwd: absScope,
+      stdio: "inherit",
+      env,
+    });
+
+    const parsed = parseVitestJsonReport(jsonOut, absGit, absScope);
+    const matchedRun = new Set<string>();
+    const matchedPreSkipped = new Set<string>();
+    if (NodeFS.existsSync(matchedDir)) {
+      for (const entry of NodeFS.readdirSync(matchedDir)) {
+        if (!entry.endsWith(".json")) continue;
+        try {
+          const m: unknown = JSON.parse(
+            NodeFS.readFileSync(NodePath.join(matchedDir, entry), "utf-8"),
+          );
+          if (!isRecord(m)) continue;
+          if (Array.isArray(m["matchedRun"])) {
+            for (const id of m["matchedRun"]) {
+              if (typeof id === "string") matchedRun.add(id);
+            }
+          }
+          if (Array.isArray(m["matchedPreSkipped"])) {
+            for (const id of m["matchedPreSkipped"]) {
+              if (typeof id === "string") matchedPreSkipped.add(id);
+            }
+          }
+        } catch {
+          // ignore unreadable match file
+        }
+      }
+    }
+
+    // Verify zero silent skips on passing runs: every filtered selected test ID must have been
+    // matched in beforeAll AND executed (or already marked skip/todo in source).
+    const exitCode = proc.status ?? 1;
+    let missingSelection = false;
+    if (exitCode === 0 && selectedIds.length > 0) {
+      for (const id of selectedIds) {
+        const ran = matchedRun.has(id) && parsed.executedIds.has(id);
+        const preSkipped = matchedPreSkipped.has(id);
+        if (!ran && !preSkipped) {
+          missingSelection = true;
+          break;
+        }
+      }
+    }
+    if (
+      exitCode === 0 &&
+      parsed.passedCount + parsed.failedCount === 0 &&
+      matchedPreSkipped.size < selected.length
+    ) {
+      missingSelection = true;
+    }
+
+    if (missingSelection) {
+      process.stderr.write(
+        "sfci: per-test Vitest selection missed a selected test ID; failing open to whole affected files.\n",
+      );
+      const fallback = runVitestFiles(
+        scopeRoot,
+        gitRoot,
+        selectedFiles,
+        explicitConfig,
+        extraVitestArgs,
+      );
+      return { ...fallback, fellBackToFiles: true };
+    }
+
+    const tracedRecords =
+      options.trace && exitCode === 0
+        ? collectVitestTracedShards(tmpDir, absGit, absScope)
+        : undefined;
+
+    return {
+      exitCode,
+      executedCount: parsed.passedCount + parsed.failedCount,
+      skippedCount: parsed.skippedCount,
+      totalCount: parsed.totalCount,
+      failedCount: parsed.failedCount,
+      tracedRecords,
+    };
+  } finally {
+    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Bring a warm Vitest dependency graph up to HEAD incrementally by tracing only affected tests.
+ * Returns undefined on any uncertainty so the caller falls back to full `recordVitestGraph`.
+ */
+export async function recordVitestIncremental(
+  scopeRoot: string,
+  gitRoot: string,
+  graphPath: string,
+  prior: DependencyGraph,
+  selected: readonly SelectionReason[],
+  discovered: readonly DiscoveredTest[],
+  explicitConfig?: string,
+  extraVitestArgs: readonly string[] = [],
+): Promise<
+  { exitCode: number; graphSaved: boolean; totalTests: number; selectedTests: number } | undefined
+> {
+  const absScope = NodePath.resolve(scopeRoot);
+  const absGit = NodePath.resolve(gitRoot);
+  const vcs = new GitVcsAdapter();
+  const hasher = new OxcAstHasher(absScope);
+
+  let subsetGraph: DependencyGraph | undefined;
+  if (selected.length > 0) {
+    const res = runVitestSelectedTests(
+      absScope,
+      absGit,
+      selected,
+      discovered,
+      explicitConfig,
+      extraVitestArgs,
+      { trace: true },
+    );
+    if (res.exitCode !== 0) {
+      return {
+        exitCode: res.exitCode,
+        graphSaved: false,
+        totalTests: discovered.length,
+        selectedTests: selected.length,
+      };
+    }
+    if (res.fellBackToFiles || !res.tracedRecords) {
+      return undefined;
+    }
+    const traced = res.tracedRecords;
+    const refAssets = new Set<string>();
+    const refDirs = new Set<string>();
+    const refEnv = new Set<string>();
+    const refTestFiles = new Set<string>();
+    for (const t of traced) {
+      refTestFiles.add(t.file);
+      for (const a of t.assets) refAssets.add(a);
+      for (const d of t.dirReads) refDirs.add(d);
+      for (const e of t.envKeys) refEnv.add(e);
+    }
+    const assetHashes: Record<string, string> = {};
+    for (const rel of [...refAssets].sort())
+      assetHashes[rel] = hashRawFile(NodePath.join(absGit, rel));
+    const dirHashes: Record<string, string> = {};
+    for (const rel of [...refDirs].sort())
+      dirHashes[rel] = hashDirListing(NodePath.join(absGit, rel));
+    const testFileHashes: Record<string, string> = {};
+    const testFileBodies: Record<string, TestFileBodyHashes> = {};
+    for (const rel of [...refTestFiles].sort()) {
+      const full = NodePath.join(absGit, rel);
+      testFileHashes[rel] = hashRawFile(full);
+      if (hasher.canHash(rel) && NodeFS.existsSync(full) && NodeFS.statSync(full).isFile()) {
+        try {
+          const b = await hasher.hashTestFile(rel, NodeFS.readFileSync(full, "utf-8"));
+          if (b) testFileBodies[rel] = b;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const envHmacKey = process.env["SFCI_HMAC_KEY"] || generateEnvHmacKey();
+    const envSnapshot: Record<string, string | null> = {};
+    for (const k of [...refEnv].sort()) {
+      envSnapshot[k] = hmacEnvValue(envHmacKey, resolveEnvValueForHmac(k));
+    }
+    subsetGraph = {
+      version: 3,
+      language: "ts",
+      baseCommit: vcs.getHeadCommit(absGit) ?? "NO_GIT_HEAD",
+      hmacKeyFingerprint: refEnv.size > 0 ? hmacKeyFingerprint(envHmacKey) : "",
+      meta: prior.meta,
+      globalHashes: prior.globalHashes,
+      envSnapshot,
+      dirHashes,
+      fileHashes: {},
+      assetHashes,
+      testFileHashes,
+      ...(Object.keys(testFileBodies).length > 0 ? { testFileBodies } : {}),
+      tests: traced,
+    };
+  }
+
+  try {
+    const merged = await mergeIncrementalGraph({
+      prior,
+      subset: subsetGraph,
+      discoveredIds: discovered.map((d) => d.id),
+      selectedIds: selected.map((s) => s.testId),
+      headCommit: vcs.getHeadCommit(absGit) ?? "NO_GIT_HEAD",
+      hashSourceFile: async (rel) => {
+        const full = NodePath.join(absGit, rel);
+        if (!hasher.canHash(rel) || !NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) {
+          return undefined;
+        }
+        try {
+          return await hasher.hashSource(rel, NodeFS.readFileSync(full, "utf-8"));
+        } catch {
+          return undefined;
+        }
+      },
+      hashTestFileBodies: async (rel) => {
+        const full = NodePath.join(absGit, rel);
+        if (!hasher.canHash(rel) || !NodeFS.existsSync(full) || !NodeFS.statSync(full).isFile()) {
+          return undefined;
+        }
+        try {
+          return await hasher.hashTestFile(rel, NodeFS.readFileSync(full, "utf-8"));
+        } catch {
+          return undefined;
+        }
+      },
+    });
+    new JsonGraphStore().save(NodePath.resolve(graphPath), merged);
+    return {
+      exitCode: 0,
+      graphSaved: NodeFS.existsSync(graphPath),
+      totalTests: discovered.length,
+      selectedTests: selected.length,
+    };
+  } catch {
+    return undefined;
   }
 }

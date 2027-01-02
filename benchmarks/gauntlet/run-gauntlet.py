@@ -7,7 +7,7 @@ Drives the Python, TypeScript, and Rust gauntlets through the REAL shipping path
   - TypeScript: `node src/action-entry.ts` -> Vitest V8 setupFile -> whole-file execution (no `-t`)
   - Rust: `node src/action-entry.ts` -> Cargo workspace execution (`benchmarks/gauntlet/run-rust-gauntlet.ts`)
 
-Run everything (233 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
+Run everything (254 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
 Pass `--skip-rust` only for local Python/TypeScript-only iteration; CI never skips Rust.
 
 Every bug case:
@@ -45,9 +45,9 @@ from sfci_py.runner import is_secret_env_key  # noqa: E402
 ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
 RUST_GAUNTLET = Path(__file__).resolve().parent / "run-rust-gauntlet.ts"
-EXPECTED_PY_CASES = 111
-EXPECTED_TS_CASES = 54
-EXPECTED_RUST_CASES = 17
+EXPECTED_PY_CASES = 114
+EXPECTED_TS_CASES = 63
+EXPECTED_RUST_CASES = 26
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
 
 
@@ -3067,6 +3067,7 @@ def run_standalone_python_split_job_cases() -> int:
             )
         # Without strace, a fresh record must not emit observedRepoPaths -> stays fail-open
         subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+        shutil.rmtree(r / "__pycache__", ignore_errors=True)
         (r / ".sfci" / "graph.json").unlink(missing_ok=True)
         rc_nostr, _, log_nostr = run_action_entry(r, "record", pytest_args=pargs, disable_strace=True)
         g_nostr = (
@@ -3228,6 +3229,170 @@ def run_standalone_python_split_job_cases() -> int:
             "111. Warm .pyc (PYTHONPYCACHEPREFIX), hook .py stat, and hook site-packages shadow all catch regressions",
             checks111,
         )
+
+    # Case 112: Python test-body hashing soundness (fixture named test_*, inter-test call, mutable module STATE)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-tbody-112-") as td:
+        r = Path(td)
+        (r / "test_fix.py").write_text(
+            "import pytest\n"
+            "@pytest.fixture\n"
+            "def test_user():\n"
+            "    return 'ok'\n"
+            "def test_uses(test_user):\n"
+            "    assert test_user == 'ok'\n"
+        )
+        (r / "test_call.py").write_text(
+            "def test_a():\n"
+            "    return 1\n"
+            "def test_b():\n"
+            "    assert test_a() == 1\n"
+        )
+        (r / "test_mut.py").write_text(
+            "STATE = {}\n"
+            "def test_one():\n"
+            "    STATE['k'] = 'ok'\n"
+            "    assert STATE['k'] == 'ok'\n"
+            "def test_two():\n"
+            "    assert STATE.get('k') == 'ok'\n"
+        )
+        (r / "test_cls_global.py").write_text(
+            "class Fake:\n"
+            "    rows = []\n"
+            "n = 0\n"
+            "def bump():\n"
+            "    global n\n"
+            "    n += 1\n"
+            "def test_a():\n"
+            "    assert len(Fake.rows) == 0\n"
+            "    assert n == 0\n"
+            "def test_b():\n"
+            "    assert len(Fake.rows) == 0 and n == 0\n"
+        )
+        _init_git(r)
+        rc0, _, log0 = run_action_entry(r, "record")
+        checks112: list[tuple[str, bool, str]] = [("record", rc0 == 0, log0)]
+        for rel, old, new, expect_id in (
+            ("test_fix.py", "return 'ok'", "return 'broken'", "test_fix.py::test_uses"),
+            ("test_call.py", "return 1", "return 99", "test_call.py::test_b"),
+            ("test_mut.py", "STATE['k'] = 'ok'\n    assert STATE['k'] == 'ok'", "STATE['k'] = 'bad'\n    assert STATE['k'] == 'bad'", "test_mut.py::test_two"),
+            ("test_cls_global.py", "assert len(Fake.rows) == 0\n    assert n == 0", "Fake.rows.append(1); bump(); assert len(Fake.rows) == 1", "test_cls_global.py::test_b"),
+        ):
+            subprocess.run(["git", "checkout", "--", "."], cwd=r, check=True)
+            p = r / rel
+            p.write_text(p.read_text().replace(old, new, 1))
+            gt_rc, gt = gt_pytest(r)
+            rc_s, out_s, log_s = run_action_entry(r, "select")
+            sf = parse_pytest_failed(log_s)
+            checks112.append(
+                (
+                    f"catches {rel}",
+                    gt_rc != 0 and expect_id in gt and rc_s != 0 and expect_id in sf,
+                    f"gt={gt} sel={sf} out={out_s}\n{log_s}",
+                )
+            )
+        finish(
+            "112. Python test-body hashing catches test_* fixture edits, inter-test calls, and mutable module state",
+            checks112,
+        )
+
+    # Case 113: Incremental Python record keeps raw testFileHashes and testFileBodies from same revision (revert safe)
+    with tempfile.TemporaryDirectory(prefix="sfci-py-inc-rev-113-") as td:
+        r = Path(td)
+        (r / "app.py").write_text("def val():\n    return 1\n")
+        (r / "test_app.py").write_text(
+            "from app import val\n"
+            "def test_a():\n    assert val() == 1\n"
+            "def test_b():\n    assert True\n"
+        )
+        _init_git(r)
+        push_main = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+        rc0, _, log0 = run_action_entry(r, "auto", env_overrides=push_main)
+        orig_test = (r / "test_app.py").read_text()
+        # Commit 2: update both app.py and test_a to 2, incrementally record on main
+        (r / "app.py").write_text("def val():\n    return 2\n")
+        (r / "test_app.py").write_text(orig_test.replace("== 1", "== 2"))
+        subprocess.run(["git", "add", "-A"], cwd=r, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "bump to 2"], cwd=r, check=True)
+        rc1, out1, log1 = run_action_entry(r, "auto", env_overrides=push_main)
+        # Commit 3 (working tree): revert ONLY test_app.py back to commit 1 -> test_a MUST fail!
+        (r / "test_app.py").write_text(orig_test)
+        gt_rc, gt = gt_pytest(r)
+        rc2, out2, log2 = run_action_entry(r, "select")
+        sf = parse_pytest_failed(log2)
+        finish(
+            "113. Incremental Python record keeps raw and body hashes atomic so test-file reverts still catch failures",
+            [
+                ("base record", rc0 == 0, log0),
+                ("incremental record", rc1 == 0 and out1.get("run-all") == "false", f"{out1}\n{log1}"),
+                (
+                    "reverted test_app.py caught",
+                    gt_rc != 0 and gt == ["test_app.py::test_a"] and rc2 != 0 and "test_app.py::test_a" in sf,
+                    f"gt={gt} sel={sf} out={out2}\n{log2}",
+                ),
+            ],
+        )
+
+    # Case 114: Remote HTTP result cache lookup never transmits secret-bearing parametrized pytest IDs
+    with tempfile.TemporaryDirectory(prefix="sfci-py-sec-lookup-114-") as td:
+        r = Path(td)
+        secret_val = "sfci-super-secret-param-token-998877"
+        (r / "mod.py").write_text("def echo(x):\n    return x\n")
+        (r / "test_sec.py").write_text(
+            "import os, pytest\n"
+            "from mod import echo\n"
+            "@pytest.mark.parametrize('tok', [os.environ.get('API_SECRET_TOKEN', 'none')])\n"
+            "def test_secret_param(tok):\n"
+            "    assert echo(tok) == tok\n"
+        )
+        _init_git(r)
+        seen_bodies: list[str] = []
+
+        class CaptureHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n).decode("utf-8", errors="replace")
+                seen_bodies.append(raw)
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"entries":[]}')
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            env114 = {
+                "API_SECRET_TOKEN": secret_val,
+                "SFCI_INPUT_RESULT_CACHE_URL": f"http://127.0.0.1:{srv.server_address[1]}",
+            }
+            rc0, _, log0 = run_action_entry(r, "record", env_overrides=env114)
+            (r / "mod.py").write_text("def echo(x):\n    return 'broken'\n")
+            gt_rc, gt = gt_pytest(r)  # check with secret env
+            gt_proc = subprocess.run(
+                [PY_BIN, "-m", "pytest", "-q", "--tb=no"],
+                cwd=r,
+                env={**os.environ, "API_SECRET_TOKEN": secret_val},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            rc1, out1, log1 = run_action_entry(r, "select", env_overrides=env114)
+            leaked = any(secret_val in b for b in seen_bodies)
+            finish(
+                "114. Remote result cache lookup never transmits secret-bearing parametrized pytest IDs",
+                [
+                    ("record", rc0 == 0, log0),
+                    ("gt fails", gt_proc.returncode != 0, gt_proc.stdout + gt_proc.stderr),
+                    ("select fails locally", rc1 != 0, f"{out1}\n{log1}"),
+                    ("zero secret transmitted over HTTP", not leaked, f"seen_bodies={seen_bodies}"),
+                ],
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     return failures
 
@@ -3498,7 +3663,7 @@ def main(argv: list[str] | None = None) -> int:
                 failed_cases += run_standalone_python_review2_cases()
                 failed_cases += run_standalone_python_split_job_cases()
 
-            total_py = len(cases) + 7 + 27 + 6 + 5 + 7 + 9
+            total_py = len(cases) + 7 + 27 + 6 + 5 + 7 + 12
             print(
                 f"\nPY SUMMARY: {total_py - failed_cases}/{total_py} cases passed "
                 f"(failed_cases={failed_cases}, missed_tests={missed_tests_total}, "
@@ -3524,7 +3689,11 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             # Run the TypeScript / Vitest V8 end-to-end gauntlet
-            ts_proc = subprocess.run(["node", str(TS_GAUNTLET)], capture_output=True, text=True, check=False)
+            ts_env = dict(os.environ)
+            ts_env.setdefault("SFCI_INPUT_PYTHON_BIN", PY_BIN)
+            ts_proc = subprocess.run(
+                ["node", str(TS_GAUNTLET)], env=ts_env, capture_output=True, text=True, check=False
+            )
             if ts_proc.stdout:
                 print(ts_proc.stdout, end="")
             if ts_proc.stderr:

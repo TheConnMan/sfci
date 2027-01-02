@@ -13,6 +13,7 @@ import type {
 import {
   type DiscoveredTest,
   type FileHashes,
+  type TestFileBodyHashes,
   type TestRecord,
   UNSKIPPABLE_REASONS,
   type UnskippableReason,
@@ -110,6 +111,12 @@ function parseTestRecord(raw: unknown, label: string): TestRecord {
       throw new Error(`Invalid merge-e2e input: ${label}.unskippableReason is unsupported`);
     }
     record.unskippableReason = reason;
+  }
+  if (raw["skipped"] !== undefined) {
+    if (typeof raw["skipped"] !== "boolean") {
+      throw new Error(`Invalid merge-e2e input: ${label}.skipped must be a boolean`);
+    }
+    if (raw["skipped"]) record.skipped = true;
   }
   return record;
 }
@@ -310,17 +317,29 @@ async function cmdSelect(args: string[]): Promise<number> {
 
   const snapshot = runtimeMod.buildWorkspaceSnapshot(graph, scopeRoot, discoveredTests);
 
-  // Batch-hash all changed known .py source files in one python3 invocation
+  // Batch-hash all changed known .py source files and test files in single python3 invocations
   const changedPyFiles = snapshot.changedFiles.filter(
     (rel) => rel.endsWith(".py") && Object.hasOwn(graph.fileHashes, rel),
   );
+  const changedPyTestFiles = snapshot.changedFiles.filter(
+    (rel) =>
+      rel.endsWith(".py") &&
+      graph.testFileBodies !== undefined &&
+      Object.hasOwn(graph.testFileBodies, rel),
+  );
   let pyBatch: Map<string, FileHashes> | undefined;
-  if (changedPyFiles.length > 0) {
+  let pyBodiesBatch: Map<string, TestFileBodyHashes | null> | undefined;
+  if (changedPyFiles.length > 0 || changedPyTestFiles.length > 0) {
     const { PythonAstHasher } = await import("./adapters/python/py-hasher-port.ts");
-    pyBatch = PythonAstHasher.batchHashFiles(gitRoot, changedPyFiles);
+    if (changedPyFiles.length > 0) {
+      pyBatch = PythonAstHasher.batchHashFiles(gitRoot, changedPyFiles);
+    }
+    if (changedPyTestFiles.length > 0) {
+      pyBodiesBatch = PythonAstHasher.batchHashTestFiles(gitRoot, changedPyTestFiles);
+    }
   }
 
-  const hasher = new runtimeMod.CompositeAstHasher(scopeRoot, pyBatch);
+  const hasher = new runtimeMod.CompositeAstHasher(scopeRoot, pyBatch, pyBodiesBatch);
   const alwaysRunPrefixes = alwaysRunRaw ? alwaysRunRaw.split(",").filter(Boolean) : undefined;
 
   const plan = await selectAffectedTests(graph, snapshot, hasher, { alwaysRunPrefixes });

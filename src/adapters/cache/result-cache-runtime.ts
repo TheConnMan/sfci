@@ -1,0 +1,229 @@
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import {
+  type ClosureWorkspaceAccess,
+  computeClosureDigest,
+  partitionByResultCache,
+  type ResultCachePartition,
+} from "../../domain/closure.ts";
+import type {
+  AstHasherPort,
+  FileHashes,
+  GraphMetadata,
+  ResultCacheEntry,
+  ResultCachePort,
+  SelectionPlan,
+  SelectionReason,
+  TestFileBodyHashes,
+  TestRecord,
+} from "../../domain/types.ts";
+import {
+  AMBIENT_ENV_SENTINEL,
+  hashDirListing,
+  hashRawFile,
+  hmacEnvValue,
+  hmacKeyFingerprint,
+  resolveEnvValueForHmac,
+} from "../shared/crypto.ts";
+import { collectSecretNeedles, redactTextWithNeedles } from "../shared/secret-scrub.ts";
+
+function sha256Hex(payload: string): string {
+  return NodeCrypto.createHash("sha256").update(payload, "utf-8").digest("hex");
+}
+
+function resolveRecordedPath(gitRoot: string, recorded: string): string {
+  return NodePath.isAbsolute(recorded) ? recorded : NodePath.join(gitRoot, recorded);
+}
+
+export interface WorkspaceClosureOptions {
+  gitRoot: string;
+  language: string;
+  meta: GraphMetadata;
+  globalHashes: Record<string, string>;
+  hasher: AstHasherPort;
+  /** Optional precomputed AST file hashes to avoid duplicate hashing across candidate checks. */
+  precomputedFileHashes?: ReadonlyMap<string, FileHashes> | undefined;
+  /** Optional precomputed test file body hashes. */
+  precomputedTestBodies?: ReadonlyMap<string, TestFileBodyHashes | null> | undefined;
+}
+
+/**
+ * Create a memoized live-disk `ClosureWorkspaceAccess` that hashes every module, function,
+ * test body, asset, directory listing, and HMAC env digest from current workspace state.
+ */
+export function createWorkspaceClosureAccess(
+  opts: WorkspaceClosureOptions,
+): ClosureWorkspaceAccess {
+  const activeHmacKey = process.env["SFCI_HMAC_KEY"] ?? "";
+  const activeFingerprint = activeHmacKey ? hmacKeyFingerprint(activeHmacKey) : "";
+  const fileCache = new Map<string, FileHashes | null>(opts.precomputedFileHashes ?? []);
+  const bodyCache = new Map<string, TestFileBodyHashes | null>(opts.precomputedTestBodies ?? []);
+  const rawCache = new Map<string, string>();
+  const dirCache = new Map<string, string>();
+  const envCache = new Map<string, string | null>();
+
+  return {
+    language: opts.language,
+    meta: opts.meta,
+    globalHashes: opts.globalHashes,
+    hmacKeyFingerprint: activeFingerprint,
+    getFileHashes: async (relPath: string): Promise<FileHashes | undefined> => {
+      const cached = fileCache.get(relPath);
+      if (cached !== undefined) return cached ?? undefined;
+      if (!opts.hasher.canHash(relPath)) {
+        fileCache.set(relPath, null);
+        return undefined;
+      }
+      const abs = resolveRecordedPath(opts.gitRoot, relPath);
+      try {
+        if (!NodeFS.existsSync(abs) || !NodeFS.statSync(abs).isFile()) {
+          fileCache.set(relPath, null);
+          return undefined;
+        }
+        const code = NodeFS.readFileSync(abs, "utf-8");
+        const hashed = await opts.hasher.hashSource(relPath, code);
+        fileCache.set(relPath, hashed);
+        return hashed;
+      } catch {
+        fileCache.set(relPath, null);
+        return undefined;
+      }
+    },
+    getRawFileHash: (relPath: string): string => {
+      const cached = rawCache.get(relPath);
+      if (cached !== undefined) return cached;
+      const h = hashRawFile(resolveRecordedPath(opts.gitRoot, relPath));
+      rawCache.set(relPath, h);
+      return h;
+    },
+    getTestFileBodies: async (relPath: string): Promise<TestFileBodyHashes | undefined> => {
+      if (!opts.hasher.hashTestFile) return undefined;
+      const cached = bodyCache.get(relPath);
+      if (cached !== undefined) return cached ?? undefined;
+      const abs = resolveRecordedPath(opts.gitRoot, relPath);
+      try {
+        if (!NodeFS.existsSync(abs) || !NodeFS.statSync(abs).isFile()) {
+          bodyCache.set(relPath, null);
+          return undefined;
+        }
+        const code = NodeFS.readFileSync(abs, "utf-8");
+        const bodies = await opts.hasher.hashTestFile(relPath, code);
+        bodyCache.set(relPath, bodies ?? null);
+        return bodies;
+      } catch {
+        bodyCache.set(relPath, null);
+        return undefined;
+      }
+    },
+    getDirHash: (relPath: string): string => {
+      const cached = dirCache.get(relPath);
+      if (cached !== undefined) return cached;
+      const h = hashDirListing(resolveRecordedPath(opts.gitRoot, relPath));
+      dirCache.set(relPath, h);
+      return h;
+    },
+    getEnvDigest: (key: string): string | null | undefined => {
+      if (!activeHmacKey) return undefined;
+      if (envCache.has(key)) return envCache.get(key) ?? null;
+      const handedOver =
+        key === AMBIENT_ENV_SENTINEL ? process.env["SFCI_AMBIENT_ENV_DIGEST"] : undefined;
+      const digest = handedOver || hmacEnvValue(activeHmacKey, resolveEnvValueForHmac(key));
+      envCache.set(key, digest);
+      return digest;
+    },
+  };
+}
+
+export async function filterPlanWithResultCache(
+  plan: SelectionPlan,
+  cache: ResultCachePort,
+  opts: WorkspaceClosureOptions,
+): Promise<ResultCachePartition> {
+  if (plan.runAll || plan.selected.length === 0) {
+    return { cacheHits: [], toExecute: [...plan.selected] };
+  }
+  const scope = opts.meta.scope ?? ".";
+  // Never pass secret-bearing test IDs (for example pytest parametrized IDs derived from a secret
+  // env var) into any cache lookup; force them to execute locally instead.
+  const needles = collectSecretNeedles();
+  const safeSelected: SelectionReason[] = [];
+  const forcedLocal: SelectionReason[] = [];
+  for (const sel of plan.selected) {
+    if (
+      redactTextWithNeedles(sel.testId, needles).changed ||
+      redactTextWithNeedles(sel.name, needles).changed
+    ) {
+      forcedLocal.push(sel);
+    } else {
+      safeSelected.push(sel);
+    }
+  }
+  if (safeSelected.length === 0) {
+    return { cacheHits: [], toExecute: [...plan.selected] };
+  }
+  const testIds = [...new Set(safeSelected.map((s) => s.testId))];
+  const candidates = await cache.lookup(opts.language, scope, testIds);
+  if (candidates.size === 0) {
+    return { cacheHits: [], toExecute: [...plan.selected] };
+  }
+  const ws = createWorkspaceClosureAccess(opts);
+  const part = await partitionByResultCache(
+    { ...plan, selected: safeSelected },
+    candidates,
+    ws,
+    sha256Hex,
+  );
+  if (forcedLocal.length > 0) {
+    part.toExecute.push(...forcedLocal);
+  }
+  return part;
+}
+
+/**
+ * Build and store content-addressed `ResultCacheEntry` records for freshly traced passing tests.
+ * Skips any `unskippable` test or any test whose closure digest cannot be soundly computed.
+ */
+export async function storeTracedPassingResults(
+  records: readonly TestRecord[],
+  cache: ResultCachePort,
+  opts: WorkspaceClosureOptions,
+): Promise<number> {
+  if (records.length === 0) return 0;
+  // Duplicate test IDs in the same run (e.g. duplicate describe/it names) are ambiguous
+  // for per-test content-addressed caching: never cache any duplicate ID.
+  const idCounts = new Map<string, number>();
+  for (const record of records) {
+    idCounts.set(record.id, (idCounts.get(record.id) ?? 0) + 1);
+  }
+
+  const ws = createWorkspaceClosureAccess(opts);
+  const scope = opts.meta.scope ?? ".";
+  const now = new Date().toISOString();
+  const entries: ResultCacheEntry[] = [];
+
+  for (const record of records) {
+    if (record.unskippable || record.skipped) continue;
+    if ((idCounts.get(record.id) ?? 0) > 1) continue;
+    const digest = await computeClosureDigest(record, ws, sha256Hex);
+    if (!digest) continue;
+    entries.push({
+      closureDigest: digest,
+      language: opts.language,
+      scope,
+      testId: record.id,
+      file: record.file,
+      name: record.name,
+      record,
+      hmacKeyFingerprint: record.envKeys.length > 0 ? ws.hmacKeyFingerprint : "",
+      meta: opts.meta,
+      passedAt: now,
+      durationMs: record.durationMs,
+    });
+  }
+
+  if (entries.length > 0) {
+    await cache.store(entries);
+  }
+  return entries.length;
+}

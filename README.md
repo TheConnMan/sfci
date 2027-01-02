@@ -45,7 +45,7 @@ For Vite apps behind Playwright, enable source maps and the build manifest so bu
 ### Modes
 
 1. `mode: auto` (default): record on the default branch, select on pull requests, and audit on `merge_group` events.
-2. `mode: record`: run the full suite under tracing and save the graph. Caches save only on passing default-branch record runs.
+2. `mode: record`: run the suite under tracing and save the graph (for Python with a warm graph, sfci incrementally re-records only affected tests and falls back to a full recording whenever selection runs everything). Caches save only on passing default-branch record runs.
 3. `mode: select`: restore the cached graph and run only the affected tests for the diff.
 4. `mode: audit`: run the full suite, then report any failing test that selection would have skipped as an escape (`audit-escapes` output). `merge_group` audit applies to repositories with a GitHub merge queue enabled, and `mode: audit` can also be invoked explicitly on pull requests to check selection parity without a merge queue. As in v1, an optional `canary-rate` also audits a fraction of skipped tests on PRs.
 
@@ -63,7 +63,7 @@ Every row below ran the real `src/action-entry.ts` pipeline. Local replays plant
 
 | Proof | Suite | Record overhead | Skip range | Escapes | Evidence |
 | --- | --- | ---: | ---: | ---: | --- |
-| TanStack/router (MIT, local) | 206 `@playwright/test` tests | 1.267x (46.81s clean full, 59.28s record) | 55.8% to 66.0% on planted edits | 0 | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
+| TanStack/router (MIT, local) | 206 `@playwright/test` tests | 1.267x (46.81s clean full, 59.28s record) | 66.0% clean; 55.8% to 66.0% on modular route, layout, and HTML edits; 0.0% on global CSS edit | 0 | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | posit-dev/py-shiny (MIT, local) | 6-test Playwright kitchen sink | 2.287x on this tiny suite (fixed snapshot hashing dominates) | 0.0% (sound run-all for app edits) | 0 | [REPORT.md](benchmarks/oss-miner/REPORT.md) |
 | Live push record, `TheConnMan/router` | 206 `@playwright/test` tests on `ubuntu-latest` | 1.05x job wall (147s vs 140s baseline) | 0.0% (record) | n/a | [Run 53217794451](https://github.com/TheConnMan/router/actions/runs/53217794451) |
 | Live clean PR, `TheConnMan/router` | Leaf route comment on `ubuntu-latest` | n/a | 60.2% (82 of 206 selected) | 0 (`audit-escapes=0`) | [Run 53218540558](https://github.com/TheConnMan/router/actions/runs/53218540558) |

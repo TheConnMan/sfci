@@ -1249,6 +1249,227 @@ function main(): void {
           `FAIL 27_rust_static_atomic_cache_sibling_and_new_test_caught: a=(gt=${gt27a.exitCode},sel=${sel27a.exitCode},out=${JSON.stringify(sel27a.outputs)}) b=(gt=${gt27b.exitCode},sel=${sel27b.exitCode},out=${JSON.stringify(sel27b.outputs)})\n${sel27a.stdout}\n${sel27b.stdout}\n`,
         );
       }
+
+      // Case 28: Rust non-stateless source edit (`put(v)` `v*0 -> v`) propagates sibling edges
+      // bidirectionally so `b()` runs and fails (both direct edit with cache off/on AND revert-cycle
+      // with result cache on under RUST_TEST_THREADS=1).
+      extraTotal++;
+      const c28 = NodePath.join(advRoot, "c28_sibling_prop");
+      write(
+        c28,
+        "Cargo.toml",
+        `[package]\nname = "rs_prop"\nversion = "0.1.0"\nedition = "2021"\n`,
+      );
+      const lib28V0 = [
+        "use std::sync::atomic::{AtomicUsize, Ordering};",
+        "static S: AtomicUsize = AtomicUsize::new(0);",
+        "pub fn put(v: usize) { S.store(v * 0, Ordering::SeqCst); }",
+        "pub fn get() -> usize { S.load(Ordering::SeqCst) }",
+        "",
+      ].join("\n");
+      const test28V0 = [
+        "#[test] fn a() { rs_prop::put(1); }",
+        "#[test] fn b() { assert_eq!(rs_prop::get(), 0); }",
+        "",
+      ].join("\n");
+      write(c28, "src/lib.rs", lib28V0);
+      write(c28, "tests/t.rs", test28V0);
+      write(c28, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c28, stdio: "ignore" });
+      git(c28, ["init", "-q"]);
+      git(c28, ["config", "user.email", "gauntlet@sfci.local"]);
+      git(c28, ["config", "user.name", "sfci"]);
+      git(c28, ["add", "."]);
+      git(c28, ["commit", "-q", "-m", "v0"]);
+
+      const env28 = { RUST_TEST_THREADS: "1" };
+      const rec28V0 = runAction(c28, "record", env28);
+      // 28a: Direct source edit `v * 0` -> `v` (cache off AND cache on)
+      write(c28, "src/lib.rs", lib28V0.replace("v * 0", "v"));
+      const gt28a = runGroundTruthCargo(c28, env28);
+      const sel28aOff = runAction(c28, "select", {
+        ...env28,
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      const sel28aOn = runAction(c28, "select", env28);
+      const sel28aOffFailed = parseCargoFailed(`${sel28aOff.stdout}\n${sel28aOff.stderr}`);
+      const sel28aOnFailed = parseCargoFailed(`${sel28aOn.stdout}\n${sel28aOn.stderr}`);
+
+      // 28b: Revert-cycle with result cache ON:
+      // commit v1 (put stores v, a calls put(0) -> passes, seeds result cache),
+      // commit v2 (put stores v*0, a calls put(1) -> passes, updates graph),
+      // revert ONLY src/lib.rs back to v1 (put stores v) while keeping tests/t.rs at v2 (put(1))!
+      write(c28, "src/lib.rs", lib28V0.replace("v * 0", "v"));
+      write(c28, "tests/t.rs", test28V0.replace("put(1)", "put(0)"));
+      git(c28, ["add", "-A"]);
+      git(c28, ["commit", "-q", "-m", "v1"]);
+      const rec28V1 = runAction(c28, "record", env28);
+      write(c28, "src/lib.rs", lib28V0);
+      write(c28, "tests/t.rs", test28V0);
+      git(c28, ["add", "-A"]);
+      git(c28, ["commit", "-q", "-m", "v2"]);
+      const rec28V2 = runAction(c28, "record", env28);
+      write(c28, "src/lib.rs", lib28V0.replace("v * 0", "v"));
+      const gt28b = runGroundTruthCargo(c28, env28);
+      const sel28bOn = runAction(c28, "select", env28);
+      const sel28bOnFailed = parseCargoFailed(`${sel28bOn.stdout}\n${sel28bOn.stderr}`);
+
+      const ok28 =
+        rec28V0.exitCode === 0 &&
+        gt28a.exitCode !== 0 &&
+        sel28aOff.exitCode !== 0 &&
+        sel28aOffFailed.includes("b") &&
+        sel28aOn.exitCode !== 0 &&
+        sel28aOnFailed.includes("b") &&
+        rec28V1.exitCode === 0 &&
+        rec28V2.exitCode === 0 &&
+        gt28b.exitCode !== 0 &&
+        sel28bOn.exitCode !== 0 &&
+        sel28bOnFailed.includes("b");
+      if (ok28) {
+        passed++;
+        process.stdout.write(
+          `PASS 28_rust_non_stateless_sibling_propagation_direct_and_revert (fail=true)\n`,
+        );
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 28_rust_non_stateless_sibling_propagation_direct_and_revert: a=(gt=${gt28a.exitCode},off=${sel28aOff.exitCode}/${JSON.stringify(sel28aOffFailed)},on=${sel28aOn.exitCode}/${JSON.stringify(sel28aOnFailed)}) b=(rec1=${rec28V1.exitCode},rec2=${rec28V2.exitCode},gt=${gt28b.exitCode},on=${sel28bOn.exitCode}/${JSON.stringify(sel28bOnFailed)})\n`,
+        );
+      }
+
+      // Case 29: External dependency crate called by full path (`colored::control::set_override`)
+      // WITHOUT `use` fails closed in BOTH `src/lib.rs` (non-stateless + sibling propagation) AND
+      // directly inside `tests/t.rs` (bails out of testFileBodies) under RUST_TEST_THREADS=1.
+      extraTotal++;
+      const extColored = NodePath.join(advRoot, "ext_colored");
+      write(
+        extColored,
+        "Cargo.toml",
+        `[package]\nname = "colored"\nversion = "0.1.0"\nedition = "2021"\n`,
+      );
+      write(
+        extColored,
+        "src/lib.rs",
+        [
+          "pub mod control {",
+          "    use std::sync::atomic::{AtomicBool, Ordering};",
+          "    static OVERRIDE: AtomicBool = AtomicBool::new(false);",
+          "    pub fn set_override(v: bool) { OVERRIDE.store(v, Ordering::SeqCst); }",
+          "    pub fn should_colorize() -> bool { OVERRIDE.load(Ordering::SeqCst) }",
+          "}",
+          "",
+        ].join("\n"),
+      );
+
+      // 29a: Full-path external crate call inside src/lib.rs (no `use`)
+      const c29Lib = NodePath.join(advRoot, "c29_ext_lib");
+      write(
+        c29Lib,
+        "Cargo.toml",
+        [
+          "[package]",
+          'name = "rs_ext_lib"',
+          'version = "0.1.0"',
+          'edition = "2021"',
+          "[dependencies]",
+          `colored = { path = ${JSON.stringify(extColored)} }`,
+          "",
+        ].join("\n"),
+      );
+      const lib29aV0 = [
+        "pub fn put(v: bool) { colored::control::set_override(v && false); }",
+        "pub fn get() -> bool { colored::control::should_colorize() }",
+        "",
+      ].join("\n");
+      write(c29Lib, "src/lib.rs", lib29aV0);
+      write(
+        c29Lib,
+        "tests/t.rs",
+        "#[test] fn a() { rs_ext_lib::put(true); }\n#[test] fn b() { assert!(!rs_ext_lib::get()); }\n",
+      );
+      write(c29Lib, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c29Lib, stdio: "ignore" });
+      git(c29Lib, ["init", "-q"]);
+      git(c29Lib, ["config", "user.email", "gauntlet@sfci.local"]);
+      git(c29Lib, ["config", "user.name", "sfci"]);
+      git(c29Lib, ["add", "."]);
+      git(c29Lib, ["commit", "-q", "-m", "v0"]);
+      const rec29a = runAction(c29Lib, "record", env28);
+      write(c29Lib, "src/lib.rs", lib29aV0.replace("v && false", "v"));
+      const gt29a = runGroundTruthCargo(c29Lib, env28);
+      const sel29aOff = runAction(c29Lib, "select", {
+        ...env28,
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      const sel29aOn = runAction(c29Lib, "select", env28);
+      const sel29aFailed = parseCargoFailed(`${sel29aOn.stdout}\n${sel29aOn.stderr}`);
+
+      // 29b: Full-path external crate call directly inside tests/t.rs (no `use`)
+      const c29Test = NodePath.join(advRoot, "c29_ext_test");
+      write(
+        c29Test,
+        "Cargo.toml",
+        [
+          "[package]",
+          'name = "rs_ext_test"',
+          'version = "0.1.0"',
+          'edition = "2021"',
+          "[dependencies]",
+          `colored = { path = ${JSON.stringify(extColored)} }`,
+          "",
+        ].join("\n"),
+      );
+      write(c29Test, "src/lib.rs", "pub fn noop() -> bool { false }\n");
+      const test29bV0 = [
+        "#[test] fn a() { colored::control::set_override(rs_ext_test::noop()); }",
+        "#[test] fn b() { assert!(!colored::control::should_colorize()); }",
+        "",
+      ].join("\n");
+      write(c29Test, "tests/t.rs", test29bV0);
+      write(c29Test, ".gitignore", "target/\n.sfci/\n");
+      execFileSync("cargo", ["generate-lockfile"], { cwd: c29Test, stdio: "ignore" });
+      git(c29Test, ["init", "-q"]);
+      git(c29Test, ["config", "user.email", "gauntlet@sfci.local"]);
+      git(c29Test, ["config", "user.name", "sfci"]);
+      git(c29Test, ["add", "."]);
+      git(c29Test, ["commit", "-q", "-m", "v0"]);
+      const rec29b = runAction(c29Test, "record", env28);
+      write(
+        c29Test,
+        "tests/t.rs",
+        test29bV0.replace("rs_ext_test::noop()", "true"),
+      );
+      const gt29b = runGroundTruthCargo(c29Test, env28);
+      const sel29bOff = runAction(c29Test, "select", {
+        ...env28,
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      const sel29bOn = runAction(c29Test, "select", env28);
+      const sel29bFailed = parseCargoFailed(`${sel29bOn.stdout}\n${sel29bOn.stderr}`);
+
+      const ok29 =
+        rec29a.exitCode === 0 &&
+        gt29a.exitCode !== 0 &&
+        sel29aOff.exitCode !== 0 &&
+        sel29aOn.exitCode !== 0 &&
+        sel29aFailed.includes("b") &&
+        rec29b.exitCode === 0 &&
+        gt29b.exitCode !== 0 &&
+        sel29bOff.exitCode !== 0 &&
+        sel29bOn.exitCode !== 0 &&
+        sel29bFailed.includes("b");
+      if (ok29) {
+        passed++;
+        process.stdout.write(
+          `PASS 29_rust_external_crate_full_path_lib_and_test_caught (fail=true)\n`,
+        );
+      } else {
+        misses++;
+        process.stderr.write(
+          `FAIL 29_rust_external_crate_full_path_lib_and_test_caught: lib=(rec=${rec29a.exitCode},gt=${gt29a.exitCode},off=${sel29aOff.exitCode},on=${sel29aOn.exitCode},failed=${JSON.stringify(sel29aFailed)}) test=(rec=${rec29b.exitCode},gt=${gt29b.exitCode},off=${sel29bOff.exitCode},on=${sel29bOn.exitCode},failed=${JSON.stringify(sel29bFailed)})\n`,
+        );
+      }
     } finally {
       NodeFS.rmSync(advRoot, { recursive: true, force: true });
     }

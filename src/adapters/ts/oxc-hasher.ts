@@ -526,33 +526,57 @@ function isFreshLiteralContainerJs(node: unknown): boolean {
   return false;
 }
 
-const UNSAFE_STATELESS_GLOBALS = new Set([
-  "globalThis",
-  "global",
-  "window",
-  "self",
-  "process",
-  "document",
-  "localStorage",
-  "sessionStorage",
-  "eval",
-  "Function",
-  "require",
-  "Reflect",
-  "Proxy",
-  "Atomics",
-  "SharedArrayBuffer",
-  "Worker",
-  "BroadcastChannel",
+const PURE_JS_FREE_IDENTS = new Set([
+  "undefined",
+  "NaN",
+  "Infinity",
+  "Number",
+  "String",
+  "Boolean",
+  "BigInt",
+  "Symbol",
+  "JSON",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "URIError",
+  "EvalError",
+  "ReferenceError",
+  "Map",
+  "Set",
+  "Promise",
+  "parseInt",
+  "parseFloat",
+  "isNaN",
+  "isFinite",
+  "encodeURI",
+  "encodeURIComponent",
+  "decodeURI",
+  "decodeURIComponent",
 ]);
 
-const UNSAFE_TEST_BODY_GLOBALS = new Set([
-  ...UNSAFE_STATELESS_GLOBALS,
-  "vi",
-  "jest",
-  "mock",
-  "module",
-  "exports",
+const SAFE_ARRAY_STATIC_METHODS = new Set(["isArray", "from", "of"]);
+
+const SAFE_OBJECT_STATIC_METHODS = new Set([
+  "keys",
+  "values",
+  "entries",
+  "fromEntries",
+  "hasOwn",
+  "is",
+]);
+
+const ALLOWED_EXPECT_STATIC_PROPS = new Set([
+  "any",
+  "anything",
+  "arrayContaining",
+  "objectContaining",
+  "stringContaining",
+  "stringMatching",
+  "closeTo",
+  "not",
+  "assertions",
+  "hasAssertions",
 ]);
 
 const JS_MUTATING_METHODS = new Set([
@@ -631,16 +655,6 @@ const JS_MUTATING_METHODS = new Set([
   "resetAllMocks",
 ]);
 
-const JS_UNSAFE_OBJECT_METHODS = new Set([
-  "assign",
-  "defineProperty",
-  "defineProperties",
-  "setPrototypeOf",
-  "freeze",
-  "seal",
-  "preventExtensions",
-]);
-
 const ALLOWED_VITEST_TEST_IMPORTS = new Set([
   "describe",
   "suite",
@@ -652,7 +666,44 @@ const ALLOWED_VITEST_TEST_IMPORTS = new Set([
 
 const ALLOWED_NODE_TEST_IMPORTS = new Set(["describe", "suite", "it", "test"]);
 
+const STRUCTURAL_TEST_IMPORTS = new Set(["describe", "suite", "it", "test"]);
+
 const ALLOWED_NODE_ASSERT_SOURCES = new Set(["node:assert", "node:assert/strict"]);
+
+function isSafeAssignmentTargetJs(
+  target: unknown,
+  visibleLocalVars: ReadonlySet<string>,
+  freshMutableLocals: ReadonlySet<string>,
+): boolean {
+  if (!isRecord(target)) return false;
+  if (target["type"] === "MemberExpression") {
+    return isDirectFreshIdentJs(target["object"], freshMutableLocals);
+  }
+  if (target["type"] === "Identifier") {
+    const nm = typeof target["name"] === "string" ? target["name"] : "";
+    return nm.length > 0 && visibleLocalVars.has(nm);
+  }
+  return false;
+}
+
+function collectImportLocalNamesJs(stmt: Record<string, unknown>, out: Set<string>): void {
+  const specs = stmt["specifiers"];
+  if (!Array.isArray(specs)) return;
+  for (const spec of specs) {
+    if (!isRecord(spec)) continue;
+    const local = spec["local"];
+    if (isRecord(local) && local["type"] === "Identifier" && typeof local["name"] === "string") {
+      out.add(local["name"]);
+    }
+  }
+}
+
+interface JsStatelessCheckContext {
+  /** Read-only top-level/suite declarations and explicitly allowed non-expect import bindings. */
+  allowedOuterBindings: ReadonlySet<string>;
+  /** Local bindings for Vitest `expect` (direct calls + pure asymmetric matcher props only). */
+  expectBindings?: ReadonlySet<string> | undefined;
+}
 
 function collectPatternNamesJs(pat: unknown, out: Set<string>): void {
   if (!isRecord(pat)) return;
@@ -721,7 +772,7 @@ function isDirectFreshIdentJs(node: unknown, freshMutableLocals: ReadonlySet<str
 
 function jsFnHasStatefulOp(
   fnNode: Record<string, unknown>,
-  bannedGlobals: ReadonlySet<string>,
+  ctx: JsStatelessCheckContext,
   enclosingLocalVars: ReadonlySet<string> = new Set(),
 ): boolean {
   const params = fnNode["params"];
@@ -730,6 +781,19 @@ function jsFnHasStatefulOp(
   const ownLocals = new Set<string>();
   const freshCandidates = new Set<string>();
   const disqualified = new Set<string>();
+
+  if (
+    isRecord(fnNode["id"]) &&
+    fnNode["id"]["type"] === "Identifier" &&
+    typeof fnNode["id"]["name"] === "string"
+  ) {
+    ownLocals.add(fnNode["id"]["name"]);
+    disqualified.add(fnNode["id"]["name"]);
+  }
+  if (fnNode["type"] !== "ArrowFunctionExpression") {
+    ownLocals.add("arguments");
+    disqualified.add("arguments");
+  }
 
   for (const p of params) {
     if (patternHasUnsafeDefaultJs(p)) return true;
@@ -804,7 +868,7 @@ function jsFnHasStatefulOp(
   collectOwnDecls(fnNode["body"]);
 
   // Disqualify any fresh candidate that is reassigned (anywhere, including nested closures)
-  // to a non-fresh expression or updated via compound/update operators.
+  // to a non-fresh expression or updated via compound/update/for-in/for-of targets.
   const collectDisqualifyingWrites = (node: unknown): void => {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
@@ -827,6 +891,11 @@ function jsFnHasStatefulOp(
       if (isRecord(arg) && arg["type"] === "Identifier" && typeof arg["name"] === "string") {
         disqualified.add(arg["name"]);
       }
+    } else if (t === "ForInStatement" || t === "ForOfStatement") {
+      const left = node["left"];
+      if (isRecord(left) && left["type"] !== "VariableDeclaration") {
+        collectPatternNamesJs(left, disqualified);
+      }
     }
     for (const [k, v] of Object.entries(node)) {
       if (k === "start" || k === "end" || k === "loc") continue;
@@ -841,16 +910,95 @@ function jsFnHasStatefulOp(
   }
   const visibleLocalVars = new Set<string>([...enclosingLocalVars, ...ownLocals]);
 
+  const isAllowedSpecialBuiltin = (
+    name: string,
+    parentKey: string | undefined,
+    parentNode: Record<string, unknown> | undefined,
+    grandParentKey: string | undefined,
+    grandParentNode: Record<string, unknown> | undefined,
+  ): boolean => {
+    const parentProp =
+      parentKey === "object" &&
+      parentNode?.["type"] === "MemberExpression" &&
+      parentNode["computed"] !== true &&
+      isRecord(parentNode["property"])
+        ? parentNode["property"]
+        : undefined;
+    const memberProp =
+      parentProp?.["type"] === "Identifier" && typeof parentProp["name"] === "string"
+        ? parentProp["name"]
+        : undefined;
+    const isDirectStaticCall =
+      memberProp !== undefined &&
+      grandParentKey === "callee" &&
+      grandParentNode?.["type"] === "CallExpression";
+
+    if (name === "Math") {
+      return memberProp !== undefined && memberProp !== "random";
+    }
+    if (name === "Array") {
+      if (parentKey === "callee" && parentNode?.["type"] === "NewExpression") {
+        return true;
+      }
+      return (
+        isDirectStaticCall && memberProp !== undefined && SAFE_ARRAY_STATIC_METHODS.has(memberProp)
+      );
+    }
+    if (name === "Object") {
+      return (
+        isDirectStaticCall && memberProp !== undefined && SAFE_OBJECT_STATIC_METHODS.has(memberProp)
+      );
+    }
+    if (name === "RegExp" || name === "Error") {
+      // Allow constructing, calling, instanceof, or passing as a matcher/assertion arg
+      // (`expect.any(RegExp)`, `toThrow(Error)`), while blocking stateful static properties
+      // (`RegExp.$1`, `RegExp.lastMatch`, `Error.captureStackTrace`, `Error.prepareStackTrace`)
+      // and destructuring aliases (`const { $1 } = RegExp`, `const { captureStackTrace } = Error`).
+      if (
+        parentKey === "callee" &&
+        (parentNode?.["type"] === "NewExpression" || parentNode?.["type"] === "CallExpression")
+      ) {
+        return true;
+      }
+      if (
+        parentKey === "right" &&
+        parentNode?.["type"] === "BinaryExpression" &&
+        parentNode["operator"] === "instanceof"
+      ) {
+        return true;
+      }
+      if (parentKey === "arguments" && parentNode?.["type"] === "CallExpression") {
+        return true;
+      }
+      return false;
+    }
+    if (ctx.expectBindings?.has(name)) {
+      if (parentKey === "callee" && parentNode?.["type"] === "CallExpression") {
+        return true;
+      }
+      return memberProp !== undefined && ALLOWED_EXPECT_STATIC_PROPS.has(memberProp);
+    }
+    return false;
+  };
+
   let unsafe = false;
-  const scan = (node: unknown, parentKey?: string, parentNode?: Record<string, unknown>): void => {
+  const scan = (
+    node: unknown,
+    parentKey?: string,
+    parentNode?: Record<string, unknown>,
+    grandParentKey?: string,
+    grandParentNode?: Record<string, unknown>,
+  ): void => {
     if (unsafe || !node || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) scan(item, parentKey, parentNode);
+      for (const item of node) {
+        scan(item, parentKey, parentNode, grandParentKey, grandParentNode);
+      }
       return;
     }
     if (!isRecord(node)) return;
     if (isFunctionLike(node) && node !== fnNode) {
-      if (jsFnHasStatefulOp(node, bannedGlobals, visibleLocalVars)) {
+      if (jsFnHasStatefulOp(node, ctx, visibleLocalVars)) {
         unsafe = true;
       }
       return;
@@ -858,6 +1006,13 @@ function jsFnHasStatefulOp(
     const t = node["type"];
     if (t === "ImportExpression" || t === "WithStatement") {
       unsafe = true;
+      return;
+    }
+    if (t === "MetaProperty") {
+      const metaName = isRecord(node["meta"]) ? node["meta"]["name"] : undefined;
+      if (metaName !== "new") {
+        unsafe = true;
+      }
       return;
     }
     if (t === "Identifier" && typeof node["name"] === "string") {
@@ -868,23 +1023,32 @@ function jsFnHasStatefulOp(
         parentNode?.["computed"] !== true;
       const isNonComputedKey =
         parentKey === "key" &&
-        (parentType === "Property" || parentType === "MethodDefinition") &&
+        (parentType === "Property" ||
+          parentType === "MethodDefinition" ||
+          parentType === "PropertyDefinition") &&
         parentNode?.["computed"] !== true;
       const isLabel =
-        (parentKey === "label" &&
-          (parentType === "LabeledStatement" ||
-            parentType === "BreakStatement" ||
-            parentType === "ContinueStatement")) ||
-        false;
-      if (
-        !isNonComputedProp &&
-        !isNonComputedKey &&
-        !isLabel &&
-        bannedGlobals.has(node["name"]) &&
-        !visibleLocalVars.has(node["name"])
-      ) {
-        unsafe = true;
-        return;
+        parentKey === "label" &&
+        (parentType === "LabeledStatement" ||
+          parentType === "BreakStatement" ||
+          parentType === "ContinueStatement");
+      const isDeclId =
+        parentKey === "id" &&
+        (parentType === "FunctionDeclaration" ||
+          parentType === "FunctionExpression" ||
+          parentType === "ClassDeclaration" ||
+          parentType === "ClassExpression");
+      if (!isNonComputedProp && !isNonComputedKey && !isLabel && !isDeclId) {
+        const name = node["name"];
+        if (
+          !visibleLocalVars.has(name) &&
+          !ctx.allowedOuterBindings.has(name) &&
+          !PURE_JS_FREE_IDENTS.has(name) &&
+          !isAllowedSpecialBuiltin(name, parentKey, parentNode, grandParentKey, grandParentNode)
+        ) {
+          unsafe = true;
+          return;
+        }
       }
     }
     if (t === "MemberExpression") {
@@ -899,69 +1063,27 @@ function jsFnHasStatefulOp(
         unsafe = true;
         return;
       }
-      // Block reflective Object.* mutation helpers (including aliasing `const oa = Object.assign`)
-      // except direct `Object.assign(freshTarget, ...)` calls.
-      if (
-        isRecord(node["object"]) &&
-        node["object"]["type"] === "Identifier" &&
-        node["object"]["name"] === "Object" &&
-        !visibleLocalVars.has("Object") &&
-        typeof propName === "string" &&
-        JS_UNSAFE_OBJECT_METHODS.has(propName)
-      ) {
-        const isDirectAssignOnFresh =
-          propName === "assign" &&
-          parentKey === "callee" &&
-          parentNode?.["type"] === "CallExpression" &&
-          Array.isArray(parentNode["arguments"]) &&
-          parentNode["arguments"].length > 0 &&
-          (isDirectFreshIdentJs(parentNode["arguments"][0], freshMutableLocals) ||
-            isFreshLiteralContainerJs(parentNode["arguments"][0]));
-        if (!isDirectAssignOnFresh) {
-          unsafe = true;
-          return;
-        }
-      }
     }
     if (t === "AssignmentExpression") {
+      if (!isSafeAssignmentTargetJs(node["left"], visibleLocalVars, freshMutableLocals)) {
+        unsafe = true;
+        return;
+      }
+    } else if (t === "UpdateExpression") {
+      if (!isSafeAssignmentTargetJs(node["argument"], visibleLocalVars, freshMutableLocals)) {
+        unsafe = true;
+        return;
+      }
+    } else if (t === "ForInStatement" || t === "ForOfStatement") {
       const left = node["left"];
       if (!isRecord(left)) {
         unsafe = true;
         return;
       }
-      if (left["type"] === "MemberExpression") {
-        if (!isDirectFreshIdentJs(left["object"], freshMutableLocals)) {
-          unsafe = true;
-          return;
-        }
-      } else if (left["type"] === "Identifier") {
-        const nm = typeof left["name"] === "string" ? left["name"] : "";
-        if (!nm || !visibleLocalVars.has(nm)) {
-          unsafe = true;
-          return;
-        }
-      } else {
-        unsafe = true;
-        return;
-      }
-    } else if (t === "UpdateExpression") {
-      const arg = node["argument"];
-      if (!isRecord(arg)) {
-        unsafe = true;
-        return;
-      }
-      if (arg["type"] === "MemberExpression") {
-        if (!isDirectFreshIdentJs(arg["object"], freshMutableLocals)) {
-          unsafe = true;
-          return;
-        }
-      } else if (arg["type"] === "Identifier") {
-        const nm = typeof arg["name"] === "string" ? arg["name"] : "";
-        if (!nm || !visibleLocalVars.has(nm)) {
-          unsafe = true;
-          return;
-        }
-      } else {
+      if (
+        left["type"] !== "VariableDeclaration" &&
+        !isSafeAssignmentTargetJs(left, visibleLocalVars, freshMutableLocals)
+      ) {
         unsafe = true;
         return;
       }
@@ -996,20 +1118,7 @@ function jsFnHasStatefulOp(
             }
           }
           if (JS_MUTATING_METHODS.has(prop)) {
-            const isObjectAssignFresh =
-              prop === "assign" &&
-              isRecord(callee["object"]) &&
-              callee["object"]["type"] === "Identifier" &&
-              callee["object"]["name"] === "Object" &&
-              !visibleLocalVars.has("Object") &&
-              Array.isArray(node["arguments"]) &&
-              node["arguments"].length > 0 &&
-              (isDirectFreshIdentJs(node["arguments"][0], freshMutableLocals) ||
-                isFreshLiteralContainerJs(node["arguments"][0]));
-            if (
-              !isObjectAssignFresh &&
-              !isDirectFreshIdentJs(callee["object"], freshMutableLocals)
-            ) {
+            if (!isDirectFreshIdentJs(callee["object"], freshMutableLocals)) {
               unsafe = true;
               return;
             }
@@ -1019,7 +1128,7 @@ function jsFnHasStatefulOp(
     }
     for (const [k, v] of Object.entries(node)) {
       if (k === "start" || k === "end" || k === "loc") continue;
-      scan(v, k, node);
+      scan(v, k, node, parentKey, parentNode);
     }
   };
   scan(fnNode["body"]);
@@ -1028,6 +1137,9 @@ function jsFnHasStatefulOp(
 
 function isJsModuleLocallyStateless(program: unknown): boolean {
   if (!isRecord(program) || !Array.isArray(program["body"])) return false;
+  const topLevelBindings = new Set<string>();
+  const fnsToCheck: Record<string, unknown>[] = [];
+
   for (const rawStmt of program["body"]) {
     if (!isRecord(rawStmt) || rawStmt["type"] === "EmptyStatement") continue;
     let stmt = rawStmt;
@@ -1046,12 +1158,15 @@ function isJsModuleLocallyStateless(program: unknown): boolean {
     } else if (rawStmt["type"] === "ExportDefaultDeclaration") {
       const decl = rawStmt["declaration"];
       if (isFunctionLike(decl) || isProvablyImmutableJsInit(decl)) {
-        if (
-          isRecord(decl) &&
-          isFunctionLike(decl) &&
-          jsFnHasStatefulOp(decl, UNSAFE_STATELESS_GLOBALS)
-        ) {
-          return false;
+        if (isRecord(decl) && isFunctionLike(decl)) {
+          if (
+            isRecord(decl["id"]) &&
+            decl["id"]["type"] === "Identifier" &&
+            typeof decl["id"]["name"] === "string"
+          ) {
+            topLevelBindings.add(decl["id"]["name"]);
+          }
+          fnsToCheck.push(decl);
         }
         continue;
       }
@@ -1067,6 +1182,7 @@ function isJsModuleLocallyStateless(program: unknown): boolean {
         (src.startsWith("./") || src.startsWith("../")) &&
         (/\.[cm]?[jt]sx?$/i.test(src) || !/\.[a-z0-9]+$/i.test(src))
       ) {
+        collectImportLocalNamesJs(stmt, topLevelBindings);
         continue;
       }
       return false;
@@ -1080,34 +1196,55 @@ function isJsModuleLocallyStateless(program: unknown): boolean {
       continue;
     }
     if (stmt["type"] === "FunctionDeclaration") {
-      if (jsFnHasStatefulOp(stmt, UNSAFE_STATELESS_GLOBALS)) return false;
+      if (
+        isRecord(stmt["id"]) &&
+        stmt["id"]["type"] === "Identifier" &&
+        typeof stmt["id"]["name"] === "string"
+      ) {
+        topLevelBindings.add(stmt["id"]["name"]);
+      }
+      fnsToCheck.push(stmt);
       continue;
     }
     if (stmt["type"] === "VariableDeclaration") {
       if (stmt["kind"] !== "const" || !Array.isArray(stmt["declarations"])) return false;
       for (const decl of stmt["declarations"]) {
         if (!isRecord(decl) || !isProvablyImmutableJsInit(decl["init"])) return false;
+        collectPatternNamesJs(decl["id"], topLevelBindings);
         if (isRecord(decl["init"]) && isFunctionLike(decl["init"])) {
-          if (jsFnHasStatefulOp(decl["init"], UNSAFE_STATELESS_GLOBALS)) return false;
+          fnsToCheck.push(decl["init"]);
         }
       }
       continue;
     }
     return false;
   }
+
+  for (const fn of fnsToCheck) {
+    if (jsFnHasStatefulOp(fn, { allowedOuterBindings: topLevelBindings })) return false;
+  }
   return true;
 }
 
-function isAllowedTestFileImportJs(stmt: Record<string, unknown>): boolean {
+function collectAllowedTestImportBindingsJs(
+  stmt: Record<string, unknown>,
+  allowedOuterBindings: Set<string>,
+  expectBindings: Set<string>,
+): boolean {
   const specs = stmt["specifiers"];
   if (!Array.isArray(specs) || specs.length === 0) return false;
   const src = isRecord(stmt["source"]) ? stmt["source"]["value"] : undefined;
   if (typeof src !== "string") return false;
 
   if (src.startsWith("./") || src.startsWith("../")) {
-    return /\.[cm]?[jt]sx?$/i.test(src) || !/\.[a-z0-9]+$/i.test(src);
+    if (/\.[cm]?[jt]sx?$/i.test(src) || !/\.[a-z0-9]+$/i.test(src)) {
+      collectImportLocalNamesJs(stmt, allowedOuterBindings);
+      return true;
+    }
+    return false;
   }
   if (ALLOWED_NODE_ASSERT_SOURCES.has(src)) {
+    collectImportLocalNamesJs(stmt, allowedOuterBindings);
     return true;
   }
   if (src === "vitest" || src === "node:test") {
@@ -1126,6 +1263,17 @@ function isAllowedTestFileImportJs(stmt: Record<string, unknown>): boolean {
             ? imported["value"]
             : undefined;
       if (!importedName || !allowed.has(importedName)) return false;
+      const local = spec["local"];
+      const localName =
+        isRecord(local) && local["type"] === "Identifier" && typeof local["name"] === "string"
+          ? local["name"]
+          : undefined;
+      if (!localName) return false;
+      if (src === "vitest" && importedName === "expect") {
+        expectBindings.add(localName);
+      } else if (!STRUCTURAL_TEST_IMPORTS.has(importedName)) {
+        allowedOuterBindings.add(localName);
+      }
     }
     return true;
   }
@@ -1483,6 +1631,11 @@ export class OxcAstHasher implements AstHasherPort {
     }
 
     const bodies: Record<string, string> = {};
+    const expectBindings = new Set<string>();
+    const fnsToVerify: Array<{
+      fnNode: Record<string, unknown>;
+      allowedOuterBindings: ReadonlySet<string>;
+    }> = [];
     let bailOut = false;
 
     const extractStaticString = (node: unknown): string | undefined => {
@@ -1506,33 +1659,55 @@ export class OxcAstHasher implements AstHasherPort {
     };
 
     const isProvablyImmutableInit = (node: unknown): boolean => {
-      if (!isRecord(node)) return false;
-      const t = node["type"];
-      if (t === "Literal") {
-        // RegExp literals have mutable `.lastIndex` state under /g and /y flags
-        return node["regex"] === undefined;
-      }
-      if (t === "TemplateLiteral") {
-        return Array.isArray(node["expressions"]) && node["expressions"].length === 0;
-      }
-      if (t === "Identifier") {
-        return node["name"] === "undefined";
-      }
-      if (t === "UnaryExpression") {
-        const op = node["operator"];
-        return (
-          (op === "-" || op === "+" || op === "!" || op === "~" || op === "void") &&
-          isProvablyImmutableInit(node["argument"])
-        );
-      }
-      if (isFunctionLike(node)) return true;
-      return false;
+      return isProvablyImmutableJsInit(node);
+    };
+
+    const isSafeTestOpts = (optsArg: unknown): boolean => {
+      return (
+        optsArg === undefined ||
+        isProvablyImmutablePrimitiveJs(optsArg) ||
+        isFreshLiteralContainerJs(optsArg)
+      );
     };
 
     const walkStatements = (
       stmts: readonly unknown[],
       suitePrefix: readonly string[],
+      outerBindings: ReadonlySet<string>,
     ): unknown[] => {
+      const scopeBindings = new Set<string>(outerBindings);
+
+      // First collect all declarations and imports at this scope level so hoisted functions
+      // and helpers declared later in the block are visible to every sibling function/test.
+      for (const rawStmt of stmts) {
+        if (!isRecord(rawStmt)) continue;
+        let stmt = rawStmt;
+        if (rawStmt["type"] === "ExportNamedDeclaration" && isRecord(rawStmt["declaration"])) {
+          stmt = rawStmt["declaration"];
+        }
+        if (stmt["type"] === "ImportDeclaration" && suitePrefix.length === 0) {
+          if (!collectAllowedTestImportBindingsJs(stmt, scopeBindings, expectBindings)) {
+            bailOut = true;
+            return [];
+          }
+        } else if (
+          stmt["type"] === "FunctionDeclaration" &&
+          isRecord(stmt["id"]) &&
+          stmt["id"]["type"] === "Identifier" &&
+          typeof stmt["id"]["name"] === "string"
+        ) {
+          scopeBindings.add(stmt["id"]["name"]);
+        } else if (
+          stmt["type"] === "VariableDeclaration" &&
+          stmt["kind"] === "const" &&
+          Array.isArray(stmt["declarations"])
+        ) {
+          for (const decl of stmt["declarations"]) {
+            if (isRecord(decl)) collectPatternNamesJs(decl["id"], scopeBindings);
+          }
+        }
+      }
+
       const skel: unknown[] = [];
       for (const rawStmt of stmts) {
         if (bailOut) return skel;
@@ -1570,7 +1745,7 @@ export class OxcAstHasher implements AstHasherPort {
         }
 
         if (stmt["type"] === "ImportDeclaration") {
-          if (!isAllowedTestFileImportJs(stmt)) {
+          if (suitePrefix.length !== 0) {
             bailOut = true;
             return skel;
           }
@@ -1579,6 +1754,7 @@ export class OxcAstHasher implements AstHasherPort {
         }
 
         if (stmt["type"] === "FunctionDeclaration") {
+          fnsToVerify.push({ fnNode: stmt, allowedOuterBindings: scopeBindings });
           skel.push(canonicalize(rawStmt));
           continue;
         }
@@ -1595,6 +1771,9 @@ export class OxcAstHasher implements AstHasherPort {
             if (!isRecord(decl) || !isProvablyImmutableInit(decl["init"])) {
               bailOut = true;
               return skel;
+            }
+            if (isRecord(decl["init"]) && isFunctionLike(decl["init"])) {
+              fnsToVerify.push({ fnNode: decl["init"], allowedOuterBindings: scopeBindings });
             }
           }
           skel.push(canonicalize(rawStmt));
@@ -1626,13 +1805,19 @@ export class OxcAstHasher implements AstHasherPort {
               const optsArg = args.length === 3 ? args[1] : undefined;
               if (
                 title !== undefined &&
+                isSafeTestOpts(optsArg) &&
                 isRecord(fnArg) &&
                 isFunctionLike(fnArg) &&
+                (!Array.isArray(fnArg["params"]) || fnArg["params"].length === 0) &&
                 isRecord(fnArg["body"]) &&
                 fnArg["body"]["type"] === "BlockStatement" &&
                 Array.isArray(fnArg["body"]["body"])
               ) {
-                const inner = walkStatements(fnArg["body"]["body"], [...suitePrefix, title]);
+                const inner = walkStatements(
+                  fnArg["body"]["body"],
+                  [...suitePrefix, title],
+                  scopeBindings,
+                );
                 skel.push({
                   kind: "suite",
                   callee: calleeName,
@@ -1651,7 +1836,12 @@ export class OxcAstHasher implements AstHasherPort {
               const title = extractStaticString(args[0]);
               const fnArg = args[args.length - 1];
               const optsArg = args.length === 3 ? args[1] : undefined;
-              if (title !== undefined && isRecord(fnArg) && isFunctionLike(fnArg)) {
+              if (
+                title !== undefined &&
+                isSafeTestOpts(optsArg) &&
+                isRecord(fnArg) &&
+                isFunctionLike(fnArg)
+              ) {
                 // Reject test callbacks that take context parameters (e.g. node:test `(t) => t.mock...`
                 // or Vitest test context fixtures) since they can mutate timers/mocks/globals.
                 if (Array.isArray(fnArg["params"]) && fnArg["params"].length > 0) {
@@ -1663,6 +1853,7 @@ export class OxcAstHasher implements AstHasherPort {
                   bailOut = true;
                   return skel;
                 }
+                fnsToVerify.push({ fnNode: fnArg, allowedOuterBindings: scopeBindings });
                 bodies[fullName] = sha16(JSON.stringify(canonicalize(fnArg)));
                 skel.push({
                   kind: "test-case",
@@ -1683,26 +1874,23 @@ export class OxcAstHasher implements AstHasherPort {
       return skel;
     };
 
-    const skeleton = walkStatements(program["body"], []);
+    const skeleton = walkStatements(program["body"], [], new Set());
     if (bailOut || Object.keys(bodies).length === 0) return undefined;
 
-    // Also verify no helper, suite, or test function body mutates non-local state, uses unsafe
-    // defaults/aliases, or touches runtime/mock/global APIs (`vi`, `jest`, `mock`, `process`,
-    // `globalThis`, `Reflect`, `Object.defineProperty`, built-in prototypes, dynamic `import()`).
-    const checkAllFns = (node: unknown): boolean => {
-      if (!node || typeof node !== "object") return false;
-      if (Array.isArray(node)) return node.some(checkAllFns);
-      if (!isRecord(node)) return false;
-      if (isFunctionLike(node)) {
-        return jsFnHasStatefulOp(node, UNSAFE_TEST_BODY_GLOBALS);
+    // In Vitest globals mode, `expect` may be used without an explicit import; always constrain
+    // unshadowed `expect` to direct calls + pure read-only asymmetric matchers.
+    expectBindings.add("expect");
+
+    for (const entry of fnsToVerify) {
+      if (
+        jsFnHasStatefulOp(entry.fnNode, {
+          allowedOuterBindings: entry.allowedOuterBindings,
+          expectBindings,
+        })
+      ) {
+        return undefined;
       }
-      for (const [k, v] of Object.entries(node)) {
-        if (k === "start" || k === "end" || k === "loc") continue;
-        if (checkAllFns(v)) return true;
-      }
-      return false;
-    };
-    if (checkAllFns(program["body"])) return undefined;
+    }
 
     return {
       skeleton: sha16(JSON.stringify(skeleton)),

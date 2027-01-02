@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { isSecretEnvKey, mergeDuplicateTestRecords, selectAffectedTests } from "./selector.ts";
+import {
+  isSecretEnvKey,
+  mergeDuplicateTestRecords,
+  propagateNonStatelessSiblingEdges,
+  selectAffectedTests,
+} from "./selector.ts";
 import type { AstHasherPort, DependencyGraph, FileHashes, WorkspaceSnapshot } from "./types.ts";
 
 class FakeAstHasher implements AstHasherPort {
@@ -762,5 +767,177 @@ describe("selectAffectedTests soundness invariants", () => {
       purePlan.selected.map((s) => s.testId),
       ["tests/store.test.ts::a"],
     );
+  });
+
+  it("propagates non-stateless sibling edges bidirectionally for Rust targets while preserving pure isolation", () => {
+    const fileHashesStateful: Record<string, FileHashes> = {
+      "src/lib.rs": {
+        module: "m1",
+        full: "f1",
+        functions: { put: "h_put", get: "h_get" },
+        stateless: false,
+      },
+      "tests/t.rs": {
+        module: "tm1",
+        full: "tf1",
+        functions: { a: "h_a", b: "h_b" },
+        stateless: true,
+      },
+    };
+    // Intentionally place `b` BEFORE `a` to prove propagation works in both directions.
+    const statefulRecords = [
+      {
+        id: "rs::test::t::b",
+        file: "tests/t.rs",
+        name: "b",
+        durationMs: 1,
+        modules: ["src/lib.rs"],
+        functions: ["src/lib.rs::get", "tests/t.rs::b"],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+      },
+      {
+        id: "rs::test::t::a",
+        file: "tests/t.rs",
+        name: "a",
+        durationMs: 1,
+        modules: ["src/lib.rs"],
+        functions: ["src/lib.rs::put", "tests/t.rs::a"],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+      },
+    ];
+    propagateNonStatelessSiblingEdges(
+      statefulRecords,
+      fileHashesStateful,
+      {},
+      {},
+      { bidirectional: true },
+    );
+    assert.deepEqual(statefulRecords[0]?.functions, [
+      "src/lib.rs::get",
+      "src/lib.rs::put",
+      "tests/t.rs::a",
+      "tests/t.rs::b",
+    ]);
+    assert.deepEqual(statefulRecords[1]?.functions, [
+      "src/lib.rs::get",
+      "src/lib.rs::put",
+      "tests/t.rs::a",
+      "tests/t.rs::b",
+    ]);
+
+    // When test file itself is non-stateless (e.g. external crate call in tests/t.rs) even if
+    // src/lib.rs is stateless, bidirectional propagation must still union sibling edges.
+    const nonStatelessTestFileHashes: Record<string, FileHashes> = {
+      "src/lib.rs": {
+        module: "m1",
+        full: "f1",
+        functions: { flag: "h_flag" },
+        stateless: true,
+      },
+      "tests/t.rs": {
+        module: "tm1",
+        full: "tf1",
+        functions: { a: "h_a", b: "h_b" },
+        stateless: false,
+      },
+    };
+    const extTestRecords = [
+      {
+        id: "rs::test::t::a",
+        file: "tests/t.rs",
+        name: "a",
+        durationMs: 1,
+        modules: ["src/lib.rs"],
+        functions: ["src/lib.rs::flag"],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+      },
+      {
+        id: "rs::test::t::b",
+        file: "tests/t.rs",
+        name: "b",
+        durationMs: 1,
+        modules: ["src/lib.rs"],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+      },
+    ];
+    propagateNonStatelessSiblingEdges(
+      extTestRecords,
+      nonStatelessTestFileHashes,
+      {},
+      {},
+      { bidirectional: true },
+    );
+    assert.deepEqual(extTestRecords[1]?.functions, ["src/lib.rs::flag"]);
+
+    // Pure crate with an #[ignore] (skipped) test must preserve exact function isolation
+    const pureHashes: Record<string, FileHashes> = {
+      "src/lib.rs": {
+        module: "m1",
+        full: "f1",
+        functions: { alpha: "h_a", beta: "h_b" },
+        stateless: true,
+      },
+      "tests/multi.rs": {
+        module: "tm1",
+        full: "tf1",
+        functions: { int_one: "h1", int_two: "h2" },
+        stateless: true,
+      },
+    };
+    const pureRecords = [
+      {
+        id: "single_crate::test::multi::int_one",
+        file: "tests/multi.rs",
+        name: "int_one",
+        durationMs: 1,
+        modules: ["src/lib.rs"],
+        functions: ["src/lib.rs::alpha", "tests/multi.rs::int_one"],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+      },
+      {
+        id: "single_crate::test::multi::int_two",
+        file: "tests/multi.rs",
+        name: "int_two",
+        durationMs: 1,
+        modules: ["src/lib.rs"],
+        functions: ["src/lib.rs::beta", "tests/multi.rs::int_two"],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+      },
+      {
+        id: "single_crate::test::multi::ignored_test",
+        file: "tests/multi.rs",
+        name: "ignored_test",
+        durationMs: 0,
+        modules: ["src/lib.rs"],
+        functions: [],
+        assets: [],
+        envKeys: [],
+        dirReads: [],
+        unskippable: false,
+        skipped: true,
+      },
+    ];
+    propagateNonStatelessSiblingEdges(pureRecords, pureHashes, {}, {}, { bidirectional: true });
+    assert.deepEqual(pureRecords[0]?.functions, ["src/lib.rs::alpha", "tests/multi.rs::int_one"]);
+    assert.deepEqual(pureRecords[1]?.functions, ["src/lib.rs::beta", "tests/multi.rs::int_two"]);
   });
 });

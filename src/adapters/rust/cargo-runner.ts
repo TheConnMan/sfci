@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { mergeIncrementalGraph } from "../../domain/incremental.ts";
-import { isSecretEnvKey } from "../../domain/selector.ts";
+import { isSecretEnvKey, propagateNonStatelessSiblingEdges } from "../../domain/selector.ts";
 import type {
   DependencyGraph,
   DiscoveredTest,
@@ -452,6 +452,20 @@ export function parseRustTestId(id: string): ParsedRustTestId | undefined {
  * whole target runs unfiltered; when only function bodies changed, keeps individual `#[test]`
  * IDs so `--exact` runs only the affected tests.
  */
+function collectWorkspaceCrateNames(ws: RustWorkspaceInfo): Set<string> {
+  const names = new Set<string>();
+  for (const pkg of ws.packages) {
+    if (pkg.isProcMacro) continue;
+    names.add(pkg.name.replaceAll("-", "_"));
+    for (const t of pkg.targets) {
+      if (t.kind === "lib") {
+        names.add(t.targetName.replaceAll("-", "_"));
+      }
+    }
+  }
+  return names;
+}
+
 export async function reconcileRustTests(
   scopeRoot: string,
   gitRoot: string,
@@ -480,7 +494,10 @@ export async function reconcileRustTests(
 
   // Detect any package/target whose own `.rs` files changed their module skeleton or integration
   // test skeleton (so newly added, renamed, or macro-generated `#[test]` functions always run).
-  const hasher = new RustAstHasher();
+  const hasher = new RustAstHasher({
+    repoRoot: absScope,
+    workspaceCrateNames: collectWorkspaceCrateNames(ws),
+  });
   const vcs = new GitVcsAdapter();
   let changedFiles = new Set<string>();
   if (vcs.isCommitReachable(absGit, graph.baseCommit)) {
@@ -995,7 +1012,10 @@ export async function recordRustGraph(
   const scopeRel = toPosix(NodePath.relative(gitRoot, absScope)) || ".";
 
   const ws = loadCargoWorkspace(absScope, gitRoot);
-  const hasher = new RustAstHasher();
+  const hasher = new RustAstHasher({
+    repoRoot: absScope,
+    workspaceCrateNames: collectWorkspaceCrateNames(ws),
+  });
   const straceEnabled = isStraceUsable();
   const seccompEnabled = straceEnabled && isStraceSeccompUsable();
   const coverageRequested = process.env["SFCI_DISABLE_RUST_COVERAGE"] !== "1";
@@ -1032,8 +1052,40 @@ export async function recordRustGraph(
     }
   }
 
+  // Propagate non-statelessness transitively across workspace crate dependencies so calling a
+  // workspace crate with stateful modules never counts as stateless.
+  for (const pkg of ws.packages) {
+    if (pkg.isProcMacro) continue;
+    const depNames = ws.transitiveDeps.get(pkg.name) ?? new Set([pkg.name]);
+    let depHasNonStateless = false;
+    for (const depName of depNames) {
+      const depPkg = ws.packageByName.get(depName);
+      if (!depPkg) continue;
+      if (depPkg.isProcMacro) {
+        depHasNonStateless = true;
+        break;
+      }
+      for (const srcRel of depPkg.sourceFiles) {
+        if (fileHashes[srcRel]?.stateless !== true) {
+          depHasNonStateless = true;
+          break;
+        }
+      }
+      if (depHasNonStateless) break;
+    }
+    if (depHasNonStateless) {
+      for (const srcRel of pkg.sourceFiles) {
+        const fh = fileHashes[srcRel];
+        if (fh && fh.stateless === true) {
+          fileHashes[srcRel] = { ...fh, stateless: false };
+        }
+      }
+    }
+  }
+
   const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-rust-rec-"));
   const tests: TestRecord[] = [];
+  const testsByTarget: TestRecord[][] = [];
   const failures: string[] = [];
   const refAssets = new Set<string>();
   const refDirs = new Set<string>();
@@ -1413,13 +1465,18 @@ export async function recordRustGraph(
             },
           );
 
+          const targetTests: TestRecord[] = [];
           refTestFiles.add(target.file);
           for (const rec of perTestRecords) {
             if (!rec) continue;
             for (const a of rec.assets) refAssets.add(a);
             for (const d of rec.dirReads) refDirs.add(d);
             for (const k of rec.envKeys) refEnvKeys.add(k);
+            targetTests.push(rec);
             tests.push(rec);
+          }
+          if (targetTests.length > 1) {
+            testsByTarget.push(targetTests);
           }
           continue;
         }
@@ -1511,6 +1568,11 @@ export async function recordRustGraph(
   const dirHashes: Record<string, string> = {};
   for (const rel of [...refDirs].sort()) {
     dirHashes[rel] = hashDirListing(NodePath.join(gitRoot, rel));
+  }
+  for (const targetTests of testsByTarget) {
+    propagateNonStatelessSiblingEdges(targetTests, fileHashes, assetHashes, dirHashes, {
+      bidirectional: true,
+    });
   }
   const testFileHashes: Record<string, string> = {};
   for (const rel of [...refTestFiles].sort()) {
@@ -1922,7 +1984,7 @@ export async function recordRustIncremental(
   const absScope = NodePath.resolve(scopeRoot);
   const absGit = NodePath.resolve(gitRoot);
   const vcs = new GitVcsAdapter();
-  const hasher = new RustAstHasher();
+  const hasher = new RustAstHasher(absScope);
 
   let subsetGraph: DependencyGraph | undefined;
   if (selected.length > 0) {

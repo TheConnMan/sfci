@@ -295,12 +295,90 @@ export function isTestRecordStatelessIsolated(
   return true;
 }
 
+export interface PropagateSiblingEdgesOptions {
+  /**
+   * When true (used by runners such as Cargo/Rust whose tests in a binary can execute in
+   * arbitrary or concurrent order), propagate the union of sibling edges bidirectionally across
+   * every non-skipped test in a file whenever any sibling (or the file itself) is non-stateless.
+   */
+  bidirectional?: boolean | undefined;
+}
+
 export function propagateNonStatelessSiblingEdges(
   testsInExecutionOrder: readonly TestRecord[],
   fileHashes: Readonly<Record<string, FileHashes>>,
   assetHashes?: Readonly<Record<string, string>>,
   dirHashes?: Readonly<Record<string, string>>,
+  options?: PropagateSiblingEdgesOptions,
 ): void {
+  if (options?.bidirectional) {
+    const byFile = new Map<string, TestRecord[]>();
+    for (const t of testsInExecutionOrder) {
+      const list = byFile.get(t.file);
+      if (list) list.push(t);
+      else byFile.set(t.file, [t]);
+    }
+
+    for (const [file, group] of byFile.entries()) {
+      const active = group.filter((t) => !t.skipped);
+      if (active.length < 2) continue;
+      const fileItselfNonStateless =
+        Object.hasOwn(fileHashes, file) && fileHashes[file]?.stateless !== true;
+      const anyNonStateless =
+        fileItselfNonStateless ||
+        active.some(
+          (t) =>
+            t.envKeys.length > 0 ||
+            !isTestRecordStatelessIsolated(t, fileHashes, assetHashes, dirHashes),
+        );
+      if (!anyNonStateless) continue;
+
+      const modules = new Set<string>();
+      const functions = new Set<string>();
+      const assets = new Set<string>();
+      const dirReads = new Set<string>();
+      const envKeys = new Set<string>();
+      let unskippable = false;
+      let unskippableReason: TestRecord["unskippableReason"];
+
+      for (const t of active) {
+        for (const m of t.modules) modules.add(m);
+        for (const f of t.functions) functions.add(f);
+        for (const a of t.assets) assets.add(a);
+        for (const d of t.dirReads) dirReads.add(d);
+        for (const e of t.envKeys) envKeys.add(e);
+        if (t.unskippable) {
+          unskippable = true;
+          unskippableReason ??= t.unskippableReason;
+        }
+      }
+
+      const sortedFunctions = [...functions].sort();
+      const sortedAssets = [...assets].sort();
+      const sortedDirReads = [...dirReads].sort();
+      const sortedEnvKeys = [...envKeys].sort();
+
+      for (const t of active) {
+        const mods = new Set(t.modules);
+        for (const m of modules) {
+          if (m !== t.file) mods.add(m);
+        }
+        t.modules = [...mods].sort();
+        t.functions = [...sortedFunctions];
+        t.assets = [...sortedAssets];
+        t.dirReads = [...sortedDirReads];
+        t.envKeys = [...sortedEnvKeys];
+        if (unskippable) {
+          t.unskippable = true;
+          if (!t.unskippableReason && unskippableReason) {
+            t.unskippableReason = unskippableReason;
+          }
+        }
+      }
+    }
+    return;
+  }
+
   const accumByFile = new Map<
     string,
     {

@@ -7,7 +7,7 @@ Drives the Python, TypeScript, and Rust gauntlets through the REAL shipping path
   - TypeScript: `node src/action-entry.ts` -> Vitest V8 setupFile -> whole-file execution (no `-t`)
   - Rust: `node src/action-entry.ts` -> Cargo workspace execution (`benchmarks/gauntlet/run-rust-gauntlet.ts`)
 
-Run everything (268 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
+Run everything (272 cases) from this one command: `python3 benchmarks/gauntlet/run-gauntlet.py`.
 Pass `--skip-rust` only for local Python/TypeScript-only iteration; CI never skips Rust.
 
 Every bug case:
@@ -46,8 +46,8 @@ ACTION_ENTRY = SFCI_ROOT / "src" / "action-entry.ts"
 TS_GAUNTLET = Path(__file__).resolve().parent / "run-ts-gauntlet.ts"
 RUST_GAUNTLET = Path(__file__).resolve().parent / "run-rust-gauntlet.ts"
 EXPECTED_PY_CASES = 120
-EXPECTED_TS_CASES = 70
-EXPECTED_RUST_CASES = 27
+EXPECTED_TS_CASES = 72
+EXPECTED_RUST_CASES = 29
 GAUNTLET_HMAC_KEY = "sfci-gauntlet-test-hmac-key-never-leak"
 
 
@@ -3745,7 +3745,7 @@ def run_standalone_python_split_job_cases() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the full sfci adversarial gauntlet (Python 120 + Python+Playwright E2E 24 + TS/Node+Playwright E2E 27 + TypeScript 70 + Rust 27 = 268 cases)."
+        description="Run the full sfci adversarial gauntlet (Python 120 + Python+Playwright E2E 24 + TS/Node+Playwright E2E 27 + TypeScript 72 + Rust 29 = 272 cases)."
     )
     parser.add_argument(
         "--skip-rust",

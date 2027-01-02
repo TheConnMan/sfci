@@ -1955,7 +1955,7 @@ function main(): number {
     failedCases += runStandaloneTsCouncil4Cases();
     failedCases += runStandaloneTracingAndReuseCases();
 
-    const totalTsCases = cases.length + 10 + 21 + 16;
+    const totalTsCases = cases.length + 10 + 21 + 18;
     console.log(
       `\nTS SUMMARY: ${totalTsCases - failedCases}/${totalTsCases} cases passed (failed_cases=${failedCases}, vacuous=${vacuousCases}, precision_failures=${precisionFailures}).`,
     );
@@ -3041,6 +3041,329 @@ function runStandaloneTracingAndReuseCases(): number {
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
       NodeFS.rmSync(dirKey, { recursive: true, force: true });
+    }
+  }
+
+  // TS68. Strict JS allowlist catches destructured Object.assign, for-of/for-in member targets,
+  // history.pushState/location.pathname, and performance.mark across Vitest and node-test
+  {
+    const dirV = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts68-allow-vitest-"));
+    const dirN = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts68-allow-node-"));
+    try {
+      const assignMod =
+        "function box() {}\nexport function put(v) { const { assign } = Object; assign(box, { v }); }\nexport function get() { return box.v; }\n";
+      const forOfMod =
+        "function box() {}\nexport function put(v) { for (box.v of [v]) {} }\nexport function get() { return box.v; }\n";
+      const forInMod =
+        "function box() {}\nexport function put(v) { for (box.v in { [v]: 1 }) {} }\nexport function get() { return box.v; }\n";
+      const perfMod =
+        'export function put(v) { performance.mark("m" + v); }\nexport function get() { return performance.getEntriesByName("m1").length; }\n';
+      const histMod =
+        'export function put(v) { history.pushState(null, "", "/p" + v); }\nexport function get() { return location.pathname; }\n';
+
+      // Vitest repo with minimal browser-like history/location setup (mimicking jsdom)
+      NodeFS.writeFileSync(NodePath.join(dirV, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "vitest.config.ts"),
+        'export default { test: { setupFiles: ["./dom-shim.ts"] } };\n',
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dirV, "dom-shim.ts"),
+        [
+          'const loc = { pathname: "/" };',
+          "(globalThis as Record<string, unknown>).location = loc;",
+          "(globalThis as Record<string, unknown>).history = {",
+          "  pushState(_s: unknown, _t: string, url: string) { loc.pathname = String(url); },",
+          "};",
+          "",
+        ].join("\n"),
+      );
+      NodeFS.writeFileSync(NodePath.join(dirV, "assign.mjs"), assignMod);
+      NodeFS.writeFileSync(NodePath.join(dirV, "forof.mjs"), forOfMod);
+      NodeFS.writeFileSync(NodePath.join(dirV, "forin.mjs"), forInMod);
+      NodeFS.writeFileSync(NodePath.join(dirV, "perf.mjs"), perfMod);
+      NodeFS.writeFileSync(NodePath.join(dirV, "hist.mjs"), histMod);
+
+      const vAssign = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./assign.mjs";',
+        'it("a", () => { put(1); expect(get()).toBe(1); });',
+        'it("b", () => { expect(get()).toBe(1); });',
+        "",
+      ].join("\n");
+      const vForOf = vAssign.replace("./assign.mjs", "./forof.mjs");
+      const vForIn = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./forin.mjs";',
+        'it("a", () => { put("k1"); expect(get()).toBe("k1"); });',
+        'it("b", () => { expect(get()).toBe("k1"); });',
+        "",
+      ].join("\n");
+      const vPerf = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./perf.mjs";',
+        'it("a", () => { put(1); expect(get()).toBeGreaterThan(0); });',
+        'it("b", () => { expect(get()).toBe(1); });',
+        "",
+      ].join("\n");
+      const vHist = [
+        'import { expect, it } from "vitest";',
+        'import { get, put } from "./hist.mjs";',
+        'it("a", () => { put(1); expect(get()).toBe("/p1"); });',
+        'it("b", () => { expect(get()).toBe("/p1"); });',
+        "",
+      ].join("\n");
+
+      NodeFS.writeFileSync(NodePath.join(dirV, "assign.test.mjs"), vAssign);
+      NodeFS.writeFileSync(NodePath.join(dirV, "forof.test.mjs"), vForOf);
+      NodeFS.writeFileSync(NodePath.join(dirV, "forin.test.mjs"), vForIn);
+      NodeFS.writeFileSync(NodePath.join(dirV, "perf.test.mjs"), vPerf);
+      NodeFS.writeFileSync(NodePath.join(dirV, "hist.test.mjs"), vHist);
+      initGit(dirV);
+      const recV = runActionEntry(dirV, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      const checkVitestProbe = (
+        file: string,
+        orig: string,
+        from: string,
+        to: string,
+      ): { gt: number; off: number; on: number } => {
+        NodeFS.writeFileSync(NodePath.join(dirV, file), orig.replace(from, to));
+        const gt = runVitestGroundTruth(dirV);
+        const off = runActionEntry(dirV, "select", {
+          SFCI_INPUT_LANGUAGE: "vitest",
+          SFCI_INPUT_RESULT_CACHE: "false",
+        });
+        const on = runActionEntry(dirV, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+        NodeFS.writeFileSync(NodePath.join(dirV, file), orig);
+        return { gt: gt.exitCode, off: off.exitCode, on: on.exitCode };
+      };
+
+      const pVAssign = checkVitestProbe(
+        "assign.test.mjs",
+        vAssign,
+        "put(1); expect(get()).toBe(1);",
+        "put(5); expect(get()).toBe(5);",
+      );
+      const pVForOf = checkVitestProbe(
+        "forof.test.mjs",
+        vForOf,
+        "put(1); expect(get()).toBe(1);",
+        "put(5); expect(get()).toBe(5);",
+      );
+      const pVForIn = checkVitestProbe(
+        "forin.test.mjs",
+        vForIn,
+        'put("k1"); expect(get()).toBe("k1");',
+        'put("k2"); expect(get()).toBe("k2");',
+      );
+      const pVPerf = checkVitestProbe(
+        "perf.test.mjs",
+        vPerf,
+        "put(1); expect(get()).toBeGreaterThan(0);",
+        "put(2); expect(get()).toBe(0);",
+      );
+      const pVHist = checkVitestProbe(
+        "hist.test.mjs",
+        vHist,
+        'put(1); expect(get()).toBe("/p1");',
+        'put(2); expect(get()).toBe("/p2");',
+      );
+
+      // Node --test repo for Object destructuring, for-of, for-in, and performance.mark
+      NodeFS.writeFileSync(NodePath.join(dirN, "package.json"), JSON.stringify({ type: "module" }));
+      NodeFS.writeFileSync(NodePath.join(dirN, "assign.mjs"), assignMod);
+      NodeFS.writeFileSync(NodePath.join(dirN, "forof.mjs"), forOfMod);
+      NodeFS.writeFileSync(NodePath.join(dirN, "forin.mjs"), forInMod);
+      NodeFS.writeFileSync(NodePath.join(dirN, "perf.mjs"), perfMod);
+
+      const nAssign = [
+        'import assert from "node:assert/strict";',
+        'import { test } from "node:test";',
+        'import { get, put } from "./assign.mjs";',
+        'test("a", () => { put(1); assert.equal(get(), 1); });',
+        'test("b", () => { assert.equal(get(), 1); });',
+        "",
+      ].join("\n");
+      const nForOf = nAssign.replace("./assign.mjs", "./forof.mjs");
+      const nForIn = [
+        'import assert from "node:assert/strict";',
+        'import { test } from "node:test";',
+        'import { get, put } from "./forin.mjs";',
+        'test("a", () => { put("k1"); assert.equal(get(), "k1"); });',
+        'test("b", () => { assert.equal(get(), "k1"); });',
+        "",
+      ].join("\n");
+      const nPerf = [
+        'import assert from "node:assert/strict";',
+        'import { test } from "node:test";',
+        'import { get, put } from "./perf.mjs";',
+        'test("a", () => { put(1); assert.ok(get() > 0); });',
+        'test("b", () => { assert.equal(get(), 1); });',
+        "",
+      ].join("\n");
+
+      NodeFS.writeFileSync(NodePath.join(dirN, "assign.test.mjs"), nAssign);
+      NodeFS.writeFileSync(NodePath.join(dirN, "forof.test.mjs"), nForOf);
+      NodeFS.writeFileSync(NodePath.join(dirN, "forin.test.mjs"), nForIn);
+      NodeFS.writeFileSync(NodePath.join(dirN, "perf.test.mjs"), nPerf);
+      initGit(dirN);
+      const recN = runActionEntry(dirN, "record", { SFCI_INPUT_LANGUAGE: "node-test" });
+
+      const checkNodeProbe = (
+        file: string,
+        orig: string,
+        from: string,
+        to: string,
+      ): { gt: number; off: number; on: number } => {
+        NodeFS.writeFileSync(NodePath.join(dirN, file), orig.replace(from, to));
+        const gt = spawnSync(process.execPath, ["--test", file], { cwd: dirN, encoding: "utf-8" });
+        const off = runActionEntry(dirN, "select", {
+          SFCI_INPUT_LANGUAGE: "node-test",
+          SFCI_INPUT_RESULT_CACHE: "false",
+        });
+        const on = runActionEntry(dirN, "select", { SFCI_INPUT_LANGUAGE: "node-test" });
+        NodeFS.writeFileSync(NodePath.join(dirN, file), orig);
+        return { gt: gt.status ?? 0, off: off.exitCode, on: on.exitCode };
+      };
+
+      const pNAssign = checkNodeProbe(
+        "assign.test.mjs",
+        nAssign,
+        "put(1); assert.equal(get(), 1);",
+        "put(5); assert.equal(get(), 5);",
+      );
+      const pNForOf = checkNodeProbe(
+        "forof.test.mjs",
+        nForOf,
+        "put(1); assert.equal(get(), 1);",
+        "put(5); assert.equal(get(), 5);",
+      );
+      const pNForIn = checkNodeProbe(
+        "forin.test.mjs",
+        nForIn,
+        'put("k1"); assert.equal(get(), "k1");',
+        'put("k2"); assert.equal(get(), "k2");',
+      );
+      const pNPerf = checkNodeProbe(
+        "perf.test.mjs",
+        nPerf,
+        "put(1); assert.ok(get() > 0);",
+        "put(2); assert.equal(get(), 0);",
+      );
+
+      const allCaught = [
+        pVAssign,
+        pVForOf,
+        pVForIn,
+        pVPerf,
+        pVHist,
+        pNAssign,
+        pNForOf,
+        pNForIn,
+        pNPerf,
+      ].every((r) => r.gt !== 0 && r.off !== 0 && r.on !== 0);
+
+      report(
+        recV.exitCode === 0 && recN.exitCode === 0 && allCaught,
+        "TS68. Strict JS allowlist catches Object destructure, for-of/for-in LHS, history.pushState, and performance.mark",
+        JSON.stringify({
+          recV: recV.exitCode,
+          recN: recN.exitCode,
+          pVAssign,
+          pVForOf,
+          pVForIn,
+          pVPerf,
+          pVHist,
+          pNAssign,
+          pNForOf,
+          pNForIn,
+          pNPerf,
+        }),
+      );
+    } finally {
+      NodeFS.rmSync(dirV, { recursive: true, force: true });
+      NodeFS.rmSync(dirN, { recursive: true, force: true });
+    }
+  }
+
+  // TS69. Vitest expect.extend inside test a bails out of testFileBodies to catch broken sibling b,
+  // while pure expect asymmetric matchers + safe Object/Array/Math builtins keep sibling skip precision
+  {
+    const dirBad = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts69-expect-ext-"));
+    const dirPure = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-ts69-pure-match-"));
+    try {
+      NodeFS.writeFileSync(NodePath.join(dirBad, "package.json"), JSON.stringify({ type: "module" }));
+      const extTest = [
+        'import { expect, it } from "vitest";',
+        'it("a", () => {',
+        "  expect.extend({",
+        '    toBeOk(v: number) { return { pass: v === 1, message: () => "expected 1" }; },',
+        "  });",
+        "  (expect(1) as unknown as { toBeOk(): void }).toBeOk();",
+        "});",
+        'it("b", () => { (expect(1) as unknown as { toBeOk(): void }).toBeOk(); });',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dirBad, "matcher.test.ts"), extTest);
+      initGit(dirBad);
+      const recBad = runActionEntry(dirBad, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirBad, "matcher.test.ts"),
+        extTest
+          .replace("pass: v === 1", "pass: v === 2")
+          .replace(
+            "(expect(1) as unknown as { toBeOk(): void }).toBeOk();",
+            "(expect(2) as unknown as { toBeOk(): void }).toBeOk();",
+          ),
+      );
+      const gtBad = runVitestGroundTruth(dirBad);
+      const selBadOff = runActionEntry(dirBad, "select", {
+        SFCI_INPUT_LANGUAGE: "vitest",
+        SFCI_INPUT_RESULT_CACHE: "false",
+      });
+      const selBadOn = runActionEntry(dirBad, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      NodeFS.writeFileSync(
+        NodePath.join(dirPure, "package.json"),
+        JSON.stringify({ type: "module" }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dirPure, "calc.ts"),
+        "export function score(obj: Record<string, number>, xs: number[]) { return Object.keys(obj).length + (Array.isArray(xs) ? Math.floor(xs.length) : 0); }\n",
+      );
+      const pureTest = [
+        'import { expect, it } from "vitest";',
+        'import { score } from "./calc.ts";',
+        'it("a", () => { expect({ n: score({ k: 1 }, [1, 2]) }).toEqual(expect.objectContaining({ n: expect.any(Number) })); });',
+        'it("b", () => { expect(score({ a: 1 }, [])).toBe(1); });',
+        "",
+      ].join("\n");
+      NodeFS.writeFileSync(NodePath.join(dirPure, "calc.test.ts"), pureTest);
+      initGit(dirPure);
+      const recPure = runActionEntry(dirPure, "record", { SFCI_INPUT_LANGUAGE: "vitest" });
+      NodeFS.writeFileSync(
+        NodePath.join(dirPure, "calc.test.ts"),
+        pureTest.replace("expect.any(Number)", "expect.any(String)"),
+      );
+      const selPure = runActionEntry(dirPure, "select", { SFCI_INPUT_LANGUAGE: "vitest" });
+
+      report(
+        recBad.exitCode === 0 &&
+          gtBad.exitCode !== 0 &&
+          selBadOff.exitCode !== 0 &&
+          selBadOn.exitCode !== 0 &&
+          selBadOn.outputs["cache-hit-tests"] === "0" &&
+          recPure.exitCode === 0 &&
+          selPure.exitCode !== 0 &&
+          selPure.outputs["selected-tests"] === "1" &&
+          selPure.outputs["skipped-tests"] === "1",
+        "TS69. expect.extend fails open across siblings while pure asymmetric matchers keep body-isolation precision",
+        `bad=(rec=${recBad.exitCode}, gt=${gtBad.exitCode}, off=${selBadOff.exitCode}, on=${selBadOn.exitCode}, out=${JSON.stringify(selBadOn.outputs)}) pure=(rec=${recPure.exitCode}, sel=${selPure.exitCode}, out=${JSON.stringify(selPure.outputs)})`,
+      );
+    } finally {
+      NodeFS.rmSync(dirBad, { recursive: true, force: true });
+      NodeFS.rmSync(dirPure, { recursive: true, force: true });
     }
   }
 

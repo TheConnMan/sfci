@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { describe, it } from "node:test";
-import { extractRustStaticSignals, RustAstHasher } from "./rust-hasher.ts";
+import {
+  discoverWorkspaceRustCrateNames,
+  extractRustStaticSignals,
+  RustAstHasher,
+} from "./rust-hasher.ts";
 
 describe("RustAstHasher soundness", () => {
   const hasher = new RustAstHasher();
@@ -152,5 +159,156 @@ describe("RustAstHasher soundness", () => {
 
     const dynCode = "pub fn all() { let _ = std::env::vars(); }";
     assert.equal(extractRustStaticSignals("src/dyn.rs", dynCode).hasDynamicEnv, true);
+  });
+
+  it("enforces strict :: path-root allowlist on both library and test files", async () => {
+    const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sfci-rust-ws-crates-"));
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(tmp, "Cargo.toml"),
+        ["[workspace]", 'members = ["crates/*"]', ""].join("\n"),
+      );
+      NodeFS.mkdirSync(NodePath.join(tmp, "crates/my-core"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(tmp, "crates/my-core/Cargo.toml"),
+        [
+          "[package]",
+          'name = "my-core"',
+          'version = "0.1.0"',
+          'edition = "2021"',
+          "[dependencies]",
+          'colored = "2"',
+          "",
+        ].join("\n"),
+      );
+      NodeFS.mkdirSync(NodePath.join(tmp, "crates/my-macros"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(tmp, "crates/my-macros/Cargo.toml"),
+        [
+          "[package]",
+          'name = "my-macros"',
+          'version = "0.1.0"',
+          "[lib]",
+          "proc-macro = true",
+          "",
+        ].join("\n"),
+      );
+
+      const wsCrates = discoverWorkspaceRustCrateNames(tmp);
+      assert.equal(wsCrates.has("my_core"), true);
+      assert.equal(wsCrates.has("colored"), false);
+      assert.equal(wsCrates.has("my_macros"), false);
+
+      const wsHasher = new RustAstHasher(tmp);
+
+      // External crate full paths WITHOUT `use` fail closed in BOTH hashSource and hashTestFile
+      for (const [label, src] of [
+        ["colored_lib_full_path", "pub fn put(v: bool) { colored::control::set_override(v); }\n"],
+        [
+          "colored_lib_leading_colon",
+          "pub fn put(v: bool) { ::colored::control::set_override(v); }\n",
+        ],
+        [
+          "colored_fn_shadow_attempt",
+          "fn colored() {}\npub fn put(v: bool) { colored::control::set_override(v); }\n",
+        ],
+        [
+          "colored_struct_leading_colon_attempt",
+          "struct colored;\npub fn put(v: bool) { ::colored::control::set_override(v); }\n",
+        ],
+        [
+          "use_grouped_std_env",
+          'use std::{collections::HashMap, env::var};\npub fn f() { let _ = (HashMap::<i32, i32>::new(), var("X")); }\n',
+        ],
+        ["core_cell", "pub fn f() { let _ = core::cell::Cell::new(0); }\n"],
+        ["alloc_rc", "pub fn f() { let _ = alloc::rc::Rc::new(0); }\n"],
+        ["std_io", "pub fn f() { let _ = std::io::stdout(); }\n"],
+        ["std_fs", 'pub fn f() { let _ = std::fs::read("a"); }\n'],
+        ["std_net", "pub fn f() { let _ = std::net::Ipv4Addr::LOCALHOST; }\n"],
+        ["std_process", "pub fn f() { let _ = std::process::id(); }\n"],
+        ["std_thread", "pub fn f() { let _ = std::thread::current(); }\n"],
+        ["std_ffi", 'pub fn f() { let _ = std::ffi::OsStr::new("a"); }\n'],
+        ["std_os", "pub fn f() { let _ = std::os::raw::c_int::MAX; }\n"],
+        ["std_path", 'pub fn f() { let _ = std::path::Path::new("a"); }\n'],
+        ["std_ptr", "pub fn f() { let _ = std::ptr::null::<u8>(); }\n"],
+        ["proc_macro_crate_path", "pub fn f() -> i32 { my_macros::answer!() }\n"],
+      ] as const) {
+        assert.equal(
+          (await wsHasher.hashSource(`src/${label}.rs`, src)).stateless,
+          false,
+          `expected ${label} to be stateless: false`,
+        );
+      }
+
+      // Test files MUST pass the same strict path-root allowlist (no isTestFile exemption!)
+      assert.equal(
+        await wsHasher.hashTestFile(
+          "tests/t.rs",
+          "#[test] fn a() { colored::control::set_override(true); }\n#[test] fn b() { assert!(!colored::control::SHOULD_COLORIZE.should_colorize()); }\n",
+        ),
+        undefined,
+      );
+      assert.equal(
+        await wsHasher.hashTestFile(
+          "tests/t_lead.rs",
+          "#[test] fn a() { ::colored::control::set_override(true); }\n#[test] fn b() { assert_eq!(1, 1); }\n",
+        ),
+        undefined,
+      );
+      assert.equal(
+        (
+          await wsHasher.hashSource(
+            "tests/t.rs",
+            "#[test] fn a() { colored::control::set_override(true); }\n",
+          )
+        ).stateless,
+        false,
+      );
+
+      // Pure allowed roots: crate/self/super/Self, local types/mods/generics, prelude types,
+      // pure std/core/alloc submodules, turbofish, comments/strings, and workspace crates!
+      assert.equal(
+        (
+          await wsHasher.hashSource(
+            "src/pure_allowed.rs",
+            [
+              "// colored::control::set_override(true) in comment is ignored",
+              "use std::cmp::Ordering;",
+              "use std::collections::{BTreeMap, HashMap};",
+              "mod inner { pub fn one() -> i32 { 1 } }",
+              "pub enum Mode { Fast, Slow }",
+              "pub struct Calc;",
+              "impl Calc { pub fn make() -> Self { Self } }",
+              "pub fn pure_fn<T: std::default::Default>(s: &str) -> Result<usize, std::num::ParseIntError> {",
+              '  let _msg = "colored::control::set_override(true)";',
+              "  let _t = T::default();",
+              "  let _ord = 1i32.cmp(&2) == Ordering::Less;",
+              "  let _m = BTreeMap::<u32, String>::new();",
+              "  let _h = HashMap::<usize, bool>::new();",
+              "  let _v = Vec::<u8>::new();",
+              '  let _o = Option::Some(String::from("ok"));',
+              "  let _sz = std::mem::size_of::<u64>() + core::iter::once(1usize).count();",
+              "  let _ = (Mode::Fast, Calc::make(), inner::one(), self::inner::one(), u32::MAX);",
+              "  let n = s.parse::<usize>()?;",
+              "  Result::Ok(n + _sz)",
+              "}",
+            ].join("\n"),
+          )
+        ).stateless,
+        true,
+      );
+
+      // Workspace-local crate calls inside tests/ remain body-isolated when pure
+      const pureWsTest = await wsHasher.hashTestFile(
+        "tests/ws_pure.rs",
+        [
+          "#[test] fn int_one() { assert_eq!(my_core::alpha(5), 6); }",
+          "#[test] fn int_two() { assert_eq!(my_core::beta(5), 10); }",
+        ].join("\n"),
+      );
+      assert.ok(pureWsTest && Object.keys(pureWsTest.bodies).length === 2);
+    } finally {
+      NodeFS.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

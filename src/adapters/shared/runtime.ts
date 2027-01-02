@@ -62,7 +62,7 @@ export class CompositeAstHasher implements AstHasherPort {
   ) {
     this.pyHasher = new PythonAstHasher(pyPrecomputed, pyPrecomputedBodies, repoRoot);
     this.tsHasher = new OxcAstHasher(repoRoot);
-    this.rustHasher = new RustAstHasher();
+    this.rustHasher = new RustAstHasher(repoRoot);
   }
 
   canHash(relPath: string): boolean {
